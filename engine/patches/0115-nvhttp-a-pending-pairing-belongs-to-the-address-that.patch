@@ -1,0 +1,273 @@
+From 3d70231c951364aa4e60b46a23d23aff2252bb59 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 14:43:50 +0000
+Subject: [PATCH 115/120] nvhttp: a pending pairing belongs to the address that
+ started it
+
+Pyrovision. Every Moonlight build sends the uniqueid 0123456789ABCDEF, and the
+pairing steps after getservercert (clientchallenge, serverchallengeresp,
+clientpairingsecret) found the pending session by it alone. Any device on the
+network could send a step of its own: a bad one ends the session (fail_pair
+removes it), so it could cancel someone else's pairing, and a getservercert
+with the same certificate (sent in clear in the first step) replaced it.
+
+- A step from another address than the one that started the pending pairing
+  is answered 409 and changes nothing (http_pairing_policy:
+  pending_session_owned_by).
+- admit_pending_session lets a request replace the pending one only when it
+  has the same certificate and comes from the same address.
+- The pairing's device name and a launch's clientName lose Unicode
+  bidirectional controls (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to
+  U+2069), which could show the address next to the name in Pyrovision Host's
+  pairing request backwards (without_bidi_controls).
+
+The Host's /api/pin (0006) lists, approves and cancels by pairing id as
+before; Host-registered clients (0013) and PIN pairing (0053) are unchanged.
+
+Test: test_component_pyrovision_pairing_owner.
+
+---
+ src/http_pairing_policy.cpp                  | 36 ++++++++++++-
+ src/http_pairing_policy.h                    | 22 +++++++-
+ src/nvhttp.cpp                               | 22 ++++++--
+ tests/CMakeLists.txt                         |  2 +
+ tests/unit/test_pyrovision_pairing_owner.cpp | 53 ++++++++++++++++++++
+ 5 files changed, 128 insertions(+), 7 deletions(-)
+ create mode 100644 tests/unit/test_pyrovision_pairing_owner.cpp
+
+diff --git a/src/http_pairing_policy.cpp b/src/http_pairing_policy.cpp
+index d14e908..72ce32c 100644
+--- a/src/http_pairing_policy.cpp
++++ b/src/http_pairing_policy.cpp
+@@ -142,7 +142,8 @@ namespace nvhttp::pairing_policy {
+     const std::string_view salt_hex,
+     const std::size_t pending_sessions,
+     const bool replacing_existing,
+-    const bool same_identity
++    const bool same_identity,
++    const bool same_address
+   ) {
+     // Pairing is accepted at the login screen too. Completing it still
+     // requires the Pyrovision Host to submit the PIN, so the greeter gains no
+@@ -162,12 +163,43 @@ namespace nvhttp::pairing_policy {
+     // request, which lets a cancelled Moonlight attempt retry at once instead
+     // of waiting out the expiry; completing the pairing still requires that
+     // certificate's private key, so nothing else can hijack the slot.
+-    if (pending_sessions >= max_pending_sessions && !(replacing_existing && same_identity)) {
++    // Pyrovision: and only from the address that started it (pending_session_owned_by)
++    if (pending_sessions >= max_pending_sessions && !(replacing_existing && same_identity && same_address)) {
+       return {false, "Too many pending pairing sessions"};
+     }
+     return {true, {}};
+   }
+ 
++  bool pending_session_owned_by(const std::string_view owner_address, const std::string_view request_address) {
++    return owner_address == request_address;
++  }
++
++  std::string without_bidi_controls(const std::string_view name) {
++    // Their UTF-8 forms; a lead byte can't occur inside another character's sequence
++    constexpr std::string_view controls[] {
++      "\xD8\x9C",  // U+061C
++      "\xE2\x80\x8E", "\xE2\x80\x8F",  // U+200E, U+200F
++      "\xE2\x80\xAA", "\xE2\x80\xAB", "\xE2\x80\xAC", "\xE2\x80\xAD", "\xE2\x80\xAE",  // U+202A to U+202E
++      "\xE2\x81\xA6", "\xE2\x81\xA7", "\xE2\x81\xA8", "\xE2\x81\xA9",  // U+2066 to U+2069
++    };
++    std::string result;
++    result.reserve(name.size());
++    for (std::size_t i = 0; i < name.size();) {
++      bool skipped = false;
++      for (const auto control : controls) {
++        if (name.substr(i, control.size()) == control) {
++          i += control.size();
++          skipped = true;
++          break;
++        }
++      }
++      if (!skipped) {
++        result.push_back(name[i++]);
++      }
++    }
++    return result;
++  }
++
+   decision_t begin_get_server_certificate(const session_state_t state, const std::size_t salt_size) {
+     if (state.phase != phase_e::none) {
+       return rejected(state.phase, "Out of order call to getservercert");
+diff --git a/src/http_pairing_policy.h b/src/http_pairing_policy.h
+index b530f90..5ae2361 100644
+--- a/src/http_pairing_policy.h
++++ b/src/http_pairing_policy.h
+@@ -82,15 +82,35 @@ namespace nvhttp::pairing_policy {
+     std::span<const paired_client_record_view_t> clients,
+     std::string_view presented_certificate_identity
+   );
++  /**
++   * @param same_address Pyrovision: the request comes from the address that started the pending
++   *        session it would replace; a request from another address never replaces it.
++   */
+   admission_decision_t admit_pending_session(
+     std::string_view unique_id,
+     std::string_view client_certificate_hex,
+     std::string_view salt_hex,
+     std::size_t pending_sessions,
+     bool replacing_existing,
+-    bool same_identity
++    bool same_identity,
++    bool same_address = true
+   );
+ 
++  /**
++   * Pyrovision: a pending pairing belongs to the address that started it. Every Moonlight build
++   * sends the same uniqueid, so the pairing steps were found by it alone, and any device on the
++   * network could send a step of its own and end someone else's pairing (a failed step removes the
++   * session) or take its place. A step from another address is answered 409 and changes nothing.
++   */
++  bool pending_session_owned_by(std::string_view owner_address, std::string_view request_address);
++
++  /**
++   * Pyrovision: a device name without Unicode bidirectional controls (U+061C, U+200E, U+200F,
++   * U+202A to U+202E, U+2066 to U+2069), which can make the name shown next to it, an address in
++   * Pyrovision Host's pairing request, read backwards.
++   */
++  std::string without_bidi_controls(std::string_view name);
++
+   decision_t begin_get_server_certificate(session_state_t state, std::size_t salt_size);
+   decision_t begin_client_challenge(session_state_t state);
+   decision_t begin_server_challenge_response(session_state_t state);
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index bc0f722..047d31c 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -2836,7 +2836,8 @@ namespace nvhttp {
+       launch_session->virtual_display_failed = false;
+ 
+ 
+-      auto client_name_arg = get_arg(args, "clientName", "");
++      // Pyrovision: no bidirectional controls in a name people read (http_pairing_policy.h)
++      auto client_name_arg = pairing_policy::without_bidi_controls(get_arg(args, "clientName", ""));
+       if (!client_name_arg.empty()) {
+         if (launch_session->client_name.empty()) {
+           launch_session->client_name = client_name_arg;
+@@ -3655,7 +3656,10 @@ namespace nvhttp {
+           const bool replacing = existing != map_id_sess.end();
+           const bool same_identity = replacing && pairing_policy::valid_hex_field(client_certificate, 2) &&
+                                      existing->second.client.cert == util::from_hex_vec(client_certificate, true);
+-          const auto admission = pairing_policy::admit_pending_session(uniqID, client_certificate, salt, map_id_sess.size(), replacing, same_identity);
++          // Pyrovision: only the device that started a pending pairing may replace it
++          const auto request_address = net::addr_to_normalized_string(request->remote_endpoint().address());
++          const bool same_address = replacing && pairing_policy::pending_session_owned_by(existing->second.async_insert_pin.address, request_address);
++          const auto admission = pairing_policy::admit_pending_session(uniqID, client_certificate, salt, map_id_sess.size(), replacing, same_identity, same_address);
+           if (!admission.accepted) {
+             tree.put("root.<xmlattr>.status_code", admission.failure_message == "Too many pending pairing sessions"sv ? 429 : 400);
+             tree.put("root.<xmlattr>.status_message", admission.failure_message);
+@@ -3676,7 +3680,7 @@ namespace nvhttp {
+           }
+ 
+           sess.client.uniqueID = std::move(uniqID);
+-          sess.client.name = std::move(deviceName);
++          sess.client.name = pairing_policy::without_bidi_controls(deviceName);  // Pyrovision
+           sess.client.cert = util::from_hex_vec(client_certificate, true);
+ 
+           BOOST_LOG(verbose) << sess.client.cert;
+@@ -3690,7 +3694,7 @@ namespace nvhttp {
+ 
+           ptr->second.async_insert_pin.salt = salt;
+           ptr->second.async_insert_pin.id = crypto::rand_alphabet(32, "0123456789abcdef"sv);
+-          ptr->second.async_insert_pin.address = net::addr_to_normalized_string(request->remote_endpoint().address());
++          ptr->second.async_insert_pin.address = request_address;
+ 
+           auto it = args.find("otpauth");
+           if (it != std::end(args)) {
+@@ -3751,6 +3755,16 @@ namespace nvhttp {
+         tree.put("root.<xmlattr>.status_message", "Invalid uniqueid");
+         return;
+       }
++      // Pyrovision: a pending pairing belongs to the address that started it; another device's
++      // step neither continues it nor, by failing, ends it (http_pairing_policy.h)
++      if (!pairing_policy::pending_session_owned_by(sess_it->second.async_insert_pin.address,
++                                                    net::addr_to_normalized_string(request->remote_endpoint().address()))) {
++        BOOST_LOG(warning) << "Refusing a pairing step from "sv << net::addr_to_normalized_string(request->remote_endpoint().address())
++                           << ": the pending pairing was started from another address"sv;
++        tree.put("root.<xmlattr>.status_code", 409);
++        tree.put("root.<xmlattr>.status_message", "The pending pairing belongs to another device");
++        return;
++      }
+ 
+ 
+       if (it = args.find("clientchallenge"); it != std::end(args)) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 48ccd7d..1993bf0 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -891,6 +891,8 @@ sunshine_register_component(NAME test_component_http_pairing_policy TEST_SOURCE
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/http_pairing_policy.cpp"
+                     "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/state_storage_policy.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json Boost::property_tree)
++sunshine_register_component(NAME test_component_pyrovision_pairing_owner TEST_SOURCE unit/test_pyrovision_pairing_owner.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/http_pairing_policy.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_pairing TEST_SOURCE unit/test_pyrovision_pairing.cpp
+     PRODUCT_SOURCES
+         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_pairing.cpp"
+diff --git a/tests/unit/test_pyrovision_pairing_owner.cpp b/tests/unit/test_pyrovision_pairing_owner.cpp
+new file mode 100644
+index 0000000..f2855f9
+--- /dev/null
++++ b/tests/unit/test_pyrovision_pairing_owner.cpp
+@@ -0,0 +1,53 @@
++/**
++ * @file tests/unit/test_pyrovision_pairing_owner.cpp
++ * @brief A pending pairing belongs to the address that started it; device names lose their
++ *        bidirectional controls.
++ */
++#include "../tests_common.h"
++
++#include "src/http_pairing_policy.h"
++
++#include <string>
++#include <string_view>
++
++namespace pairing_policy = nvhttp::pairing_policy;
++
++namespace {
++  // Every Moonlight build sends this uniqueid
++  constexpr std::string_view moonlight_id = "0123456789ABCDEF";
++  constexpr std::string_view certificate = "AABB";
++  constexpr std::string_view salt = "00112233445566778899AABBCCDDEEFF";
++}  // namespace
++
++TEST(PyrovisionPairingOwner, OnlyTheStartingAddressContinuesAPairing) {
++  EXPECT_TRUE(pairing_policy::pending_session_owned_by("192.168.1.50", "192.168.1.50"));
++  EXPECT_TRUE(pairing_policy::pending_session_owned_by("fe80::1", "fe80::1"));
++  EXPECT_FALSE(pairing_policy::pending_session_owned_by("192.168.1.50", "192.168.1.66"));
++  EXPECT_FALSE(pairing_policy::pending_session_owned_by("192.168.1.50", "fe80::1"));
++  EXPECT_FALSE(pairing_policy::pending_session_owned_by("192.168.1.50", ""));
++}
++
++TEST(PyrovisionPairingOwner, AnotherAddressCannotReplaceAPendingPairing) {
++  // Its own retry, from the address that started it: replaces it, as before
++  EXPECT_TRUE(pairing_policy::admit_pending_session(moonlight_id, certificate, salt, pairing_policy::max_pending_sessions, true, true, true).accepted);
++  // The same certificate (sent in clear in the first step) from another device: refused
++  EXPECT_FALSE(pairing_policy::admit_pending_session(moonlight_id, certificate, salt, pairing_policy::max_pending_sessions, true, true, false).accepted);
++  // Another certificate from the same device still can't swap the identity being approved
++  EXPECT_FALSE(pairing_policy::admit_pending_session(moonlight_id, certificate, salt, pairing_policy::max_pending_sessions, true, false, true).accepted);
++  // Nothing pending: anyone may start
++  EXPECT_TRUE(pairing_policy::admit_pending_session(moonlight_id, certificate, salt, 0, false, false, false).accepted);
++}
++
++TEST(PyrovisionPairingOwner, DeviceNamesLoseBidirectionalControls) {
++  EXPECT_EQ(pairing_policy::without_bidi_controls("Living Room TV"), "Living Room TV");
++  EXPECT_EQ(pairing_policy::without_bidi_controls("Caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x93\xBA"), "Caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x93\xBA");
++  // U+202E RIGHT-TO-LEFT OVERRIDE shows what follows it backwards
++  EXPECT_EQ(pairing_policy::without_bidi_controls("TV\xE2\x80\xAE" "192.168.1.8"), "TV192.168.1.8");
++  EXPECT_EQ(pairing_policy::without_bidi_controls("\xE2\x81\xA6" "a\xE2\x81\xA9" "b\xE2\x80\x8F" "c\xD8\x9C"), "abc");
++  for (const std::string_view control : {"\xD8\x9C", "\xE2\x80\x8E", "\xE2\x80\x8F", "\xE2\x80\xAA", "\xE2\x80\xAB", "\xE2\x80\xAC", "\xE2\x80\xAD", "\xE2\x80\xAE", "\xE2\x81\xA6", "\xE2\x81\xA7", "\xE2\x81\xA8", "\xE2\x81\xA9"}) {
++    EXPECT_EQ(pairing_policy::without_bidi_controls(std::string {"x"} + std::string {control} + "y"), "xy");
++  }
++  // Neighbours that aren't controls stay: U+200D (joiner, in emoji), U+2070
++  EXPECT_EQ(pairing_policy::without_bidi_controls("\xE2\x80\x8D\xE2\x81\xB0"), "\xE2\x80\x8D\xE2\x81\xB0");
++  EXPECT_EQ(pairing_policy::without_bidi_controls(""), "");
++}
+-- 
+2.56.0
+

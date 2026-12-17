@@ -1,0 +1,38 @@
+From 3fa8d1330a8f985c7364b6da4a632f624d2e829b Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 00:58:30 +0000
+Subject: [PATCH] tests: the NVIDIA cleanup test looks for the undo file in
+ ProgramData\Pyrovision
+
+0076 renamed the engine's ProgramData folder (nvprefs_interface.cpp) from
+Sunshine to Pyrovision; the test compiled that source but still looked for
+Sunshine/nvprefs_undo.json, so own() found no undo file and aborted (CI run
+467, test_component_nvprefs_cleanup).
+---
+ tests/unit/test_nvprefs_cleanup.py | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/tests/unit/test_nvprefs_cleanup.py b/tests/unit/test_nvprefs_cleanup.py
+index 34c96af..dee45e3 100644
+--- a/tests/unit/test_nvprefs_cleanup.py
++++ b/tests/unit/test_nvprefs_cleanup.py
+@@ -153,14 +153,14 @@ bool driver_settings_t::check_and_modify_global_profile(std::optional<undo_data_
+ bool driver_settings_t::check_and_modify_application_profile(bool &modified) { modified = false; return true; }
+ }
+ INTERFACE_SOURCE
+-fs::path journal() { return program_data / "Sunshine/nvprefs_undo.json"; }
++fs::path journal() { return program_data / "Pyrovision/nvprefs_undo.json"; }
+ std::string bytes() { std::ifstream stream(journal()); return {std::istreambuf_iterator<char>(stream), {}}; }
+ void clear_faults() { fail_at.clear(); throw_at.clear(); error_log_throws = false; }
+ void reset() {
+   assert(locks.empty());
+   logging_alive = true;
+   clear_faults(); calls.clear(); global_setting = pending_setting = 11;
+-  fs::remove_all(program_data / "Sunshine");
++  fs::remove_all(program_data / "Pyrovision");
+ }
+ void own(nvprefs::nvprefs_interface &prefs) {
+   assert(prefs.load());
+-- 
+2.56.0
+

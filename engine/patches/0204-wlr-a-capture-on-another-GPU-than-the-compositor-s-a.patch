@@ -1,0 +1,706 @@
+From 8f321e4d54e054572ccc24234d415d987fc511e6 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:17:02 +0000
+Subject: [PATCH 204/205] wlr: a capture on another GPU than the compositor's
+ allocates LINEAR first
+
+With two GPUs (an iGPU beside a graphics card), the capture's GBM device can sit on
+another GPU than the one the compositor renders with (its linux-dmabuf main device).
+Since 0200 the wlr capture picks the compositor's main device by itself, so this happens
+mainly when adapter_name pins another GPU, or when 0200 found no render node for the
+compositor's GPU or its main device wasn't known (or changed) when the capture chose.
+The ring then stayed in that GPU's implicit layout, which the compositor's GPU may read
+wrong or not at all, and every failure reinitialized into the same failure. Now
+init_gbm compares the node 0200 chose (dmabuf_t::render_device) with the main device
+from the capture's own Wayland connection (no extra roundtrip), only when both are
+known, logs a warning naming both GPUs and allocates the ring with the explicit LINEAR
+modifier. The warning and the errors below say what to do: with adapter_name set,
+remove it (the capture then follows the compositor's GPU) or set it to the
+compositor GPU's /dev/dri/by-path/pci-...-render link (named when it exists);
+without it, set adapter_name to that link (cross_gpu_advice).
+When LINEAR can't be had (the compositor lists none for the fourcc, or GBM gives
+none), the ring falls back to the implicit layout, as before; when the compositor
+refuses LINEAR, later rings take the implicit layout until the engine restarts.
+The capture stops with an error (capture_e::error ends its streams) only when
+the compositor refuses the implicit layout as well, or when copies into cross-GPU
+rings keep failing before any frame: at least 3 rings over at least 30 s, a gap of
+more than 30 s or a frame starting over (cross_gpu_streak_t; a short sleep, a mode
+change or a burst of reinits never stops it). A ring that delivered a frame
+reinitializes as before. The LINEAR ring never feeds 0039's explicit-modifier
+history. The encoders open the ring's own node (0200: VA-API's fd, PyroWave's
+capture_render_device), so they import buffers of their own GPU.
+---
+ .../linux/pyrovision_dmabuf_modifiers.h       | 131 ++++++++++++
+ src/platform/linux/wayland.cpp                | 186 ++++++++++++++++++
+ src/platform/linux/wayland.h                  |  19 ++
+ src/platform/linux/wlgrab.cpp                 |   7 +
+ tests/CMakeLists.txt                          |   5 +-
+ .../unit/test_pyrovision_dmabuf_modifiers.cpp | 165 ++++++++++++++++
+ 6 files changed, 512 insertions(+), 1 deletion(-)
+
+diff --git a/src/platform/linux/pyrovision_dmabuf_modifiers.h b/src/platform/linux/pyrovision_dmabuf_modifiers.h
+index 085b499..d5bd9a4 100644
+--- a/src/platform/linux/pyrovision_dmabuf_modifiers.h
++++ b/src/platform/linux/pyrovision_dmabuf_modifiers.h
+@@ -461,4 +461,135 @@ namespace pyrovision_dmabuf_modifiers {
+     // An explicit modifier: as before 0039 (0001), whatever the fd
+     return vulkan_lists_modifier ? pyrowave_route_e::import_direct : pyrowave_route_e::copy_through_egl;
+   }
++
++  /// DRM_FORMAT_MOD_LINEAR
++  constexpr std::uint64_t mod_linear = 0;
++
++  /**
++   * Pyrovision 0204: a capture whose GBM device is not the compositor's main device (two GPUs;
++   * adapter_name pins another card than the one the compositor renders with, or 0200 found no
++   * render node for the compositor's GPU) allocates its ring LINEAR, the one layout both GPUs read alike. When LINEAR can't be
++   * had, the ring falls back to the GPU's own implicit layout, as before 0204 (on some hybrid
++   * boxes that worked). What stops the capture (capture_e::error ends its streams) rather than
++   * reinitializing into the same failure for ever: both layouts refused by the compositor, or
++   * failed copies that go on (cross_gpu_streak_t).
++   */
++  enum class cross_gpu_event_e {
++    no_linear,  ///< the compositor's main-device tranches list no LINEAR buffer of the fourcc
++    first_buffer_failed,  ///< GBM could not allocate the ring's first LINEAR buffer (not for lack of memory)
++    buffer_refused,  ///< the compositor refused the ring's buffer (linux-dmabuf params failed)
++    copy_failed,  ///< a screencopy into the ring failed
++  };
++
++  /// The layout of a cross-GPU ring
++  enum class cross_gpu_ring_e {
++    linear,  ///< LINEAR, the first choice
++    implicit,  ///< the GPU's implicit layout, as before 0204 (the fallback)
++  };
++
++  enum class cross_gpu_action_e {
++    fall_back_implicit,  ///< this ring takes the implicit layout instead
++    implicit_from_now,  ///< reinitialize; this ring and the next ones take the implicit layout (until the engine restarts)
++    reinit,  ///< reinitialize as on one GPU
++    stop,  ///< the capture stops
++  };
++
++  /**
++   * @param delivered the ring has delivered a frame: a later failure is what an output going to
++   *        sleep or changing mode looks like, and reinitializes as on one GPU
++   * @param copies_stop for copy_failed: cross_gpu_streak_t says the failures have gone on long
++   *        enough (a failed copy alone is also an output's sleep or mode change)
++   */
++  constexpr cross_gpu_action_e cross_gpu_action(cross_gpu_event_e event, cross_gpu_ring_e ring, bool delivered, bool copies_stop) {
++    switch (event) {
++      case cross_gpu_event_e::no_linear:
++      case cross_gpu_event_e::first_buffer_failed:
++        // Whether or not the capture delivered: a ring rebuilt for a new size or fourcc needs a buffer now
++        return ring == cross_gpu_ring_e::linear ? cross_gpu_action_e::fall_back_implicit : cross_gpu_action_e::reinit;
++      default:
++        break;
++    }
++    if (delivered) {
++      return cross_gpu_action_e::reinit;
++    }
++    switch (event) {
++      case cross_gpu_event_e::no_linear:
++      case cross_gpu_event_e::first_buffer_failed:
++        return cross_gpu_action_e::reinit;
++      case cross_gpu_event_e::buffer_refused:
++        return ring == cross_gpu_ring_e::linear ? cross_gpu_action_e::implicit_from_now : cross_gpu_action_e::stop;
++      case cross_gpu_event_e::copy_failed:
++        return copies_stop ? cross_gpu_action_e::stop : cross_gpu_action_e::reinit;
++    }
++    return cross_gpu_action_e::reinit;
++  }
++
++  /**
++   * Pyrovision 0204: cross-GPU rings whose copies failed before their first frame, in a row and
++   * whatever their layout. The capture stops once at least min_rings failed over at least
++   * min_duration, so an output's short sleep, a mode change or a burst of fast reinits at a
++   * session's start never stop it. A frame clears the streak; so does a gap of more than
++   * max_gap between two failures, which also drops what an earlier session left. Process-wide
++   * (each reinit makes a new capture), so two cross-GPU captures of different outputs at once
++   * share it. Not thread-safe; the caller locks.
++   */
++  class cross_gpu_streak_t {
++  public:
++    using clock = std::chrono::steady_clock;
++    static constexpr int min_rings = 3;
++    static constexpr clock::duration min_duration = std::chrono::seconds {30};
++    static constexpr clock::duration max_gap = std::chrono::seconds {30};
++
++    /// A ring failed before its first frame. True: stop the capture (the streak then starts over)
++    bool failed(clock::time_point now) {
++      if (!rings || now - last > max_gap) {
++        rings = 0;
++        first = now;
++      }
++      last = now;
++      ++rings;
++      if (rings >= min_rings && now - first >= min_duration) {
++        rings = 0;
++        return true;
++      }
++      return false;
++    }
++
++    /// A cross-GPU ring delivered a frame
++    void delivered() {
++      rings = 0;
++    }
++
++    int rings_in_a_row() const {
++      return rings;
++    }
++
++    /// From the streak's first failure to its last
++    clock::duration lasted() const {
++      return rings ? last - first : clock::duration {};
++    }
++
++  private:
++    int rings = 0;
++    clock::time_point first {};
++    clock::time_point last {};
++  };
++
++  /**
++   * Pyrovision 0204: what the cross-GPU warning and errors tell the user to do. The capture
++   * follows the compositor's main device by itself (0200), so a capture lands on another GPU
++   * mainly when adapter_name pins one: that pin is the thing to fix. Without a pin, the engine
++   * found no render node for the compositor's GPU, or its main device wasn't known (or changed)
++   * when the capture chose.
++   * @param pinned adapter_name is set
++   * @param compositor_node the compositor GPU's /dev/dri/by-path/pci-...-render link, empty when unknown
++   */
++  inline std::string cross_gpu_advice(bool pinned, const std::string &compositor_node) {
++    const std::string node = compositor_node.empty() ? std::string("its /dev/dri/by-path/pci-...-render node") : compositor_node;
++    if (pinned) {
++      return "adapter_name pins the capture to another GPU: remove adapter_name from the engine's config so the capture follows the compositor's GPU, or set it to " +
++             node;
++    }
++    return "the engine could not capture on the compositor's GPU (see the \"render device:\" line); set adapter_name to " + node;
++  }
+ }  // namespace pyrovision_dmabuf_modifiers
+diff --git a/src/platform/linux/wayland.cpp b/src/platform/linux/wayland.cpp
+index 6179812..dbcf29f 100644
+--- a/src/platform/linux/wayland.cpp
++++ b/src/platform/linux/wayland.cpp
+@@ -4,6 +4,8 @@
+  */
+ // standard includes
+ #include <algorithm>
++#include <atomic>
++#include <mutex>
+ #include <cerrno>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -17,6 +19,7 @@
+ #include <poll.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
++#include <sys/sysmacros.h>
+ #include <unistd.h>
+ #include <wayland-client.h>
+ #include <wayland-util.h>
+@@ -270,6 +273,77 @@ namespace wl {
+       }
+       return same;
+     }
++
++    /// Pyrovision 0204: whether two dev_t name the same GPU, nullopt when either can't be looked
++    /// up (then nothing is known, and the capture keeps its one-GPU path)
++    std::optional<bool> same_gpu_known(dev_t a, dev_t b) {
++      if (a == b) {
++        return true;
++      }
++      drmDevicePtr da = nullptr, db = nullptr;
++      std::optional<bool> same;
++      if (!drmGetDeviceFromDevId(a, 0, &da) && !drmGetDeviceFromDevId(b, 0, &db)) {
++        same = drmDevicesEqual(da, db) != 0;
++      }
++      if (da) {
++        drmFreeDevice(&da);
++      }
++      if (db) {
++        drmFreeDevice(&db);
++      }
++      return same;
++    }
++
++    /// For the log: the GPU's render node (else its primary node, else major:minor)
++    std::string gpu_name(dev_t id) {
++      std::string name = std::to_string(major(id)) + ':' + std::to_string(minor(id));
++      drmDevicePtr device = nullptr;
++      if (!drmGetDeviceFromDevId(id, 0, &device)) {
++        if (device->available_nodes & (1 << DRM_NODE_RENDER)) {
++          name = device->nodes[DRM_NODE_RENDER];
++        } else if (device->available_nodes & (1 << DRM_NODE_PRIMARY)) {
++          name = device->nodes[DRM_NODE_PRIMARY];
++        }
++        drmFreeDevice(&device);
++      }
++      return name;
++    }
++
++    /// Pyrovision 0204: the GPU's /dev/dri/by-path/pci-...-render link (the name adapter_name
++    /// takes), empty when it isn't a PCI GPU with a render node or the link isn't there
++    std::string by_path_render(dev_t id) {
++      std::string path;
++      drmDevicePtr device = nullptr;
++      if (!drmGetDeviceFromDevId(id, 0, &device)) {
++        if (device->bustype == DRM_BUS_PCI && (device->available_nodes & (1 << DRM_NODE_RENDER))) {
++          char text[64];
++          const auto *pci = device->businfo.pci;
++          std::snprintf(text, sizeof(text), "/dev/dri/by-path/pci-%04x:%02x:%02x.%u-render", unsigned(pci->domain), unsigned(pci->bus), unsigned(pci->dev), unsigned(pci->func));
++          struct stat link {};
++          if (!stat(text, &link)) {
++            path = text;
++          }
++        }
++        drmFreeDevice(&device);
++      }
++      return path;
++    }
++
++    /// Pyrovision 0204: cross-GPU rings whose copies failed before their first frame, across
++    /// the capture's reinitializations (each makes a new dmabuf_t); never destroyed
++    struct cross_gpu_shared_t {
++      std::mutex mutex;
++      pyrovision_dmabuf_modifiers::cross_gpu_streak_t streak;
++    };
++
++    cross_gpu_shared_t &cross_gpu_shared() {
++      static auto *shared = new cross_gpu_shared_t;
++      return *shared;
++    }
++
++    /// Pyrovision 0204: the compositor refused a LINEAR ring from another GPU; cross-GPU rings
++    /// take the implicit layout until the engine restarts
++    std::atomic<bool> cross_gpu_linear_refused {false};
+   }  // namespace
+ 
+   void interface_t::feedback_main_device(zwp_linux_dmabuf_feedback_v1 *, wl_array *device) {
+@@ -388,6 +462,23 @@ namespace wl {
+       return false;
+     }
+ 
++    // Pyrovision 0204: the compositor copies the frame into the capture's buffer with its own
++    // GPU. A buffer on another GPU in that GPU's implicit layout reads wrong or not at all there,
++    // and the capture reinitialized into the same failure for ever; LINEAR reads alike on both
++    cross_gpu = false;
++    cross_gpu_implicit = cross_gpu_linear_refused.load();
++    struct stat node {};
++    if (compositor_modifiers && compositor_modifiers->main_device && !fstat(drm_fd, &node)) {
++      const auto main_device = dev_t(*compositor_modifiers->main_device);
++      if (const auto same = same_gpu_known(node.st_rdev, main_device); same && !*same) {
++        cross_gpu = true;
++        cross_gpu_advice = pyrovision_dmabuf_modifiers::cross_gpu_advice(render_device_pinned, by_path_render(main_device));
++        BOOST_LOG(warning) << "[wayland] The capture's GPU ("sv << render_path << ") is not the one the compositor renders with ("sv
++                           << gpu_name(main_device) << "); capture buffers are "sv << (cross_gpu_implicit ? "in the capture GPU's own layout (the compositor refused LINEAR)"sv : "LINEAR so the compositor can copy into them, at a cost"sv)
++                           << ". To capture on the compositor's GPU: "sv << cross_gpu_advice;
++      }
++    }
++
+     return true;
+   }
+ 
+@@ -526,8 +617,87 @@ namespace wl {
+     return bo;
+   }
+ 
++  struct gbm_bo *dmabuf_t::allocate_cross_gpu() {
++    namespace mods = pyrovision_dmabuf_modifiers;
++    const auto fall_back = [&](mods::cross_gpu_event_e event, std::string_view why) -> struct gbm_bo * {
++      if (cross_gpu_failure(event) == STOP) {
++        errno = 0;
++        return nullptr;
++      }
++      // As before 0204: the GPU's own layout, which some hybrid boxes copy into fine (set here
++      // too, so allocate_bo can never come back to this function)
++      cross_gpu_implicit = true;
++      BOOST_LOG(warning) << "[wayland] "sv << why << " (fourcc "sv << hex32(dmabuf_info.format)
++                         << "); this capture on another GPU than the compositor's keeps the GPU's own layout, as before"sv;
++      return allocate_bo();
++    };
++    if (ring_alloc == ring_alloc_e::undecided) {
++      const auto listed = compositor_modifiers ? compositor_modifiers->explicit_for(dmabuf_info.format) : std::vector<std::uint64_t> {};
++      if (std::find(listed.begin(), listed.end(), mods::mod_linear) == listed.end()) {
++        return fall_back(mods::cross_gpu_event_e::no_linear, "The compositor lists no LINEAR buffer of this fourcc on its GPU"sv);
++      }
++    }
++    auto *bo = create_explicit({mods::mod_linear});
++    if (!bo) {
++      const int gbm_errno = errno;
++      // Out of memory is the GPU memory check's (0027), as on one GPU
++      if (ring_alloc == ring_alloc_e::undecided && gbm_errno != ENOMEM) {
++        return fall_back(mods::cross_gpu_event_e::first_buffer_failed, "GBM could not allocate a LINEAR capture buffer"sv);
++      }
++      errno = gbm_errno;
++      return nullptr;
++    }
++    if (ring_alloc == ring_alloc_e::undecided) {
++      ring_alloc = ring_alloc_e::linear_cross_gpu;
++      BOOST_LOG(info) << "[wayland] Capture buffers: LINEAR (fourcc "sv << hex32(dmabuf_info.format) << "), for the compositor's GPU"sv;
++    }
++    return bo;
++  }
++
++  dmabuf_t::status_e dmabuf_t::cross_gpu_failure(pyrovision_dmabuf_modifiers::cross_gpu_event_e event) {
++    namespace mods = pyrovision_dmabuf_modifiers;
++    using action_e = mods::cross_gpu_action_e;
++    bool copies_stop = false;
++    int rings = 0;
++    if (event == mods::cross_gpu_event_e::copy_failed && !cross_gpu_delivered) {
++      auto &shared = cross_gpu_shared();
++      std::lock_guard lock(shared.mutex);
++      rings = shared.streak.rings_in_a_row() + 1;
++      copies_stop = shared.streak.failed(std::chrono::steady_clock::now());
++    }
++    const auto ring = cross_gpu_implicit ? mods::cross_gpu_ring_e::implicit : mods::cross_gpu_ring_e::linear;
++    switch (mods::cross_gpu_action(event, ring, cross_gpu_delivered, copies_stop)) {
++      case action_e::fall_back_implicit:
++        cross_gpu_implicit = true;
++        return REINIT;  // not STOP: allocate_cross_gpu allocates the implicit buffer
++      case action_e::implicit_from_now:
++        if (!cross_gpu_linear_refused.exchange(true)) {
++          BOOST_LOG(warning) << "[wayland] The compositor refused a LINEAR capture buffer from another GPU; captures on that GPU keep "
++                                "its own layout from now on, as before"sv;
++        }
++        return REINIT;
++      case action_e::reinit:
++        return REINIT;
++      case action_e::stop:
++        break;
++    }
++    if (event == mods::cross_gpu_event_e::copy_failed) {
++      BOOST_LOG(error) << "[wayland] "sv << rings << " captures in a row on another GPU than the compositor's failed before their first frame, over "sv
++                       << std::chrono::duration_cast<std::chrono::seconds>(mods::cross_gpu_streak_t::min_duration).count()
++                       << " s or more; the capture stops: "sv << cross_gpu_advice;
++    } else {
++      BOOST_LOG(error) << "[wayland] The compositor refused the capture buffers from another GPU in both LINEAR and the GPU's own layout; "
++                          "the capture stops: "sv
++                       << cross_gpu_advice;
++    }
++    return STOP;
++  }
++
+   struct gbm_bo *dmabuf_t::allocate_bo() {
+     namespace mods = pyrovision_dmabuf_modifiers;
++    if (cross_gpu && !cross_gpu_implicit) {
++      return allocate_cross_gpu();
++    }
+     if (ring_alloc == ring_alloc_e::explicit_modifiers) {
+       // The ring's first buffer got these. Out of memory is the GPU memory check's (0027);
+       // any other failure counts against the explicit buffers (the capture reinitializes)
+@@ -924,6 +1094,11 @@ namespace wl {
+     zwp_linux_buffer_params_v1_destroy(params);
+     zwlr_screencopy_frame_v1_destroy(frame);
+     self->status = REINIT;
++    if (self->cross_gpu) {
++      // Pyrovision 0204: the compositor's GPU won't take the other GPU's buffer: LINEAR falls
++      // back to the implicit layout from now on, the implicit layout as well stops the capture
++      self->status = self->cross_gpu_failure(pyrovision_dmabuf_modifiers::cross_gpu_event_e::buffer_refused);
++    }
+   }
+ 
+   // Ready callback
+@@ -963,6 +1138,13 @@ namespace wl {
+       drop_slot(copying);
+     }
+     copying = nullptr;
++    if (cross_gpu && !cross_gpu_delivered) {
++      // Pyrovision 0204: this cross-GPU capture works; later failures reinitialize as on one GPU
++      cross_gpu_delivered = true;
++      auto &shared = cross_gpu_shared();
++      std::lock_guard lock(shared.mutex);
++      shared.streak.delivered();
++    }
+     if (ring_alloc == ring_alloc_e::explicit_modifiers && ring_proof.on_frame(std::chrono::steady_clock::now())) {
+       // Pyrovision 0039: the frame half of the ring's proof (with a consumer's import, it marks
+       // this fourcc's explicit buffers as working and clears the count)
+@@ -992,6 +1174,10 @@ namespace wl {
+     zwlr_screencopy_frame_v1_destroy(frame);
+     pending_copy = nullptr;
+     status = REINIT;
++    if (cross_gpu) {
++      // Pyrovision 0204: failures that go on before any frame stop the capture (cross_gpu_streak_t)
++      status = cross_gpu_failure(pyrovision_dmabuf_modifiers::cross_gpu_event_e::copy_failed);
++    }
+   }
+ 
+   bool dmabuf_t::cancel() {
+diff --git a/src/platform/linux/wayland.h b/src/platform/linux/wayland.h
+index 18c3d3d..e547a5e 100644
+--- a/src/platform/linux/wayland.h
++++ b/src/platform/linux/wayland.h
+@@ -50,6 +50,7 @@ namespace wl {
+       WAITING,  ///< Waiting for a frame
+       READY,  ///< Frame is ready
+       REINIT,  ///< Reinitialize the frame
++      STOP,  ///< Pyrovision 0204: a cross-GPU capture that can't work; the capture ends (capture_e::error)
+     };
+ 
+     dmabuf_t();
+@@ -96,6 +97,8 @@ namespace wl {
+     /// Pyrovision 0200: the render node the capture chose at init (its encoder opens the same);
+     /// empty: platf::resolve_render_device()
+     std::string render_device;
++    /// Pyrovision 0204: adapter_name chose render_device (the cross-GPU warning says to fix it)
++    bool render_device_pinned {false};
+ 
+   private:
+     /**
+@@ -134,6 +137,12 @@ namespace wl {
+     struct gbm_bo *allocate_bo();
+     std::vector<std::uint64_t> explicit_candidates();
+     struct gbm_bo *create_explicit(const std::vector<std::uint64_t> &candidates);
++    /// Pyrovision 0204: a LINEAR buffer for a ring on another GPU than the compositor's; when
++    /// there is none (not for lack of memory), the ring falls back to the implicit layout
++    struct gbm_bo *allocate_cross_gpu();
++    /// Pyrovision 0204: a failure of a cross-GPU ring before its first frame; STOP or REINIT
++    /// as cross_gpu_action and the process-wide cross_gpu_streak_t say
++    status_e cross_gpu_failure(pyrovision_dmabuf_modifiers::cross_gpu_event_e event);
+ 
+     zwp_linux_dmabuf_v1 *dmabuf_interface {nullptr};
+     const pyrovision_dmabuf_modifiers::compositor_modifiers_t *compositor_modifiers {nullptr};
+@@ -142,8 +151,18 @@ namespace wl {
+       undecided,  ///< The ring's first buffer decides
+       implicit,  ///< gbm_bo_create, as before 0039
+       explicit_modifiers,  ///< gbm_bo_create_with_modifiers2 with the compositor's modifiers
++      linear_cross_gpu,  ///< Pyrovision 0204: LINEAR, the GBM device is not the compositor's (never 0039's history)
+     };
+ 
++    /// Pyrovision 0204: the GBM device is not the compositor's main device (both known)
++    bool cross_gpu {false};
++    /// Pyrovision 0204: this capture's cross-GPU ring has delivered a frame
++    bool cross_gpu_delivered {false};
++    /// Pyrovision 0204: this cross-GPU ring takes the GPU's implicit layout (LINEAR couldn't be had)
++    bool cross_gpu_implicit {false};
++    /// Pyrovision 0204: what the cross-GPU warning and errors tell the user (cross_gpu_advice)
++    std::string cross_gpu_advice;
++
+     ring_alloc_e ring_alloc {ring_alloc_e::undecided};
+     /// The explicit modifiers the ring's first buffer was allocated with (kept for the ring,
+     /// so later feedback changes don't alter it mid-stream)
+diff --git a/src/platform/linux/wlgrab.cpp b/src/platform/linux/wlgrab.cpp
+index bf11124..880bb39 100644
+--- a/src/platform/linux/wlgrab.cpp
++++ b/src/platform/linux/wlgrab.cpp
+@@ -90,6 +90,8 @@ namespace wl {
+       }
+       render_device = platf::render_device_for_compositor(interface.dmabuf_modifiers.main_device);
+       dmabuf.render_device = render_device;
++      // Pyrovision 0204: a pin on another GPU than the compositor's is what its warning says to fix
++      dmabuf.render_device_pinned = !config::video.adapter_name.empty();
+ 
+       // Match by xdg_output name first (stable across hotplug, e.g. "eDP-1", "HEADLESS-2"),
+       // then by numeric index for backward compatibility with existing configs. Pyrovision: a
+@@ -241,6 +243,11 @@ namespace wl {
+         tracker.delivered();
+       }
+ 
++      // Pyrovision 0204: a cross-GPU capture that can't work ends here, not in a reinit loop
++      if (dmabuf.status == dmabuf_t::STOP) {
++        return platf::capture_e::error;
++      }
++
+       if (
+         dmabuf.status == dmabuf_t::REINIT ||
+         current_frame->sd.width != width ||
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index ac5048a..53199ad 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -959,7 +959,10 @@ sunshine_register_component(NAME test_component_pyrovision_output_mode TEST_SOUR
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/video_policy.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json)
+ sunshine_register_component(NAME test_component_pyrovision_probe_cache TEST_SOURCE unit/test_pyrovision_probe_cache.cpp)
+-sunshine_register_component(NAME test_component_pyrovision_dmabuf_modifiers TEST_SOURCE unit/test_pyrovision_dmabuf_modifiers.cpp)
++sunshine_register_component(NAME test_component_pyrovision_dmabuf_modifiers TEST_SOURCE unit/test_pyrovision_dmabuf_modifiers.cpp
++    # 0204's wiring is read from the wlr capture's source (no test target links it)
++    DEFINITIONS "PYROVISION_WLGRAB_CPP=\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/linux/wlgrab.cpp\""
++                "PYROVISION_WAYLAND_CPP=\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/linux/wayland.cpp\"")
+ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOURCE unit/test_pyrovision_link_pacing.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_idr_limiter TEST_SOURCE unit/test_pyrovision_idr_limiter.cpp)
+diff --git a/tests/unit/test_pyrovision_dmabuf_modifiers.cpp b/tests/unit/test_pyrovision_dmabuf_modifiers.cpp
+index 8600315..2bfede3 100644
+--- a/tests/unit/test_pyrovision_dmabuf_modifiers.cpp
++++ b/tests/unit/test_pyrovision_dmabuf_modifiers.cpp
+@@ -4,7 +4,12 @@
+  */
+ #include "src/platform/linux/pyrovision_dmabuf_modifiers.h"
+ 
++#include <algorithm>
++#include <chrono>
+ #include <cstdint>
++#include <fstream>
++#include <sstream>
++#include <string>
+ #include <gtest/gtest.h>
+ #include <vector>
+ 
+@@ -411,3 +416,163 @@ TEST(PyrovisionDmabufModifiers, ClearingTheModifiersForgetsTheMainDevice) {
+   EXPECT_TRUE(modifiers.empty());
+   EXPECT_FALSE(modifiers.main_device.has_value());
+ }
++
++TEST(PyrovisionDmabufModifiers, TheCrossGpuLinearIsTheProtocolsLinear) {
++  // 0204: the modifier the cross-GPU ring allocates with and hands the compositor
++  EXPECT_EQ(mods::mod_linear, linear);
++  // Hyprland's main-device tranche on the RX 9000-series GPU names LINEAR beside its tiled layouts
++  mods::compositor_modifiers_t modifiers;
++  modifiers.add(xrgb8888, amd_gfx12_dcc);
++  modifiers.add(xrgb8888, linear);
++  modifiers.add(xrgb8888, mods::mod_invalid);
++  const auto listed = modifiers.explicit_for(xrgb8888);
++  EXPECT_NE(std::find(listed.begin(), listed.end(), mods::mod_linear), listed.end());
++}
++
++TEST(PyrovisionDmabufModifiers, ACrossGpuRingWithoutLinearFallsBackToTheImplicitLayout) {
++  using mods::cross_gpu_action;
++  using mods::cross_gpu_action_e;
++  using mods::cross_gpu_event_e;
++  using mods::cross_gpu_ring_e;
++  // 0204: no LINEAR from the compositor or from GBM: the ring takes the GPU's own layout, as
++  // before 0204 (some hybrid boxes copied into it fine), and the capture goes on
++  EXPECT_EQ(cross_gpu_action(cross_gpu_event_e::no_linear, cross_gpu_ring_e::linear, false, false), cross_gpu_action_e::fall_back_implicit);
++  EXPECT_EQ(cross_gpu_action(cross_gpu_event_e::first_buffer_failed, cross_gpu_ring_e::linear, false, false), cross_gpu_action_e::fall_back_implicit);
++  // A refused LINEAR buffer: this ring and the next ones take the implicit layout
++  EXPECT_EQ(cross_gpu_action(cross_gpu_event_e::buffer_refused, cross_gpu_ring_e::linear, false, false), cross_gpu_action_e::implicit_from_now);
++  // The implicit layout refused as well: nothing is left to try, the capture stops
++  EXPECT_EQ(cross_gpu_action(cross_gpu_event_e::buffer_refused, cross_gpu_ring_e::implicit, false, false), cross_gpu_action_e::stop);
++}
++
++TEST(PyrovisionDmabufModifiers, ACrossGpuRingsFailedCopiesStopOnlyWhenTheStreakSaysSo) {
++  using mods::cross_gpu_action;
++  using mods::cross_gpu_action_e;
++  using mods::cross_gpu_event_e;
++  using mods::cross_gpu_ring_e;
++  for (auto ring : {cross_gpu_ring_e::linear, cross_gpu_ring_e::implicit}) {
++    EXPECT_EQ(cross_gpu_action(cross_gpu_event_e::copy_failed, ring, false, false), cross_gpu_action_e::reinit);
++    EXPECT_EQ(cross_gpu_action(cross_gpu_event_e::copy_failed, ring, false, true), cross_gpu_action_e::stop);
++  }
++}
++
++TEST(PyrovisionDmabufModifiers, ACrossGpuCaptureThatDeliveredReinitializesAsOnOneGpu) {
++  using mods::cross_gpu_action;
++  using mods::cross_gpu_action_e;
++  using mods::cross_gpu_event_e;
++  using mods::cross_gpu_ring_e;
++  for (auto event : {cross_gpu_event_e::buffer_refused, cross_gpu_event_e::copy_failed}) {
++    for (auto ring : {cross_gpu_ring_e::linear, cross_gpu_ring_e::implicit}) {
++      EXPECT_EQ(cross_gpu_action(event, ring, true, false), cross_gpu_action_e::reinit);
++      EXPECT_EQ(cross_gpu_action(event, ring, true, true), cross_gpu_action_e::reinit);
++    }
++  }
++  // A ring rebuilt after a frame (a new size or fourcc) still falls back when it gets no LINEAR
++  // buffer: allocating must give a buffer or fail, never ask for LINEAR again
++  for (auto event : {cross_gpu_event_e::no_linear, cross_gpu_event_e::first_buffer_failed}) {
++    EXPECT_EQ(cross_gpu_action(event, cross_gpu_ring_e::linear, true, false), cross_gpu_action_e::fall_back_implicit);
++    EXPECT_EQ(cross_gpu_action(event, cross_gpu_ring_e::implicit, true, false), cross_gpu_action_e::reinit);
++  }
++}
++
++TEST(PyrovisionDmabufModifiers, AFastBurstOfFailedCrossGpuRingsDoesNotStopTheCapture) {
++  using clock = mods::cross_gpu_streak_t::clock;
++  using namespace std::chrono_literals;
++  mods::cross_gpu_streak_t streak;
++  const auto t0 = clock::time_point {} + 1h;
++  // An output asleep or changing mode as a session starts: many rings fail within a second
++  for (int i = 0; i < 20; ++i) {
++    EXPECT_FALSE(streak.failed(t0 + i * 50ms));
++  }
++  EXPECT_EQ(streak.rings_in_a_row(), 20);
++  // A frame clears the streak
++  streak.delivered();
++  EXPECT_EQ(streak.rings_in_a_row(), 0);
++  EXPECT_FALSE(streak.failed(t0 + 29s));
++  EXPECT_FALSE(streak.failed(t0 + 40s));
++}
++
++TEST(PyrovisionDmabufModifiers, CrossGpuRingsThatKeepFailingStopTheCaptureAfterThirtySeconds) {
++  using clock = mods::cross_gpu_streak_t::clock;
++  using namespace std::chrono_literals;
++  mods::cross_gpu_streak_t streak;
++  const auto t0 = clock::time_point {} + 1h;
++  EXPECT_FALSE(streak.failed(t0));
++  EXPECT_FALSE(streak.failed(t0 + 10s));
++  EXPECT_FALSE(streak.failed(t0 + 20s));
++  EXPECT_FALSE(streak.failed(t0 + 29s));
++  EXPECT_EQ(streak.lasted(), 29s);
++  EXPECT_TRUE(streak.failed(t0 + 30s));
++  // It starts over after a stop
++  EXPECT_EQ(streak.rings_in_a_row(), 0);
++  EXPECT_FALSE(streak.failed(t0 + 31s));
++  // Thirty seconds but fewer than three rings: no stop
++  mods::cross_gpu_streak_t two;
++  EXPECT_FALSE(two.failed(t0));
++  EXPECT_FALSE(two.failed(t0 + 30s));
++  EXPECT_TRUE(two.failed(t0 + 31s));
++}
++
++TEST(PyrovisionDmabufModifiers, AnOldCrossGpuFailureDoesNotCountAgainstALaterSession) {
++  using clock = mods::cross_gpu_streak_t::clock;
++  using namespace std::chrono_literals;
++  mods::cross_gpu_streak_t streak;
++  const auto t0 = clock::time_point {} + 1h;
++  // A session saw two failed rings and was closed; the next one comes hours later
++  EXPECT_FALSE(streak.failed(t0));
++  EXPECT_FALSE(streak.failed(t0 + 1s));
++  EXPECT_FALSE(streak.failed(t0 + 3h));
++  EXPECT_EQ(streak.rings_in_a_row(), 1);
++  EXPECT_FALSE(streak.failed(t0 + 3h + 1s));
++  // A gap of more than max_gap between two failures starts over too
++  EXPECT_FALSE(streak.failed(t0 + 3h + 10s));
++  EXPECT_FALSE(streak.failed(t0 + 3h + 41s));
++  EXPECT_EQ(streak.rings_in_a_row(), 1);
++}
++
++// PYROVISION_WLGRAB_CPP / PYROVISION_WAYLAND_CPP come from tests/CMakeLists.txt (a missing one fails to compile)
++namespace {
++  std::string read_source(const char *path) {
++    std::ifstream file(path);
++    std::stringstream text;
++    text << file.rdbuf();
++    return text.str();
++  }
++}  // namespace
++
++TEST(PyrovisionDmabufModifiers, TheWlrCaptureEndsOnACrossGpuStopBeforeItsReinitCheck) {
++  // 0204's wiring, read from the source (no test target links the wlr capture): a STOP ends
++  // the capture with capture_e::error, ahead of the REINIT/size check it would fall into
++  const auto wlgrab = read_source(PYROVISION_WLGRAB_CPP);
++  ASSERT_FALSE(wlgrab.empty());
++  const auto stop = wlgrab.find("if (dmabuf.status == dmabuf_t::STOP) {\n        return platf::capture_e::error;");
++  const auto reinit = wlgrab.find("dmabuf.status == dmabuf_t::REINIT ||");
++  ASSERT_NE(stop, std::string::npos);
++  ASSERT_NE(reinit, std::string::npos);
++  EXPECT_LT(stop, reinit);
++
++  const auto wayland = read_source(PYROVISION_WAYLAND_CPP);
++  ASSERT_FALSE(wayland.empty());
++  // The cross-GPU ring is allocated LINEAR first, and its failures go through cross_gpu_failure
++  EXPECT_NE(wayland.find("if (cross_gpu && !cross_gpu_implicit) {\n      return allocate_cross_gpu();"), std::string::npos);
++  EXPECT_NE(wayland.find("self->status = self->cross_gpu_failure(pyrovision_dmabuf_modifiers::cross_gpu_event_e::buffer_refused);"), std::string::npos);
++  EXPECT_NE(wayland.find("status = cross_gpu_failure(pyrovision_dmabuf_modifiers::cross_gpu_event_e::copy_failed);"), std::string::npos);
++  EXPECT_NE(wayland.find("shared.streak.delivered();"), std::string::npos);
++  // The advice knows whether adapter_name chose the capture's GPU (0200 follows the compositor's otherwise)
++  EXPECT_NE(wlgrab.find("dmabuf.render_device_pinned = !config::video.adapter_name.empty();"), std::string::npos);
++  EXPECT_NE(wayland.find("cross_gpu_advice = pyrovision_dmabuf_modifiers::cross_gpu_advice(render_device_pinned, by_path_render(main_device));"), std::string::npos);
++}
++
++TEST(PyrovisionDmabufModifiers, CrossGpuAdviceTellsAPinnedUserToFixAdapterName) {
++  namespace mods = pyrovision_dmabuf_modifiers;
++  const std::string node = "/dev/dri/by-path/pci-0000:03:00.0-render";
++  const auto pinned = mods::cross_gpu_advice(true, node);
++  EXPECT_NE(pinned.find("remove adapter_name"), std::string::npos);
++  EXPECT_NE(pinned.find("set it to " + node), std::string::npos);
++  const auto unpinned = mods::cross_gpu_advice(false, node);
++  EXPECT_EQ(unpinned.find("remove adapter_name"), std::string::npos);
++  EXPECT_NE(unpinned.find("\"render device:\""), std::string::npos);
++  EXPECT_NE(unpinned.find("set adapter_name to " + node), std::string::npos);
++  // No PCI link known: the generic form, never an empty path
++  EXPECT_NE(mods::cross_gpu_advice(true, "").find("/dev/dri/by-path/pci-...-render"), std::string::npos);
++  EXPECT_NE(mods::cross_gpu_advice(false, "").find("/dev/dri/by-path/pci-...-render"), std::string::npos);
++}
+-- 
+2.56.0
+

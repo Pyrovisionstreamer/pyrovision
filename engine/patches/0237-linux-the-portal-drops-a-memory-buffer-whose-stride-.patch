@@ -1,0 +1,199 @@
+From a867bc085dda29ab07d724feda6eee53d5fc4e39 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 06:32:56 +0000
+Subject: [PATCH] linux: the portal drops a memory buffer whose stride is
+ shorter than a row
+
+GNOME 48 sometimes delivers PipeWire MemFd buffers whose chunk stride
+(1280) is the width in pixels, not in bytes, while the size fits the
+real 5120-byte rows. on_process() checked only stride > 0 and
+stride x height <= size, so row_pitch 1280 reached sws_scale_frame and
+FFmpeg's av_assert0 in image_copy_plane aborted the engine (software
+encoder); CUDA's 2D copy refuses it on NVENC.
+
+memory_chunk_fits() (pipewire_format.h) also needs the stride to hold a
+row: width x bytes per pixel of the negotiated packed format (4 for all
+seven). Such a buffer is requeued, one warning the first time per
+stream, and the count when the stream is cleaned up. The buffer is not
+read with size / height: its size is the whole buffer, which says
+nothing about the real row length.
+---
+ src/platform/linux/pipewire.cpp               | 38 ++++++++++++++++++-
+ src/platform/linux/pipewire_format.h          | 38 +++++++++++++++++++
+ .../platform/linux/test_pipewire_format.cpp   | 32 ++++++++++++++++
+ 3 files changed, 106 insertions(+), 2 deletions(-)
+
+diff --git a/src/platform/linux/pipewire.cpp b/src/platform/linux/pipewire.cpp
+index f6e11bd..b95c9b4 100644
+--- a/src/platform/linux/pipewire.cpp
++++ b/src/platform/linux/pipewire.cpp
+@@ -66,6 +66,20 @@ namespace pipewire {
+     {DRM_FORMAT_XRGB8888, SPA_VIDEO_FORMAT_BGRx},
+   }};
+ 
++  // memory_chunk_fits() needs each negotiable format's row size: a format without one would get 0
++  // bytes per pixel and lose the short-stride check.
++  static_assert(
++    [] {
++      for (const auto &fmt : format_map) {
++        if (packed_bytes_per_pixel(fmt.pw_format) == 0) {
++          return false;
++        }
++      }
++      return true;
++    }(),
++    "every format_map entry needs packed_bytes_per_pixel() in pipewire_format.h"
++  );
++
+   struct shared_state_t {
+     std::atomic<int> negotiated_width {0};
+     std::atomic<int> negotiated_height {0};
+@@ -91,6 +105,8 @@ namespace pipewire {
+     std::mutex frame_mutex;
+     std::condition_variable frame_cv;
+     size_t local_stride = 0;
++    // Memory buffers dropped because their chunk does not fit the frame (memory_chunk_fits)
++    uint64_t short_stride_drops = 0;
+     bool frame_ready = false;
+     // Two distinct memory pools
+     std::vector<uint8_t> buffer_a;
+@@ -231,6 +247,12 @@ namespace pipewire {
+           stream_data.current_buffer = nullptr;
+         }
+ 
++        if (stream_data.short_stride_drops != 0) {
++          BOOST_LOG(warning) << "[pipewire] Dropped "sv << stream_data.short_stride_drops
++                             << " memory buffer(s) whose stride did not fit the frame"sv;
++          stream_data.short_stride_drops = 0;
++        }
++
+         if (stream_data.stream) {
+           BOOST_LOG(debug) << "[pipewire] Disconnect stream"sv;
+           pw_stream_disconnect(stream_data.stream);
+@@ -263,6 +285,7 @@ namespace pipewire {
+ #endif
+ 
+         BOOST_LOG(debug) << "[pipewire] Create PW stream"sv;
++        stream_data.short_stride_drops = 0;
+         stream_data.stream = pw_stream_new(core, "Apollo Video Capture", props);
+         pw_stream_add_listener(stream_data.stream, &stream_data.stream_listener, &stream_events, &stream_data);
+ 
+@@ -564,8 +587,19 @@ namespace pipewire {
+         const auto &data = b->buffer->datas[0];
+         const size_t size = data.chunk->size;
+         const size_t offset = data.chunk->offset;
+-        if (offset > data.maxsize || size > data.maxsize - offset || data.chunk->stride <= 0 ||
+-            static_cast<uint64_t>(data.chunk->stride) * d->format.info.raw.size.height > size) {
++        const auto &raw = d->format.info.raw;
++        if (offset > data.maxsize || size > data.maxsize - offset) {
++          pw_stream_queue_buffer(d->stream, b);
++          return;
++        }
++        if (!memory_chunk_fits(data.chunk->stride, raw.size.width, raw.size.height, raw.format, size)) {
++          // A stride below one row of pixels (GNOME 48 sometimes sends the width in pixels)
++          // would abort swscale; drop the buffer, the next one is usually right.
++          if (d->short_stride_drops++ == 0) {
++            BOOST_LOG(warning) << "[pipewire] Dropping a memory buffer whose stride does not fit the frame: stride "sv
++                               << data.chunk->stride << ", size "sv << size << ", frame "sv << raw.size.width << 'x'
++                               << raw.size.height << " format "sv << raw.format << " (said once per stream)"sv;
++          }
+           pw_stream_queue_buffer(d->stream, b);
+           return;
+         }
+diff --git a/src/platform/linux/pipewire_format.h b/src/platform/linux/pipewire_format.h
+index 69c0d1d..5ba45dd 100644
+--- a/src/platform/linux/pipewire_format.h
++++ b/src/platform/linux/pipewire_format.h
+@@ -4,6 +4,7 @@
+  */
+ #pragma once
+ 
++#include <cstddef>
+ #include <cstdint>
+ #include <limits>
+ #include <spa/param/video/format.h>
+@@ -22,4 +23,41 @@ namespace pipewire {
+                           SPA_POD_CHOICE_RANGE_Fraction(&variable_rate, &variable_rate, &maximum_rate), 0);
+     }
+   }
++
++  /**
++   * @brief Bytes per pixel of the packed RGB formats the capture negotiates, or 0 for any other.
++   */
++  constexpr uint32_t packed_bytes_per_pixel(uint32_t format) noexcept {
++    switch (format) {
++      case SPA_VIDEO_FORMAT_BGRA:
++      case SPA_VIDEO_FORMAT_BGRx:
++      case SPA_VIDEO_FORMAT_xBGR_210LE:
++      case SPA_VIDEO_FORMAT_ARGB_210LE:
++      case SPA_VIDEO_FORMAT_ABGR_210LE:
++      case SPA_VIDEO_FORMAT_RGBA_102LE:
++      case SPA_VIDEO_FORMAT_BGRA_102LE:
++        return 4;
++      default:
++        return 0;
++    }
++  }
++
++  /**
++   * @brief Whether a memory buffer's chunk holds a whole frame of the negotiated format.
++   *
++   * The stride must be at least one row of pixels (width x bytes per pixel): GNOME 48
++   * sometimes sends MemFd chunks whose stride (1280) is the width in pixels, not in
++   * bytes, while the size fits 5120-byte rows. Such a row pitch aborts swscale
++   * (av_assert0 in image_copy_plane) and fails CUDA's 2D copy. The size says nothing
++   * about the real row length (it is the buffer's whole size), so the buffer is
++   * dropped rather than read with a guessed stride.
++   */
++  constexpr bool memory_chunk_fits(int64_t stride, uint32_t width, uint32_t height, uint32_t format, size_t size) noexcept {
++    if (stride <= 0) {
++      return false;
++    }
++    const auto row = static_cast<uint64_t>(width) * packed_bytes_per_pixel(format);
++    return static_cast<uint64_t>(stride) >= row &&
++           static_cast<uint64_t>(stride) * height <= size;
++  }
+ }  // namespace pipewire
+diff --git a/tests/unit/platform/linux/test_pipewire_format.cpp b/tests/unit/platform/linux/test_pipewire_format.cpp
+index 23c4b48..f7fee4e 100644
+--- a/tests/unit/platform/linux/test_pipewire_format.cpp
++++ b/tests/unit/platform/linux/test_pipewire_format.cpp
+@@ -94,3 +94,35 @@ TEST(PipewireFormat, ZeroOnlyMaximumReproducesKwinNegotiationFailure) {
+   spa_video_info_raw format {};
+   EXPECT_LT(negotiate(producer.finish(), consumer.finish(), format), 0);
+ }
++
++TEST(PipewireFormat, PackedFormatsAreFourBytesPerPixel) {
++  for (const auto format : {SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_xBGR_210LE, SPA_VIDEO_FORMAT_ARGB_210LE,
++                            SPA_VIDEO_FORMAT_ABGR_210LE, SPA_VIDEO_FORMAT_RGBA_102LE, SPA_VIDEO_FORMAT_BGRA_102LE}) {
++    EXPECT_EQ(pipewire::packed_bytes_per_pixel(format), 4u) << format;
++  }
++  EXPECT_EQ(pipewire::packed_bytes_per_pixel(SPA_VIDEO_FORMAT_NV12), 0u);
++}
++
++TEST(PipewireFormat, MemoryChunkKeepsAFrameWithWholeRows) {
++  // 1280x800 BGRx: 5120-byte rows, as GNOME 48 sends most MemFd buffers.
++  EXPECT_TRUE(pipewire::memory_chunk_fits(5120, 1280, 800, SPA_VIDEO_FORMAT_BGRx, 4096000));
++  // Padded rows are fine.
++  EXPECT_TRUE(pipewire::memory_chunk_fits(5376, 1280, 800, SPA_VIDEO_FORMAT_BGRx, 5376 * 800));
++}
++
++TEST(PipewireFormat, MemoryChunkDropsAStrideInPixels) {
++  // The GNOME 48 buffer that aborted swscale: stride 1280 (pixels), size 4096000 (5120 x 800).
++  EXPECT_FALSE(pipewire::memory_chunk_fits(1280, 1280, 800, SPA_VIDEO_FORMAT_BGRx, 4096000));
++  EXPECT_FALSE(pipewire::memory_chunk_fits(1280, 1280, 800, SPA_VIDEO_FORMAT_xBGR_210LE, 4096000));
++  // One byte short of a row.
++  EXPECT_FALSE(pipewire::memory_chunk_fits(5119, 1280, 800, SPA_VIDEO_FORMAT_BGRA, 4096000));
++}
++
++TEST(PipewireFormat, MemoryChunkKeepsTheEarlierChecks) {
++  EXPECT_FALSE(pipewire::memory_chunk_fits(0, 1280, 800, SPA_VIDEO_FORMAT_BGRx, 4096000));
++  EXPECT_FALSE(pipewire::memory_chunk_fits(-5120, 1280, 800, SPA_VIDEO_FORMAT_BGRx, 4096000));
++  // The rows do not fit the chunk.
++  EXPECT_FALSE(pipewire::memory_chunk_fits(5120, 1280, 800, SPA_VIDEO_FORMAT_BGRx, 4096000 - 1));
++  // A huge stride must not wrap around.
++  EXPECT_FALSE(pipewire::memory_chunk_fits(INT32_MAX, 1280, 800, SPA_VIDEO_FORMAT_BGRx, 4096000));
++}
+-- 
+2.56.0
+

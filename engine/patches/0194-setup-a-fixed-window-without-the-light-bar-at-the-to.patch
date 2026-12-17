@@ -1,0 +1,202 @@
+From ee75a59526ecd10cebd80dbd5179eca49130d37d Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 02:19:32 +0000
+Subject: [PATCH] setup: a fixed window without the light bar at the top, and
+ the check box tick centred
+
+The setup window was resizable (CanResizeWithGrip) with WindowStyle.None, so it kept
+WS_THICKFRAME without a caption, and Windows 10 and 11 paint the top of that sizing frame
+as a light bar above the title row; the grip showed at the bottom right. The window is now
+NoResize; DWM is asked for rounded corners and an edge-coloured border (Windows 11).
+
+The check box tick path is drawn about (8.5, 8.5) of a 17 px square, but the Path had no
+size, so it measured from its origin to the far edge of its stroke (13.25 x 12.15) and
+centring that slot drew the tick 1.9 px right and 2.4 px low. The Path is now the 17 px
+square. test_layout.ps1 checks that every ticked mark is centred in its box.
+---
+ .../bootstrapper/VibeshineInstaller.cs        | 44 ++++++++++++++-
+ .../windows/bootstrapper/test_layout.ps1      | 56 ++++++++++++++++++-
+ 2 files changed, 96 insertions(+), 4 deletions(-)
+
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index 68292d3..cfbaeba 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -351,7 +351,10 @@ namespace VibepolloInstaller {
+       MinWidth = Math.Min(480, workArea.Width);
+       MinHeight = Math.Min(400, workArea.Height);
+       WindowStartupLocation = WindowStartupLocation.CenterScreen;
+-      ResizeMode = ResizeMode.CanResizeWithGrip;
++      // A fixed window (the boards' size). A resizable one keeps WS_THICKFRAME, and without a
++      // caption (WindowStyle.None) Windows 10 and 11 paint the top of that sizing frame as a light
++      // bar above our title row (tester 1, release 50); the grip went with it.
++      ResizeMode = ResizeMode.NoResize;
+       WindowStyle = WindowStyle.None;
+       AllowsTransparency = false;
+       Background = PyrovisionTheme.WindowBackground;
+@@ -1962,6 +1965,9 @@ namespace VibepolloInstaller {
+       return radio;
+     }
+ 
++    // The square the check box's tick path is drawn in (its centre is the tick's).
++    private const double CheckMarkBox = 17.0;
++
+     private static ControlTemplate CreateToggleTemplate(Type type, bool round) {
+       var dock = new FrameworkElementFactory(typeof(DockPanel));
+       dock.SetValue(Panel.BackgroundProperty, Brushes.Transparent);
+@@ -1986,8 +1992,13 @@ namespace VibepolloInstaller {
+         mark.SetValue(FrameworkElement.HeightProperty, 8.0);
+         mark.SetValue(System.Windows.Shapes.Shape.FillProperty, PyrovisionTheme.ToggleMark);
+       } else {
+-        // The board's 13 px tick (its 24-unit path at 0.54), centred in the 17 px inner box.
++        // The board's 13 px tick (its 24-unit path at 0.54), drawn about (8.5, 8.5): the centre of
++        // a 17 px square. The Path is that square, centred in the box's inner area. Without the
++        // size, a Path measures from its origin to the far edge of its stroke (13.25 x 12.15), so
++        // centring that slot put the tick 1.9 px right and 2.4 px low (tester 1, release 50).
+         mark = new FrameworkElementFactory(typeof(System.Windows.Shapes.Path));
++        mark.SetValue(FrameworkElement.WidthProperty, CheckMarkBox);
++        mark.SetValue(FrameworkElement.HeightProperty, CheckMarkBox);
+         mark.SetValue(System.Windows.Shapes.Path.DataProperty, Geometry.Parse("M4.7,8.5 L7.4,11.2 L12.3,5.8"));
+         mark.SetValue(System.Windows.Shapes.Shape.StrokeProperty, PyrovisionTheme.ToggleMark);
+         mark.SetValue(System.Windows.Shapes.Shape.StrokeThicknessProperty, 1.9);
+@@ -2366,6 +2377,28 @@ namespace VibepolloInstaller {
+         new WindowInteropHelper(this).Handle,
+         BuildFlavor.IsUninstallOnly ? "Pyrovision Uninstaller" : "Pyrovision Setup"
+       );
++      ApplyWindowCorners(new WindowInteropHelper(this).Handle);
++    }
++
++    // Without WS_THICKFRAME Windows 11 no longer rounds the window by itself: ask DWM for the
++    // rounded corners (DWM's own radius, about 8 px, not the boards' 12 px .su-win radius) and a
++    // border in the window's edge colour, which DWM draws along the rounded outline. Windows 10 has neither attribute and refuses both; the
++    // window then stays square with its own 1 px border.
++    private static void ApplyWindowCorners(IntPtr handle) {
++      if (handle == IntPtr.Zero) {
++        return;
++      }
++      try {
++        var round = DWMWCP_ROUND;
++        DwmSetWindowAttribute(handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int));
++        var edge = PyrovisionTheme.Edge;
++        var colorRef = edge.R | (edge.G << 8) | (edge.B << 16);
++        DwmSetWindowAttribute(handle, DWMWA_BORDER_COLOR, ref colorRef, sizeof(int));
++      }
++      catch (DllNotFoundException) {
++      }
++      catch (EntryPointNotFoundException) {
++      }
+     }
+ 
+     // Enter is the page's primary action (IsDefault) and Esc its Cancel, Back or Close
+@@ -2512,6 +2545,13 @@ namespace VibepolloInstaller {
+       InstallerRunner.StartAppFromWindow(InstallerRunner.DefaultInstallDirectory, showWindow);
+     }
+ 
++    private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
++    private const int DWMWA_BORDER_COLOR = 34;
++    private const int DWMWCP_ROUND = 2;
++
++    [DllImport("dwmapi.dll")]
++    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
++
+     [DllImport("user32.dll")]
+     [return: MarshalAs(UnmanagedType.Bool)]
+     private static extern bool SetForegroundWindow(IntPtr hWnd);
+diff --git a/packaging/windows/bootstrapper/test_layout.ps1 b/packaging/windows/bootstrapper/test_layout.ps1
+index 7b96bc6..97edb2f 100644
+--- a/packaging/windows/bootstrapper/test_layout.ps1
++++ b/packaging/windows/bootstrapper/test_layout.ps1
+@@ -20,7 +20,8 @@ using VibepolloInstaller;
+ 
+ // Every setup and uninstall page (docs/design/Installer.dc.html, Uninstall.dc.html), laid out at
+ // the default size and the smallest: footer actions whole and at least 40 px, the body reachable
+-// by scrolling. Each page is also saved as a PNG at the default size, for review.
++// by scrolling, every ticked mark centred in its box. Each page is also saved as a PNG at the
++// default size, for review.
+ internal static class LayoutTest {
+   static readonly BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic;
+ 
+@@ -141,6 +142,51 @@ internal static class LayoutTest {
+     }
+   }
+ 
++  // Whether the element and every element above it are Visible. IsVisible cannot be used: the
++  // harness never shows the window and detaches the root from it, and WPF reports IsVisible false
++  // for anything without a PresentationSource.
++  static bool Shown(DependencyObject element) {
++    for (var node = element; node != null; node = VisualTreeHelper.GetParent(node)) {
++      var ui = node as UIElement;
++      if (ui != null && ui.Visibility != Visibility.Visible) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  // Every ticked check box's or chosen option's mark sits in the middle of its box (tester 1,
++  // release 50: the tick was drawn low and right). Returns how many marks were checked.
++  static int CheckMarks(DependencyObject parent, string page) {
++    var count = 0;
++    for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); ++i) {
++      var child = VisualTreeHelper.GetChild(parent, i);
++      var toggle = child as System.Windows.Controls.Primitives.ToggleButton;
++      if (toggle != null && Shown(toggle) && toggle.IsChecked == true && toggle.Template != null) {
++        var box = toggle.Template.FindName("Box", toggle) as Border;
++        var mark = toggle.Template.FindName("Mark", toggle) as System.Windows.Shapes.Shape;
++        if (box == null || mark == null || mark.Visibility != Visibility.Visible) {
++          throw new Exception(page + ": " + toggle.Content + " is ticked without a visible mark");
++        }
++        var path = mark as System.Windows.Shapes.Path;
++        var drawn = path != null
++          ? path.Data.GetRenderBounds(new Pen(Brushes.Black, path.StrokeThickness) {
++              StartLineCap = path.StrokeStartLineCap, EndLineCap = path.StrokeEndLineCap, LineJoin = path.StrokeLineJoin })
++          : new Rect(mark.RenderSize);
++        var bounds = mark.TransformToAncestor(box).TransformBounds(drawn);
++        var dx = (bounds.Left + bounds.Right) / 2 - box.ActualWidth / 2;
++        var dy = (bounds.Top + bounds.Bottom) / 2 - box.ActualHeight / 2;
++        if (Math.Abs(dx) > 0.5 || Math.Abs(dy) > 0.5) {
++          throw new Exception(page + ": the mark of " + toggle.Content + " is off centre by ("
++            + dx.ToString("0.00") + ", " + dy.ToString("0.00") + ")");
++        }
++        ++count;
++      }
++      count += CheckMarks(child, page);
++    }
++    return count;
++  }
++
+   static void Save(FrameworkElement root, string path, Size size) {
+     var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32);
+     bitmap.Render(root);
+@@ -157,6 +203,7 @@ internal static class LayoutTest {
+     Directory.CreateDirectory(output);
+     var sizes = new[] { new Size(600, 540), new Size(480, 400) };
+     var checks = 0;
++    var marks = 0;
+     foreach (var page in Pages) {
+       foreach (var size in sizes) {
+         var window = new InstallerWindow(new InstallerArguments());
+@@ -168,6 +215,7 @@ internal static class LayoutTest {
+         root.Arrange(new Rect(size));
+         root.UpdateLayout();
+         CheckFooter(window, page, size);
++        marks += CheckMarks(root, page);
+         var scroll = Field<ScrollViewer>(window, "_bodyScroll");
+         scroll.ScrollToEnd();
+         root.UpdateLayout();
+@@ -183,7 +231,11 @@ internal static class LayoutTest {
+         ++checks;
+       }
+     }
+-    Console.WriteLine("Passed " + checks + " WPF layout cases; page pictures in " + output);
++    // The done pages tick "Open Pyrovision now" and "Start Pyrovision when I sign in".
++    if (marks == 0) {
++      throw new Exception("No ticked check box or chosen option was found to measure");
++    }
++    Console.WriteLine("Passed " + checks + " WPF layout cases and " + marks + " centred marks; page pictures in " + output);
+     return 0;
+   }
+ }
+-- 
+2.56.0
+

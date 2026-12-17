@@ -1,0 +1,867 @@
+From ca339401782d01f84a9d8163dd8e30d7b812ed2d Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 26 Oct 2026 03:52:29 +0000
+Subject: [PATCH 32/37] nvhttp: a Quit waits for the stream operation in flight
+ instead of a 503
+
+Pyrovision. Stream operations (/launch, /resume, /cancel, /pyrowave-udp-probe) are admitted
+one at a time (single_flight::admission_t), and one that arrives while another runs is refused
+at once with 503 "Another stream operation is still running". For a Quit that is the wrong
+answer most of the time: two devices quitting together (patch 0021's race) leave the second
+with a 503 although the first one's Quit ends the app moments later, and a Quit during a
+network test or a launch fails outright. Stock Moonlight shows the 503 as an error; the
+Pyrovision TV re-checks /serverinfo (BusyQuit) but other clients don't.
+
+/cancel now goes through pyrovision_admission_wait::quit:
+- The first try runs on the HTTPS thread as before; admitted, cancel() runs unchanged.
+- Otherwise a client that may not quit (no paired identity, or no launch permission) gets
+  cancel()'s 403 at once (deny_cancel) instead of after waiting.
+- One Quit per client and 4 in all may wait (waiting_quits_t); more get the 503 at once.
+- A waiting Quit tries again every 10 ms for up to 10 s, then gets the same 503 (logged). The
+  retries are timers on a thread pool of their own (admission_wait_pool, one thread, stopped
+  before the blocking worker at shutdown), never on the HTTPS server's thread or the blocking
+  worker, so a stuck operation (the GPU ioctl the admission exists for) still leaves every other
+  request answered and every waiting Quit gets its 503 on time.
+- A Quit admitted after waiting runs cancel() as before, unless another client's /launch or
+  /resume ran meanwhile (both report their client to waiting_quits when they end, whatever the
+  outcome). That client's stream starts at RTSP setup, after the launch, so cancel() would see
+  no other client and end the app just started for it: such a Quit only disconnects its own
+  client and answers cancel=1 (cancel_leave), as a Quit while another client streams does
+  (0021). Waiting behind another Quit or its own client's launch changes nothing.
+The task still runs on the blocking worker, admitted like any other operation, so two Quits
+never run at once. /launch, /resume and the probe keep the immediate 503. Moonlight for
+Android reads a Quit's answer without a timeout; Moonlight-qt's quit timeout is believed to be
+30 s (not checked here), so a waiting Quit should not run after its client gave up.
+
+The rules are header-only (src/pyrovision_admission_wait.h) and unit-tested with the real
+single_flight::admission_t, a fake clock and a fake timer queue in
+test_component_pyrovision_admission_wait: a free admission submits at once, a busy one is
+waited for and then submitted once, a stuck one is refused when the wait runs out and never runs
+later, a zero wait refuses at once, two waiting Quits run one at a time; and for the Quit: one
+per client and a cap, denial without waiting, a Quit behind another client's launch only
+leaves, behind its own launch or another Quit it runs as usual, and one that runs out of time
+frees its place.
+
+---
+ cmake/compile_definitions/common.cmake        |   1 +
+ src/nvhttp.cpp                                | 146 ++++++-
+ src/pyrovision_admission_wait.h               | 194 +++++++++
+ tests/CMakeLists.txt                          |   1 +
+ tests/unit/test_pyrovision_admission_wait.cpp | 374 ++++++++++++++++++
+ 5 files changed, 701 insertions(+), 15 deletions(-)
+ create mode 100644 src/pyrovision_admission_wait.h
+ create mode 100644 tests/unit/test_pyrovision_admission_wait.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 945b923..7b088a2 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -135,6 +135,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_gpu_memory.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_vram_check.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_vram_check.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_admission_wait.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 18bf58b..821b3fb 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -51,6 +51,7 @@
+ #include "hdr_request_policy.h"
+ #include "httpcommon.h"
+ #include "http_pairing_policy.h"
++#include "pyrovision_admission_wait.h"
+ #include "pyrovision_cancel_scope.h"
+ #include "pyrovision_gpu_memory.h"
+ #include "pyrovision_vram_check.h"
+@@ -6332,6 +6333,58 @@ namespace nvhttp {
+ #endif
+   }
+ 
++  /**
++   * @brief Pyrovision (0032): cancel()'s refusal of a client that may not quit, answered at once
++   * when another stream operation runs instead of after waiting for it.
++   */
++  void deny_cancel(resp_https_t response, const verified_client_t &verified_client, const bool identified) {
++    pt::ptree tree;
++    tree.put("root.cancel", 0);
++    tree.put("root.<xmlattr>.status_code", 403);
++    if (!verified_client || !identified) {
++      tree.put("root.<xmlattr>.status_message", "A paired TLS client identity is required");
++    } else {
++      log_permission_denied("CancelApp"sv, "Launch applications"sv, verified_client);
++      tree.put("root.<xmlattr>.status_message", permission_denied_status_message(verified_client, "Launch applications"sv));
++    }
++    std::ostringstream data;
++    pt::write_xml(data, tree);
++    response->write(data.str());
++    response->close_connection_after_response = true;
++  }
++
++  /**
++   * @brief Pyrovision (0032): a Quit that waited while another client launched or resumed only
++   * disconnects its own client and answers cancel=1. The other client's stream starts at RTSP
++   * setup, after its /launch or /resume: cancel() would see no other client and end the app just
++   * started for it. As a Quit while another client streams (0021), the app keeps running.
++   */
++  void cancel_leave(resp_https_t response, req_https_t request) {
++    print_req<SunshineHTTPS>(request);
++
++    pt::ptree tree;
++    auto g = util::fail_guard([&]() {
++      std::ostringstream data;
++      pt::write_xml(data, tree);
++      response->write(data.str());
++      response->close_connection_after_response = true;
++    });
++
++    const auto verified_client = get_verified_cert(request);
++    const auto identity = resolve_client_identity(request, verified_client);
++    if (!verified_client || identity.uuid.empty()) {
++      tree.put("root.cancel", 0);
++      tree.put("root.<xmlattr>.status_code", 403);
++      tree.put("root.<xmlattr>.status_message", "A paired TLS client identity is required");
++      return;
++    }
++    BOOST_LOG(info) << "Client ["sv << verified_client->name << "] quit while another client launched or resumed: "sv
++                    << "disconnecting only this client"sv;
++    (void) disconnect_client(identity.uuid);
++    tree.put("root.cancel", 1);
++    tree.put("root.<xmlattr>.status_code", 200);
++  }
++
+   void appasset(resp_https_t response, req_https_t request) {
+     print_req<SunshineHTTPS>(request);
+ 
+@@ -6874,12 +6927,7 @@ namespace nvhttp {
+     // remain stuck in the kernel even after SIGKILL. Later requests must get
+     // a response and must never execute stale mutations after a client timeout.
+     auto mutation_admission = std::make_shared<single_flight::admission_t>();
+-    auto run_blocking_nvhttp = [&blocking_route_pool, run_on_blocking_pool, mutation_admission](auto response, const char *operation, auto task) {
+-      if (mutation_admission->try_submit([&](auto admitted) {
+-            run_on_blocking_pool(blocking_route_pool, std::move(admitted));
+-          }, std::move(task))) {
+-        return;
+-      }
++    const auto refuse_busy = [](auto response, const char *operation) {
+       pt::ptree tree;
+       tree.put(std::string("root.") + operation, 0);
+       tree.put("root.<xmlattr>.status_code", 503);
+@@ -6889,6 +6937,67 @@ namespace nvhttp {
+       response->close_connection_after_response = true;
+       response->write(data.str());
+     };
++    auto run_blocking_nvhttp = [&blocking_route_pool, run_on_blocking_pool, mutation_admission, refuse_busy](auto response, const char *operation, auto task) {
++      if (mutation_admission->try_submit([&](auto admitted) {
++            run_on_blocking_pool(blocking_route_pool, std::move(admitted));
++          }, std::move(task))) {
++        return;
++      }
++      refuse_busy(response, operation);
++    };
++    // Pyrovision (0032): a Quit (/cancel) that arrives while another stream operation runs
++    // (another client's Quit, a launch or resume, a network test) waits for it, up to
++    // pyrovision_admission_wait::cancel_wait, instead of getting the 503 at once: stock Moonlight
++    // clients show that 503 as an error, and two clients quitting together each expect their own
++    // Quit to be answered. The retries run on a timer thread of their own, never on the HTTPS
++    // server's or the blocking worker's, so a stuck operation still lets every other request be
++    // answered. A client that may not quit is refused at once; one Quit per client and
++    // max_waiting_quits in all may wait (more get the 503 at once); and a Quit that waited while
++    // another client launched or resumed only leaves (cancel_leave). /launch and /resume report
++    // their client to waiting_quits for that.
++    thread_pool_util::ThreadPool admission_wait_pool;
++    admission_wait_pool.start(1);
++    auto waiting_quits = std::make_shared<pyrovision_admission_wait::waiting_quits_t>();
++    auto run_quit = [&blocking_route_pool, &admission_wait_pool, run_on_blocking_pool, mutation_admission, waiting_quits, refuse_busy](auto resp, auto req) {
++      const auto verified_client = get_verified_cert(req);
++      const auto identity = resolve_client_identity(req, verified_client);
++      const bool identified = verified_client && !identity.uuid.empty();
++      pyrovision_admission_wait::quit(
++        mutation_admission, waiting_quits, identity.uuid, identified && has_client_perm(verified_client, PERM::launch),
++        [&blocking_route_pool, run_on_blocking_pool](auto admitted) {
++          run_on_blocking_pool(blocking_route_pool, std::move(admitted));
++        },
++        [&admission_wait_pool](auto retry, auto delay) {
++          admission_wait_pool.pushDelayed(std::move(retry), delay);
++        },
++        [resp, req]() mutable {
++          std::lock_guard lock {launch_request_mutex};
++          cancel(std::move(resp), std::move(req));
++        },
++        [resp, req]() mutable {
++          std::lock_guard lock {launch_request_mutex};
++          cancel_leave(std::move(resp), std::move(req));
++        },
++        [resp, refuse_busy](const bool waited) {
++          if (waited) {
++            BOOST_LOG(warning) << "/cancel: another stream operation is still running after "sv
++                               << std::chrono::duration_cast<std::chrono::seconds>(pyrovision_admission_wait::cancel_wait).count()
++                               << " s; answering 503"sv;
++          } else {
++            BOOST_LOG(warning) << "/cancel: too many Quits already wait for the stream operation in flight; answering 503"sv;
++          }
++          refuse_busy(resp, "cancel");
++        },
++        [resp, verified_client, identified]() {
++          deny_cancel(resp, verified_client, identified);
++        },
++        pyrovision_admission_wait::cancel_wait,
++        pyrovision_admission_wait::cancel_retry_every,
++        [] {
++          return std::chrono::steady_clock::now();
++        }
++      );
++    };
+ 
+     auto run_discovery_nvhttp = [&discovery_route_pool, run_on_blocking_pool](auto task) {
+       run_on_blocking_pool(discovery_route_pool, std::move(task));
+@@ -6911,8 +7020,12 @@ namespace nvhttp {
+       });
+     };
+     https_server.resource["^/appasset$"]["GET"] = appasset;
+-    https_server.resource["^/launch$"]["GET"] = [&host_audio, run_blocking_nvhttp](auto resp, auto req) {
+-      run_blocking_nvhttp(resp, "launch", [&host_audio, resp, req = std::move(req)]() mutable {
++    https_server.resource["^/launch$"]["GET"] = [&host_audio, run_blocking_nvhttp, waiting_quits](auto resp, auto req) {
++      run_blocking_nvhttp(resp, "launch", [&host_audio, resp, req = std::move(req), waiting_quits]() mutable {
++        // Pyrovision (0032): a Quit from another client that waited meanwhile must not end this
++        auto started = util::fail_guard([&waiting_quits, launcher = resolve_client_identity(req, get_verified_cert(req)).uuid]() {
++          waiting_quits->stream_started(launcher);
++        });
+         // Preserve request ordering until the teardown-aware handoff is available.
+         std::lock_guard launch_lock {launch_request_mutex};
+         (void) proc::proc.running();
+@@ -6939,8 +7052,12 @@ namespace nvhttp {
+         launch(host_audio, std::move(resp), std::move(req), current_appid);
+       });
+     };
+-    https_server.resource["^/resume$"]["GET"] = [&host_audio, run_blocking_nvhttp](auto resp, auto req) {
+-      run_blocking_nvhttp(resp, "resume", [&host_audio, resp, req = std::move(req)]() mutable {
++    https_server.resource["^/resume$"]["GET"] = [&host_audio, run_blocking_nvhttp, waiting_quits](auto resp, auto req) {
++      run_blocking_nvhttp(resp, "resume", [&host_audio, resp, req = std::move(req), waiting_quits]() mutable {
++        // Pyrovision (0032): a Quit from another client that waited meanwhile must not end this
++        auto started = util::fail_guard([&waiting_quits, launcher = resolve_client_identity(req, get_verified_cert(req)).uuid]() {
++          waiting_quits->stream_started(launcher);
++        });
+         // Keep resume ordered with teardown and normal app transitions.
+         std::lock_guard launch_lock {launch_request_mutex};
+         (void) proc::proc.running();
+@@ -6949,11 +7066,8 @@ namespace nvhttp {
+         resume(host_audio, std::move(resp), std::move(req), current_appid);
+       });
+     };
+-    https_server.resource["^/cancel$"]["GET"] = [run_blocking_nvhttp](auto resp, auto req) {
+-      run_blocking_nvhttp(resp, "cancel", [resp, req = std::move(req)]() mutable {
+-        std::lock_guard lock {launch_request_mutex};
+-        cancel(std::move(resp), std::move(req));
+-      });
++    https_server.resource["^/cancel$"]["GET"] = [run_quit](auto resp, auto req) {
++      run_quit(std::move(resp), std::move(req));
+     };
+     https_server.resource["^/actions/clipboard$"]["GET"] = getClipboard;
+     https_server.resource["^/actions/clipboard$"]["POST"] = setClipboard;
+@@ -7041,6 +7155,8 @@ namespace nvhttp {
+ 
+     ssl.join();
+     tcp.join();
++    admission_wait_pool.stop();
++    admission_wait_pool.join();
+     blocking_route_pool.stop();
+     blocking_route_pool.join();
+     discovery_route_pool.stop();
+diff --git a/src/pyrovision_admission_wait.h b/src/pyrovision_admission_wait.h
+new file mode 100644
+index 0000000..5b54887
+--- /dev/null
++++ b/src/pyrovision_admission_wait.h
+@@ -0,0 +1,194 @@
++/**
++ * @file src/pyrovision_admission_wait.h
++ * @brief Pyrovision: wait a bounded time for single-flight admission instead of refusing at once.
++ */
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <cstddef>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace pyrovision_admission_wait {
++  using clock = std::chrono::steady_clock;
++
++  /// How long a Moonlight Quit (/cancel) waits for the stream operation in flight, and how often
++  /// it looks. Moonlight for Android (and the Pyrovision TV app built on it) reads a Quit's answer
++  /// without a timeout, and Moonlight-qt allows it longer than this; a client that gave up sooner
++  /// could see its Quit run after it timed out, which only ends the app it asked to end.
++  constexpr auto cancel_wait = std::chrono::seconds(10);
++  constexpr auto cancel_retry_every = std::chrono::milliseconds(10);
++  /// At most this many Quits wait at once, one per client; more are refused at once (503).
++  constexpr std::size_t max_waiting_quits = 4;
++
++  namespace detail {
++    template<class Admission, class Submit, class Later, class Task, class Timeout, class Now>
++    struct waiter_t: std::enable_shared_from_this<waiter_t<Admission, Submit, Later, Task, Timeout, Now>> {
++      std::shared_ptr<Admission> admission;
++      Submit submit;
++      Later later;
++      Task task;
++      Timeout on_timeout;
++      clock::time_point deadline;
++      clock::duration every;
++      Now now;
++
++      waiter_t(std::shared_ptr<Admission> admission, Submit submit, Later later, Task task, Timeout on_timeout,
++               clock::time_point deadline, clock::duration every, Now now):
++          admission {std::move(admission)},
++          submit {std::move(submit)},
++          later {std::move(later)},
++          task {std::move(task)},
++          on_timeout {std::move(on_timeout)},
++          deadline {deadline},
++          every {every},
++          now {std::move(now)} {
++      }
++
++      void attempt() {
++        // try_submit copies the task only when it admits it, so ours stays for the next try
++        if (admission->try_submit(submit, task)) {
++          return;
++        }
++        if (now() >= deadline) {
++          on_timeout();
++          return;
++        }
++        later([self = this->shared_from_this()]() {
++          self->attempt();
++        }, every);
++      }
++    };
++  }  // namespace detail
++
++  /**
++   * The Quits that wait for the stream operation in flight, one per client, and whether another
++   * client launched or resumed while each waited. Thread-safe.
++   */
++  class waiting_quits_t {
++  public:
++    struct ticket_t {
++      std::string uuid;
++      bool other_client_started = false;
++    };
++
++    explicit waiting_quits_t(const std::size_t capacity = max_waiting_quits):
++        capacity_ {capacity} {
++    }
++
++    /// A Quit from uuid starts waiting: its ticket, or null when one from that client already
++    /// waits or the list is full.
++    std::shared_ptr<ticket_t> enter(const std::string &uuid) {
++      std::lock_guard lock {mutex_};
++      if (tickets_.size() >= capacity_ ||
++          std::any_of(tickets_.begin(), tickets_.end(), [&](const auto &ticket) {
++            return ticket->uuid == uuid;
++          })) {
++        return nullptr;
++      }
++      auto ticket = std::make_shared<ticket_t>(ticket_t {uuid});
++      tickets_.push_back(ticket);
++      return ticket;
++    }
++
++    /// A /launch or /resume from uuid has run: every other client's waiting Quit is marked.
++    void stream_started(const std::string &uuid) {
++      std::lock_guard lock {mutex_};
++      for (const auto &ticket : tickets_) {
++        if (ticket->uuid != uuid) {
++          ticket->other_client_started = true;
++        }
++      }
++    }
++
++    /// The Quit stops waiting (admitted, or refused): true when another client launched or
++    /// resumed meanwhile.
++    bool leave(const std::shared_ptr<ticket_t> &ticket) {
++      std::lock_guard lock {mutex_};
++      std::erase(tickets_, ticket);
++      return ticket->other_client_started;
++    }
++
++    std::size_t size() const {
++      std::lock_guard lock {mutex_};
++      return tickets_.size();
++    }
++
++  private:
++    mutable std::mutex mutex_;
++    const std::size_t capacity_;
++    std::vector<std::shared_ptr<ticket_t>> tickets_;
++  };
++
++  /**
++   * Submits task through admission (a single_flight::admission_t) as try_submit does. While
++   * another operation holds it, tries again every `every` for up to `wait`, then calls
++   * on_timeout() instead. The first try runs on the caller's thread; each retry is scheduled
++   * with later(retry, every), which must not block (a timer queue on a thread of its own), so the
++   * caller returns at once and a stuck operation never holds more than the retries' timer thread.
++   * Exactly one of task (through submit) and on_timeout runs, once, unless `later` drops a
++   * retry (a pool that is shutting down), when neither does. Task must be copyable: each try
++   * that admits it hands submit a copy.
++   * @param now The clock (steady_clock::now; tests pass their own).
++   */
++  template<class Admission, class Submit, class Later, class Task, class Timeout, class Now>
++  void submit_or_wait(std::shared_ptr<Admission> admission, Submit submit, Later later, Task task,
++                      Timeout on_timeout, const clock::duration wait, const clock::duration every, Now now) {
++    using waiter = detail::waiter_t<Admission, Submit, Later, Task, Timeout, Now>;
++    const auto deadline = now() + wait;
++    std::make_shared<waiter>(std::move(admission), std::move(submit), std::move(later), std::move(task),
++                             std::move(on_timeout), deadline, every, std::move(now))
++      ->attempt();
++  }
++
++  /**
++   * A Moonlight Quit (/cancel) and the stream operation in flight (patch 0032):
++   * - admitted at once: run(), as before;
++   * - otherwise, from a client that may not quit (permitted false): deny() at once, not after
++   *   waiting;
++   * - otherwise, when that client already has a Quit waiting or waiting_quits is full:
++   *   refuse(false) at once (the 503);
++   * - otherwise it waits (submit_or_wait) up to `wait`, then refuse(true). Admitted after
++   *   waiting: run(), or leave() when another client launched or resumed meanwhile
++   *   (waiting_quits_t::stream_started). That client's stream doesn't exist yet (it starts at RTSP
++   *   setup), so run() would take this client for the last one and end the app just started for
++   *   the other. Behind another Quit or its own client's launch it runs as usual.
++   * Run and Leave must be copyable; each is called at most once.
++   */
++  template<class Admission, class Submit, class Later, class Run, class Leave, class Refuse, class Deny, class Now>
++  void quit(const std::shared_ptr<Admission> &admission, const std::shared_ptr<waiting_quits_t> &waiting,
++            const std::string &uuid, const bool permitted, Submit submit, Later later, Run run, Leave leave,
++            Refuse refuse, Deny deny, const clock::duration wait, const clock::duration every, Now now) {
++    if (admission->try_submit(submit, run)) {
++      return;
++    }
++    if (!permitted) {
++      deny();
++      return;
++    }
++    auto ticket = waiting->enter(uuid);
++    if (!ticket) {
++      refuse(false);
++      return;
++    }
++    submit_or_wait(
++      admission, std::move(submit), std::move(later),
++      [waiting, ticket, run = std::move(run), leave = std::move(leave)]() mutable {
++        if (waiting->leave(ticket)) {
++          leave();
++        } else {
++          run();
++        }
++      },
++      [waiting, ticket, refuse = std::move(refuse)]() mutable {
++        waiting->leave(ticket);
++        refuse(true);
++      },
++      wait, every, std::move(now)
++    );
++  }
++}  // namespace pyrovision_admission_wait
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index cbd06b7..13b8e6d 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -930,6 +930,7 @@ sunshine_register_component(NAME test_component_pyrovision_decoder_nudge TEST_SO
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_decoder_nudge.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_gpu_memory TEST_SOURCE unit/test_pyrovision_gpu_memory.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_gpu_memory.cpp")
++sunshine_register_component(NAME test_component_pyrovision_admission_wait TEST_SOURCE unit/test_pyrovision_admission_wait.cpp)
+ sunshine_register_component(NAME test_component_tls_client_identity TEST_SOURCE unit/test_tls_client_identity.cpp
+     PRODUCT_SOURCES
+         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/tls_client_identity.cpp"
+diff --git a/tests/unit/test_pyrovision_admission_wait.cpp b/tests/unit/test_pyrovision_admission_wait.cpp
+new file mode 100644
+index 0000000..8c69a38
+--- /dev/null
++++ b/tests/unit/test_pyrovision_admission_wait.cpp
+@@ -0,0 +1,374 @@
++#include "src/pyrovision_admission_wait.h"
++#include "src/single_flight.h"
++
++#include <algorithm>
++#include <chrono>
++#include <functional>
++#include <gtest/gtest.h>
++#include <memory>
++#include <utility>
++#include <vector>
++
++namespace {
++  using namespace std::chrono_literals;
++  using wait_clock = pyrovision_admission_wait::clock;
++
++  // A deterministic stand-in for nvhttp's pools: the blocking worker's queue (run by hand), a
++  // timer queue for the retries, and a clock that only moves when told.
++  struct pools_t {
++    wait_clock::time_point t = wait_clock::time_point {} + 1h;
++    std::vector<std::function<void()>> worker;
++    std::vector<std::pair<wait_clock::time_point, std::function<void()>>> timers;
++
++    auto submit() {
++      return [this](auto task) {
++        worker.emplace_back(std::move(task));
++      };
++    }
++
++    auto later() {
++      return [this](auto retry, wait_clock::duration delay) {
++        timers.emplace_back(t + delay, std::move(retry));
++      };
++    }
++
++    auto now() {
++      return [this] {
++        return t;
++      };
++    }
++
++    /// Moves the clock by step, running every retry that is due (in time order) on the way.
++    void advance(wait_clock::duration step) {
++      const auto until = t + step;
++      for (;;) {
++        auto next = std::min_element(timers.begin(), timers.end(), [](const auto &a, const auto &b) {
++          return a.first < b.first;
++        });
++        if (next == timers.end() || next->first > until) break;
++        t = std::max(t, next->first);
++        auto retry = std::move(next->second);
++        timers.erase(next);
++        retry();
++      }
++      t = until;
++    }
++
++    /// Runs the oldest queued operation; it releases the admission when it returns.
++    void run_one() {
++      ASSERT_FALSE(worker.empty());
++      auto task = std::move(worker.front());
++      worker.erase(worker.begin());
++      task();
++    }
++  };
++
++  struct counts_t {
++    int ran = 0;
++    int refused = 0;
++  };
++
++  void quit(pools_t &pools, const std::shared_ptr<single_flight::admission_t> &admission, counts_t &counts,
++            wait_clock::duration wait = 100ms) {
++    pyrovision_admission_wait::submit_or_wait(
++      admission, pools.submit(), pools.later(),
++      [&counts] {
++        ++counts.ran;
++      },
++      [&counts] {
++        ++counts.refused;
++      },
++      wait, 10ms, pools.now());
++  }
++
++  /// Holds the admission like a launch in flight until the test runs it.
++  void hold(pools_t &pools, const std::shared_ptr<single_flight::admission_t> &admission) {
++    ASSERT_TRUE(admission->try_submit(pools.submit(), [] {}));
++  }
++}  // namespace
++
++TEST(PyrovisionAdmissionWait, AFreeAdmissionSubmitsAtOnce) {
++  pools_t pools;
++  auto admission = std::make_shared<single_flight::admission_t>();
++  counts_t counts;
++  quit(pools, admission, counts);
++  EXPECT_TRUE(pools.timers.empty());
++  ASSERT_EQ(pools.worker.size(), 1u);
++  pools.run_one();
++  EXPECT_EQ(counts.ran, 1);
++  EXPECT_EQ(counts.refused, 0);
++}
++
++TEST(PyrovisionAdmissionWait, ABusyAdmissionIsWaitedForInsteadOfRefused) {
++  pools_t pools;
++  auto admission = std::make_shared<single_flight::admission_t>();
++  hold(pools, admission);
++  counts_t counts;
++  quit(pools, admission, counts);
++  // Not refused, not queued behind the operation: a retry is scheduled
++  EXPECT_EQ(counts.refused, 0);
++  EXPECT_EQ(pools.worker.size(), 1u);
++  ASSERT_EQ(pools.timers.size(), 1u);
++  pools.advance(50ms);
++  EXPECT_EQ(pools.worker.size(), 1u);
++  EXPECT_EQ(counts.refused, 0);
++  // The operation in flight ends: the next retry gets the admission
++  pools.run_one();
++  pools.advance(10ms);
++  ASSERT_EQ(pools.worker.size(), 1u);
++  EXPECT_TRUE(pools.timers.empty());
++  pools.run_one();
++  EXPECT_EQ(counts.ran, 1);
++  EXPECT_EQ(counts.refused, 0);
++  // Nothing more happens later
++  pools.advance(1s);
++  EXPECT_TRUE(pools.worker.empty());
++  EXPECT_EQ(counts.ran, 1);
++  EXPECT_EQ(counts.refused, 0);
++}
++
++TEST(PyrovisionAdmissionWait, AStuckOperationGetsTheRefusalWhenTheWaitRunsOut) {
++  pools_t pools;
++  auto admission = std::make_shared<single_flight::admission_t>();
++  hold(pools, admission);
++  counts_t counts;
++  quit(pools, admission, counts, 100ms);
++  pools.advance(90ms);
++  EXPECT_EQ(counts.refused, 0);
++  EXPECT_FALSE(pools.timers.empty());
++  pools.advance(10ms);
++  EXPECT_EQ(counts.refused, 1);
++  EXPECT_TRUE(pools.timers.empty());
++  // The refused Quit never runs, even once the operation ends
++  pools.run_one();
++  pools.advance(1s);
++  EXPECT_TRUE(pools.worker.empty());
++  EXPECT_EQ(counts.ran, 0);
++  EXPECT_EQ(counts.refused, 1);
++  // And the admission is free again for the next request
++  quit(pools, admission, counts);
++  ASSERT_EQ(pools.worker.size(), 1u);
++  pools.run_one();
++  EXPECT_EQ(counts.ran, 1);
++}
++
++TEST(PyrovisionAdmissionWait, NoWaitRefusesAtOnceAsBefore) {
++  pools_t pools;
++  auto admission = std::make_shared<single_flight::admission_t>();
++  hold(pools, admission);
++  counts_t counts;
++  quit(pools, admission, counts, 0ms);
++  EXPECT_EQ(counts.refused, 1);
++  EXPECT_TRUE(pools.timers.empty());
++  EXPECT_EQ(pools.worker.size(), 1u);
++}
++
++TEST(PyrovisionAdmissionWait, TwoWaitingQuitsRunOneAtATimeEachOnce) {
++  // Two devices quit while a third operation runs: both wait, neither is refused, and the
++  // admission still admits one operation at a time
++  pools_t pools;
++  auto admission = std::make_shared<single_flight::admission_t>();
++  hold(pools, admission);
++  counts_t first, second;
++  quit(pools, admission, first);
++  quit(pools, admission, second);
++  pools.advance(20ms);
++  pools.run_one();
++  pools.advance(10ms);
++  ASSERT_EQ(pools.worker.size(), 1u);  // one of them admitted, the other still waiting
++  EXPECT_FALSE(pools.timers.empty());
++  pools.advance(30ms);
++  EXPECT_EQ(pools.worker.size(), 1u);  // still one at a time
++  pools.run_one();
++  pools.advance(10ms);
++  ASSERT_EQ(pools.worker.size(), 1u);
++  pools.run_one();
++  EXPECT_EQ(first.ran + second.ran, 2);
++  EXPECT_EQ(first.ran, 1);
++  EXPECT_EQ(second.ran, 1);
++  EXPECT_EQ(first.refused + second.refused, 0);
++  EXPECT_TRUE(pools.timers.empty());
++}
++
++TEST(PyrovisionAdmissionWait, TheWaitIsLongerThanTheRetryAndShorterThanClientTimeouts) {
++  EXPECT_GT(pyrovision_admission_wait::cancel_wait, pyrovision_admission_wait::cancel_retry_every);
++  EXPECT_LT(pyrovision_admission_wait::cancel_wait, 30s);
++  EXPECT_LE(pyrovision_admission_wait::cancel_retry_every, 50ms);
++}
++
++namespace {
++  using pyrovision_admission_wait::waiting_quits_t;
++
++  struct quit_counts_t {
++    int ran = 0;  ///< cancel() as before
++    int left = 0;  ///< only this client left: another one launched or resumed meanwhile
++    int refused_at_once = 0;
++    int refused_after_wait = 0;
++    int denied = 0;
++  };
++
++  /// A Quit from uuid as nvhttp's /cancel route sends it.
++  void moonlight_quit(pools_t &pools, const std::shared_ptr<single_flight::admission_t> &admission,
++                      const std::shared_ptr<waiting_quits_t> &waiting, const std::string &uuid, quit_counts_t &counts,
++                      const bool permitted = true) {
++    pyrovision_admission_wait::quit(
++      admission, waiting, uuid, permitted, pools.submit(), pools.later(),
++      [&counts] {
++        ++counts.ran;
++      },
++      [&counts] {
++        ++counts.left;
++      },
++      [&counts](const bool waited) {
++        ++(waited ? counts.refused_after_wait : counts.refused_at_once);
++      },
++      [&counts] {
++        ++counts.denied;
++      },
++      100ms, 10ms, pools.now());
++  }
++
++  /// A /launch or /resume from uuid in flight: when it runs, it reports the start as nvhttp's does.
++  void launch_in_flight(pools_t &pools, const std::shared_ptr<single_flight::admission_t> &admission,
++                        const std::shared_ptr<waiting_quits_t> &waiting, const std::string &uuid) {
++    ASSERT_TRUE(admission->try_submit(pools.submit(), [waiting, uuid] {
++      waiting->stream_started(uuid);
++    }));
++  }
++}  // namespace
++
++TEST(PyrovisionAdmissionWait, WaitingQuitsAreOnePerClientAndFew) {
++  waiting_quits_t waiting(3);
++  auto a = waiting.enter("client-a");
++  ASSERT_NE(a, nullptr);
++  EXPECT_EQ(waiting.enter("client-a"), nullptr);  // that client already waits
++  auto b = waiting.enter("client-b");
++  auto c = waiting.enter("client-c");
++  ASSERT_NE(b, nullptr);
++  ASSERT_NE(c, nullptr);
++  EXPECT_EQ(waiting.enter("client-d"), nullptr);  // full
++  EXPECT_EQ(waiting.size(), 3u);
++  // A start by one client marks the others' Quits, not its own
++  waiting.stream_started("client-b");
++  EXPECT_TRUE(waiting.leave(a));
++  EXPECT_FALSE(waiting.leave(b));
++  EXPECT_TRUE(waiting.leave(c));
++  EXPECT_EQ(waiting.size(), 0u);
++  EXPECT_NE(waiting.enter("client-a"), nullptr);  // room again
++}
++
++TEST(PyrovisionAdmissionWait, AQuitWithNothingInFlightRunsAsBefore) {
++  pools_t pools;
++  auto admission = std::make_shared<single_flight::admission_t>();
++  auto waiting = std::make_shared<waiting_quits_t>();
++  quit_counts_t counts;
++  moonlight_quit(pools, admission, waiting, "client-b", counts);
++  ASSERT_EQ(pools.worker.size(), 1u);
++  pools.run_one();
++  EXPECT_EQ(counts.ran, 1);
++  EXPECT_TRUE(pools.timers.empty());
++  EXPECT_EQ(waiting->size(), 0u);
++}
++
++TEST(PyrovisionAdmissionWait, AClientThatMayNotQuitIsDeniedWithoutWaiting) {
++  pools_t pools;
++  auto admission = std::make_shared<single_flight::admission_t>();
++  auto waiting = std::make_shared<waiting_quits_t>();
++  hold(pools, admission);
++  quit_counts_t counts;
++  moonlight_quit(pools, admission, waiting, "client-b", counts, false);
++  EXPECT_EQ(counts.denied, 1);
++  EXPECT_TRUE(pools.timers.empty());
++  EXPECT_EQ(waiting->size(), 0u);
++  EXPECT_EQ(pools.worker.size(), 1u);  // only the operation in flight
++}
++
++TEST(PyrovisionAdmissionWait, ASecondQuitFromTheSameClientOrOneTooManyIsRefusedAtOnce) {
++  pools_t pools;
++  auto admission = std::make_shared<single_flight::admission_t>();
++  auto waiting = std::make_shared<waiting_quits_t>(2);
++  hold(pools, admission);
++  quit_counts_t b, b_again, c, d;
++  moonlight_quit(pools, admission, waiting, "client-b", b);
++  moonlight_quit(pools, admission, waiting, "client-b", b_again);
++  EXPECT_EQ(b_again.refused_at_once, 1);
++  moonlight_quit(pools, admission, waiting, "client-c", c);
++  moonlight_quit(pools, admission, waiting, "client-d", d);
++  EXPECT_EQ(d.refused_at_once, 1);
++  EXPECT_EQ(waiting->size(), 2u);
++  // The two that wait still get their turn
++  pools.run_one();
++  pools.advance(10ms);
++  pools.run_one();
++  pools.advance(10ms);
++  pools.run_one();
++  EXPECT_EQ(b.ran + c.ran, 2);
++  EXPECT_EQ(b.refused_at_once + c.refused_at_once + b.refused_after_wait + c.refused_after_wait, 0);
++  EXPECT_EQ(waiting->size(), 0u);
++}
++
++TEST(PyrovisionAdmissionWait, AQuitThatWaitedWhileAnotherClientLaunchedOnlyLeaves) {
++  // A launches; B quits while A's launch runs. A's stream doesn't exist yet when B's Quit is
++  // admitted, so ending the app would end A's: B only leaves
++  pools_t pools;
++  auto admission = std::make_shared<single_flight::admission_t>();
++  auto waiting = std::make_shared<waiting_quits_t>();
++  launch_in_flight(pools, admission, waiting, "client-a");
++  quit_counts_t counts;
++  moonlight_quit(pools, admission, waiting, "client-b", counts);
++  pools.advance(30ms);
++  pools.run_one();  // A's launch ends
++  pools.advance(10ms);
++  ASSERT_EQ(pools.worker.size(), 1u);
++  pools.run_one();
++  EXPECT_EQ(counts.left, 1);
++  EXPECT_EQ(counts.ran, 0);
++  EXPECT_EQ(waiting->size(), 0u);
++}
++
++TEST(PyrovisionAdmissionWait, AQuitRightAfterItsOwnLaunchStillEndsTheApp) {
++  // Stock Moonlight: Quit pressed while its own Launch still runs
++  pools_t pools;
++  auto admission = std::make_shared<single_flight::admission_t>();
++  auto waiting = std::make_shared<waiting_quits_t>();
++  launch_in_flight(pools, admission, waiting, "client-b");
++  quit_counts_t counts;
++  moonlight_quit(pools, admission, waiting, "client-b", counts);
++  pools.advance(30ms);
++  pools.run_one();
++  pools.advance(10ms);
++  pools.run_one();
++  EXPECT_EQ(counts.ran, 1);
++  EXPECT_EQ(counts.left, 0);
++}
++
++TEST(PyrovisionAdmissionWait, AQuitBehindAnotherQuitRunsAsUsual) {
++  // 0021's race: two clients quit together; the second waits for the first and then decides
++  pools_t pools;
++  auto admission = std::make_shared<single_flight::admission_t>();
++  auto waiting = std::make_shared<waiting_quits_t>();
++  quit_counts_t a, b;
++  moonlight_quit(pools, admission, waiting, "client-a", a);  // admitted at once, still queued
++  moonlight_quit(pools, admission, waiting, "client-b", b);
++  EXPECT_EQ(waiting->size(), 1u);
++  pools.run_one();
++  pools.advance(10ms);
++  pools.run_one();
++  EXPECT_EQ(a.ran, 1);
++  EXPECT_EQ(b.ran, 1);
++  EXPECT_EQ(b.left, 0);
++}
++
++TEST(PyrovisionAdmissionWait, AQuitThatRunsOutOfTimeIsRefusedAndFreesItsPlace) {
++  pools_t pools;
++  auto admission = std::make_shared<single_flight::admission_t>();
++  auto waiting = std::make_shared<waiting_quits_t>();
++  hold(pools, admission);
++  quit_counts_t counts;
++  moonlight_quit(pools, admission, waiting, "client-b", counts);
++  pools.advance(100ms);
++  EXPECT_EQ(counts.refused_after_wait, 1);
++  EXPECT_EQ(counts.ran + counts.left, 0);
++  EXPECT_EQ(waiting->size(), 0u);
++  EXPECT_TRUE(pools.timers.empty());
++}
+-- 
+2.56.0
+

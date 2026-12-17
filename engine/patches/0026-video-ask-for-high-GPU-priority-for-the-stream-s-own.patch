@@ -1,0 +1,714 @@
+From fe7da2b52541896a5c05cab9457c253bdab8fffe Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:37:32 +0000
+Subject: [PATCH 26/26] video: ask for high GPU priority for the stream's own
+ GPU work
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Pyrovision (docs/design/latency-measurement.md §8.1). With a game loading the GPU (Diablo IV,
+P0 at about 90 %) each session's host latency rose from about 4 to 14 ms: the stream's capture
+import, colour conversion and encode queue behind the game's work. They now ask the drivers for
+high priority, as config `gpu_priority = high|default` (default high):
+
+- EGL (NVENC paths' import and conversion, cuda.cpp gl_cuda_nvenc_t and the legacy
+  gl_cuda_vram_t): a new egl::make_ctx(display, high_priority) asks for
+  EGL_CONTEXT_PRIORITY_HIGH_IMG when the display offers EGL_IMG_context_priority. Upstream
+  asked only when it could raise CAP_SYS_NICE, which this engine (a user service without file
+  capabilities) never can, so it always ran at MEDIUM. A context the driver refuses with the
+  attribute is created again without it; the granted level is queried and logged. Other
+  callers (KMS, VA-API, wlr RAM capture) keep upstream's rule.
+- CUDA: the native NVENC conversion stream (also NVENC's input/output stream) is created at
+  the device's greatest stream priority (cuCtxGetStreamPriorityRange, cuStreamCreateWithPriority,
+  taken from the already loaded libcuda: the bundled CudaFunctions table lacks them), and the
+  legacy paths' runtime streams likewise (cudaStreamCreateWithPriority). Refused, a default
+  stream as before.
+- Vulkan (PyroWave): Granite creates the device through a DeviceFactory that chains
+  VkDeviceQueueGlobalPriorityCreateInfoKHR (HIGH) to every queue and enables
+  VK_KHR/EXT_global_priority when offered. Any failure (VK_ERROR_NOT_PERMITTED,
+  INITIALIZATION_FAILED, ...) creates the device again exactly as Granite asked. PyroWave's EGL
+  copy context (patch 0001) asks for HIGH the same way as above.
+
+Each request logs what it got once per session: "EGL: context priority HIGH (asked for HIGH)",
+"NvEnc: CUDA stream priority -5 (the greatest; default 0)", "PyroWave encoder ready (Linux
+Vulkan); queue priority HIGH" or "default (HIGH refused: VK_ERROR_NOT_PERMITTED)", and the EGL
+copy context's level in PyroWave's copy notice. Measured on the test instance (RTX 30-series GPU, driver
+615.78, no capabilities, 2026-10-23): EGL HIGH granted, CUDA -5 granted, Vulkan HIGH refused
+with VK_ERROR_NOT_PERMITTED (default kept, PyroWave streams as before), EGL copy context HIGH.
+On loopback with no game, latency unchanged (HEVC + PyroWave 1080p60: engine-side p50/p95/p99
+2.36/2.51/2.65 ms against 2.34/2.48/2.65 without). The gain under a game is not measured yet.
+---
+ docs/configuration.md                         | 30 ++++++
+ src/config.cpp                                |  7 ++
+ src/config.h                                  |  4 +
+ src/platform/linux/cuda.cpp                   | 54 +++++++++-
+ src/platform/linux/cuda.cu                    | 11 +++
+ src/platform/linux/cuda.h                     |  7 ++
+ src/platform/linux/graphics.cpp               | 51 +++++++++-
+ src/platform/linux/graphics.h                 |  8 ++
+ src/platform/linux/pyrowave_core.cpp          | 98 ++++++++++++++++++-
+ src/platform/linux/pyrowave_core.h            |  7 ++
+ src/platform/linux/pyrowave_egl_blit.cpp      | 35 ++++++-
+ src/platform/linux/pyrowave_egl_blit.h        |  9 +-
+ src/platform/linux/pyrowave_encode.cpp        |  5 +-
+ .../assets/web/public/assets/locale/en.json   |  2 +
+ 14 files changed, 313 insertions(+), 15 deletions(-)
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index cc758f8..b8dbe26 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -2223,6 +2223,36 @@ back to a physical output, the virtual-only promotion is not applied.
+     </tr>
+ </table>
+ 
++### gpu_priority
++
++<table>
++    <tr>
++        <td>Description</td>
++        <td colspan="2">
++            The GPU priority the stream's own GPU work asks for on Linux, so capture import, colour
++            conversion and encode keep their pace while a game loads the GPU: the EGL context of the
++            NVENC paths' import and conversion (EGL_IMG_context_priority HIGH), their CUDA streams
++            (CUDA's greatest stream priority) and PyroWave's Vulkan queues
++            (VK_QUEUE_GLOBAL_PRIORITY_HIGH) and its EGL copy context. A driver may refuse a high
++            priority to a process without capabilities; each request then falls back to the default
++            priority, and the stream starts as before. The granted levels are logged when each
++            session's encoder starts. `default` asks for no priority.
++        </td>
++    </tr>
++    <tr>
++        <td>Default</td>
++        <td colspan="2">@code{}
++            high
++            @endcode</td>
++    </tr>
++    <tr>
++        <td>Example</td>
++        <td colspan="2">@code{}
++            gpu_priority = default
++            @endcode</td>
++    </tr>
++</table>
++
+ ## Network
+ 
+ ### upnp
+diff --git a/src/config.cpp b/src/config.cpp
+index e89a019..e87dc37 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -976,6 +976,7 @@ namespace config {
+     "1920x1080x60",  // fallback_mode
+     false,  // ignore_encoder_probe_failure
+     true,  // decoder_nudge
++    true,  // gpu_priority_high (gpu_priority = high)
+   };
+ 
+   audio_t audio {
+@@ -2025,6 +2026,12 @@ namespace config {
+     string_f(vars, "fallback_mode", video.fallback_mode);
+     bool_f(vars, "ignore_encoder_probe_failure", video.ignore_encoder_probe_failure);
+     bool_f(vars, "decoder_nudge", video.decoder_nudge);
++    {
++      // Pyrovision: GPU priority of the stream's own GPU work (high, else the driver default)
++      std::string gpu_priority = video.gpu_priority_high ? "high" : "default";
++      string_restricted_f(vars, "gpu_priority", gpu_priority, {"high"sv, "default"sv});
++      video.gpu_priority_high = gpu_priority == "high";
++    }
+ 
+     // Cross-platform frame limiter options. Provider-specific RTSS settings below remain Windows-only.
+     bool_f(vars, "frame_limiter_enable", frame_limiter.enable);
+diff --git a/src/config.h b/src/config.h
+index 6ca32c9..f1a05ee 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -258,6 +258,10 @@ namespace config {
+     std::string fallback_mode;
+     bool ignore_encoder_probe_failure;
+     bool decoder_nudge;  ///< Honour clients that ask for decoder nudges (pyrovision_decoder_nudge.h); disabled refuses every client.
++    /// `gpu_priority = high` (default): ask for high GPU priority for the stream's capture import,
++    /// colour conversion and encode (EGL context, CUDA streams, PyroWave's Vulkan queues),
++    /// falling back to the default where the driver refuses; `default` never asks.
++    bool gpu_priority_high;
+   };
+ 
+   struct audio_t {
+diff --git a/src/platform/linux/cuda.cpp b/src/platform/linux/cuda.cpp
+index d1791d3..9d70012 100644
+--- a/src/platform/linux/cuda.cpp
++++ b/src/platform/linux/cuda.cpp
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <bitset>
+ #include <chrono>
++#include <dlfcn.h>
+ #include <limits>
+ #include <mutex>
+ #include <thread>
+@@ -94,6 +95,24 @@ namespace cuda {
+ 
+   using registered_resource_t = util::safe_ptr<CUgraphicsResource_st, unregisterResource>;
+ 
++  /**
++   * Pyrovision `gpu_priority = high`: the colour-conversion stream at CUDA's greatest priority,
++   * else (refused, or `default`) a default stream. Stream priority orders the engine's own CUDA
++   * work; whether it also wins against another process's GPU work is the driver's business.
++   */
++  stream_t make_conversion_stream() {
++    if (config::video.gpu_priority_high) {
++      int greatest = 0;
++      int least = 0;
++      if (auto stream = make_high_priority_stream(greatest, least)) {
++        BOOST_LOG(info) << "CUDA: conversion stream priority "sv << greatest << " (the greatest; default "sv << least << ')';
++        return stream;
++      }
++      BOOST_LOG(info) << "CUDA: a high priority conversion stream was refused; using the default priority"sv;
++    }
++    return make_stream();
++  }
++
+   class context_guard_t {
+   public:
+     explicit context_guard_t(CUcontext context) {
+@@ -184,7 +203,7 @@ namespace cuda {
+ 
+       auto cuda_ctx = (AVCUDADeviceContext *) hwframe_ctx->device_ctx->hwctx;
+ 
+-      stream = make_stream();
++      stream = make_conversion_stream();
+       if (!stream) {
+         return -1;
+       }
+@@ -383,7 +402,7 @@ namespace cuda {
+         return -1;
+       }
+ 
+-      auto ctx_opt = egl::make_ctx(display.get());
++      auto ctx_opt = egl::make_ctx(display.get(), config::video.gpu_priority_high);
+       if (!ctx_opt) {
+         return -1;
+       }
+@@ -441,7 +460,7 @@ namespace cuda {
+         return -1;
+       }
+ 
+-      stream = make_stream();
++      stream = make_conversion_stream();
+       if (!stream) {
+         return -1;
+       }
+@@ -635,7 +654,7 @@ namespace cuda {
+         return -1;
+       }
+ 
+-      auto ctx_opt = egl::make_ctx(display.get());
++      auto ctx_opt = egl::make_ctx(display.get(), config::video.gpu_priority_high);
+       if (!ctx_opt) {
+         return -1;
+       }
+@@ -649,7 +668,32 @@ namespace cuda {
+       if (!guard) {
+         return -1;
+       }
+-      CU_CHECK(cdf->cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "Couldn't create native NVENC CUDA stream");
++      // Pyrovision gpu_priority: the conversion stream (also NVENC's input/output stream) at
++      // CUDA's greatest priority; refused, a default stream as before
++      if (config::video.gpu_priority_high) {
++        // The bundled CudaFunctions table has no priority entry points: take them from libcuda,
++        // which the table already loaded (RTLD_NOLOAD: never load a second copy)
++        using range_fn = CUresult (*)(int *, int *);
++        using create_fn = CUresult (*)(CUstream *, unsigned int, int);
++        void *libcuda = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
++        auto get_range = libcuda ? reinterpret_cast<range_fn>(dlsym(libcuda, "cuCtxGetStreamPriorityRange")) : nullptr;
++        auto create = libcuda ? reinterpret_cast<create_fn>(dlsym(libcuda, "cuStreamCreateWithPriority")) : nullptr;
++        int least = 0;
++        int greatest = 0;
++        if (get_range && create && get_range(&least, &greatest) == CUDA_SUCCESS &&
++            create(&stream, CU_STREAM_NON_BLOCKING, greatest) == CUDA_SUCCESS) {
++          BOOST_LOG(info) << "NvEnc: CUDA stream priority "sv << greatest << " (the greatest; default "sv << least << ')';
++        } else {
++          stream = nullptr;
++          BOOST_LOG(info) << "NvEnc: a high priority CUDA stream was refused; using the default priority"sv;
++        }
++        if (libcuda) {
++          dlclose(libcuda);  // drops only the reference RTLD_NOLOAD took
++        }
++      }
++      if (!stream) {
++        CU_CHECK(cdf->cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "Couldn't create native NVENC CUDA stream");
++      }
+ 
+       width = in_width;
+       height = in_height;
+diff --git a/src/platform/linux/cuda.cu b/src/platform/linux/cuda.cu
+index e48dc3a..2c367ac 100644
+--- a/src/platform/linux/cuda.cu
++++ b/src/platform/linux/cuda.cu
+@@ -128,6 +128,17 @@ namespace cuda {
+     return stream_t {stream};
+   }
+ 
++  stream_t make_high_priority_stream(int &greatest, int &least) {
++    cudaStream_t stream;
++    if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess ||
++        cudaStreamCreateWithPriority(&stream, cudaStreamDefault, greatest) != cudaSuccess) {
++      // Clear the sticky error so the default stream the caller creates next reports its own
++      cudaGetLastError();
++      return nullptr;
++    }
++    return stream_t {stream};
++  }
++
+   inline __device__ float3 bgra_to_rgb(uchar4 vec) {
+     return make_float3((float) vec.z, (float) vec.y, (float) vec.x);
+   }
+diff --git a/src/platform/linux/cuda.h b/src/platform/linux/cuda.h
+index f5a5d8d..5c710f7 100644
+--- a/src/platform/linux/cuda.h
++++ b/src/platform/linux/cuda.h
+@@ -89,6 +89,13 @@ namespace cuda {
+   using stream_t = std::unique_ptr<CUstream_st, freeCudaStream_t>;
+ 
+   stream_t make_stream(int flags = 0);
++  /**
++   * @brief Pyrovision `gpu_priority`: a stream at CUDA's greatest priority (default flags).
++   * @param greatest Receives the priority it was created at (CUDA: lower is higher).
++   * @param least Receives the device's lowest (default) stream priority.
++   * @return nullptr when the priority range or the stream could not be had.
++   */
++  stream_t make_high_priority_stream(int &greatest, int &least);
+ 
+   struct viewport_t {
+     int width;
+diff --git a/src/platform/linux/graphics.cpp b/src/platform/linux/graphics.cpp
+index e987043..0931135 100644
+--- a/src/platform/linux/graphics.cpp
++++ b/src/platform/linux/graphics.cpp
+@@ -497,7 +497,22 @@ namespace egl {
+     return display;
+   }
+ 
++  namespace {
++    /** @param requested_high empty: upstream's rule (HIGH only with CAP_SYS_NICE);
++     *         else Pyrovision's gpu_priority: ask for HIGH (true) or nothing (false). */
++    std::optional<ctx_t> make_ctx_impl(display_t::pointer display, std::optional<bool> requested_high);
++  }  // namespace
++
+   std::optional<ctx_t> make_ctx(display_t::pointer display) {
++    return make_ctx_impl(display, std::nullopt);
++  }
++
++  std::optional<ctx_t> make_ctx(display_t::pointer display, bool high_priority) {
++    return make_ctx_impl(display, high_priority);
++  }
++
++  namespace {
++  std::optional<ctx_t> make_ctx_impl(display_t::pointer display, std::optional<bool> requested_high) {
+     bool nice_warning = false;
+ 
+     constexpr int conf_attr[] {
+@@ -537,6 +552,28 @@ namespace egl {
+     }
+ 
+     EGLContext raw_ctx = EGL_NO_CONTEXT;
++    // Pyrovision gpu_priority: ask without upstream's CAP_SYS_NICE precondition. The attribute is
++    // a hint (the driver may grant a lower level, queried below); a context it refuses outright
++    // is created again at the default priority, so asking never costs the stream.
++    bool asked_high = false;
++    if (requested_high) {
++      if (*requested_high && high_priority_supported) {
++        auto high = attr;
++        high.push_back(EGL_CONTEXT_PRIORITY_LEVEL_IMG);
++        high.push_back(EGL_CONTEXT_PRIORITY_HIGH_IMG);
++        high.push_back(EGL_NONE);
++        asked_high = true;
++        raw_ctx = eglCreateContext(display, conf, EGL_NO_CONTEXT, high.data());
++        if (raw_ctx == EGL_NO_CONTEXT) {
++          BOOST_LOG(info) << "EGL: high priority context refused ["sv << util::hex(eglGetError()).to_string_view()
++                          << "]; creating it at the default priority"sv;
++        }
++      }
++      if (raw_ctx == EGL_NO_CONTEXT) {
++        attr.push_back(EGL_NONE);
++        raw_ctx = eglCreateContext(display, conf, EGL_NO_CONTEXT, attr.data());
++      }
++    } else {
+ #if !defined(__FreeBSD__)
+     if (high_priority_supported) {
+       platf::linux_security::scoped_effective_capability nice {CAP_SYS_NICE};
+@@ -565,6 +602,7 @@ namespace egl {
+     attr.push_back(EGL_NONE);
+     raw_ctx = eglCreateContext(display, conf, EGL_NO_CONTEXT, attr.data());
+ #endif
++    }
+     if (raw_ctx == EGL_NO_CONTEXT) {
+       BOOST_LOG(error) << "Couldn't create EGL context: ["sv << util::hex(eglGetError()).to_string_view() << ']';
+       return std::nullopt;
+@@ -574,7 +612,17 @@ namespace egl {
+ 
+     EGLint actual_priority = EGL_CONTEXT_PRIORITY_MEDIUM_IMG;
+     std::string actual_priority_str = "MEDIUM";
+-    if (eglQueryContext(display, raw_ctx, EGL_CONTEXT_PRIORITY_LEVEL_IMG, &actual_priority)) {
++    if (requested_high) {
++      // Pyrovision gpu_priority: the level the driver granted, once per context (per session)
++      const bool queried = high_priority_supported &&
++                           eglQueryContext(display, raw_ctx, EGL_CONTEXT_PRIORITY_LEVEL_IMG, &actual_priority);
++      const auto granted = !queried                                       ? "default (no EGL_IMG_context_priority)"sv :
++                           actual_priority == EGL_CONTEXT_PRIORITY_HIGH_IMG ? "HIGH"sv :
++                           actual_priority == EGL_CONTEXT_PRIORITY_LOW_IMG  ? "LOW"sv :
++                                                                             "MEDIUM"sv;
++      BOOST_LOG(info) << "EGL: context priority "sv << granted
++                      << (asked_high ? " (asked for HIGH)"sv : *requested_high ? ""sv : " (gpu_priority = default)"sv);
++    } else if (eglQueryContext(display, raw_ctx, EGL_CONTEXT_PRIORITY_LEVEL_IMG, &actual_priority)) {
+       if (actual_priority == EGL_CONTEXT_PRIORITY_HIGH_IMG) {
+         actual_priority_str = "HIGH";
+       }
+@@ -619,6 +667,7 @@ namespace egl {
+ 
+     return ctx;
+   }
++  }  // namespace
+ 
+   struct plane_attr_t {
+     EGLAttrib fd;
+diff --git a/src/platform/linux/graphics.h b/src/platform/linux/graphics.h
+index 5e42fd1..67e6269 100644
+--- a/src/platform/linux/graphics.h
++++ b/src/platform/linux/graphics.h
+@@ -241,6 +241,14 @@ namespace egl {
+ 
+   display_t make_display(std::variant<gbm::gbm_t::pointer, wl_display *, _XDisplay *> native_display);
+   std::optional<ctx_t> make_ctx(display_t::pointer display);
++  /**
++   * @brief Pyrovision `gpu_priority`: a context that asks for HIGH priority
++   *        (EGL_IMG_context_priority) when @p high_priority is set and the driver offers it,
++   *        without upstream's CAP_SYS_NICE precondition (the engine runs without capabilities).
++   *        A refused request is retried at the default priority; the granted level is queried
++   *        and logged. With @p high_priority false, no priority is asked for.
++   */
++  std::optional<ctx_t> make_ctx(display_t::pointer display, bool high_priority);
+ 
+   std::optional<rgb_t>
+     import_source(
+diff --git a/src/platform/linux/pyrowave_core.cpp b/src/platform/linux/pyrowave_core.cpp
+index 3b6aa81..0fd83e6 100644
+--- a/src/platform/linux/pyrowave_core.cpp
++++ b/src/platform/linux/pyrowave_core.cpp
+@@ -60,10 +60,98 @@ namespace pyrowave::linux_gpu {
+       std::array<int, 2> output;
+       int subsampled, invert_y, use_lut, transfer, output_hdr;
+     };
++
++    std::string vk_result_name(VkResult result) {
++      switch (result) {
++        case VK_ERROR_NOT_PERMITTED_KHR:
++          return "VK_ERROR_NOT_PERMITTED";
++        case VK_ERROR_INITIALIZATION_FAILED:
++          return "VK_ERROR_INITIALIZATION_FAILED";
++        case VK_ERROR_EXTENSION_NOT_PRESENT:
++          return "VK_ERROR_EXTENSION_NOT_PRESENT";
++        case VK_ERROR_FEATURE_NOT_PRESENT:
++          return "VK_ERROR_FEATURE_NOT_PRESENT";
++        default:
++          return "VkResult " + std::to_string(int(result));
++      }
++    }
++
++    /// The device extension that lets a queue ask for a global priority, or nullptr.
++    const char *global_priority_extension(VkPhysicalDevice gpu) {
++      std::uint32_t count = 0;
++      if (vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) != VK_SUCCESS) {
++        return nullptr;
++      }
++      std::vector<VkExtensionProperties> extensions(count);
++      if (vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, extensions.data()) != VK_SUCCESS) {
++        return nullptr;
++      }
++      for (const char *name : {VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME}) {
++        if (std::any_of(extensions.begin(), extensions.begin() + count, [&](const auto &e) {
++              return std::strcmp(e.extensionName, name) == 0;
++            })) {
++          return name;
++        }
++      }
++      return nullptr;
++    }
++
++    /**
++     * Pyrovision `gpu_priority = high`: Granite creates the device through this factory, which
++     * asks for VK_QUEUE_GLOBAL_PRIORITY_HIGH on every queue when the driver offers global
++     * priority. The engine runs without capabilities, so a driver may refuse
++     * (VK_ERROR_NOT_PERMITTED, or INITIALIZATION_FAILED on some): the device is then created
++     * exactly as Granite asked, at the default priority. Vulkan has no query of the granted
++     * level; a device created with the request has it.
++     */
++    struct priority_device_factory_t final: Vulkan::DeviceFactory {
++      bool want_high = false;
++      std::string granted = "default";
++
++      VkDevice create_device(VkPhysicalDevice gpu, const VkDeviceCreateInfo *info) override {
++        VkDevice device = VK_NULL_HANDLE;
++        if (!want_high) {
++          granted = "default (gpu_priority = default)";
++        } else if (const char *extension = global_priority_extension(gpu); !extension) {
++          granted = "default (the driver offers no global priority)";
++        } else {
++          std::vector<VkDeviceQueueCreateInfo> queues(info->pQueueCreateInfos, info->pQueueCreateInfos + info->queueCreateInfoCount);
++          std::vector<VkDeviceQueueGlobalPriorityCreateInfoKHR> priorities(queues.size());
++          for (std::size_t i = 0; i < queues.size(); ++i) {
++            priorities[i] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR, queues[i].pNext, VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR};
++            queues[i].pNext = &priorities[i];
++          }
++          std::vector<const char *> extensions(info->ppEnabledExtensionNames, info->ppEnabledExtensionNames + info->enabledExtensionCount);
++          if (std::none_of(extensions.begin(), extensions.end(), [&](const char *e) {
++                return std::strcmp(e, extension) == 0;
++              })) {
++            extensions.push_back(extension);
++          }
++          auto high = *info;
++          high.queueCreateInfoCount = std::uint32_t(queues.size());
++          high.pQueueCreateInfos = queues.data();
++          high.enabledExtensionCount = std::uint32_t(extensions.size());
++          high.ppEnabledExtensionNames = extensions.data();
++          const auto result = vkCreateDevice(gpu, &high, nullptr, &device);
++          if (result == VK_SUCCESS) {
++            granted = "HIGH";
++            return device;
++          }
++          device = VK_NULL_HANDLE;
++          granted = "default (HIGH refused: " + vk_result_name(result) + ")";
++        }
++        if (vkCreateDevice(gpu, info, nullptr, &device) != VK_SUCCESS) {
++          return VK_NULL_HANDLE;
++        }
++        return device;
++      }
++    };
+   }  // namespace
+ 
+   struct core_t::impl_t {
+     // Destruction order matters: every GPU resource must die before the device.
++    // The device factory is declared first so it outlives the Context that holds it.
++    priority_device_factory_t device_factory;
+     Vulkan::Context context;
+     Vulkan::Device device;
+     PyroWave::Encoder encoder;
+@@ -99,6 +187,8 @@ namespace pyrowave::linux_gpu {
+       }
+       context.set_num_thread_indices(1);
+       context.set_system_handles({});
++      device_factory.want_high = c.high_priority;
++      context.set_device_factory(&device_factory);
+       VkApplicationInfo app {VK_STRUCTURE_TYPE_APPLICATION_INFO};
+       app.apiVersion = VK_API_VERSION_1_3;
+       app.pApplicationName = "Vibeshine PyroWave";
+@@ -247,7 +337,7 @@ namespace pyrowave::linux_gpu {
+           return nullptr;
+         }
+         std::string detail;
+-        blitter = egl_blitter_t::create(render_node, detail);
++        blitter = egl_blitter_t::create(render_node, detail, config.high_priority);
+         if (!blitter) {
+           error = "GPU cannot import capture modifier and the EGL copy fallback is unavailable: " + detail;
+           return nullptr;
+@@ -263,7 +353,7 @@ namespace pyrowave::linux_gpu {
+         char detail[192];
+         std::snprintf(detail, sizeof detail, "Vulkan cannot import capture modifier 0x%016llx (fourcc 0x%08x); copying through EGL into modifier 0x%016llx (%.3f ms)",
+                       (unsigned long long) s.modifier, s.fourcc, (unsigned long long) copy->modifier, blit_ms);
+-        notice = detail;
++        notice = std::string(detail) + "; EGL copy context priority " + blitter->context_priority();
+       }
+       return copy;
+     }
+@@ -370,6 +460,10 @@ namespace pyrowave::linux_gpu {
+     return impl->timings;
+   }
+ 
++  const std::string &core_t::queue_priority() const {
++    return impl->device_factory.granted;
++  }
++
+   bool core_t::encode(const source_t &s, std::size_t budget, std::size_t boundary, std::vector<std::uint8_t> &bitstream, std::vector<packet_t> &packets, std::string &error) {
+     auto &d = *impl;
+     budget = std::min<std::size_t>(budget, UINT32_MAX) & ~std::size_t(3);
+diff --git a/src/platform/linux/pyrowave_core.h b/src/platform/linux/pyrowave_core.h
+index c02debf..4478299 100644
+--- a/src/platform/linux/pyrowave_core.h
++++ b/src/platform/linux/pyrowave_core.h
+@@ -17,6 +17,10 @@ namespace pyrowave::linux_gpu {
+     bool yuv444 = false, ten_bit = false, hdr = false;
+     std::array<float, 12> matrix {};
+     std::string render_device;
++    /// Pyrovision `gpu_priority = high`: create the Vulkan queues at
++    /// VK_QUEUE_GLOBAL_PRIORITY_HIGH (and the EGL copy context at HIGH) when the driver allows,
++    /// else at the default priority.
++    bool high_priority = false;
+   };
+ 
+   struct source_t {
+@@ -54,6 +58,9 @@ namespace pyrowave::linux_gpu {
+     /** When the stages of the last encode ran: capture import (with any EGL copy), GPU submit,
+      *  fence (conversion, wavelet encode and readback done), packetization. */
+     const timings_t &last_timings() const;
++    /** The Vulkan queue priority the device was created with, e.g. "HIGH" or
++     *  "default (HIGH refused: VK_ERROR_NOT_PERMITTED)", for the log. */
++    const std::string &queue_priority() const;
+ 
+   private:
+     struct impl_t;
+diff --git a/src/platform/linux/pyrowave_egl_blit.cpp b/src/platform/linux/pyrowave_egl_blit.cpp
+index 163bc70..5ad1c9b 100644
+--- a/src/platform/linux/pyrowave_egl_blit.cpp
++++ b/src/platform/linux/pyrowave_egl_blit.cpp
+@@ -56,6 +56,7 @@ namespace pyrowave::linux_gpu {
+       PFNEGLCLIENTWAITSYNCPROC ClientWaitSync;
+       PFNEGLGETERRORPROC GetError;
+       PFNEGLQUERYDMABUFMODIFIERSEXTPROC QueryDmaBufModifiers;
++      PFNEGLQUERYCONTEXTPROC QueryContext = nullptr;  ///< Optional: the granted context priority
+ 
+       PFNGLGENTEXTURESPROC GenTextures;
+       PFNGLDELETETEXTURESPROC DeleteTextures;
+@@ -95,6 +96,9 @@ namespace pyrowave::linux_gpu {
+         if (!lib || !(GetProcAddress = reinterpret_cast<PFNEGLGETPROCADDRESSPROC>(dlsym(lib, "eglGetProcAddress")))) {
+           return false;
+         }
++        if (!sym(QueryContext, "eglQueryContext")) {
++          QueryContext = nullptr;
++        }
+         return sym(GetPlatformDisplay, "eglGetPlatformDisplay") && sym(Initialize, "eglInitialize") &&
+                sym(Terminate, "eglTerminate") && sym(QueryString, "eglQueryString") && sym(BindAPI, "eglBindAPI") &&
+                sym(QueryAPI, "eglQueryAPI") && sym(ChooseConfig, "eglChooseConfig") &&
+@@ -146,6 +150,7 @@ namespace pyrowave::linux_gpu {
+     GLuint read_fbo = 0;
+     bool gl_ready = false;
+     double last_ms = 0;
++    std::string priority = "default";
+ 
+     struct slot_t {
+       gbm_bo *bo = nullptr;
+@@ -245,7 +250,7 @@ namespace pyrowave::linux_gpu {
+       }
+     }
+ 
+-    bool init(const std::string &node, std::string &error) {
++    bool init(const std::string &node, std::string &error, bool high_priority) {
+       if (!api.load_egl()) {
+         error = "libEGL with EGL 1.5 and EGL_EXT_image_dma_buf_import_modifiers is unavailable";
+         return false;
+@@ -277,7 +282,25 @@ namespace pyrowave::linux_gpu {
+         return false;
+       }
+       const EGLint context_attr[] {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_NONE};
+-      context = api.CreateContext(display, config, EGL_NO_CONTEXT, context_attr);
++      // Pyrovision gpu_priority: a HIGH priority context when asked and offered; the attribute
++      // is a hint, and a context the driver refuses outright is created again without it
++      const bool priority_offered = extensions.find("EGL_IMG_context_priority") != std::string::npos;
++      if (high_priority && priority_offered) {
++        const EGLint high_attr[] {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_HIGH_IMG, EGL_NONE};
++        context = api.CreateContext(display, config, EGL_NO_CONTEXT, high_attr);
++      }
++      if (context == EGL_NO_CONTEXT) {
++        context = api.CreateContext(display, config, EGL_NO_CONTEXT, context_attr);
++      }
++      EGLint level = 0;
++      if (!priority_offered || !api.QueryContext || !api.QueryContext(display, context, EGL_CONTEXT_PRIORITY_LEVEL_IMG, &level)) {
++        priority = high_priority ? "default (no EGL_IMG_context_priority)" : "default (gpu_priority = default)";
++      } else {
++        priority = level == EGL_CONTEXT_PRIORITY_HIGH_IMG ? "HIGH" : level == EGL_CONTEXT_PRIORITY_LOW_IMG ? "LOW" : "MEDIUM";
++        if (!high_priority) {
++          priority += " (gpu_priority = default)";
++        }
++      }
+       if (context == EGL_NO_CONTEXT || !api.MakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) {
+         error = "EGL context creation failed";
+         return false;
+@@ -456,14 +479,18 @@ namespace pyrowave::linux_gpu {
+ 
+   egl_blitter_t::~egl_blitter_t() = default;
+ 
+-  std::unique_ptr<egl_blitter_t> egl_blitter_t::create(const std::string &render_node, std::string &error) {
++  std::unique_ptr<egl_blitter_t> egl_blitter_t::create(const std::string &render_node, std::string &error, bool high_priority) {
+     auto blitter = std::unique_ptr<egl_blitter_t>(new egl_blitter_t);
+-    if (!blitter->impl->init(render_node, error)) {
++    if (!blitter->impl->init(render_node, error, high_priority)) {
+       return {};
+     }
+     return blitter;
+   }
+ 
++  const std::string &egl_blitter_t::context_priority() const {
++    return impl->priority;
++  }
++
+   const egl::surface_descriptor_t *egl_blitter_t::blit(const egl::surface_descriptor_t &source, const std::vector<std::uint64_t> &modifiers, std::string &error) {
+     return impl->blit(source, modifiers, error);
+   }
+diff --git a/src/platform/linux/pyrowave_egl_blit.h b/src/platform/linux/pyrowave_egl_blit.h
+index 414dcf8..c22d344 100644
+--- a/src/platform/linux/pyrowave_egl_blit.h
++++ b/src/platform/linux/pyrowave_egl_blit.h
+@@ -17,8 +17,13 @@
+ namespace pyrowave::linux_gpu {
+   class egl_blitter_t {
+   public:
+-    /** @param render_node DRM node of the GPU the Vulkan encoder runs on. */
+-    static std::unique_ptr<egl_blitter_t> create(const std::string &render_node, std::string &error);
++    /** @param render_node DRM node of the GPU the Vulkan encoder runs on.
++     *  @param high_priority Pyrovision `gpu_priority = high`: ask for a HIGH priority context
++     *         (EGL_IMG_context_priority) when offered; a refusal falls back to the default. */
++    static std::unique_ptr<egl_blitter_t> create(const std::string &render_node, std::string &error, bool high_priority = false);
++
++    /** The context priority the driver granted, e.g. "HIGH", "MEDIUM" or "default". */
++    const std::string &context_priority() const;
+     ~egl_blitter_t();
+ 
+     /**
+diff --git a/src/platform/linux/pyrowave_encode.cpp b/src/platform/linux/pyrowave_encode.cpp
+index 2bf621d..7073769 100644
+--- a/src/platform/linux/pyrowave_encode.cpp
++++ b/src/platform/linux/pyrowave_encode.cpp
+@@ -3,6 +3,7 @@
+  */
+ #include "graphics.h"
+ #include "pyrowave_core.h"
++#include "src/config.h"
+ #include "src/drm_timing_trace.h"
+ #include "src/platform/common.h"
+ #include "src/pyrowave_host.h"
+@@ -25,6 +26,7 @@ namespace pyrowave::host {
+         std::memcpy(c.matrix.data(), matrix, sizeof(float) * 12);
+       }
+       c.render_device = platf::resolve_render_device();
++      c.high_priority = config::video.gpu_priority_high;
+       return c;
+     }
+ 
+@@ -94,7 +96,8 @@ namespace pyrowave::host {
+             BOOST_LOG(error) << "PyroWave: " << detail;
+             return -1;
+           }
+-          BOOST_LOG(info) << "PyroWave encoder ready (Linux Vulkan)";
++          // Pyrovision gpu_priority: the granted Vulkan queue priority, once per session
++          BOOST_LOG(info) << "PyroWave encoder ready (Linux Vulkan); queue priority " << core->queue_priority();
+         }
+         bool records = params.framing == policy::framing_e::records;
+         auto boundary = records ? std::size_t(UINT32_MAX) : protocol::LENGTH_PREFIXED_PACKET_BOUNDARY;
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index de8ae3d..3b60f16 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -824,6 +824,8 @@
+     "minimum_fps_target_desc": "The lowest effective FPS a stream can reach. A value of 0 is treated as roughly half of the stream's FPS. A setting of 20 is recommended if you stream 24 or 30fps content.",
+     "decoder_nudge": "Decoder Nudge",
+     "decoder_nudge_desc": "For clients that ask for it (TV decoders that output a frame only when the next one arrives): right after each new frame, send the same image again as a nearly empty frame that the client never shows, so its decoder outputs the real frame a frame period sooner. H.264 and HEVC with the native NVENC encoder only. Disable to refuse every client.",
++    "gpu_priority": "GPU Priority",
++    "gpu_priority_desc": "High (default): the stream's capture import, colour conversion and encode ask the GPU driver for high priority (EGL context, CUDA streams, PyroWave's Vulkan queues), so a game loading the GPU slows them less. A driver that refuses keeps the default priority. Default: ask for none.",
+     "rtx_hdr_title": "RTX HDR (AI SDR → HDR)",
+     "rtx_hdr_intro": "Default tuning values for app-enabled RTX HDR conversion. During an RTX HDR stream, desktop and non-matching frames use SDR Brightness with neutral contrast and saturation.",
+     "rtx_hdr": "RTX HDR",
+-- 
+2.56.0
+

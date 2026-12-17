@@ -1,0 +1,285 @@
+From 202b4c5a653de9c4b2fa9a4b8e742bb13c9a6ddb Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 14:56:37 +0000
+Subject: [PATCH 70/70] api: /api/apps/close on its own worker, and a device's
+ End stream decided under the lock
+
+Review of 0065. /api/apps/close ran on the API's one HTTPS thread and now
+waits for every stream to stop, then for the app's end (its exit timeout,
+undo commands) and the display teardown: meanwhile every other route
+waited, Restore displays' terminate_virtual included, whose own worker was
+there so the monitors come back even then. It now runs on a worker of its
+own (register_blocking_api_route).
+
+Pyrovision Host's End stream on one device (link quit_for) read the
+session list, saw one stream and closed everything; a second device that
+connected meanwhile lost its stream, or its admitted launch
+(terminate_sessions also cancels those), against the rule that a Quit ends
+only its own client's work (0021, 0032). /api/apps/close now takes
+{"client_uuid": "..."}: under launch_request_mutex, as /launch, /resume
+and /cancel, it ends everything only while that client is the only one
+streaming or starting and no other launch waits; otherwise it disconnects
+only that client. It answers "ended": "all" or "device". Without a
+client_uuid it is End for everyone, as before.
+
+Test: test_component_pyrovision_close_app (ASecondClientArrivingKeepsItsStream).
+---
+ src/confighttp.cpp                       | 31 ++++++++++++++++--
+ src/nvhttp.cpp                           | 18 ++++++++++-
+ src/nvhttp.h                             |  5 ++-
+ src/pyrovision_close_app.h               | 41 ++++++++++++++++++++++--
+ tests/CMakeLists.txt                     |  3 +-
+ tests/unit/test_pyrovision_close_app.cpp | 34 ++++++++++++++++++++
+ 6 files changed, 123 insertions(+), 9 deletions(-)
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index c0f9265..0334137 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -750,10 +750,28 @@ namespace confighttp {
+ 
+     print_req(request);
+ 
+-    // Pyrovision: the streams first, as the last client's Quit does (pyrovision_close_app.h)
+-    nvhttp::end_streams_and_app();
++    // Pyrovision: the streams first, as the last client's Quit does (pyrovision_close_app.h).
++    // {"client_uuid": "..."}: that device's End stream, which ends everything only while it is
++    // the only one streaming; {} (or no body): for everyone.
++    std::string client_uuid;
++    try {
++      std::stringstream ss;
++      ss << request->content.rdbuf();
++      const auto body = ss.str();
++      if (!body.empty()) {
++        const auto input = nlohmann::json::parse(body);
++        if (const auto field = input.find("client_uuid"); field != input.end() && !field->is_null()) {
++          client_uuid = field->get<std::string>();
++        }
++      }
++    } catch (const std::exception &e) {
++      bad_request(response, request, e.what());
++      return;
++    }
++    const auto ended = nvhttp::end_streams_and_app(client_uuid);
+     nlohmann::json output_tree;
+     output_tree["status"] = true;
++    output_tree["ended"] = ended == pyrovision_close_app::ended_e::device ? "device" : "all";
+     send_response(response, output_tree);
+   }
+ 
+@@ -1598,6 +1616,8 @@ namespace confighttp {
+     metadata_route_pool.start(1);
+     thread_pool_util::ThreadPool pairing_route_pool;
+     pairing_route_pool.start(1);
++    thread_pool_util::ThreadPool close_route_pool;
++    close_route_pool.start(1);
+ #ifdef _WIN32
+     // Its own worker: a stalled display call mustn't delay getting the monitors back
+     thread_pool_util::ThreadPool display_recovery_route_pool;
+@@ -1642,7 +1662,10 @@ namespace confighttp {
+     register_api_route("^/api/pin$", "GET", getPendingPairings);
+     register_api_route("^/api/pin$", "DELETE", cancelPairing);
+     register_api_route("^/api/apps$", "GET", getApps);
+-    register_api_route("^/api/apps/close$", "POST", closeApp);
++    // It waits for every stream to stop and for the app's end (up to its exit timeout and undo
++    // commands): on its own worker, so the API, Restore displays' terminate_virtual included,
++    // keeps answering meanwhile
++    register_blocking_api_route("^/api/apps/close$", "POST", closeApp, &close_route_pool);
+     register_api_route("^/api/logs$", "GET", getLogs);
+     register_api_route("^/api/config$", "GET", getConfig);
+     // Partial updates for config settings; merges with existing file and
+@@ -1708,6 +1731,8 @@ namespace confighttp {
+ #endif
+     blocking_route_pool.join();
+     metadata_route_pool.join();
++    close_route_pool.stop();
++    close_route_pool.join();
+     webrtc_stream::shutdown_all_sessions();
+   }
+ 
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 6ef156a..5dde36a 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -7310,11 +7310,26 @@ namespace nvhttp {
+     return false;
+   }
+ 
+-  void end_streams_and_app() {
++  pyrovision_close_app::ended_e end_streams_and_app(const std::string &client_uuid) {
+ #ifdef _WIN32
+     // As cancel(): held through session teardown, app termination and the final display cleanup
+     stream::session::cleanup_reservation_t cleanup_reservation;
+ #endif
++    // As /cancel: one stream operation at a time, so no /launch or /resume runs between the
++    // decision and what it ends
++    std::lock_guard launch_lock {launch_request_mutex};
++    std::vector<pyrovision_cancel::session_t> sessions;
++    for (const auto &info : stream::get_all_session_info()) {
++      sessions.push_back({info.client_uuid, info.state});
++    }
++    const auto ended = pyrovision_close_app::scope(client_uuid, sessions, rtsp_stream::has_pending_launch_or_startup(), config::sunshine.cancel_ends_shared_stream);
++    if (ended == pyrovision_close_app::ended_e::device) {
++      BOOST_LOG(info) << "End stream for client "sv << client_uuid << " while "sv
++                      << pyrovision_cancel::other_active_sessions(client_uuid, sessions)
++                      << " other session(s) stream or a launch waits: disconnecting only that client"sv;
++      (void) disconnect_client(client_uuid);
++      return ended;
++    }
+     pyrovision_close_app::run(
+       []() {
+         // Synchronous: the sessions have joined when it returns
+@@ -7332,6 +7347,7 @@ namespace nvhttp {
+ #endif
+       }
+     );
++    return ended;
+   }
+ 
+   bool disconnect_client(const std::string &uuid) {
+diff --git a/src/nvhttp.h b/src/nvhttp.h
+index 424b0f1..40f5e70 100644
+--- a/src/nvhttp.h
++++ b/src/nvhttp.h
+@@ -25,6 +25,7 @@
+ 
+ // local includes
+ #include "crypto.h"
++#include "pyrovision_close_app.h"
+ #include "nvhttp_server.h"
+ #include "rtsp.h"
+ #include "thread_safe.h"
+@@ -351,8 +352,10 @@ namespace nvhttp {
+   /**
+    * @brief Pyrovision: end every stream, then the app, then release the displays nobody uses any
+    *        more, as the last client's Quit does (`POST /api/apps/close`, src/pyrovision_close_app.h).
++   * @param client_uuid Empty: for everyone. A client's uuid: that device's End stream, which
++   *        disconnects only it while another client streams or a launch waits.
+    */
+-  void end_streams_and_app();
++  pyrovision_close_app::ended_e end_streams_and_app(const std::string &client_uuid);
+ 
+   /**
+    * @brief Whether a paired client is opted into 10-bit SDR instead of HDR.
+diff --git a/src/pyrovision_close_app.h b/src/pyrovision_close_app.h
+index e0e2ee9..4ac1a5b 100644
+--- a/src/pyrovision_close_app.h
++++ b/src/pyrovision_close_app.h
+@@ -1,17 +1,52 @@
+ /**
+  * @file src/pyrovision_close_app.h
+- * @brief `POST /api/apps/close` (the Host's End for everyone, and Restore displays on Windows)
+- *        ends things in the order the last client's Quit (`/cancel`) does: the streams first,
+- *        then the app, then the displays nobody uses any more.
++ * @brief `POST /api/apps/close` (the Host's End for everyone, a device's own End stream, and
++ *        Restore displays on Windows) ends things in the order the last client's Quit
++ *        (`/cancel`) does: the streams first, then the app, then the displays nobody uses any
++ *        more.
+  *
+  * It used to end only the app. Its termination then still counted the stream it was ending as
+  * a live session, so it deferred the display revert (and on Windows the virtual display's
+  * removal) "because another streaming session is still active" with one stream in all, and left
+  * them to that stream's own end.
++ *
++ * With a `client_uuid` (0070) it is that device's End stream: it ends everything only while that
++ * client is the only one streaming or about to, decided under the same lock as `/launch`,
++ * `/resume` and `/cancel`; otherwise it disconnects only that client, as its Quit would
++ * (multi-device.md E2). Pyrovision Host decided this from a session list read earlier, so a
++ * second device connecting meanwhile lost its stream or its pending launch.
+  */
+ #pragma once
+ 
++#include <string_view>
++#include <vector>
++
++#include "pyrovision_cancel_scope.h"
++
+ namespace pyrovision_close_app {
++  enum class ended_e {
++    all,  ///< Every stream and the app
++    device,  ///< Only the asking client's streams
++  };
++
++  /**
++   * What a close for @p client_uuid ends.
++   * @param client_uuid The device whose End stream this is; empty for everyone.
++   * @param sessions Every stream session now.
++   * @param launch_pending A launch was admitted whose client hasn't started its stream yet (that
++   *        isn't the asking client, which already streams).
++   * @param cancel_ends_shared_stream The config option that makes any Quit end everything.
++   */
++  inline ended_e scope(std::string_view client_uuid, const std::vector<pyrovision_cancel::session_t> &sessions, bool launch_pending, bool cancel_ends_shared_stream) {
++    if (client_uuid.empty() || cancel_ends_shared_stream) {
++      return ended_e::all;
++    }
++    if (launch_pending || pyrovision_cancel::scope(client_uuid, sessions, false) == pyrovision_cancel::scope_e::leave) {
++      return ended_e::device;
++    }
++    return ended_e::all;
++  }
++
+   /**
+    * @param end_streams Ends every stream and waits for them (`rtsp_stream::terminate_sessions`).
+    * @param app_running Whether an app still runs (it may have ended meanwhile).
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index df7c85b..e525b79 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -912,7 +912,8 @@ sunshine_register_component(NAME test_component_pyrovision_gpu_memory TEST_SOURC
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_gpu_memory.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_admission_wait TEST_SOURCE unit/test_pyrovision_admission_wait.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_control_key TEST_SOURCE unit/test_pyrovision_control_key.cpp)
+-sunshine_register_component(NAME test_component_pyrovision_close_app TEST_SOURCE unit/test_pyrovision_close_app.cpp)
++sunshine_register_component(NAME test_component_pyrovision_close_app TEST_SOURCE unit/test_pyrovision_close_app.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_cancel_scope.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_client_record TEST_SOURCE unit/test_pyrovision_client_record.cpp
+     LINK_LIBRARIES nlohmann_json::nlohmann_json)
+ sunshine_register_component(NAME test_component_pyrovision_quiet_host TEST_SOURCE unit/test_pyrovision_quiet_host.cpp
+diff --git a/tests/unit/test_pyrovision_close_app.cpp b/tests/unit/test_pyrovision_close_app.cpp
+index 28359f1..556df51 100644
+--- a/tests/unit/test_pyrovision_close_app.cpp
++++ b/tests/unit/test_pyrovision_close_app.cpp
+@@ -62,6 +62,40 @@ TEST(PyrovisionCloseApp, AnAppThatEndedMeanwhileIsntEndedAgain) {
+   EXPECT_EQ(engine.steps, (std::vector<std::string> {"streams", "displays"}));
+ }
+ 
++namespace {
++  using pyrovision_close_app::ended_e;
++  using sessions_t = std::vector<pyrovision_cancel::session_t>;
++
++  ended_e scope(std::string_view client, const sessions_t &sessions, bool launch_pending = false, bool ends_shared = false) {
++    return pyrovision_close_app::scope(client, sessions, launch_pending, ends_shared);
++  }
++}  // namespace
++
++TEST(PyrovisionCloseApp, ForEveryoneEndsEverything) {
++  EXPECT_EQ(scope("", {{"tv", "running"}, {"phone", "running"}}), ended_e::all);
++  EXPECT_EQ(scope("", {{"tv", "running"}}, true), ended_e::all);
++}
++
++TEST(PyrovisionCloseApp, ADevicesEndStreamAloneEndsEverything) {
++  EXPECT_EQ(scope("tv", {{"tv", "running"}}), ended_e::all);
++  // Its own session already stopping, or gone
++  EXPECT_EQ(scope("tv", {{"tv", "stopping"}}), ended_e::all);
++  EXPECT_EQ(scope("tv", {}), ended_e::all);
++  // Another one that is ending doesn't count
++  EXPECT_EQ(scope("tv", {{"tv", "running"}, {"phone", "stopped"}}), ended_e::all);
++}
++
++TEST(PyrovisionCloseApp, ASecondClientArrivingKeepsItsStream) {
++  // The Host saw one stream; by the time the engine decides, a second device is starting...
++  EXPECT_EQ(scope("tv", {{"tv", "running"}, {"phone", "starting"}}), ended_e::device);
++  // ... or streams already ...
++  EXPECT_EQ(scope("tv", {{"tv", "running"}, {"phone", "running"}}), ended_e::device);
++  // ... or its launch was admitted and its stream hasn't started yet
++  EXPECT_EQ(scope("tv", {{"tv", "running"}}, true), ended_e::device);
++  // Unless every Quit is set to end everything (cancel_ends_shared_stream)
++  EXPECT_EQ(scope("tv", {{"tv", "running"}, {"phone", "running"}}, true, true), ended_e::all);
++}
++
+ TEST(PyrovisionCloseApp, AnAppWithNoStreamStillEnds) {
+   // Windows: a game left running with no stream keeps the monitors off
+   engine_t engine {.streams = 0, .app = true};
+-- 
+2.56.0
+

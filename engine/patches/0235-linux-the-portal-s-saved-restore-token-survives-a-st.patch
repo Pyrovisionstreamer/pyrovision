@@ -1,0 +1,892 @@
+From c38eddaa8315e9834efec4ac944ff337cf4a1450 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 01 Dec 2026 02:27:33 +0000
+Subject: [PATCH] linux: the portal's saved restore token survives a stop, a
+ stale one asks again (Sunshine #6112, #5774)
+
+xdg-desktop-portal deletes a stored permission as soon as a request names its token
+(SelectDevices, or SelectSources for a ScreenCast-only session) and stores it again only when
+Start succeeds (1.20.3, src/xdp-session-persistence.c).
+
+- Sunshine #6112: a Start without streams for the saved token (its monitors are gone) asks once
+  more without the token, so the user picks again; an empty stream list counts as none.
+- Sunshine #5774, token parts: a saved token the startup probe could not restore (no streams, or
+  no answer within the probe's 10 s: the dialog was up) goes to 0231's background request, which
+  asks without it and restarts once granted. Before, portal capture stayed off.
+- Unlike upstream, the token file is never deleted: a stale token is only not sent again by this
+  process, and the file keeps it until the portal gives a new one, saved beside the file and
+  renamed over it.
+- A stopping engine (or a capture thread whose stream ended) never names the token in a new
+  request, and finishes a session that named it for up to 2 s, so Start can answer and the
+  portal stores the permission again (a restore answers in milliseconds). Before, a stop during
+  that session's requests lost the permission: the next start showed the dialog.
+- Logs how long Start took and whether the portal gave a new token for a named one (the saved
+  permission was not restored).
+---
+ src/platform/linux/portal_token_policy.h      | 104 ++++++
+ src/platform/linux/portalgrab.cpp             | 318 +++++++++++++++---
+ tests/CMakeLists.txt                          |   5 +
+ .../linux/test_portal_token_policy.cpp        |  75 +++++
+ tests/unit/test_pyrovision_portal_token.py    | 110 ++++++
+ 5 files changed, 558 insertions(+), 54 deletions(-)
+ create mode 100644 src/platform/linux/portal_token_policy.h
+ create mode 100644 tests/unit/platform/linux/test_portal_token_policy.cpp
+ create mode 100644 tests/unit/test_pyrovision_portal_token.py
+
+diff --git a/src/platform/linux/portal_token_policy.h b/src/platform/linux/portal_token_policy.h
+new file mode 100644
+index 0000000..6b9d60c
+--- /dev/null
++++ b/src/platform/linux/portal_token_policy.h
+@@ -0,0 +1,104 @@
++/**
++ * @file src/platform/linux/portal_token_policy.h
++ * @brief Pyrovision 0235: what the portal capture does with its saved restore token.
++ *
++ * Port of Sunshine #6112 (a Start without streams for the saved token asks once without it)
++ * and the token parts of #5774 (a saved token that brings no session falls back to asking),
++ * with two Pyrovision rules for xdg-desktop-portal's habit of deleting a stored permission
++ * when a request names its token (SelectDevices, or SelectSources for a ScreenCast-only
++ * session) and storing it again only when Start succeeds (xdg-desktop-portal 1.20.3,
++ * src/xdp-session-persistence.c, xdp_session_persistence_replace_restore_token_with_data):
++ * - the token file is kept until the portal gives a new token (a stale one is only not sent
++ *   again by this process);
++ * - a stop during a request that named the token waits briefly for Start, so the portal
++ *   stores the permission again (a restore answers in milliseconds, without a dialog).
++ */
++#pragma once
++
++#include <chrono>
++#include <optional>
++#include <string_view>
++
++namespace portal {
++  /**
++   * @brief How the portal answered Start.
++   */
++  enum class portal_start_e {
++    success,  ///< At least one stream
++    no_streams,  ///< Accepted, but no stream (Sunshine #6112: a saved token whose monitors are gone)
++    cancelled,  ///< The user said no (response code 1)
++    failure,  ///< No answer in time, an error, or response code 2
++  };
++
++  /**
++   * @brief What connect_to_portal does after Start.
++   */
++  enum class after_start_e {
++    done,  ///< A session with streams
++    retry_without_token,  ///< Ask once more without the token: the portal shows its dialog (Sunshine #6112)
++    token_not_restored,  ///< A bounded request (the startup probe): the caller asks in the background (#5774)
++    failed,  ///< Give up, the token stays as it is
++  };
++
++  /**
++   * @brief Decide what follows Start.
++   *
++   * @param result How the portal answered Start.
++   * @param sent_token Whether the request named a saved restore token.
++   * @param bounded Whether Start had a time limit (the startup probe): then a dialog cannot be
++   *        answered, so asking again is left to the background request.
++   * @param retried Whether this already is the retry without the token.
++   * @param stopping Whether the engine stops or the waiting capture thread lost its stream.
++   */
++  inline after_start_e after_start(portal_start_e result, bool sent_token, bool bounded, bool retried, bool stopping) {
++    if (result == portal_start_e::success) {
++      return after_start_e::done;
++    }
++    // A dropped request, a user who said no, or no token to blame: nothing to ask again
++    if (stopping || result == portal_start_e::cancelled || !sent_token || retried) {
++      return after_start_e::failed;
++    }
++    if (bounded) {
++      // No streams, or no answer within the limit: the portal showed its dialog for a token it
++      // could not restore (GNOME does so when the saved monitor is gone)
++      return after_start_e::token_not_restored;
++    }
++    return result == portal_start_e::no_streams ? after_start_e::retry_without_token : after_start_e::failed;
++  }
++
++  /**
++   * @brief Whether a saved token is sent to the portal.
++   *
++   * @param saved The token read from the token file.
++   * @param stale The token this process found the portal could not restore (empty: none).
++   */
++  inline bool token_usable(std::string_view saved, std::string_view stale) {
++    return !saved.empty() && saved != stale;
++  }
++
++  /**
++   * @brief How long a request that named the token keeps waiting after a stop.
++   *
++   * Under the engine's 10 s shutdown watchdog and a capture thread's 10 s join deadline, and
++   * far above a restore's answer (Start answered in 18-43 ms with a restored token in the GNOME desktop VM runs of 2026-11-29).
++   */
++  constexpr std::chrono::milliseconds RESTORE_STOP_GRACE {2000};
++
++  /**
++   * @brief Whether a wait keeps going although a stop was asked for.
++   *
++   * Only while a request that named the token is open (the caller passes no deadline
++   * otherwise). The first call after the stop sets the deadline; one deadline covers every
++   * request of the session, so a stop costs RESTORE_STOP_GRACE at most.
++   *
++   * @param deadline The session's deadline, set here on the first call.
++   * @param now The current time.
++   * @return True while the deadline has not passed.
++   */
++  inline bool finish_restore_on_stop(std::optional<std::chrono::steady_clock::time_point> &deadline, std::chrono::steady_clock::time_point now) {
++    if (!deadline) {
++      deadline = now + RESTORE_STOP_GRACE;
++    }
++    return now < *deadline;
++  }
++}  // namespace portal
+diff --git a/src/platform/linux/portalgrab.cpp b/src/platform/linux/portalgrab.cpp
+index 34d9c31..bdb3e43 100644
+--- a/src/platform/linux/portalgrab.cpp
++++ b/src/platform/linux/portalgrab.cpp
+@@ -3,13 +3,16 @@
+  * @brief Definitions for XDG portal grab.
+  */
+ // standard includes
++#include <fcntl.h>
+ #include <filesystem>
+ #include <mutex>
+ #include <stop_token>
+ #include <thread>
++#include <unistd.h>
+ 
+ // local includes
+ #include "pipewire.cpp"
++#include "portal_token_policy.h"
+ #include "src/globals.h"
+ #include "src/rtsp.h"
+ #include "src/stream.h"
+@@ -48,48 +51,110 @@ namespace portal {
+   class restore_token_t {
+   public:
+     static std::string get() {
++      std::scoped_lock lock(mutex_);
+       return *token_;
+     }
+ 
+     static void set(std::string_view value) {
++      std::scoped_lock lock(mutex_);
+       *token_ = value;
+     }
+ 
+     static bool empty() {
++      std::scoped_lock lock(mutex_);
+       return token_->empty();
+     }
+ 
+-    /** A token file with content exists; does not read it into memory. */
++    /** A token file with a token this process may send exists; does not keep it in memory. */
+     static bool exists() {
+-      std::error_code ec;
+-      return std::filesystem::file_size(get_file_path(), ec) > 0 && !ec;
++      std::scoped_lock lock(mutex_);
++      return portal::token_usable(read_file(), *stale_);
+     }
+ 
+     static void load() {
+-      std::ifstream file(get_file_path());
+-      if (file.is_open()) {
+-        std::getline(file, *token_);
+-        if (!token_->empty()) {
+-          BOOST_LOG(info) << "[portalgrab] Loaded portal restore token from disk"sv;
+-        }
++      std::scoped_lock lock(mutex_);
++      // Pyrovision 0235: a token this process found stale stays on disk but is not sent again
++      // (the portal shows its dialog then; with it, the portal would refuse once more)
++      *token_ = read_file();
++      if (!token_->empty() && !portal::token_usable(*token_, *stale_)) {
++        token_->clear();
++        BOOST_LOG(info) << "[portalgrab] Not sending the saved portal restore token again: the portal did not restore it"sv;
++      } else if (!token_->empty()) {
++        BOOST_LOG(info) << "[portalgrab] Loaded portal restore token from disk"sv;
+       }
+     }
+ 
+     static void save() {
++      std::scoped_lock lock(mutex_);
+       if (token_->empty()) {
+         return;
+       }
+-      std::ofstream file(get_file_path());
+-      if (file.is_open()) {
++      // Pyrovision 0235: written beside the file and renamed over it, so an engine stopped while
++      // it saves keeps the old token rather than an empty file
++      const auto path = get_file_path();
++      const auto temporary = path + ".new";
++      bool written = false;
++      {
++        std::ofstream file(temporary, std::ios::trunc);
+         file << *token_;
++        written = file.is_open() && file.flush().good();
++      }
++      // On the disk before the rename, so a power cut leaves the old token or the new one
++      if (written) {
++        const int fd = ::open(temporary.c_str(), O_RDONLY | O_CLOEXEC);
++        written = fd >= 0 && ::fsync(fd) == 0;
++        if (fd >= 0) {
++          ::close(fd);
++        }
++      }
++      std::error_code ec;
++      if (written) {
++        std::filesystem::rename(temporary, path, ec);
++      }
++      if (written && !ec) {
++        stale_->clear();
+         BOOST_LOG(info) << "[portalgrab] Saved portal restore token to disk"sv;
+       } else {
++        std::filesystem::remove(temporary, ec);
+         BOOST_LOG(warning) << "[portalgrab] Failed to save portal restore token"sv;
+       }
+     }
+ 
++    /**
++     * Pyrovision 0235: the portal could not restore the token in memory. It is not sent again by
++     * this process, but the file keeps it until the portal gives a new one (Sunshine #6112 and
++     * #5774 delete it): a request that ends without a new token (the dialog left open, a stop)
++     * then leaves the file as it was.
++     */
++    static void forget_stale() {
++      std::scoped_lock lock(mutex_);
++      if (!token_->empty()) {
++        *stale_ = *token_;
++        token_->clear();
++      }
++    }
++
++    /** This process found the saved token stale and no new token came since. */
++    static bool found_stale() {
++      std::scoped_lock lock(mutex_);
++      return !stale_->empty();
++    }
++
+   private:
+     static inline const std::unique_ptr<std::string> token_ = std::make_unique<std::string>();
++    static inline const std::unique_ptr<std::string> stale_ = std::make_unique<std::string>();
++    // Pyrovision 0235: the startup probe, the background request and capture threads share these
++    static inline std::mutex mutex_;
++
++    /** The token file's first line, or empty. */
++    static std::string read_file() {
++      std::string value;
++      std::ifstream file(get_file_path());
++      if (file.is_open()) {
++        std::getline(file, value);
++      }
++      return value;
++    }
+ 
+     static std::string get_file_path() {
+       return platf::appdata().string() + "/portal_token";
+@@ -110,6 +175,9 @@ namespace portal {
+     guint subscription_id = 0;
+     GDBusConnection *conn = nullptr;  // Borrowed from the dbus_t that makes the request
+     std::string request_path;
++    // Pyrovision 0235: set while the request belongs to a session that named the saved token;
++    // the wait then finishes it after a stop, up to this deadline (see finish_restore_on_stop)
++    std::optional<std::chrono::steady_clock::time_point> *finish_restore = nullptr;
+ 
+     dbus_response_t() = default;
+     dbus_response_t(const dbus_response_t &) = delete;
+@@ -150,29 +218,7 @@ namespace portal {
+ 
+     ~dbus_t() noexcept {
+       try {
+-        if (conn && !session_handle.empty()) {
+-          g_autoptr(GError) err = nullptr;
+-          // This is a blocking C call; it won't throw, but we wrap for safety
+-          g_dbus_connection_call_sync(
+-            conn,
+-            "org.freedesktop.portal.Desktop",
+-            session_handle.c_str(),
+-            "org.freedesktop.portal.Session",
+-            "Close",
+-            nullptr,
+-            nullptr,
+-            G_DBUS_CALL_FLAGS_NONE,
+-            -1,
+-            nullptr,
+-            &err
+-          );
+-
+-          if (err) {
+-            BOOST_LOG(warning) << "[portalgrab] Failed to explicitly close portal session: "sv << err->message;
+-          } else {
+-            BOOST_LOG(debug) << "[portalgrab] Explicitly closed portal session: "sv << session_handle;
+-          }
+-        }
++        close_session();
+       } catch (const std::exception &e) {
+         BOOST_LOG(error) << "[portalgrab] Standard exception caught in ~dbus_t: "sv << e.what();
+       } catch (...) {
+@@ -224,6 +270,8 @@ namespace portal {
+       g_autofree gchar *session_path = nullptr;
+       g_autofree gchar *session_token = nullptr;
+       create_session_path(conn, nullptr, &session_token);
++      // Pyrovision 0235: whether this session names the saved restore token
++      const bool sent_token = !restore_token_t::empty();
+ 
+       // Try combined RemoteDesktop + ScreenCast session first
+       bool use_screencast_only = !try_remote_desktop_session(loop, &session_path, session_token, dialog_timeout);
+@@ -233,8 +281,28 @@ namespace portal {
+         return -1;
+       }
+ 
+-      if (start_portal_session(loop, session_path, pipewire_streams, use_screencast_only, dialog_timeout) < 0) {
+-        return -1;
++      // Pyrovision 0235 (Sunshine #6112, the token parts of #5774)
++      const auto start_result = start_portal_session(loop, session_path, pipewire_streams, use_screencast_only, dialog_timeout);
++      switch (after_start(start_result, sent_token, allow_start_timeout, retried_without_token, engine_stopping_now())) {
++        case after_start_e::done:
++          break;
++        case after_start_e::retry_without_token:
++          // GNOME's portal answers so when the saved monitors are gone (a layout change): ask once
++          // without the token, so the user picks again, instead of failing
++          BOOST_LOG(warning) << "[portalgrab] The portal gave no stream for the saved restore token (the monitors changed?): asking again without it"sv;
++          restore_token_t::forget_stale();
++          close_session();
++          pipewire_streams.clear();
++          retried_without_token = true;
++          return connect_to_portal(allow_start_timeout);
++        case after_start_e::token_not_restored:
++          // The startup probe cannot wait for a dialog: portal_verify_at_startup() asks in the
++          // background, without the token
++          BOOST_LOG(warning) << "[portalgrab] The portal did not restore the saved permission within "sv << dialog_timeout << " s"sv;
++          restore_token_t::forget_stale();
++          return -1;
++        case after_start_e::failed:
++          return -1;
+       }
+ 
+       if (open_pipewire_remote(session_path, pipewire_fd) < 0) {
+@@ -311,13 +379,71 @@ namespace portal {
+     }
+ 
+     std::vector<pipewire_streaminfo_t> pipewire_streams;
+-    int pipewire_fd;
++    int pipewire_fd = -1;
+ 
+   private:
+-    GDBusConnection *conn;
+-    GDBusProxy *screencast_proxy;
+-    GDBusProxy *remote_desktop_proxy;
++    GDBusConnection *conn = nullptr;
++    GDBusProxy *screencast_proxy = nullptr;
++    GDBusProxy *remote_desktop_proxy = nullptr;
+     std::string session_handle;
++    // Pyrovision 0235: the session's retry without the token was made (at most one)
++    bool retried_without_token = false;
++    // Pyrovision 0235: a request of this session named the saved token, so the portal deleted its
++    // stored permission and stores it again only when Start succeeds
++    bool restoring = false;
++    // Pyrovision 0235: the deadline for finishing such a session after a stop (set at the stop)
++    std::optional<std::chrono::steady_clock::time_point> restore_stop_deadline;
++
++    // The deadline a request's wait uses: only while the session restores the token
++    std::optional<std::chrono::steady_clock::time_point> *restore_deadline() {
++      return restoring ? &restore_stop_deadline : nullptr;
++    }
++
++    // Close the portal session of this connection (Sunshine #6112), also before the retry
++    void close_session() {
++      restoring = false;
++      if (!conn || session_handle.empty()) {
++        return;
++      }
++      g_autoptr(GError) err = nullptr;
++      // This is a blocking C call; it won't throw
++      g_dbus_connection_call_sync(
++        conn,
++        PORTAL_NAME,
++        session_handle.c_str(),
++        "org.freedesktop.portal.Session",
++        "Close",
++        nullptr,
++        nullptr,
++        G_DBUS_CALL_FLAGS_NONE,
++        DBUS_RESPONSE_TIMEOUT_SECONDS * 1000,
++        nullptr,
++        &err
++      );
++
++      if (err) {
++        BOOST_LOG(warning) << "[portalgrab] Failed to explicitly close portal session: "sv << err->message;
++      } else {
++        BOOST_LOG(debug) << "[portalgrab] Explicitly closed portal session: "sv << session_handle;
++      }
++      session_handle.clear();
++    }
++
++    // Pyrovision 0235: the portal deletes its stored permission as soon as a request names the
++    // token. A stopping engine therefore never names it (the portal would store it again only
++    // after a Start the engine no longer waits for), and a session that named it is finished
++    // after a stop (restore_deadline()).
++    bool may_send_token() {
++      if (restore_token_t::empty()) {
++        return false;
++      }
++      if (engine_stopping_now()) {
++        BOOST_LOG(info) << "[portalgrab] Engine stopping: not naming the saved restore token in a new request"sv;
++        return false;
++      }
++      restoring = true;
++      return true;
++    }
+ 
+     int create_portal_session(GMainLoop *loop, gchar **session_path_out, const gchar *session_token, bool use_screencast) {
+       GDBusProxy *proxy = use_screencast ? screencast_proxy : remote_desktop_proxy;
+@@ -393,10 +519,14 @@ namespace portal {
+       g_variant_builder_add(&builder, "{sv}", "handle_token", g_variant_new_string(request_token));
+       g_variant_builder_add(&builder, "{sv}", "types", g_variant_new_uint32(TYPE_KEYBOARD | TYPE_POINTER | TYPE_TOUCHSCREEN));
+       g_variant_builder_add(&builder, "{sv}", "persist_mode", g_variant_new_uint32(PERSIST_UNTIL_REVOKED));
+-      if (!restore_token_t::empty()) {
++      if (!restore_token_t::empty() && !may_send_token()) {
++        return -1;
++      }
++      if (restoring) {
+         g_variant_builder_add(&builder, "{sv}", "restore_token", g_variant_new_string(restore_token_t::get().c_str()));
+       }
+       g_variant_builder_close(&builder);
++      response.finish_restore = restore_deadline();
+ 
+       g_autoptr(GError) err = nullptr;
+       g_autoptr(GVariant) reply = g_dbus_proxy_call_sync(remote_desktop_proxy, "SelectDevices", g_variant_builder_end(&builder), G_DBUS_CALL_FLAGS_NONE, -1, nullptr, &err);
+@@ -443,11 +573,15 @@ namespace portal {
+       g_variant_builder_add(&builder, "{sv}", "multiple", g_variant_new_boolean(TRUE));
+       if (persist) {
+         g_variant_builder_add(&builder, "{sv}", "persist_mode", g_variant_new_uint32(PERSIST_UNTIL_REVOKED));
+-        if (!restore_token_t::empty()) {
++        if (!restore_token_t::empty() && !may_send_token()) {
++          return -1;
++        }
++        if (restoring) {
+           g_variant_builder_add(&builder, "{sv}", "restore_token", g_variant_new_string(restore_token_t::get().c_str()));
+         }
+       }
+       g_variant_builder_close(&builder);
++      response.finish_restore = restore_deadline();
+ 
+       g_autoptr(GError) err = nullptr;
+       g_autoptr(GVariant) reply = g_dbus_proxy_call_sync(screencast_proxy, "SelectSources", g_variant_builder_end(&builder), G_DBUS_CALL_FLAGS_NONE, -1, nullptr, &err);
+@@ -478,13 +612,21 @@ namespace portal {
+     }
+ 
+     // dialog_timeout: how long to wait for the answer (0: no limit); the dialog may be open
+-    int start_portal_session(GMainLoop *loop, const gchar *session_path, std::vector<pipewire_streaminfo_t> &out_pipewire_streams, bool use_screencast, guint dialog_timeout) {
++    portal_start_e start_portal_session(GMainLoop *loop, const gchar *session_path, std::vector<pipewire_streaminfo_t> &out_pipewire_streams, bool use_screencast, guint dialog_timeout) {
++      // Pyrovision 0235: Start ends the restore, whatever its answer
++      const auto result = start_portal_session_once(loop, session_path, out_pipewire_streams, use_screencast, dialog_timeout);
++      restoring = false;
++      return result;
++    }
++
++    portal_start_e start_portal_session_once(GMainLoop *loop, const gchar *session_path, std::vector<pipewire_streaminfo_t> &out_pipewire_streams, bool use_screencast, guint dialog_timeout) {
+       GDBusProxy *proxy = use_screencast ? screencast_proxy : remote_desktop_proxy;
+       const char *session_type = use_screencast ? "ScreenCast" : "RemoteDesktop";
+ 
+       dbus_response_t response {};
+       g_autofree gchar *request_token = nullptr;
+       dbus_response_prepare(&response, loop, conn, &request_token);
++      response.finish_restore = restore_deadline();
+ 
+       GVariantBuilder builder;
+       g_variant_builder_init(&builder, G_VARIANT_TYPE("(osa{sv})"));
+@@ -494,11 +636,12 @@ namespace portal {
+       g_variant_builder_add(&builder, "{sv}", "handle_token", g_variant_new_string(request_token));
+       g_variant_builder_close(&builder);
+ 
++      const auto asked = std::chrono::steady_clock::now();
+       g_autoptr(GError) err = nullptr;
+       g_autoptr(GVariant) reply = g_dbus_proxy_call_sync(proxy, "Start", g_variant_builder_end(&builder), G_DBUS_CALL_FLAGS_NONE, -1, nullptr, &err);
+       if (err) {
+         BOOST_LOG(error) << "[portalgrab] Could not start "sv << session_type << " session: "sv << err->message;
+-        return -1;
++        return portal_start_e::failure;
+       }
+ 
+       dbus_response_follow_handle(&response, reply);
+@@ -507,7 +650,7 @@ namespace portal {
+ 
+       if (!start_response) {
+         BOOST_LOG(error) << "[portalgrab] " << session_type << " Start: no response received"sv;
+-        return -1;
++        return portal_start_e::failure;
+       }
+ 
+       guint32 response_code;
+@@ -516,19 +659,29 @@ namespace portal {
+       g_variant_get(start_response, "(u@a{sv})", &response_code, &dict);
+ 
+       BOOST_LOG(debug) << "[portalgrab] " << session_type << " Start response_code: "sv << response_code;
++      // Pyrovision 0235: a restore answers at once; a dialog takes the user's time
++      BOOST_LOG(info) << "[portalgrab] "sv << session_type << " Start answered in "sv
++                      << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - asked).count()
++                      << " ms ("sv << (restoring ? "saved restore token named"sv : "no restore token"sv) << ")"sv;
+ 
+       if (response_code != 0) {
+         BOOST_LOG(error) << "[portalgrab] " << session_type << " Start failed with response code: "sv << response_code;
+-        return -1;
++        return response_code == 1 ? portal_start_e::cancelled : portal_start_e::failure;
+       }
+ 
++      // Pyrovision 0235 (Sunshine #6112): an empty list is no stream either
+       streams = g_variant_lookup_value(dict, "streams", G_VARIANT_TYPE("a(ua{sv})"));
+-      if (!streams) {
++      if (!streams || g_variant_n_children(streams) == 0) {
+         BOOST_LOG(error) << "[portalgrab] " << session_type << " Start: no streams in response"sv;
+-        return -1;
++        return portal_start_e::no_streams;
+       }
+ 
+       if (const gchar *new_token = nullptr; g_variant_lookup(dict, "restore_token", "s", &new_token) && new_token && new_token[0] != '\0' && restore_token_t::get() != new_token) {
++        // Pyrovision 0235: the portal keeps a restored token's value, so a new one after naming
++        // the saved token means it was not restored (the user answered the dialog)
++        if (restoring) {
++          BOOST_LOG(warning) << "[portalgrab] The portal did not restore the saved permission (it asked again): saving its new restore token"sv;
++        }
+         restore_token_t::set(new_token);
+         restore_token_t::save();
+       }
+@@ -574,7 +727,7 @@ namespace portal {
+         return a.pos_x < b.pos_x || a.pos_y < b.pos_y;
+       });
+ 
+-      return 0;
++      return portal_start_e::success;
+     }
+ 
+     int open_pipewire_remote(const gchar *session_path, int &fd) {
+@@ -670,6 +823,11 @@ namespace portal {
+       }
+     }
+ 
++    // Pyrovision 0235: the engine stops, or the thread that asks in the background was told to stop
++    static bool engine_stopping_now() {
++      return (mail::man && mail::man->event<bool>(mail::shutdown)->peek()) || (response_wait_stop_token && response_wait_stop_token->stop_requested());
++    }
++
+     // Quits a response loop when the engine stops, or when the background request for permission
+     // is told to stop (std::jthread's destructor)
+     struct response_wait_stop_t {
+@@ -691,6 +849,33 @@ namespace portal {
+       return G_SOURCE_CONTINUE;
+     }
+ 
++    // Pyrovision 0235: the stop check of a request whose session named the saved token
++    struct restore_wait_t {
++      response_wait_stop_t *stop;
++      std::optional<std::chrono::steady_clock::time_point> *deadline;
++    };
++
++    // After a stop: whether the wait goes on, so Start can finish the restore and the portal
++    // stores the permission again (logged once, when the stop is first seen)
++    static bool restore_wait_continues(restore_wait_t *ctx) {
++      const bool first = !ctx->deadline->has_value();
++      const bool continues = finish_restore_on_stop(*ctx->deadline, std::chrono::steady_clock::now());
++      if (first) {
++        BOOST_LOG(info) << "[portalgrab] Stopping while the portal restores the saved permission: waiting up to "sv
++                        << RESTORE_STOP_GRACE.count() << " ms for its answer, so it keeps the permission"sv;
++      }
++      return continues;
++    }
++
++    static gboolean restore_wait_check_stop_cb(gpointer user_data) {
++      auto *ctx = static_cast<restore_wait_t *>(user_data);
++      if (response_wait_stop_requested(ctx->stop) && !restore_wait_continues(ctx)) {
++        g_main_loop_quit(ctx->stop->loop);
++        return G_SOURCE_REMOVE;
++      }
++      return G_SOURCE_CONTINUE;
++    }
++
+     // Waits for the Response signal; nullptr after timeout_seconds (0: no limit) or when the
+     // engine stops. Before this wait had no limit, so a portal that never answered (or whose
+     // answer came before the subscription) kept the engine from opening its ports.
+@@ -715,12 +900,21 @@ namespace portal {
+       // Pyrovision 0232: checked every 100 ms, and the wait is not entered once the engine is
+       // stopping: a stop while main waited here (platf::init, the encoder probe) left it blocked
+       // until the shutdown watchdog raised SIGTRAP and dumped core.
++      // Pyrovision 0235: a request whose session named the saved token is finished after a stop,
++      // up to the session's deadline (finish_restore_on_stop)
++      restore_wait_t restore {&stop, response->finish_restore};
+       GSource *stop_source = g_timeout_source_new(100);
+-      g_source_set_callback(stop_source, response_wait_check_stop_cb, &stop, nullptr);
++      if (restore.deadline) {
++        g_source_set_callback(stop_source, restore_wait_check_stop_cb, &restore, nullptr);
++      } else {
++        g_source_set_callback(stop_source, response_wait_check_stop_cb, &stop, nullptr);
++      }
+       g_source_attach(stop_source, context);
+ 
+       if (!response_wait_stop_requested(&stop)) {
+         g_main_loop_run(response->loop);
++      } else if (restore.deadline && restore_wait_continues(&restore)) {
++        g_main_loop_run(response->loop);
+       }
+ 
+       // Both sources point at this frame or at the loop: never leave them for the next wait
+@@ -901,13 +1095,29 @@ namespace platf {
+   // request bounded. Without one, Start would wait for the user's answer to the dialog and the
+   // engine would not open its ports until then (or ever, with a portal that never answers): ask
+   // in the background instead and restart once permission is granted, so the next start finds
+-  // the token (Sunshine #5774's path for a missing token).
++  // the token (Sunshine #5774's path for a missing token). Pyrovision 0235: a saved token the
++  // portal did not restore takes the same path (#5774's stale token), without the token; its
++  // file stays until the portal gives a new one.
+   bool portal_verify_at_startup() {
+-    if (has_elevated_privileges(true) || portal::restore_token_t::exists()) {
++    if (has_elevated_privileges(true)) {
+       return !portal_display_names(true).empty();
+     }
+-
+-    BOOST_LOG(warning) << "[portalgrab] No saved portal permission: asking for it in the background (the screen-sharing dialog); the engine restarts once it is granted"sv;
++    if (portal::restore_token_t::exists()) {
++      if (!portal_display_names(true).empty()) {
++        return true;
++      }
++      // Any other failure (no portal, no answer before the token was named) leaves capture off
++      if (!portal::restore_token_t::found_stale()) {
++        return false;
++      }
++    }
++    // A later check (auto capture verifies twice) finds the stale token no longer usable: still
++    // the saved permission that was not restored, not a missing one
++    if (portal::restore_token_t::found_stale()) {
++      BOOST_LOG(warning) << "[portalgrab] The saved portal permission was not restored: asking for it again in the background (the screen-sharing dialog); the engine restarts once it is granted"sv;
++    } else {
++      BOOST_LOG(warning) << "[portalgrab] No saved portal permission: asking for it in the background (the screen-sharing dialog); the engine restarts once it is granted"sv;
++    }
+     std::call_once(portal_permission_worker_flag, []() {
+       portal_permission_worker = std::jthread([](std::stop_token stop) {
+         platf::set_thread_name("portal_ask");
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 3097b1e..0c91458 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -872,6 +872,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     endif()
+     sunshine_register_component(NAME test_component_linux_vulkan_encode_policy TEST_SOURCE unit/platform/linux/test_vulkan_encode_policy.cpp)
+     sunshine_register_component(NAME test_component_linux_capture_status TEST_SOURCE unit/platform/linux/test_capture_status.cpp)
++    # Pyrovision (0235): the portal capture's saved restore token
++    sunshine_register_component(NAME test_component_linux_portal_token_policy TEST_SOURCE unit/platform/linux/test_portal_token_policy.cpp)
+     sunshine_register_component(NAME test_component_linux_private_display_capture_policy TEST_SOURCE unit/platform/linux/test_private_display_capture_policy.cpp)
+     sunshine_register_component(NAME test_component_linux_private_display_restore_policy TEST_SOURCE unit/platform/linux/test_private_display_restore_policy.cpp
+         LINK_LIBRARIES nlohmann_json::nlohmann_json)
+@@ -1521,6 +1523,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: dscp_tagging turns DSCP tags off on the stream sockets
+     add_test(NAME regression_dscp_tagging
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_dscp_tagging.py")
++    # Pyrovision (0235): the portal capture's saved restore token is kept until a new one comes
++    add_test(NAME regression_portal_token
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_portal_token.py")
+     # Pyrovision: a stream the PC ends tells its client so before it disconnects
+     add_test(NAME regression_host_end_termination
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_host_end_termination.py")
+diff --git a/tests/unit/platform/linux/test_portal_token_policy.cpp b/tests/unit/platform/linux/test_portal_token_policy.cpp
+new file mode 100644
+index 0000000..e6aa592
+--- /dev/null
++++ b/tests/unit/platform/linux/test_portal_token_policy.cpp
+@@ -0,0 +1,75 @@
++/**
++ * @file tests/unit/platform/linux/test_portal_token_policy.cpp
++ * @brief Pyrovision 0235: what the portal capture does with its saved restore token.
++ */
++#include "../../../tests_common.h"
++
++#include <src/platform/linux/portal_token_policy.h>
++
++using namespace std::chrono_literals;
++using portal::after_start;
++using portal::after_start_e;
++using portal::portal_start_e;
++
++// after_start(result, sent_token, bounded, retried, stopping)
++
++TEST(PortalTokenPolicy, AStartWithStreamsIsDone) {
++  EXPECT_EQ(after_start(portal_start_e::success, true, true, false, false), after_start_e::done);
++  EXPECT_EQ(after_start(portal_start_e::success, false, false, true, false), after_start_e::done);
++}
++
++// Sunshine #6112: a layout change re-asks once instead of failing
++TEST(PortalTokenPolicy, NoStreamsForTheSavedTokenAsksOnceWithoutIt) {
++  EXPECT_EQ(after_start(portal_start_e::no_streams, true, false, false, false), after_start_e::retry_without_token);
++  EXPECT_EQ(after_start(portal_start_e::no_streams, true, false, true, false), after_start_e::failed);
++  EXPECT_EQ(after_start(portal_start_e::no_streams, false, false, false, false), after_start_e::failed);
++}
++
++// #5774: the startup probe cannot wait for the dialog, so the background request asks
++TEST(PortalTokenPolicy, TheProbeHandsAStaleTokenToTheBackgroundRequest) {
++  EXPECT_EQ(after_start(portal_start_e::no_streams, true, true, false, false), after_start_e::token_not_restored);
++  // No answer within the limit: the portal showed its dialog for the token
++  EXPECT_EQ(after_start(portal_start_e::failure, true, true, false, false), after_start_e::token_not_restored);
++  // Without a token the probe is not the background request's business here (0231 asks before)
++  EXPECT_EQ(after_start(portal_start_e::failure, false, true, false, false), after_start_e::failed);
++}
++
++TEST(PortalTokenPolicy, AStreamThatWaitedForTheDialogDoesNotAskAgainAfterAFailure) {
++  EXPECT_EQ(after_start(portal_start_e::failure, true, false, false, false), after_start_e::failed);
++}
++
++TEST(PortalTokenPolicy, AUserWhoSaidNoIsNotAskedAgain) {
++  EXPECT_EQ(after_start(portal_start_e::cancelled, true, true, false, false), after_start_e::failed);
++  EXPECT_EQ(after_start(portal_start_e::cancelled, true, false, false, false), after_start_e::failed);
++}
++
++TEST(PortalTokenPolicy, AStoppingEngineNeitherRetriesNorMarksTheTokenStale) {
++  EXPECT_EQ(after_start(portal_start_e::no_streams, true, false, false, true), after_start_e::failed);
++  EXPECT_EQ(after_start(portal_start_e::failure, true, true, false, true), after_start_e::failed);
++}
++
++TEST(PortalTokenPolicy, AStaleTokenIsNotSentAgainButANewOneIs) {
++  EXPECT_TRUE(portal::token_usable("aaaa", ""));
++  EXPECT_FALSE(portal::token_usable("aaaa", "aaaa"));
++  EXPECT_TRUE(portal::token_usable("bbbb", "aaaa"));
++  EXPECT_FALSE(portal::token_usable("", ""));
++}
++
++TEST(PortalTokenPolicy, AStopFinishesTheRestoreUntilOneSharedDeadline) {
++  std::optional<std::chrono::steady_clock::time_point> deadline;
++  const auto stop = std::chrono::steady_clock::time_point {} + 100s;
++  EXPECT_TRUE(portal::finish_restore_on_stop(deadline, stop));
++  ASSERT_TRUE(deadline.has_value());
++  EXPECT_EQ(*deadline, stop + portal::RESTORE_STOP_GRACE);
++  // A later request of the same session keeps the first deadline
++  EXPECT_TRUE(portal::finish_restore_on_stop(deadline, stop + 1500ms));
++  EXPECT_EQ(*deadline, stop + portal::RESTORE_STOP_GRACE);
++  EXPECT_FALSE(portal::finish_restore_on_stop(deadline, stop + portal::RESTORE_STOP_GRACE));
++  EXPECT_FALSE(portal::finish_restore_on_stop(deadline, stop + 10s));
++}
++
++TEST(PortalTokenPolicy, TheGraceStaysUnderTheShutdownWatchdog) {
++  // The engine's watchdog and a capture thread's join deadline are both 10 s
++  EXPECT_LT(portal::RESTORE_STOP_GRACE, 5s);
++  EXPECT_GE(portal::RESTORE_STOP_GRACE, 1s);
++}
+diff --git a/tests/unit/test_pyrovision_portal_token.py b/tests/unit/test_pyrovision_portal_token.py
+new file mode 100644
+index 0000000..cc29a56
+--- /dev/null
++++ b/tests/unit/test_pyrovision_portal_token.py
+@@ -0,0 +1,110 @@
++#!/usr/bin/env python3
++"""Pyrovision (0235): the portal capture's saved restore token.
++
++xdg-desktop-portal deletes a stored permission as soon as a request names its token
++(SelectDevices, or SelectSources for a ScreenCast-only session) and stores it again only when
++Start succeeds (1.20.3, src/xdp-session-persistence.c). Source checks (the decisions themselves
++are in portal_token_policy.h, tested by test_component_linux_portal_token_policy;
++scripts/ci/engine-portal-token-test.sh in the Pyrovision repository runs them end to end):
++- The token is named only through may_send_token(), which refuses once the engine stops.
++- A request of a session that named the token carries the session's stop deadline, and the
++  response wait finishes it after a stop (restore_wait_check_stop_cb).
++- Start's answer goes through after_start(): no streams for the token ask once more without it
++  (Sunshine #6112), and the startup probe hands a stale token to the background request (#5774).
++- A stale token is only forgotten in memory: the token file stays until a new token is saved,
++  and a save goes through a file beside it and a rename.
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++src = read("src/platform/linux/portalgrab.cpp")
++check('#include "portal_token_policy.h"' in src, "portalgrab.cpp includes portal_token_policy.h")
++
++token = body(src, "  class restore_token_t {", "\n  };\n")
++check(token.count("std::filesystem::remove(") == 1 and "std::filesystem::remove(temporary, ec);" in token,
++      "restore_token_t removes only its temporary file, never the token file")
++check("void clear()" not in token, "restore_token_t has no clear() (upstream's deletion of the token file)")
++save = body(token, "    static void save() {", "\n    }\n")
++check('path + ".new"' in save and "std::filesystem::rename(temporary, path, ec);" in save,
++      "save() writes beside the token file and renames over it")
++check("stale_->clear();" in save, "save() of a new token ends the stale state")
++check(0 <= save.find("::fsync(fd)") < save.find("std::filesystem::rename(temporary, path, ec);"),
++      "save() puts the new token on the disk before the rename")
++forget = body(token, "    static void forget_stale() {", "\n    }\n")
++check("*stale_ = *token_;" in forget and "token_->clear();" in forget and "remove" not in forget,
++      "forget_stale() forgets the token in memory only")
++check("portal::token_usable(*token_, *stale_)" in body(token, "    static void load() {", "\n    }\n"),
++      "load() does not send a stale token again")
++
++check(src.count('"restore_token", g_variant_new_string(restore_token_t::get().c_str())') == 2,
++      "the token is named in two places (SelectDevices, ScreenCast-only SelectSources)")
++check(src.count("if (!restore_token_t::empty() && !may_send_token()) {") == 2,
++      "both places ask may_send_token() first")
++check(src.count("        if (restoring) {\n          g_variant_builder_add(&builder, \"{sv}\", \"restore_token\"") == 1
++      and src.count("      if (restoring) {\n        g_variant_builder_add(&builder, \"{sv}\", \"restore_token\"") == 1,
++      "both places name the token only once may_send_token() said yes")
++may_send = body(src, "    bool may_send_token() {", "\n    }\n")
++check("engine_stopping_now()" in may_send and "restoring = true;" in may_send,
++      "may_send_token() refuses while the engine stops and marks the session as restoring")
++check(src.count("response.finish_restore = restore_deadline();") == 3,
++      "SelectDevices, SelectSources and Start carry the session's stop deadline")
++
++wait = body(src, "    static GVariant *dbus_response_wait(", "\n    }\n  };")
++check("restore_wait_check_stop_cb" in wait and "} else if (restore.deadline && restore_wait_continues(&restore)) {" in wait,
++      "dbus_response_wait finishes a restoring request after a stop")
++continues = body(src, "    static bool restore_wait_continues(", "\n    }\n")
++check("finish_restore_on_stop(*ctx->deadline" in continues, "the stop grace is finish_restore_on_stop()")
++
++connect = body(src, "    int connect_to_portal(bool allow_start_timeout) {", "\n    }\n")
++check("switch (after_start(start_result, sent_token, allow_start_timeout, retried_without_token, engine_stopping_now()))" in connect,
++      "connect_to_portal decides with after_start()")
++retry = body(connect, "case after_start_e::retry_without_token:", "case after_start_e::token_not_restored:")
++check("restore_token_t::forget_stale();" in retry and "close_session();" in retry
++      and "retried_without_token = true;" in retry and "return connect_to_portal(allow_start_timeout);" in retry,
++      "no streams for the token: forget it in memory, close the session, ask once more")
++stale = body(connect, "case after_start_e::token_not_restored:", "case after_start_e::failed:")
++check("restore_token_t::forget_stale();" in stale and "return -1;" in stale,
++      "the probe forgets a token the portal did not restore")
++
++start = body(src, "    portal_start_e start_portal_session_once(", "\n    }\n\n    int open_pipewire_remote(")
++check("!streams || g_variant_n_children(streams) == 0" in start and "return portal_start_e::no_streams;" in start,
++      "an empty stream list counts as no streams (Sunshine #6112)")
++check("response_code == 1 ? portal_start_e::cancelled : portal_start_e::failure" in start,
++      "a user's no is told apart from other failures")
++check("restoring = false;" in body(src, "    portal_start_e start_portal_session(", "\n    }\n"),
++      "Start ends the restore")
++
++verify = body(src, "  bool portal_verify_at_startup() {", "\n  }\n")
++check("portal::restore_token_t::found_stale()" in verify,
++      "startup asks in the background when the probe found the token stale")
++stale_line = verify.find("The saved portal permission was not restored")
++missing_line = verify.find("No saved portal permission")
++check(0 <= verify.find("    if (portal::restore_token_t::found_stale()) {\n") < stale_line < missing_line,
++      "a later check after a stale token says the saved permission was not restored, not that none was saved")
++
++if failures:
++    for failure in failures:
++        print("FAIL:", failure)
++    sys.exit(1)
++print("ok")
+-- 
+2.56.0
+

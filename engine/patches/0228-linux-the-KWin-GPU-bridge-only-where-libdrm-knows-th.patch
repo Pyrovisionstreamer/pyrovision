@@ -1,0 +1,65 @@
+From b56896347c5df1c92c5a7a9ae3d2f01faf0af9a2 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:18:42 +0000
+Subject: [PATCH] linux: the KWin GPU bridge only where libdrm knows the faux
+ bus
+
+The bundled libvirtualdisplay's KWin GPU bridge (vibeshine_kwin_gpu,
+kwin_gpu_interposer.cpp) finds the virtual display by libdrm's faux bus:
+DRM_BUS_FAUX and drmDevice.businfo.faux, added by libdrm commit d870a12c
+("xf86drm: Add faux bus", 2025-08-01), first released in libdrm-2.4.126.
+Vibepollo forces the bridge on, so the engine did not compile against an
+older libdrm (Debian 13 has 2.4.124).
+
+An older libdrm also never lists a faux device: its get_subsystem_type()
+knows pci, usb, platform, spi, host1x and virtio only, and drmGetDevices2()
+skips any other device. A bridge loaded into a KWin that uses such a libdrm
+could not find its display. So where xf86drm.h has no DRM_BUS_FAUX the
+bridge and its tests (which need it too) are not built, with a status line
+saying so; with a newer libdrm nothing changes. The engine itself does not
+use the bridge, and Pyrovision's packages do not ship it.
+---
+ cmake/dependencies/common.cmake | 27 ++++++++++++++++++++++++++-
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/cmake/dependencies/common.cmake b/cmake/dependencies/common.cmake
+index 979f9c9..c308310 100644
+--- a/cmake/dependencies/common.cmake
++++ b/cmake/dependencies/common.cmake
+@@ -21,7 +21,32 @@ add_subdirectory("${CMAKE_SOURCE_DIR}/third-party/libdisplaydevice")
+ 
+ # libvirtualdisplay
+ include(dependencies/libvirtualdisplay_source)
+-set(BUILD_VIBESHINE_KWIN_GPU_BRIDGE ON CACHE BOOL
++# Pyrovision: the KWin bridge finds its display by libdrm's faux bus (DRM_BUS_FAUX and
++# drmDevice.businfo.faux, libdrm 2.4.126). An older libdrm lacks both, so the bridge would not
++# compile, and that libdrm never lists a faux device either: the bridge could not find its
++# display there. Without them it is not built (nor its tests); nothing else uses it.
++set(PYROVISION_KWIN_GPU_BRIDGE ON)
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    find_package(PkgConfig REQUIRED)
++    pkg_check_modules(PYROVISION_KWIN_LIBDRM QUIET libdrm)
++    if(NOT PYROVISION_KWIN_LIBDRM_FOUND)
++        message(WARNING "pkg-config finds no libdrm: the faux bus check below cannot read xf86drm.h")
++    endif()
++    include(CheckSymbolExists)
++    # Checked again at each configure (a libdrm upgrade turns the bridge on), with the
++    # caller's CMAKE_REQUIRED_INCLUDES kept
++    unset(PYROVISION_LIBDRM_HAS_FAUX_BUS CACHE)
++    set(PYROVISION_SAVED_REQUIRED_INCLUDES "${CMAKE_REQUIRED_INCLUDES}")
++    list(APPEND CMAKE_REQUIRED_INCLUDES ${PYROVISION_KWIN_LIBDRM_INCLUDE_DIRS})
++    check_symbol_exists(DRM_BUS_FAUX "xf86drm.h" PYROVISION_LIBDRM_HAS_FAUX_BUS)
++    set(CMAKE_REQUIRED_INCLUDES "${PYROVISION_SAVED_REQUIRED_INCLUDES}")
++    if(NOT PYROVISION_LIBDRM_HAS_FAUX_BUS)
++        set(PYROVISION_KWIN_GPU_BRIDGE OFF)
++        message(STATUS "libdrm ${PYROVISION_KWIN_LIBDRM_VERSION} has no faux bus (2.4.126): "
++                "the KWin GPU bridge is not built")
++    endif()
++endif()
++set(BUILD_VIBESHINE_KWIN_GPU_BRIDGE ${PYROVISION_KWIN_GPU_BRIDGE} CACHE BOOL
+         "Build the bundled libvirtualdisplay KWin GPU-association bridge" FORCE)
+ add_subdirectory("${SUNSHINE_LIBVIRTUALDISPLAY_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/third-party/libvirtualdisplay")
+ 
+-- 
+2.56.0
+

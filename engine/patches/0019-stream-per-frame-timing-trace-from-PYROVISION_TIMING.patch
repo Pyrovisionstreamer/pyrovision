@@ -1,0 +1,204 @@
+From 033e12e0c667cca2f98c68afd700a87f089672b9 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 22 Oct 2026 18:13:21 +0000
+Subject: [PATCH 19/49] stream: per-frame timing trace from
+ PYROVISION_TIMING_TRACE
+
+The DRM timing trace (kind=rtp records from videoBroadcastThread, and the KMS
+records) was written to /run/vibepollo/host/drm-timing.trace, a directory only
+Vibepollo's root broker creates. Without it the file never opened and every
+record was dropped. The path now comes from PYROVISION_TIMING_TRACE; unset or
+empty, tracing is off and no record is formatted. The 128 MB rotation stays
+(<file>.previous).
+
+Each kind=rtp record also carries header_ns (when the header's host latency
+was taken), host_us10 (the value sent), enqueue_ns and pop_ns (the packet
+queue), bytes (the frame before headers and FEC), packets (sent, with
+parity) and idr, for docs/design/latency-measurement.md 3.5. Nothing changes
+on the wire.
+---
+ src/drm_timing_trace.h         | 42 +++++++++++++++++++++++++++-------
+ src/platform/linux/kmsgrab.cpp |  8 +++----
+ src/stream.cpp                 | 28 ++++++++++++++++++++++-
+ 3 files changed, 65 insertions(+), 13 deletions(-)
+
+diff --git a/src/drm_timing_trace.h b/src/drm_timing_trace.h
+index 2dcb47f..41d3425 100644
+--- a/src/drm_timing_trace.h
++++ b/src/drm_timing_trace.h
+@@ -1,29 +1,45 @@
+ /**
+  * @file src/drm_timing_trace.h
+- * @brief Buffered, tmpfs-backed diagnostic trace for Linux DRM video timing.
++ * @brief Buffered diagnostic trace for Linux video timing.
+  */
+ #pragma once
+ 
+ #include <chrono>
+ #include <cstdio>
++#include <cstdlib>
+ #include <fstream>
+ #include <mutex>
+ #include <sstream>
++#include <string>
+ #include <string_view>
+ #include <vector>
+ 
+ namespace drm_timing_trace {
+-  inline constexpr auto TRACE_PATH = "/run/vibepollo/host/drm-timing.trace";
+-  inline constexpr auto PREVIOUS_TRACE_PATH = "/run/vibepollo/host/drm-timing.trace.previous";
++  // Pyrovision: the trace goes to the file named by PYROVISION_TIMING_TRACE and is off when
++  // that is unset or empty. Upstream wrote to /run/vibepollo/host/drm-timing.trace, a
++  // directory only Vibepollo's root broker creates (the Pyrovision package installs none),
++  // so the file never opened and every record was silently dropped.
++  inline constexpr auto TRACE_ENV = "PYROVISION_TIMING_TRACE";
+   inline constexpr std::size_t MAX_TRACE_BYTES = 128U * 1024U * 1024U;
+ 
++  /** The trace file from the environment, or "" when tracing is off. */
++  inline std::string trace_path_from_env() {
++    const char *path = std::getenv(TRACE_ENV);
++    return path != nullptr ? std::string {path} : std::string {};
++  }
++
+   class writer_t {
+   public:
+     writer_t():
+-        buffer_(1024 * 1024),
++        path_(trace_path_from_env()),
++        previous_path_(path_.empty() ? std::string {} : path_ + ".previous"),
++        buffer_(path_.empty() ? 0 : 1024 * 1024),
+         stream_(&file_) {
++      if (path_.empty()) {
++        return;
++      }
+       file_.pubsetbuf(buffer_.data(), static_cast<std::streamsize>(buffer_.size()));
+-      file_.open(TRACE_PATH, std::ios::out | std::ios::trunc);
++      file_.open(path_, std::ios::out | std::ios::trunc);
+       last_flush_ = std::chrono::steady_clock::now();
+     }
+ 
+@@ -36,6 +52,11 @@ namespace drm_timing_trace {
+       return file_.is_open();
+     }
+ 
++    /** The trace file ("" when tracing is off). */
++    [[nodiscard]] const std::string &path() const {
++      return path_;
++    }
++
+     void write(std::string_view record) {
+       std::lock_guard lock(mutex_);
+       if (!file_.is_open()) {
+@@ -63,15 +84,17 @@ namespace drm_timing_trace {
+     void rotate() {
+       stream_.flush();
+       file_.close();
+-      std::remove(PREVIOUS_TRACE_PATH);
+-      std::rename(TRACE_PATH, PREVIOUS_TRACE_PATH);
++      std::remove(previous_path_.c_str());
++      std::rename(path_.c_str(), previous_path_.c_str());
+       stream_.clear();
+-      file_.open(TRACE_PATH, std::ios::out | std::ios::trunc);
++      file_.open(path_, std::ios::out | std::ios::trunc);
+       bytes_written_ = 0;
+       records_since_flush_ = 0;
+       last_flush_ = std::chrono::steady_clock::now();
+     }
+ 
++    std::string path_;
++    std::string previous_path_;
+     std::vector<char> buffer_;
+     std::filebuf file_;
+     std::ostream stream_;
+@@ -88,6 +111,9 @@ namespace drm_timing_trace {
+ 
+   template<typename Render>
+   void write(Render &&render) {
++    if (!writer().available()) {
++      return;  // off (or the file could not be opened): don't format records nobody keeps
++    }
+     std::ostringstream record;
+     render(record);
+     writer().write(record.str());
+diff --git a/src/platform/linux/kmsgrab.cpp b/src/platform/linux/kmsgrab.cpp
+index 18867a6..8e5b14e 100644
+--- a/src/platform/linux/kmsgrab.cpp
++++ b/src/platform/linux/kmsgrab.cpp
+@@ -1584,10 +1584,10 @@ namespace platf {
+         presentation_trace_available = true;
+         BOOST_LOG(info) << "Using event-driven KMS capture for Vibepollo DRM CRTC ["sv << crtc_id << "]."sv;
+         if (drm_timing_trace::writer().available()) {
+-          BOOST_LOG(info) << "Always-on DRM timing trace is buffered in "sv << drm_timing_trace::TRACE_PATH
+-                          << " and bounded to two 128 MiB tmpfs files."sv;
+-        } else {
+-          BOOST_LOG(error) << "Cannot open always-on DRM timing trace ["sv << drm_timing_trace::TRACE_PATH << "]."sv;
++          BOOST_LOG(info) << "DRM timing trace is buffered in "sv << drm_timing_trace::writer().path()
++                          << " and bounded to two 128 MiB files."sv;
++        } else if (!drm_timing_trace::writer().path().empty()) {
++          BOOST_LOG(error) << "Cannot open the DRM timing trace ["sv << drm_timing_trace::writer().path() << "]."sv;
+         }
+         const auto trace_start_timestamp = std::chrono::steady_clock::now();
+         const auto trace_start_wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+diff --git a/src/stream.cpp b/src/stream.cpp
+index d3954fe..c4d2bab 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -2186,6 +2186,17 @@ namespace stream {
+     auto ratecontrol_next_frame_start = std::chrono::steady_clock::now();
+     std::optional<std::chrono::steady_clock::time_point> last_frame_timestamp;
+ 
++#ifdef __linux__
++    // Pyrovision: the per-frame trace (kind=rtp records) is on when PYROVISION_TIMING_TRACE names a file
++    if (!drm_timing_trace::writer().path().empty()) {
++      if (drm_timing_trace::writer().available()) {
++        BOOST_LOG(info) << "Pyrovision: per-frame timing trace in "sv << drm_timing_trace::writer().path();
++      } else {
++        BOOST_LOG(error) << "Pyrovision: cannot open the timing trace ["sv << drm_timing_trace::writer().path() << "]"sv;
++      }
++    }
++#endif
++
+     struct wire_timeline_frame_t {
+       int64_t frame_index;
+       uint32_t rtp_timestamp;
+@@ -2276,6 +2287,9 @@ namespace stream {
+         frame_header.lastPayloadLen = session->config.packetsize - sizeof(NV_VIDEO_PACKET);
+       }
+ 
++      // Pyrovision trace: the frame's size before headers and FEC, and when its header latency was taken
++      [[maybe_unused]] const std::size_t trace_frame_bytes = payload.size();  // read by the Linux trace only
++      const auto header_timestamp = std::chrono::steady_clock::now();
+       auto host_processing_timestamp = packet->host_processing_timestamp ? packet->host_processing_timestamp : packet->frame_timestamp;
+       if (host_processing_timestamp) {
+         auto duration_to_latency = [](const std::chrono::steady_clock::duration &duration) {
+@@ -2283,7 +2297,7 @@ namespace stream {
+           return (uint16_t) std::clamp<decltype(duration_us)>((duration_us + 50) / 100, 0, std::numeric_limits<uint16_t>::max());
+         };
+ 
+-        uint16_t latency = duration_to_latency(std::chrono::steady_clock::now() - *host_processing_timestamp);
++        uint16_t latency = duration_to_latency(header_timestamp - *host_processing_timestamp);
+         frame_header.frame_processing_latency = latency;
+         frame_processing_latency_logger.collect_and_log(latency / 10.);
+         record_frame_sent(latency);
+@@ -2827,6 +2841,18 @@ namespace stream {
+               trace << " previous_rtp=none delta=none";
+             }
+             trace << " send_ns=" << send_ns << " wall_ns=" << wall_ns;
++            // Pyrovision (docs/design/latency-measurement.md §3.5): the header's host latency
++            // and when it was taken, the packet queue's push and pop, and the frame's size
++            const auto ns = [](std::chrono::steady_clock::time_point t) {
++              return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
++            };
++            trace << " header_ns=" << ns(header_timestamp)
++                  << " host_us10=" << static_cast<unsigned>(frame_header.frame_processing_latency)
++                  << " enqueue_ns=" << ns(packet->packet_enqueue_timestamp)
++                  << " pop_ns=" << ns(packet_pop_timestamp)
++                  << " bytes=" << trace_frame_bytes
++                  << " packets=" << ratecontrol_frame_packets_sent
++                  << " idr=" << (packet->is_idr() ? 1 : 0);
+           });
+         }
+ #endif
+-- 
+2.56.0
+

@@ -1,0 +1,84 @@
+From c4720c48e00cd5efc5f32e8d105d5af77fe5e1f6 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 01:22:31 +0000
+Subject: [PATCH 75/75] serverinfo: a client without server commands isn't
+ refused anything
+
+Every paired client polls /serverinfo (the TV app every 1.5 s), and one
+without "Run server commands" (every PIN pairing since 0053) logged
+"Permission Get ServerCommand denied" for it: at info once per client and
+run, then at debug, which a debug log still filled. Leaving the commands out
+of that client's serverinfo is what it may see, not a request refused, so
+nothing is logged. A real refusal (launch, input, AbrCapabilities) still is.
+---
+ src/nvhttp.cpp                        | 11 ++++++-----
+ tests/unit/test_client_facing_text.py | 16 ++++++++++++----
+ 2 files changed, 18 insertions(+), 9 deletions(-)
+
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 4297791..bd455bd 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -3506,9 +3506,9 @@ namespace nvhttp {
+       return seen.insert(std::move(key)).second;
+     }
+ 
+-    // `quiet` is for high-frequency background polls (e.g. ServerCommand, every ~3.5 s from the
+-    // VRR fork): the first denial per client per run is logged at info, the rest at debug, so a
+-    // client that legitimately lacks the permission doesn't flood the log.
++    // `quiet` is for high-frequency background polls (e.g. AbrCapabilities): the first denial per
++    // client per run is logged at info, the rest at debug, so a client that legitimately lacks the
++    // permission doesn't flood the log.
+     inline void log_permission_denied(std::string_view action, std::string_view perm_label, const verified_client_t &verified_client, bool quiet = false) {
+       const auto perm = client_perm(verified_client);
+       auto &log_target = !quiet ? warning : first_quiet_denial(action, verified_client) ? info : debug;
+@@ -4061,9 +4061,10 @@ namespace nvhttp {
+               root_node.push_back(std::make_pair("ServerCommand", cmd_node));
+             }
+           }
+-        } else {
+-          log_permission_denied("Get ServerCommand"sv, "Run server commands"sv, verified_client, true);
+         }
++        // Pyrovision: a client without "Run server commands" gets a serverinfo without them, which
++        // is what it is allowed, not a request refused: nothing to log. Every paired client polls
++        // this (the TV every 1.5 s), and PIN pairing never gives that right (0053).
+ 
+         tree.put("root.Permission", std::to_string((uint32_t) perm));
+       } else {
+diff --git a/tests/unit/test_client_facing_text.py b/tests/unit/test_client_facing_text.py
+index ec3de7a..a21c1ee 100644
+--- a/tests/unit/test_client_facing_text.py
++++ b/tests/unit/test_client_facing_text.py
+@@ -2,8 +2,10 @@
+ """Pyrovision (0053): what the engine tells clients and users names Pyrovision, not upstream.
+ 
+ Source checks on every OS: the messages a client shows verbatim or a user reads in the log,
+-console, tray or desktop say Pyrovision Engine (or nothing), and a client's ServerCommand
+-polls without the permission are logged at info once per client per run, then at debug.
++console, tray or desktop say Pyrovision Engine (or nothing). Quiet denials (a background poll
++a client may lack the permission for) are logged at info once per client per run, then at
++debug. A serverinfo without the server commands a client may not run is no denial (0075): it
++logs nothing at all.
+ """
+ 
+ import pathlib
+@@ -59,8 +61,14 @@ if not log or not re.search(r"!quiet \? warning : first_quiet_denial\(action, ve
+ first = re.search(r"bool first_quiet_denial\(.*?\n    \}\n", nvhttp, re.S)
+ if not first or "verified_client->uuid" not in first.group(0) or ".insert(" not in first.group(0):
+     failures.append("first_quiet_denial must remember each client (uuid) and action once")
+-if 'log_permission_denied("Get ServerCommand"sv, "Run server commands"sv, verified_client, true)' not in nvhttp:
+-    failures.append("ServerCommand denials must stay quiet")
++# 0075: serverinfo without the server commands a client may not run isn't a denial: no log at all
++serverinfo = re.search(r"\n    void serverinfo\(.*?\n    \}\n", nvhttp, re.S)
++if not serverinfo or "PERM::server_cmd" not in serverinfo.group(0):
++    failures.append("serverinfo (and its server_cmd check) not found")
++elif re.search(r"log_permission_denied\(|BOOST_LOG\([^)]*\)[^;]*(?:denied|ServerCommand|server command)", serverinfo.group(0), re.I):
++    failures.append("serverinfo must not log a client's missing server-command right")
++if re.search(r"ServerCommand[^\n]*denied|denied[^\n]*ServerCommand", nvhttp):
++    failures.append("nothing may log a ServerCommand denial")
+ 
+ crypto = read("src/crypto.h")
+ if "_default = _all_inputs | _all_actions," not in crypto:
+-- 
+2.56.0
+

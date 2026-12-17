@@ -1,0 +1,178 @@
+From d7e51d914444ee223abf3c6d8d47cfe4172fba0c Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 17:20:18 +0000
+Subject: [PATCH] config: session history and host statistics default off for
+ Pyrovision
+
+Two more quiet-host defaults (patch 0009), in src/pyrovision_quiet_host.h with the others:
+session_history_enabled and realtime_stats_enabled are false unless the config sets them.
+
+Nothing in Pyrovision reads either. Patch 0060 removed the history routes and the web UI's
+history and statistics views; no API route calls session_history's readers; the Host has no
+reference to the database and its diagnostics bundle doesn't collect it; /api/stats reads
+stream::latency_stats(), not host_stats. With history on, the writer thread waits in 500 ms
+slices and the sampler sleeps 2 s in a loop for the engine's whole life (2.5 of the idle
+engine's 53.5 wakeups a second, audit 2026-11-13, M01), every stream adds a SQLite transaction
+and a host-statistics sample every 2 s, and the database has no age or size limit (1.6 MB after
+a month on the owner's PC).
+
+Off: writer::init returns before opening the database or starting its thread, the sampler is
+started only for an available writer, begin_session and end_session do nothing, and the
+host-statistics thread waits without a timeout and samples nothing (it still starts and reads
+host_stats::info(), the CPU and GPU model, once). A config that sets either key on gets
+upstream's behaviour, at start or on a reload, as before.
+
+The default is set in both places that give it: config.h's member initializers and config.cpp's
+positional sunshine_t initializer (session_history_enabled). docs/configuration.md gives the
+defaults.
+
+Test: PyrovisionQuietHost.SessionHistoryAndHostStatisticsAreOffByDefault (the constants, a
+default sunshine_t, and config.cpp's initializer naming the constant).
+
+---
+ docs/configuration.md                     |  4 ++++
+ src/config.cpp                            |  2 +-
+ src/config.h                              |  5 +++--
+ src/pyrovision_quiet_host.h               | 24 ++++++++++++++++++++++-
+ tests/unit/test_pyrovision_quiet_host.cpp | 21 +++++++++++++++++++-
+ 5 files changed, 51 insertions(+), 5 deletions(-)
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 09a4fc3..a145a30 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -5343,6 +5343,8 @@ Enables legacy automatic discovery of Lossless Scaling when no explicit `lossles
+ 
+ Enables collection of the host and session statistics shown by the real-time statistics view.
+ 
++Default: `false` (Pyrovision Engine: nothing reads them; upstream: `true`)
++
+ ### realtime_stats_poll_interval_ms
+ 
+ Sets the real-time statistics polling interval in milliseconds. Lower values refresh the dashboard more frequently.
+@@ -5379,6 +5381,8 @@ Sets the RTX HDR peak-brightness control.
+ 
+ Enables persistent session-history recording.
+ 
++Default: `false` (Pyrovision Engine: nothing reads the history; upstream: `true`)
++
+ ### session_history_ttl_days
+ 
+ Sets the number of days to retain session-history records. Set `0` to retain records until another configured limit removes them.
+diff --git a/src/config.cpp b/src/config.cpp
+index dea2e3f..6fb153b 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -1138,7 +1138,7 @@ namespace config {
+     std::chrono::hours {2},  // session_token_ttl default 2h
+     std::chrono::hours {24 * 7},  // remember_me_refresh_token_ttl default 7d
+     0,  // update_check_interval_seconds (Pyrovision: no update checks against GitHub; 0 disables)
+-    true,  // session_history_enabled
++    pyrovision_quiet_host::session_history_by_default,  // session_history_enabled (Pyrovision: off; nothing reads it)
+     0,  // session_history_ttl_days (disabled by default)
+     0  // session_history_db_size_limit_mb (disabled by default)
+   };
+diff --git a/src/config.h b/src/config.h
+index df3447a..8a9bd13 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -19,6 +19,7 @@
+ 
+ // local includes
+ #include "nvenc/nvenc_config.h"
++#include "pyrovision_quiet_host.h"
+ 
+ namespace config {
+   constexpr int SUNSHINE_VIRTUAL_DISPLAY_MAX_PERMANENT_COUNT = 4;
+@@ -543,11 +544,11 @@ namespace config {
+     std::chrono::seconds remember_me_refresh_token_ttl;  ///< Trusted device (remember-me) refresh TTL
+     // Interval in seconds between automatic update checks (0 disables periodic checks)
+     int update_check_interval_seconds {0};
+-    bool session_history_enabled {true};  ///< Persist stream/session history to SQLite
++    bool session_history_enabled {pyrovision_quiet_host::session_history_by_default};  ///< Persist stream/session history to SQLite (Pyrovision: off by default)
+     int session_history_ttl_days {0};  ///< Delete ended sessions older than this many days (0 disables age pruning)
+     int session_history_db_size_limit_mb {0};  ///< Approximate live DB quota in MiB (0 disables size pruning)
+     std::vector<std::string> csrf_allowed_origins;
+-    bool realtime_stats_enabled {true};  ///< Sample live host stats (CPU/GPU/RAM/VRAM) for the web UI
++    bool realtime_stats_enabled {pyrovision_quiet_host::realtime_stats_by_default};  ///< Sample live host stats (CPU/GPU/RAM/VRAM) for the web UI (Pyrovision: off by default)
+     int realtime_stats_poll_interval_ms {2000};  ///< Host stats sampler interval in milliseconds
+     std::string session_connect_cmd;  ///< Command run when the first streaming client connects.
+     std::string session_disconnect_cmd;  ///< Command run when the last streaming client disconnects.
+diff --git a/src/pyrovision_quiet_host.h b/src/pyrovision_quiet_host.h
+index a08c768..3d5c9fc 100644
+--- a/src/pyrovision_quiet_host.h
++++ b/src/pyrovision_quiet_host.h
+@@ -1,6 +1,7 @@
+ /**
+  * @file src/pyrovision_quiet_host.h
+- * @brief Pyrovision: the rules behind patch 0009's quiet host (update checks, virtual display default).
++ * @brief Pyrovision: the rules behind patch 0009's quiet host (update checks, virtual display default,
++ *        session history and host statistics off).
+  */
+ #pragma once
+ 
+@@ -60,4 +61,25 @@ namespace pyrovision_quiet_host {
+    * VM report 2026-11-03-0009). Windows: yes. Linux: as before.
+    */
+   inline constexpr bool virtual_display_at_stream_rate_by_default = virtual_display_by_default;
++
++  /**
++   * Whether session_history_enabled defaults to on (upstream) or off (Pyrovision). Session history
++   * is a SQLite record of every stream (session_history.cpp); with it on, a writer thread waits in
++   * 500 ms slices and a sampler thread wakes every 2 s for the engine's whole life, and the database
++   * has no age or size limit by default. Nothing in Pyrovision reads it: patch 0060 removed the
++   * routes and the web UI that showed it, and the Host neither reads it nor puts it in its
++   * diagnostics. Off, neither thread starts and no database is opened. A config that sets it on
++   * still gets upstream's history.
++   */
++  inline constexpr bool session_history_by_default = false;
++
++  /**
++   * Whether realtime_stats_enabled defaults to on (upstream) or off (Pyrovision). The host
++   * statistics (CPU, GPU, RAM, VRAM; on Windows PDH and vendor queries) are sampled every
++   * realtime_stats_poll_interval_ms while a stream runs, for session history and the removed web
++   * UI's statistics view; /api/stats (stream::latency_stats) doesn't use them. Off, the sampler
++   * thread waits without a timeout and samples nothing; host_stats::info() (the CPU and GPU
++   * model) is still read once at start. A config that sets it on still gets the samples.
++   */
++  inline constexpr bool realtime_stats_by_default = false;
+ }  // namespace pyrovision_quiet_host
+diff --git a/tests/unit/test_pyrovision_quiet_host.cpp b/tests/unit/test_pyrovision_quiet_host.cpp
+index 857cca7..dea87d1 100644
+--- a/tests/unit/test_pyrovision_quiet_host.cpp
++++ b/tests/unit/test_pyrovision_quiet_host.cpp
+@@ -1,7 +1,7 @@
+ /**
+  * @file tests/unit/test_pyrovision_quiet_host.cpp
+  * @brief Patch 0009's quiet host: no update check at stream start, Lutris off unless configured,
+- *        a virtual display by default on Windows only.
++ *        a virtual display by default on Windows only, session history and host statistics off.
+  */
+ #include "src/config.h"
+ #include "src/config_lutris.h"
+@@ -244,3 +244,22 @@ TEST(PyrovisionQuietHost, AnOldFileOrTooManyTriesEndIt) {
+   EXPECT_EQ(restore::decide(owed, {}, now - 100, now), restore::action_e::give_up);
+   EXPECT_EQ(restore::decide(owed, physical("{DP-2}"), now - 100, now), restore::action_e::give_up);
+ }
++
++TEST(PyrovisionQuietHost, SessionHistoryAndHostStatisticsAreOffByDefault) {
++  // Nothing in Pyrovision reads either (patch 0060 removed their routes and web UI)
++  EXPECT_FALSE(pyrovision_quiet_host::session_history_by_default);
++  EXPECT_FALSE(pyrovision_quiet_host::realtime_stats_by_default);
++  const config::sunshine_t defaults {};
++  EXPECT_FALSE(defaults.session_history_enabled);
++  EXPECT_FALSE(defaults.realtime_stats_enabled);
++
++  // config::sunshine's positional initializer in config.cpp sets session_history_enabled itself
++  std::ifstream file(PYROVISION_CONFIG_CPP);
++  ASSERT_TRUE(file.good()) << PYROVISION_CONFIG_CPP;
++  const std::string source {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
++  const auto marker = source.find("// session_history_enabled");
++  ASSERT_NE(marker, std::string::npos);
++  const auto line_start = source.rfind('\n', marker) + 1;
++  EXPECT_NE(source.substr(line_start, marker - line_start).find("pyrovision_quiet_host::session_history_by_default,"), std::string::npos)
++    << source.substr(line_start, marker - line_start);
++}
+-- 
+2.56.0
+

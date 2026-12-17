@@ -1,0 +1,170 @@
+From 36f1b95431a28bd4247cfbb87c60f64e37c2aaa4 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 26 Oct 2026 04:09:30 +0000
+Subject: [PATCH 36/38] wlgrab: unit-test the refusal of an output without a
+ mode (0011)
+
+Pyrovision. Patch 0011 made wlr capture refuse an output with a 0x0 viewport (a monitor in
+DPMS-off deep sleep, or one lost after a failed modeset), so the display retry backoff applies
+instead of an encoder rebuild every 50 ms, and logs the first refusal and then every power of
+two. The rule sat inside wlgrab.cpp, which no test target compiles
+(docs/design/optimization-plan.md section 5: "the capture-backoff policy").
+
+Both conditions move to src/pyrovision_output_mode.h (has_mode, log_refusal; unchanged), which
+wlr_t::init calls. test_component_pyrovision_output_mode checks them and, with upstream's
+video::policy::display_retry_delay (what video.cpp waits between display tries), what a dark
+minute costs now: 35 tries (6 in the first 3.15 s, then one every 2 s) instead of 1,200, and 6
+log lines.
+
+---
+ cmake/compile_definitions/common.cmake     |  1 +
+ src/platform/linux/wlgrab.cpp              |  5 ++-
+ src/pyrovision_output_mode.h               | 25 +++++++++++
+ tests/CMakeLists.txt                       |  3 ++
+ tests/unit/test_pyrovision_output_mode.cpp | 51 ++++++++++++++++++++++
+ 5 files changed, 83 insertions(+), 2 deletions(-)
+ create mode 100644 src/pyrovision_output_mode.h
+ create mode 100644 tests/unit/test_pyrovision_output_mode.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 48b1a7f..611ae28 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -141,6 +141,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_quiet_host.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_output_mode.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/platform/linux/wlgrab.cpp b/src/platform/linux/wlgrab.cpp
+index 6eb7980..a7965fd 100644
+--- a/src/platform/linux/wlgrab.cpp
++++ b/src/platform/linux/wlgrab.cpp
+@@ -12,6 +12,7 @@
+ #include "cuda.h"
+ #include "src/logging.h"
+ #include "src/platform/common.h"
++#include "src/pyrovision_output_mode.h"
+ #include "src/video.h"
+ #include "vaapi.h"
+ #include "wayland.h"
+@@ -105,10 +106,10 @@ namespace wl {
+       // it fails at once, and the reinit loop would rebuild the encoder every 50 ms forever
+       // (120% CPU and gigabytes of churn were seen). Refusing it here sends the caller
+       // through its display retry backoff (up to 2 s) until the output has a mode again.
+-      if (width <= 0 || height <= 0) {
++      if (!pyrovision_output_mode::has_mode(width, height)) {
+         static std::atomic<std::uint64_t> zero_size_refusals {0};
+         const auto n = ++zero_size_refusals;
+-        if ((n & (n - 1)) == 0) {  // the first refusal, then every power of two
++        if (pyrovision_output_mode::log_refusal(n)) {  // the first refusal, then every power of two
+           BOOST_LOG(warning) << "[wlgrab] Output "sv << display_name << " has no mode ("sv << width << 'x' << height
+                              << "); waiting for it ("sv << n << " refusals so far)"sv;
+         }
+diff --git a/src/pyrovision_output_mode.h b/src/pyrovision_output_mode.h
+new file mode 100644
+index 0000000..41def6b
+--- /dev/null
++++ b/src/pyrovision_output_mode.h
+@@ -0,0 +1,25 @@
++/**
++ * @file src/pyrovision_output_mode.h
++ * @brief Pyrovision: the rule behind patch 0011's refusal of an output without a mode.
++ */
++#pragma once
++
++#include <cstdint>
++
++namespace pyrovision_output_mode {
++  /**
++   * Whether wlr capture may use an output of this viewport size. An output with no mode (a
++   * monitor in DPMS-off deep sleep, or one the compositor lost after a failed modeset) still
++   * shows up, as 0x0; capturing it fails at once, and the reinit loop rebuilt the encoder every
++   * 50 ms. Refusing it fails the display's init, so the caller waits its display retry backoff
++   * (video::policy::display_retry_delay, 50 ms up to 2 s) until the output has a mode again.
++   */
++  constexpr bool has_mode(const int width, const int height) {
++    return width > 0 && height > 0;
++  }
++
++  /// Whether to log the n-th refusal (counted from 1): the first, then every power of two.
++  constexpr bool log_refusal(const std::uint64_t n) {
++    return n != 0 && (n & (n - 1)) == 0;
++  }
++}  // namespace pyrovision_output_mode
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 28540d7..d7a2f5f 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -936,6 +936,9 @@ sunshine_register_component(NAME test_component_pyrovision_quiet_host TEST_SOURC
+     LINK_LIBRARIES nlohmann_json::nlohmann_json
+     # config.cpp's video_t initializer is read from the source (no test target links config.cpp)
+     DEFINITIONS "PYROVISION_CONFIG_CPP=\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src/config.cpp\"")
++sunshine_register_component(NAME test_component_pyrovision_output_mode TEST_SOURCE unit/test_pyrovision_output_mode.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/video_policy.cpp"
++    LINK_LIBRARIES nlohmann_json::nlohmann_json)
+ # A real hook child (sh) and waitid: Linux
+ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     sunshine_register_component(NAME test_component_pyrovision_session_hook TEST_SOURCE unit/test_pyrovision_session_hook.cpp
+diff --git a/tests/unit/test_pyrovision_output_mode.cpp b/tests/unit/test_pyrovision_output_mode.cpp
+new file mode 100644
+index 0000000..4c6b4db
+--- /dev/null
++++ b/tests/unit/test_pyrovision_output_mode.cpp
+@@ -0,0 +1,51 @@
++/**
++ * @file tests/unit/test_pyrovision_output_mode.cpp
++ * @brief Patch 0011: wlr capture refuses an output without a mode, and is retried at the backoff.
++ */
++#include "src/pyrovision_output_mode.h"
++#include "src/video_policy.h"
++
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <gtest/gtest.h>
++
++using namespace std::chrono_literals;
++
++TEST(PyrovisionOutputMode, AnOutputWithoutAModeIsRefused) {
++  EXPECT_FALSE(pyrovision_output_mode::has_mode(0, 0));  // DPMS-off deep sleep, a lost modeset
++  EXPECT_FALSE(pyrovision_output_mode::has_mode(2560, 0));
++  EXPECT_FALSE(pyrovision_output_mode::has_mode(0, 1440));
++  EXPECT_FALSE(pyrovision_output_mode::has_mode(-1, 1440));
++  EXPECT_TRUE(pyrovision_output_mode::has_mode(2560, 1440));
++  EXPECT_TRUE(pyrovision_output_mode::has_mode(1, 1));
++}
++
++TEST(PyrovisionOutputMode, RefusalsAreLoggedSparsely) {
++  for (const std::uint64_t n : {1u, 2u, 4u, 8u, 1024u}) {
++    EXPECT_TRUE(pyrovision_output_mode::log_refusal(n)) << n;
++  }
++  for (const std::uint64_t n : {0u, 3u, 5u, 6u, 7u, 1000u, 1025u}) {
++    EXPECT_FALSE(pyrovision_output_mode::log_refusal(n)) << n;
++  }
++}
++
++TEST(PyrovisionOutputMode, ADarkOutputIsRetriedAtTheDisplayBackoff) {
++  // A refused output fails the display's init, so the capture loop waits
++  // video::policy::display_retry_delay between tries (video.cpp wait_before_display_retry) instead
++  // of rebuilding the encoder every 50 ms: over a dark minute, 6 quick tries in the first 3.15 s,
++  // then one every 2 s (1,200 before), and 6 log lines (1, 2, 4, 8, 16, 32)
++  std::size_t failures = 0;
++  std::uint64_t refusals = 0;
++  unsigned tries = 0, logged = 0;
++  for (std::chrono::milliseconds elapsed {0}; elapsed < 60s; ++failures) {
++    ++tries;
++    ASSERT_FALSE(pyrovision_output_mode::has_mode(0, 0));
++    if (pyrovision_output_mode::log_refusal(++refusals)) {
++      ++logged;
++    }
++    elapsed += video::policy::display_retry_delay(failures);
++  }
++  EXPECT_EQ(tries, 35u);
++  EXPECT_EQ(logged, 6u);
++}
+-- 
+2.56.0
+

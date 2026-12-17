@@ -1,0 +1,130 @@
+From 50bfcc965fb2b454da6dd3c2cd472bbed1ff1c4d Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 17:47:27 +0000
+Subject: [PATCH] stream: a file transfer request's bytes never reach the log,
+ only its size
+
+The control stream handler for IDX_FILE_TRANSFER_NONCE_REQUEST logged the whole
+payload at info, before its permission check. It logs only the size now, in the
+same place and at the same level, as 0208 does for IDX_SET_CLIPBOARD; the
+permission check is unchanged, and the handler does nothing else with the
+payload (as before).
+
+Test: regression_clipboard_log (0208's source check) covers this handler too:
+no log statement in it names the payload, except for its size, and it still
+checks the permission. It reads the control stream's receive function
+(control_server_t::iterate) too: no log statement there names the packet's bytes.
+
+regression_link_rate_session_wiring puts this patch's replaced line of
+controlBroadcastThread back before it compares, after 0208's; the pinned digest
+is unchanged.
+
+---
+ src/stream.cpp                                |  3 ++-
+ tests/CMakeLists.txt                          |  2 +-
+ tests/unit/test_pyrovision_clipboard_log.py   | 22 +++++++++++--------
+ ...est_pyrovision_link_rate_session_wiring.py |  7 ++++++
+ 4 files changed, 23 insertions(+), 11 deletions(-)
+
+diff --git a/src/stream.cpp b/src/stream.cpp
+index e36f648..7ca99fd 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -2399,7 +2399,8 @@ namespace stream {
+     });
+ 
+     server->map(packetTypes[IDX_FILE_TRANSFER_NONCE_REQUEST], [server](session_t *session, const std::string_view &payload) {
+-      BOOST_LOG(info) << "type [IDX_FILE_TRANSFER_NONCE_REQUEST]: "sv << payload << " size: " << payload.size();
++      // Pyrovision: only the size, never the client's bytes
++      BOOST_LOG(info) << "type [IDX_FILE_TRANSFER_NONCE_REQUEST] size: "sv << payload.size();
+ 
+       if (!(session->permission & crypto::PERM::file_upload)) {
+         BOOST_LOG(debug) << "Permission File Upload deined for [" << session->device_name << "]";
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 128c9bc..037a05e 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1522,7 +1522,7 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: no automatic reconnect for 30 s after the PC ended a client's stream
+     add_test(NAME regression_reconnect_guard_hooks
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_reconnect_guard_hooks.py")
+-    # Pyrovision (0208): clipboard contents never reach the log
++    # Pyrovision (0208, 0209): clipboard contents and a file transfer request's bytes never reach the log
+     add_test(NAME regression_clipboard_log
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_clipboard_log.py")
+     # Pyrovision (0191): inputtino's keyboard repeat thread parked, the keyboard made once per engine
+diff --git a/tests/unit/test_pyrovision_clipboard_log.py b/tests/unit/test_pyrovision_clipboard_log.py
+index ccfd7ae..0f2030b 100644
+--- a/tests/unit/test_pyrovision_clipboard_log.py
++++ b/tests/unit/test_pyrovision_clipboard_log.py
+@@ -1,10 +1,11 @@
+ #!/usr/bin/env python3
+-"""Pyrovision: clipboard contents never reach the log, at any level.
++"""Pyrovision: clipboard contents and a file transfer request's bytes never reach the log, at any level.
+ 
+-Upstream's control stream handler for a client's clipboard (IDX_SET_CLIPBOARD) logged the whole
+-payload at info, before its permission check. Source checks (none of these functions can run in a
+-unit test): no log statement in a clipboard function names a variable that holds the contents,
+-except for its size, and the handler still checks the permission.
++Upstream's control stream handlers for a client's clipboard (IDX_SET_CLIPBOARD) and for a file
++transfer's nonce (IDX_FILE_TRANSFER_NONCE_REQUEST) logged the whole payload at info, before their
++permission checks. Source checks (none of these functions can run in a unit test): no log statement
++in them names a variable that holds the contents, except for its size, and the two handlers still
++check the permission.
+ """
+ 
+ import pathlib
+@@ -17,7 +18,9 @@ failures = []
+ # (file, the function's start, the variables that hold the contents)
+ FUNCTIONS = (
+     ("src/stream.cpp", "void control_server_t::call(", ("payload",)),
++    ("src/stream.cpp", "void control_server_t::iterate(", ("decoded->payload", "packet_bytes", "packet->data")),
+     ("src/stream.cpp", "server->map(packetTypes[IDX_SET_CLIPBOARD],", ("payload",)),
++    ("src/stream.cpp", "server->map(packetTypes[IDX_FILE_TRANSFER_NONCE_REQUEST],", ("payload",)),
+     ("src/nvhttp.cpp", "void getClipboard(resp_https_t response, req_https_t request)", ("content", "get_clipboard")),
+     ("src/nvhttp.cpp", "void setClipboard(resp_https_t response, req_https_t request)", ("content", "request")),
+     ("src/platform/windows/misc.cpp", "get_clipboard()", ("currentClipboard", "getClipboardData")),
+@@ -57,7 +60,7 @@ for rel, signature, contents in FUNCTIONS:
+     body = function_body(source(rel), signature)
+     if not body:
+         failures.append(f"{rel}: missing: {signature}")
+-    # The dispatcher's hex dump of a message without a handler (debug): the clipboard's has one
++    # The dispatcher's hex dump of a message without a handler (debug): both of these have one
+     body = body.replace(function_body(body, "if (cb == std::end(_map_type_cb))") or "\0", "")
+     for statement in re.findall(r"BOOST_LOG\s*\(.*?;", body, re.DOTALL):
+         streamed = re.sub(r"\b\w+\.size\s*\(\s*\)", "", statement)
+@@ -65,9 +68,10 @@ for rel, signature, contents in FUNCTIONS:
+         if named:
+             failures.append(f"{rel}: {signature} logs {', '.join(named)}: {' '.join(statement.split())}")
+ 
+-handler = function_body(source("src/stream.cpp"), "server->map(packetTypes[IDX_SET_CLIPBOARD],")
+-if "if (!(session->permission & crypto::PERM::clipboard_set))" not in handler:
+-    failures.append("src/stream.cpp: the IDX_SET_CLIPBOARD handler checks PERM::clipboard_set")
++for message, permission in (("IDX_SET_CLIPBOARD", "clipboard_set"), ("IDX_FILE_TRANSFER_NONCE_REQUEST", "file_upload")):
++    handler = function_body(source("src/stream.cpp"), f"server->map(packetTypes[{message}],")
++    if f"if (!(session->permission & crypto::PERM::{permission}))" not in handler:
++        failures.append(f"src/stream.cpp: the {message} handler checks PERM::{permission}")
+ 
+ for failure in failures:
+     print("FAIL:", failure)
+diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+index ad4f431..5c3db41 100644
+--- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+@@ -328,6 +328,13 @@ control_text = put_back(control_text, [(
+ """,
+     """      BOOST_LOG(info) << "type [IDX_SET_CLIPBOARD]: "sv << payload << " size: " << payload.size();
+ """)], "stream.cpp controlBroadcastThread (0208)")
++# 0209 (not N6): the same for the file transfer request handler's log line
++control_text = put_back(control_text, [(
++    """      // Pyrovision: only the size, never the client's bytes
++      BOOST_LOG(info) << "type [IDX_FILE_TRANSFER_NONCE_REQUEST] size: "sv << payload.size();
++""",
++    """      BOOST_LOG(info) << "type [IDX_FILE_TRANSFER_NONCE_REQUEST]: "sv << payload << " size: " << payload.size();
++""")], "stream.cpp controlBroadcastThread (0209)")
+ # 0176 first (its changed chunks put back, its inserted ones out: release 41's text)
+ control_text = without(put_back(control_text, STREAM_0176_REPLACED.get("controlBroadcastThread", []), "stream.cpp controlBroadcastThread (0176)"),
+                        STREAM_0176.get("controlBroadcastThread", []), "stream.cpp controlBroadcastThread (0176)")
+-- 
+2.56.0
+

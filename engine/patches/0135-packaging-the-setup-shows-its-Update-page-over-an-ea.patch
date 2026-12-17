@@ -1,0 +1,160 @@
+From f409b245856ead921405be76843c3eca235d2d9b Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 17:00:13 +0000
+Subject: [PATCH] packaging: the setup shows its Update page over an earlier
+ Pyrovision of separate parts (e21)
+
+VM 0021 #13. Over e21 (the engine's MSI, named "Pyrovision Engine", and the separate Pyrovision
+Host 0.1.1) page 1 read "Install Pyrovision": the window looks for a product named "Pyrovision".
+It now also notes an earlier Pyrovision of separate parts, a product registered under our
+UpgradeCode whatever its name or the separate Host's Apps entry, and then:
+- page 1 is the Update page: "Update Pyrovision", Installed "Earlier version", the Update button;
+- the done page says the devices connect as before (e21's pairings are kept);
+- the Update page offers no Uninstall (this setup's uninstall doesn't know those parts).
+Only the pages read it: the install itself is unchanged (the MSI's major upgrade and
+pyrovision-app.ps1 replace those parts, as the VM's quiet run over e21 did). The licence page
+still comes when this account hasn't accepted the app's licence text in this setup.
+---
+ .../bootstrapper/VibeshineInstaller.cs        | 47 +++++++++++++++++--
+ tests/unit/test_windows_installer_policy.py   | 25 ++++++++++
+ 2 files changed, 67 insertions(+), 5 deletions(-)
+
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index 3fb3189d..ba164302 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -196,6 +196,12 @@ namespace VibepolloInstaller {
+     private readonly InstallerDriverSelections _driverSelections;
+     private readonly Version _bundleVersion;
+     private readonly InstallerRunner.InstalledProductInfo _installedProduct;
++    // An earlier Pyrovision made of separate parts (0.1.x, e21: the engine's MSI under our
++    // UpgradeCode, named "Pyrovision Engine", and/or the separate Pyrovision Host) that isn't
++    // _installedProduct. Only the pages use it: the Update page, its title and button, and the done
++    // page's text (VM 0021 #13). The install itself is the same as before (the MSI's upgrade and
++    // pyrovision-app.ps1 replace those parts), and the Update page offers no Uninstall then.
++    private readonly bool _earlierSeparateInstall;
+     private InstallerRunner.PayloadMsiInfo _payloadMsiInfo;
+     private readonly string _licenseText;
+     private readonly string _appLicenseText;
+@@ -314,6 +320,8 @@ namespace VibepolloInstaller {
+       _appLicenseText = LoadEmbeddedText(AppLicenseResourceName,
+         "This test build has no copy of the app's licence. Pyrovision installs it in licenses\\pyrovision.");
+       _installedProduct = InstallerRunner.GetInstalledVibepolloProduct();
++      _earlierSeparateInstall = _installedProduct == null && !BuildFlavor.IsUninstallOnly
++        && InstallerRunner.HasEarlierSeparatePyrovision();
+       // Read the payload metadata before the UI chooses its version text and
+       // install button label.  MsiOpenPackageEx uses ignore-machine-state below
+       // so this inspects the package database without triggering maintenance on
+@@ -643,7 +651,7 @@ namespace VibepolloInstaller {
+         } else {
+           ShowUninstallConfirmPage();
+         }
+-      } else if (_installedProduct != null) {
++      } else if (_installedProduct != null || _earlierSeparateInstall) {
+         ShowUpgradePage();
+       } else {
+         ShowWelcomePage();
+@@ -786,8 +794,11 @@ namespace VibepolloInstaller {
+       body.Children.Add(WithGap(MakeHelp(help), 18));
+       body.Children.Add(MakeOptionsLink(async (sender, e) => await ShowDriverOptionsAsync()));
+ 
+-      // Uninstalling stays reachable from setup, as before (and from Windows Apps › Pyrovision).
+-      AddFooterButton(_footerLeft, MakeButton("Uninstall", ButtonKind.Danger, (sender, e) => ShowUninstallConfirmPage()), 0);
++      // Uninstalling stays reachable from setup, as before (and from Windows Apps › Pyrovision); not
++      // over an earlier install of separate parts, which this setup's uninstall doesn't know
++      if (_installedProduct != null) {
++        AddFooterButton(_footerLeft, MakeButton("Uninstall", ButtonKind.Danger, (sender, e) => ShowUninstallConfirmPage()), 0);
++      }
+       AddFooterButton(_footerRight, MakeCancelButton("Cancel", (sender, e) => Close()));
+       var go = MakeButton(LicenceNeedsAcceptance() ? "Next" : BuildInstallButtonLabel(), ButtonKind.Primary,
+         async (sender, e) => {
+@@ -946,7 +957,7 @@ namespace VibepolloInstaller {
+     private void ShowDonePage(InstallerResult result) {
+       var body = BeginPage(SetupPage.Done);
+       body.Children.Add(MakeBadge(true, CheckGeometry(), 28, 2.5));
+-      var fresh = _installedProduct == null;
++      var fresh = _installedProduct == null && !_earlierSeparateInstall;
+       var help = fresh
+         ? "Open Pyrovision on your TV and choose Pair a PC. Approve it on this PC when the codes match."
+         : "Your devices connect as before.";
+@@ -2481,7 +2492,8 @@ namespace VibepolloInstaller {
+ 
+     private InstallActionKind GetInstallActionKind() {
+       if (_installedProduct == null) {
+-        return InstallActionKind.Install;
++        // An earlier Pyrovision of separate parts is always older than the one install
++        return _earlierSeparateInstall ? InstallActionKind.Upgrade : InstallActionKind.Install;
+       }
+ 
+       var targetVersion = _payloadMsiInfo == null ? _bundleVersion : _payloadMsiInfo.Version;
+@@ -3840,6 +3852,31 @@ namespace VibepolloInstaller {
+         .FirstOrDefault();
+     }
+ 
++    // The separate Pyrovision Host of 0.1.x (its NSIS Apps entry, as pyrovision-app.ps1 reads it).
++    internal const string SeparateHostAppsEntryKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Pyrovision Host";
++
++    // An earlier Pyrovision of separate parts (VM 0021 #13): a product registered under our
++    // UpgradeCode whatever its name (e21's engine MSI is "Pyrovision Engine", which
++    // GetInstalledVibepolloProduct doesn't take), or the separate Pyrovision Host's Apps entry.
++    // For the setup's pages only.
++    internal static bool HasEarlierSeparatePyrovision() {
++      if (GetOwnProductCodes().Count > 0) {
++        return true;
++      }
++      foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 }) {
++        try {
++          using (var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view))
++          using (var key = machine.OpenSubKey(SeparateHostAppsEntryKey)) {
++            if (key != null) {
++              return true;
++            }
++          }
++        } catch {
++        }
++      }
++      return false;
++    }
++
+     public static PayloadMsiInfo TryGetPayloadMsiInfo(InstallerArguments arguments) {
+       try {
+         var msiPath = ResolveMsiPath(arguments == null ? null : arguments.MsiPathOverride);
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index 5a85f47a..14f5ea08 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -2052,6 +2052,31 @@ def programdata_by_handle_in_scripts():
+           "MoveFileIn: one handle, read-shared only, a plain admin-owned file with one name, renamed through that handle")
+ 
+ 
++@section
++def update_page_over_separate_parts():
++    """VM 0021 #13: over e21 (the engine's MSI "Pyrovision Engine" under our UpgradeCode, and the
++    separate Host) page 1 is the Update page, not "Install Pyrovision". Only the pages change:
++    _installedProduct, which the install and uninstall flows read, stays as it was."""
++    cs = read("packaging", "windows", "bootstrapper", "VibeshineInstaller.cs")
++    found = method(cs, "HasEarlierSeparatePyrovision")
++    check("GetOwnProductCodes().Count > 0" in found and "SeparateHostAppsEntryKey" in found
++          and '@"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Pyrovision Host"' in cs
++          and "Uninstall\\Pyrovision Host'" in read("src_assets", "windows", "misc", "migration", "pyrovision-app.ps1"),
++          "an earlier Pyrovision of separate parts: a product of our UpgradeCode, or the separate Host's Apps entry")
++    check("_installedProduct = InstallerRunner.GetInstalledVibepolloProduct();\n"
++          "      _earlierSeparateInstall = _installedProduct == null && !BuildFlavor.IsUninstallOnly\n"
++          "        && InstallerRunner.HasEarlierSeparatePyrovision();" in cs,
++          "read once, only when no one-install Pyrovision is found, never in the uninstaller")
++    check(cs.count("_earlierSeparateInstall") == 5,
++          f"used only by the start page, the action kind and the done page ({cs.count('_earlierSeparateInstall')})")
++    check("} else if (_installedProduct != null || _earlierSeparateInstall) {\n        ShowUpgradePage();" in cs
++          and "return _earlierSeparateInstall ? InstallActionKind.Upgrade : InstallActionKind.Install;" in cs
++          and "var fresh = _installedProduct == null && !_earlierSeparateInstall;" in cs,
++          "page 1 is the Update page (Update Pyrovision, Update), and the done page says devices connect as before")
++    check("if (_installedProduct != null) {\n        AddFooterButton(_footerLeft, MakeButton(\"Uninstall\", ButtonKind.Danger" in cs,
++          "the Update page offers Uninstall only for a one-install Pyrovision")
++
++
+ @section
+ def public_properties_on_system_command_lines():
+     """Track W5: every public property in a PowerShell or cmd command line sits inside double
+-- 
+2.56.0
+

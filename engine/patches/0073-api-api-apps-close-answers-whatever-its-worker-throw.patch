@@ -1,0 +1,31 @@
+From 61908978b5ccac8a9dd37b4ac4bad44f6e3ef1f9 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 15:28:58 +0000
+Subject: [PATCH] api: /api/apps/close answers whatever its worker throws
+
+Review of 0072. The close route's own worker caught std::exception only;
+register_blocking_api_route, which it replaced, also caught anything else.
+An unknown exception now gets the same answer (400, "Internal server
+error") instead of none, which left Pyrovision Host waiting out its 45 s.
+---
+ src/confighttp.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index fc8e0c3..11d3368 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -1693,6 +1693,10 @@ namespace confighttp {
+         } catch (const std::exception &e) {
+           BOOST_LOG(error) << "Close app failed: " << e.what();
+           bad_request(response, request, "Internal server error");
++        } catch (...) {
++          // Answered all the same: the Host would otherwise wait out its 45 s
++          BOOST_LOG(error) << "Close app failed with an unknown exception";
++          bad_request(response, request, "Internal server error");
+         }
+       });
+     });
+-- 
+2.56.0
+

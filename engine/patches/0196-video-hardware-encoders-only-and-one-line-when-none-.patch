@@ -1,0 +1,138 @@
+From a71695ffef3b33b1918686cc387d43f6192f09d7 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 00:19:19 +0000
+Subject: [PATCH] video: hardware encoders only, and one line when none works
+
+Pyrovision's owner decision of 2026-11-22: public builds encode on the GPU only. The
+software encoder (libx264/libx265) is no longer in the probe list on any platform, so an
+empty encoder setting probes NVENC, then VA-API (AMD and Intel), then Vulkan video (Linux)
+and stops there, and encoder = software finds no encoder. When nothing passes, the engine
+logs one stable line that the Pyrovision Host's health check matches; PyroWave clients
+still stream (0028). When encoder = nvenc is pinned and native NVENC fails closed, it logs
+its own line, which the Host matches too.
+---
+ src/video.cpp                               | 11 ++++-
+ tests/CMakeLists.txt                        |  3 ++
+ tests/unit/test_pyrovision_hardware_only.py | 53 +++++++++++++++++++++
+ 3 files changed, 65 insertions(+), 2 deletions(-)
+ create mode 100644 tests/unit/test_pyrovision_hardware_only.py
+
+diff --git a/src/video.cpp b/src/video.cpp
+index de7197a..096a156 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -2973,15 +2973,18 @@ namespace video {
+     &mediafoundation,
+ #endif
+ #if defined(__linux__) || defined(linux) || defined(__linux) || defined(__FreeBSD__)
++    // Pyrovision: VA-API (AMD and Intel) before Vulkan video, Pyrovision's tuned path first
++    &vaapi,
+   #ifdef SUNSHINE_BUILD_VULKAN
+     &vulkan,
+   #endif
+-    &vaapi,
+ #endif
+ #ifdef __APPLE__
+     &videotoolbox,
+ #endif
+-    &software
++    // Pyrovision: hardware encoders only (owner decision 2026-11-22). The engine is built
++    // without x264, x265 and SVT-AV1, and the software encoder is never probed, so a PC whose
++    // hardware encoders all fail streams PyroWave only, and the log says so.
+   };
+ 
+   static encoder_t *chosen_encoder;
+@@ -8446,6 +8449,8 @@ namespace video {
+ #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
+         if (nvenc_selection_policy.fail_closed) {
+           BOOST_LOG(error) << "Native NVENC was explicitly selected; refusing automatic fallback to legacy FFmpeg NVENC or another encoder"sv;
++          // Pyrovision: one stable line the Host's health check looks for (host/app/core/src/health.rs)
++          BOOST_LOG(fatal) << "Pyrovision: encoder = nvenc is set and native NVENC doesn't work on this PC: H.264, HEVC and AV1 streams can't start"sv;
+           // Pyrovision: record the failure (and so whether it was for graphics memory) as the
+           // other failure paths do
+           return fail_probe();
+@@ -8527,6 +8532,8 @@ namespace video {
+       } else {
+         BOOST_LOG(fatal) << "Please check the GPU driver and configured encoder."sv;
+       }
++      // Pyrovision: one stable line the Host's health check looks for (host/app/core/src/health.rs)
++      BOOST_LOG(fatal) << "Pyrovision: no hardware video encoder works on this PC, and the engine has no software encoder: H.264, HEVC and AV1 streams can't start"sv;
+       return fail_probe();
+     }
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 4861126..69301dd 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1506,6 +1506,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision (0192): VA-API asks for low_power only when the driver has a low-power entrypoint
+     add_test(NAME regression_vaapi_low_power_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_vaapi_low_power_wiring.py")
++    # Pyrovision: hardware encoders only, never the software encoder; the Host's no-encoder line
++    add_test(NAME regression_hardware_only_encoders
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_hardware_only.py")
+     # Pyrovision: dscp_tagging turns DSCP tags off on the stream sockets
+     add_test(NAME regression_dscp_tagging
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_dscp_tagging.py")
+diff --git a/tests/unit/test_pyrovision_hardware_only.py b/tests/unit/test_pyrovision_hardware_only.py
+new file mode 100644
+index 0000000..0d0591f
+--- /dev/null
++++ b/tests/unit/test_pyrovision_hardware_only.py
+@@ -0,0 +1,53 @@
++#!/usr/bin/env python3
++"""Pyrovision hardware-only encoders: the software encoder is never probed (video.cpp).
++
++Source checks (the probe isn't built into a unit test):
++- The encoder list the probe walks has no &software, on any platform, so neither an empty
++  `encoder` nor `encoder = software` reaches libx264/libx265 (the build has neither).
++- On Linux, VA-API (AMD and Intel) comes before Vulkan video, so an empty `encoder` gets
++  Pyrovision's tuned path first.
++- When no encoder passes, the engine logs the one line the Host's health check matches
++  (host/app/core/src/health.rs, NO_HW_ENCODER_LINE), before it falls back to PyroWave only.
++- When `encoder = nvenc` is pinned and native NVENC fails (the fail-closed return), it logs
++  its own line the Host matches (NVENC_PINNED_LINE).
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def body(text, start, end):
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++video = (ROOT / "src/video.cpp").read_text(encoding="utf-8")
++encoders = body(video, "  static const std::vector<encoder_t *> encoders {", "  };")
++check(encoders != "", "video.cpp: the encoder list was not found")
++check("&vaapi" in encoders and "&nvenc" in encoders, "video.cpp: the encoder list lost its hardware encoders")
++check("&software" not in encoders, "video.cpp: the encoder list probes the software encoder")
++check(
++    0 <= encoders.find("&vaapi") < encoders.find("&vulkan"),
++    "video.cpp: Vulkan video is probed before VA-API",
++)
++line = "Pyrovision: no hardware video encoder works on this PC, and the engine has no software encoder: H.264, HEVC and AV1 streams can't start"
++check(video.count(line) == 1, "video.cpp: the no-hardware-encoder line is missing or repeated")
++fatal = body(video, "Unable to initialize a working video encoder during startup.", "return fail_probe();")
++check(line in fatal, "video.cpp: the no-hardware-encoder line is not logged where the probe gives up")
++pinned = "Pyrovision: encoder = nvenc is set and native NVENC doesn't work on this PC: H.264, HEVC and AV1 streams can't start"
++check(video.count(pinned) == 1, "video.cpp: the pinned-NVENC line is missing or repeated")
++refused = body(video, "Native NVENC was explicitly selected; refusing", "return fail_probe();")
++check(pinned in refused, "video.cpp: the pinned-NVENC line is not logged where the pin fails closed")
++
++for failure in failures:
++    print(f"FAIL: {failure}")
++sys.exit(1 if failures else 0)
+-- 
+2.56.0
+

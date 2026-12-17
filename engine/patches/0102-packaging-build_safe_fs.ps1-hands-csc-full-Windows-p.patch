@@ -1,0 +1,28 @@
+From e2f7210e9d3f38ce190362c789db617fbd813846 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 01:10:33 +0000
+Subject: [PATCH] packaging: build_safe_fs.ps1 hands csc full Windows paths
+
+cmake passes the source as C:/.../PyrovisionSafeFs.cs; csc (.NET Framework 4.8) then looks for
+PyrovisionSafeFs.cs in the current folder (CS1504) and the build stops (VM 0020 section 0).
+---
+ packaging/windows/safe-fs/build_safe_fs.ps1 | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/packaging/windows/safe-fs/build_safe_fs.ps1 b/packaging/windows/safe-fs/build_safe_fs.ps1
+index 422da44..e39a993 100644
+--- a/packaging/windows/safe-fs/build_safe_fs.ps1
++++ b/packaging/windows/safe-fs/build_safe_fs.ps1
+@@ -8,6 +8,9 @@ param(
+     [Parameter(Mandatory = $true)][string]$Output
+ )
+ $ErrorActionPreference = 'Stop'
++# csc reads a source path with forward slashes (as cmake passes it) as a name in the current folder
++$Source = [System.IO.Path]::GetFullPath($Source)
++$Output = [System.IO.Path]::GetFullPath($Output)
+ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+ if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw "No .NET Framework 4 compiler at $csc" }
+ $dir = Split-Path -Parent $Output
+-- 
+2.56.0
+

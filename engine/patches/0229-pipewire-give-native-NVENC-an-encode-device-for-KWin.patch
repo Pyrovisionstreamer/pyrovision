@@ -1,0 +1,51 @@
+From 5496d6368f681dd9bd17316e0b5f4e4d29afbbee Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:43:56 +0000
+Subject: [PATCH] pipewire: give native NVENC an encode device for KWin and
+ portal capture
+
+encoder = nvenc (Vibepollo's native NVENC, which automatic selection
+tries first) had no encode device for the PipeWire capture backends
+(capture = kwin, capture = portal): pipewire_display_t only made FFmpeg
+devices, the base class answered nullptr and the stream ended a second
+after it started ("NvEnc: native device creation failed 3 times"). The
+startup probe passed because it encodes a synthetic GL/CUDA source.
+Found by the KDE desktop CI jobs on the NVIDIA runner (2026-11-29).
+
+pipewire_display_t now returns cuda::make_nvenc_gl_encode_device(), the
+mechanism patch 0015 gave wlr capture, where its FFmpeg CUDA path uses
+the GL/DMA-BUF import: a NVIDIA EGL display with DMA-BUF formats. The
+hybrid case (another GPU's frames in memory) still has no native
+device, as before. capture = gamescope also derives from
+pipewire_display_t, so it gets the native device too; that is untested.
+---
+ src/platform/linux/pipewire.cpp | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/platform/linux/pipewire.cpp b/src/platform/linux/pipewire.cpp
+index 1a2f30d..f6e11bd 100644
+--- a/src/platform/linux/pipewire.cpp
++++ b/src/platform/linux/pipewire.cpp
+@@ -1048,6 +1048,19 @@ namespace pipewire {
+       return std::make_unique<platf::avcodec_encode_device_t>();
+     }
+ 
++    // Native NVENC (`encoder = nvenc`) for KWin and portal capture, as patch 0015 did for wlr:
++    // the GL/DMA-BUF import of the FFmpeg CUDA path above, into the native encoder. Without it
++    // the base class answers nullptr and the stream ends with "native device creation failed".
++    // The hybrid case (frames in memory) has no native device: nullptr, as before.
++    std::unique_ptr<platf::nvenc_encode_device_t> make_nvenc_encode_device(platf::pix_fmt_e pix_fmt) override {
++#ifdef SUNSHINE_BUILD_CUDA
++      if (mem_type == platf::mem_type_e::cuda && display_is_nvidia && n_dmabuf_infos > 0) {
++        return cuda::make_nvenc_gl_encode_device(width, height, 0, 0, pix_fmt);
++      }
++#endif
++      return nullptr;
++    }
++
+     int dummy_img(platf::img_t *img) override {
+       if (!img) {
+         return -1;
+-- 
+2.56.0
+

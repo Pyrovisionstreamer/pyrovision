@@ -1,0 +1,3054 @@
+From 0c07a53b27f9f881c2fc35ccbb25f20ff5a5cefd Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 01:40:28 +0000
+Subject: [PATCH 175/175] stream: the pace latch acts through 0152's pacer (no
+ rate is applied yet)
+
+N6, part 6 (the latch's actuation; the rate actuator is 0176's). A session N6 is wired into
+(pyrovision_link_rate_signals::wired: never a Pyrovision client's, never PyroWave) that announced
+no link is paced after a burst loss, through 0152's own controller (design note sections 3.2 and 5):
+- provisional and sustained: every frame at 0152's pace. Its controller starts at the first such
+  frame in the mode wifi_pacing names, with no estimate, radio or announced link (home: twice the
+  video); large frames at most at home;
+- lifted: 0152 stops (no ticks; the view N6 reads of it is cleared); large frames at 0040's pace for
+  keyframe_link_bps(current bitrate, FEC), and (decision D-4, now the default) the frames sent while
+  one drains;
+- sustained after the lift: 0152 resumes (controller_t::resume: a fence and a fresh round-trip
+  floor, the window and any experiment dropped; its knee, home, floor and tolerated loss kept),
+  also when the lift and the re-latch fall between two of the sender's frames.
+Decision D-3 (the lift's 120 frames counted from the last loss) is the default too; both options
+remain selectable.
+
+The sender's path is "an announced link or latched": a gated block after the frame's one
+classification (link_rate_pace), through 0040's ceiling path. 0042's backlog gate takes the same
+condition; it is the one release-36 line this changes, its N6 operand a wired ternary on the
+latch's state at the session's last frame.
+
+0152's sample_t gains external (the controller's applied cuts: a window an N6 cut fell in is
+discarded, fenced, a pending experiment dropped; 0 until 0176 applies a rate) and hold_probes (no
+0152 probe starts while N6 has a step out: a pause). 0170 gains on_pacer_restored, the time-only
+fence for 0152's restored (new evidence held for fence_wait(), the evidence already held, the latch
+watch and the probe steps kept). on_latch and on_unlatch are told whether the pace really changed
+(latch_paces is true). 0146's encoder_cap_t gains latched: 0043's keyframe cap for twice the video
+while frames are held within full FEC, live and at open (VA-API), following 0146's cap both ways.
+
+Review C2's L-6: a frame the controller's record doesn't hold is no rate evidence under a latch
+watch too, and no watch event (it can't be shown to have been sent under the latch's pace).
+
+Every new line in stream.cpp's session paths runs only under session->link_rate_wired, except
+what our TV's sessions share, neutral by value: 0042's gate's N6 operand (false for them), 0152's
+new sample fields (0 and false: a compare and a store each tick, a test before a probe) and 0146's
+latched field (false: read by follow_fec_frame_cap and the open path). The 0152 and 0146 tests and
+0152's debug trace are identical against release 40's headers. UI text: wifi_pacing_desc and
+docs/configuration.md describe the latch.
+
+Tests: test_component_pyrovision_latch_pace (new), 0170's restored and L-6 tests, 0172's sim on
+0175's interface with a restored arm, the wiring checks extended and re-pinned.
+
+After Rubylight's keyframe_loss.rs and link_rate.rs (https://github.com/RamazanKara/Rubylight, by
+RamazanKara; GPL-3.0-only). Modified by Pyrovision, November 2026.
+
+---
+ docs/configuration.md                         |   8 +-
+ src/pyrovision_avcodec_rate.cpp               |  11 +
+ src/pyrovision_avcodec_rate.h                 |   4 +
+ src/pyrovision_burst_latch.h                  |   9 +-
+ src/pyrovision_fec_cap.h                      |  11 +
+ src/pyrovision_link_rate.h                    |  26 +-
+ src/pyrovision_link_rate_signals.h            | 146 +++-
+ src/pyrovision_wifi_pacing.h                  |  50 ++
+ src/stream.cpp                                | 135 ++-
+ src/video.cpp                                 |  35 +-
+ src/video.h                                   |   8 +-
+ .../assets/web/public/assets/locale/en.json   |   2 +-
+ tests/CMakeLists.txt                          |   4 +
+ tests/unit/pyrovision_n6_lines.py             | 306 ++++++-
+ tests/unit/test_pyrovision_burst_latch.cpp    |   5 +-
+ tests/unit/test_pyrovision_fec_cap_wiring.py  |   3 +-
+ tests/unit/test_pyrovision_latch_pace.cpp     | 789 ++++++++++++++++++
+ tests/unit/test_pyrovision_link_rate.cpp      | 108 +++
+ ...est_pyrovision_link_rate_session_wiring.py |  24 +-
+ .../test_pyrovision_link_rate_signals.cpp     |  29 +-
+ ...est_pyrovision_link_rate_signals_wiring.py | 200 ++++-
+ tests/unit/test_pyrovision_link_rate_sim.cpp  | 193 +++--
+ 22 files changed, 1972 insertions(+), 134 deletions(-)
+ create mode 100644 tests/unit/test_pyrovision_latch_pace.cpp
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index eb13017..6456f50 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -2803,9 +2803,13 @@ back to a physical output, the virtual-only promotion is not applied.
+             times the video's rate with its current FEC (see `fec_mode`), even where that is faster than the
+             radio or the announced link, unless `pacing_max_bitrate_kbps` is lower. `fixed`: from the first frame
+             at twice the video's rate with FEC, at most the pace for a link the client announces (never under
+-            1.25 times the video), nothing learned (for comparisons). `off`: as before, a wireless client that
++            1.25 times the video), nothing learned (for comparisons). A client that announces nothing and loses
++            a keyframe or several frames in a burst is paced the same way: every frame until ten seconds stay
++            clean, then keyframes and other large frames for the rest of the stream; if it loses video again
++            after that, every frame for the rest of the stream. `off`: as before, a wireless client that
+             announces no link gets each frame in one burst at about 800 Mbps, which a busy access point may drop.
+-            Wired clients and PyroWave are not affected. The pace is shown per session in the stats.
++            A client that announces a wired link keeps its fixed pace, and PyroWave is not affected. `off` also
++            turns this off. The pace is shown per session in the stats.
+         </td>
+     </tr>
+     <tr>
+diff --git a/src/pyrovision_avcodec_rate.cpp b/src/pyrovision_avcodec_rate.cpp
+index 4466747..a4828fb 100644
+--- a/src/pyrovision_avcodec_rate.cpp
++++ b/src/pyrovision_avcodec_rate.cpp
+@@ -69,6 +69,17 @@ namespace pyrovision_avcodec_rate {
+         buffer = capped;
+       }
+     }
++    // Pyrovision (N6, 0175): a pace latch's keyframe cap, as video.cpp's open path (no link above)
++    if (rule.latch_keyframe_cap && !link_bps && !rule.keyframe_cap_off) {
++      const std::int64_t current = buffer > 0             ? buffer :
++                                   fields.rc_max_rate > 0 ? fields.rc_max_rate :
++                                                            fields.bit_rate;
++      const auto latch_link_bps = pyrovision_wifi_pacing::keyframe_link_bps(fields.bit_rate / 1000, rule.fec_percentage);
++      const auto capped = pyrovision_link_pacing::paced_buffer_bits(latch_link_bps, rule.fps, rule.fec_percentage, fields.bit_rate, current);
++      if (capped < current) {
++        buffer = capped;
++      }
++    }
+     if (rule.fec_frame_bytes) {
+       // video.cpp's FEC frame cap after it (pyrovision_fec_cap.h)
+       const std::int64_t current = buffer > 0             ? buffer :
+diff --git a/src/pyrovision_avcodec_rate.h b/src/pyrovision_avcodec_rate.h
+index 7018a61..11fb1b7 100644
+--- a/src/pyrovision_avcodec_rate.h
++++ b/src/pyrovision_avcodec_rate.h
+@@ -75,6 +75,10 @@ namespace pyrovision_avcodec_rate {
+     /// Pyrovision (pyrovision_fec_cap.h): the full-FEC frame the buffer holds frames within while
+     /// the link isn't proven clean; 0 = none
+     std::size_t fec_frame_bytes = 0;
++    /// Pyrovision (N6, 0175, pyrovision_fec_cap.h's latch_holding): a pace latch paces this
++    /// session's large frames while frames are held within full FEC: 0043's keyframe cap for the
++    /// keyframe link at the bitrate being set (twice the video), where no link above applies
++    bool latch_keyframe_cap = false;
+   };
+ 
+   /**
+diff --git a/src/pyrovision_burst_latch.h b/src/pyrovision_burst_latch.h
+index a7abbfe..dba08c9 100644
+--- a/src/pyrovision_burst_latch.h
++++ b/src/pyrovision_burst_latch.h
+@@ -246,9 +246,10 @@ namespace pyrovision_burst_latch {
+     }
+ 
+     /**
+-     * Decision D-3 (pending): count the lift's lift_frames from the last loss that restarted the
+-     * clean time (the owner's "120 clean frames") instead of from the latch (Rubylight's, the
+-     * default). For the sim's comparison
++     * Decision D-3 (owner, 2026-11-11; the default from 0175): the lift's lift_frames are counted
++     * from the last loss that restarted the clean time (the owner's "120 clean frames"). False
++     * counts them from the latch (Rubylight's rule, the default before 0175), for the sim's
++     * comparison
+      */
+     void count_lift_frames_from_loss(const bool yes) {
+       lift_frames_from_loss_ = yes;
+@@ -519,7 +520,7 @@ namespace pyrovision_burst_latch {
+ 
+     bool enabled_ = false;
+     bool reports_ = false;
+-    bool lift_frames_from_loss_ = false;
++    bool lift_frames_from_loss_ = true;  ///< D-3 (0175's default)
+     state_e state_ = state_e::none;
+     std::uint64_t frames_ = 0;
+     std::uint32_t last_sent_ = 0;
+diff --git a/src/pyrovision_fec_cap.h b/src/pyrovision_fec_cap.h
+index aaefc1d..03a15a5 100644
+--- a/src/pyrovision_fec_cap.h
++++ b/src/pyrovision_fec_cap.h
+@@ -110,6 +110,11 @@ namespace pyrovision_fec_cap {
+     bool test_off = false;  ///< PYROVISION_TEST_FEC_CAP=off: no encoder is ever capped (test only)
+     std::atomic<bool> capped {true};  ///< the link isn't proven clean
+     std::atomic<int> percent {20};  ///< the FEC percentage of the session's last frame
++    /// Pyrovision (N6, 0175, design §3.2's D6): the session's pace latch paces its large frames, so
++    /// 0043's keyframe cap for twice the video applies while frames are held within full FEC.
++    /// Set once, only by the sender of a session N6 is wired into (never our TV's): false, nothing
++    /// changes
++    std::atomic<bool> latched {false};
+ 
+     /// The full-FEC frame (bytes) at the session's percentage now
+     std::size_t full_fec_bytes() const {
+@@ -120,6 +125,12 @@ namespace pyrovision_fec_cap {
+     bool holding() const {
+       return !test_off && capped.load(std::memory_order_acquire);
+     }
++
++    /// Pyrovision (N6, 0175): 0043's keyframe cap for twice the video holds now: the latch paces
++    /// large frames and frames are held within full FEC (it follows `capped` both ways)
++    bool latch_holding() const {
++      return latched.load(std::memory_order_acquire) && holding();
++    }
+   };
+ 
+   /// The test variable that leaves every encoder's buffer alone
+diff --git a/src/pyrovision_link_rate.h b/src/pyrovision_link_rate.h
+index 94c48bb..7000fb7 100644
+--- a/src/pyrovision_link_rate.h
++++ b/src/pyrovision_link_rate.h
+@@ -800,6 +800,25 @@ namespace pyrovision_link_rate {
+       next_probe_ = next_probe_ ? std::max(*next_probe_, fence_->at) : fence_->at;
+     }
+ 
++    /**
++     * Pyrovision (N6, 0175, design §4.2 and §5): 0152 put back a cut that didn't help (`restored`):
++     * the evidence N6 held while it waited for that test counts (it isn't cleared), and the faster
++     * pace after it gets a time-only fence: frames sent before now + fence_wait() are no new
++     * evidence. The latch watch and its events are kept, no probe step moves, and an own fence
++     * already later (or with its frame) stays as it is
++     */
++    void on_pacer_restored(const time_point now) {
++      if (!active()) {
++        return;
++      }
++      const auto at = now + fence_wait();
++      if (fence_) {
++        fence_->at = std::max(fence_->at, at);
++      } else {
++        fence_ = fence_t {std::nullopt, at, true};
++      }
++    }
++
+     /**
+      * Pyrovision: the encoder applied the controller's last bitrate change from @p frame on. After
+      * a change made behind an own fence (a cut or a failed probe), the fence's
+@@ -1103,9 +1122,11 @@ namespace pyrovision_link_rate {
+     /// The frame was sent while a burst drained, and no latch watch asks about it. Pyrovision
+     /// (0174): a frame the record doesn't hold (not opened yet, older than the ring, or sent
+     /// before the controller started again) is no rate evidence either, as a guarded one
++    /// (0175, review C2's L-6: under a latch watch too, as watch_event's rule: it can't be shown to
++    /// have been sent under the latch's pace)
+     bool guarded(const std::uint32_t frame, const time_point now) const {
+       const sent_t *s = sent_frame(frame);
+-      return (!s || s->guarded) && !watching(now);
++      return !s || (s->guarded && !watching(now));
+     }
+ 
+     static void distinct(std::vector<std::pair<time_point, std::uint32_t>> &events, const time_point now, const std::uint32_t frame) {
+@@ -1129,7 +1150,8 @@ namespace pyrovision_link_rate {
+       }
+       if (frame) {
+         const sent_t *s = sent_frame(*frame);
+-        if (s && *s->at < *latch_at_) {
++        // (0175: nor is one the record doesn't hold, which can't be shown to be sent after it)
++        if (!s || *s->at < *latch_at_) {
+           return;
+         }
+         for (const auto &e : watch_events_) {
+diff --git a/src/pyrovision_link_rate_signals.h b/src/pyrovision_link_rate_signals.h
+index 85677aa..bc50d8b 100644
+--- a/src/pyrovision_link_rate_signals.h
++++ b/src/pyrovision_link_rate_signals.h
+@@ -30,9 +30,15 @@
+  *    raise_worn_off), the control round trip (on_ping at ENet's last acknowledgement), the latch's
+  *    lift, then the controller's tick with defer and pacer_at_floor from 0152's state.
+  *
+- * **Nothing acts in 0174.** The latch decides its state but nothing paces (0175: on_latch and
+- * on_unlatch are told the pace didn't change, so no fence or watch follows a latch that paces
+- * nothing); the controller decides but nothing is applied (0176: on_applied is never armed).
++ * **The latch paces (0175).** pace() tells the sender how a latched session's frame goes
++ * (design §3.2): every frame at 0152's pace while provisional or sustained (pacer_step(): 0152 is
++ * started at the first such frame, stopped on the lift, resumed with a fence on the sustained
++ * re-latch), large frames at 0040's pace for the keyframe link once lifted, and (decision D-4, the
++ * default) the frames sent while such a frame drains at that pace too. on_latch and on_unlatch are
++ * told whether the pace really changed (pace_changed()), so a latch that paces gets the own fence and
++ * the latch watch. 0152's `restored` gives the controller a time-only fence (on_pacer_restored);
++ * 0152 hears N6's applied cuts (external()) and its unconfirmed steps (hold_probes()).
++ * **No rate is applied before 0176** (on_applied is never armed, external() stays 0).
+  * Every rate decision goes through the **observe record**: the first decision of a loss episode is
+  * recorded (and logged), the controller then starts again at the client's rate (its next decision
+  * is about the link, not about a cut that never happened: review 1's M-9), and the record re-arms
+@@ -78,9 +84,8 @@ namespace pyrovision_link_rate_signals {
+   using time_point = clock::time_point;
+   using namespace std::chrono_literals;
+ 
+-  /// 0175 paces the latch: until then a latch changes no pace (on_latch's and on_unlatch's
+-  /// was_fast / now_fast)
+-  inline constexpr bool latch_paces = false;
++  /// 0175 paces the latch (pace(), pace_changed(): on_latch's and on_unlatch's was_fast / now_fast)
++  inline constexpr bool latch_paces = true;
+   /// 0176 applies the bitrate: until then every decision is observed only
+   inline constexpr bool rate_applies = false;
+   /// The observe record re-arms after this long without rate evidence (§5)
+@@ -111,6 +116,9 @@ namespace pyrovision_link_rate_signals {
+     bool cut_under_test = false;  ///< a cut waits for its test
+     bool at_floor = false;  ///< the pace is at its floor
+     std::uint64_t tests_kept = 0;  ///< cut tests that kept their cut, so far (0152's tests_kept)
++    /// 0152's `restored` changes so far (a cut that didn't help put back, the pace faster again),
++    /// counted by the sender from 0152's changes (0175): one more gives N6 a time-only fence
++    std::uint64_t restores = 0;
+   };
+ 
+   inline pacer_t pacer_view(const wp::controller_t &pacer) {
+@@ -145,6 +153,60 @@ namespace pyrovision_link_rate_signals {
+     return kept_after != kept_before;
+   }
+ 
++  /// 0152's change put a cut back (`restored`) and the pace moved (0175: a time-only fence for N6)
++  inline bool restored(const std::optional<wp::change_t> &change) {
++    return change && change->reason == wp::reason_e::restored;
++  }
++
++  // --- The latch's pace (0175, design §3.2) ---
++
++  /// How the sender paces a latched session's frame
++  enum class pace_e {
++    none,  ///< the sender's own (as for any stock session)
++    pacer,  ///< 0152's controller's pace (provisional, sustained: every frame)
++    keyframe_link,  ///< 0040's pace for keyframe_link_bps at the current bitrate (lifted: large frames, and the frames sent while one drains)
++  };
++
++  /// The frames a latch state paces: none, large frames only (lifted), every frame
++  inline int paced_frames(const bl::state_e state) {
++    switch (state) {
++      case bl::state_e::none: return 0;
++      case bl::state_e::lifted: return 1;
++      case bl::state_e::provisional:
++      case bl::state_e::sustained: return 2;
++    }
++    return 0;
++  }
++
++  /// A latch change changed the pace (on_latch's was_fast, on_unlatch's now_fast): the frames it
++  /// paces differ (a repeat changes nothing; nothing before 0175, latch_paces)
++  inline bool pace_changed(const bl::state_e from, const bl::state_e to) {
++    return latch_paces && paced_frames(from) != paced_frames(to);
++  }
++
++  /// What the sender does with 0152's controller for a latched session (design §3.2)
++  enum class pacer_step_e {
++    none,
++    start,  ///< every frame paced and 0152 not started: start it (no estimate, radio or link)
++    stop,  ///< lifted: no ticks, no changes (the view N6 reads is cleared)
++    resume,  ///< sustained after a lift: a fence and a fresh round-trip floor (wp::controller_t::resume)
++  };
++
++  /// @p seen the latch state at the sender's last frame, @p now this frame's, @p started 0152 runs
++  /// for the session already
++  inline pacer_step_e pacer_step(const bl::state_e seen, const bl::state_e now, const bool started) {
++    if (paced_frames(now) == 2) {
++      if (!started) {
++        return pacer_step_e::start;
++      }
++      // Sustained after a lift; also when the lift and the re-latch fell between two of the
++      // sender's frames (seen provisional: 0152 was never stopped, but resumes with its fence and a
++      // fresh round-trip floor all the same; review D1's L4)
++      return now == bl::state_e::sustained && seen != bl::state_e::sustained ? pacer_step_e::resume : pacer_step_e::none;
++    }
++    return now == bl::state_e::lifted && seen != bl::state_e::lifted ? pacer_step_e::stop : pacer_step_e::none;
++  }
++
+   // --- What the session feeds ---
+ 
+   /// A frame the host sent (the record: once per frame, when it has left or was refused)
+@@ -239,6 +301,43 @@ namespace pyrovision_link_rate_signals {
+       return last_guarded_;
+     }
+ 
++    /**
++     * How the sender paces a frame now (design §3.2; nothing while the latch is off or none): every
++     * frame at 0152's pace while provisional or sustained; once lifted, a @p large frame (0152's
++     * classifier, this frame) at the keyframe link's pace, and with decision D-4 (the default) a
++     * frame sent while the last such frame drains (the guard's window for it)
++     */
++    pace_e pace(const bool large, const time_point now) const {
++      if (!latch_paces || !latch_.enabled()) {
++        return pace_e::none;
++      }
++      switch (paced_frames(latch_.state())) {
++        case 2:
++          return pace_e::pacer;
++        case 1:
++          return large || (lifted_paces_drain_ && drain_until_ && now < *drain_until_) ? pace_e::keyframe_link : pace_e::none;
++        default:
++          return pace_e::none;
++      }
++    }
++
++    /// Decision D-4 (owner, 2026-11-11; the default from 0175): lifted also paces the frames sent
++    /// while a paced large frame drains. False paces the large frames only (the option)
++    void lifted_paces_drain(const bool yes) {
++      lifted_paces_drain_ = yes;
++    }
++
++    /// The controller's applied cuts so far, for 0152's sample_t::external (§5: 0152 discards the
++    /// window an N6 cut fell in). Nothing is applied before 0176: 0
++    std::uint64_t external() const {
++      return external_;
++    }
++
++    /// The controller has a step out (an unconfirmed probe), for 0152's sample_t::hold_probes
++    bool hold_probes(const time_point now) const {
++      return controller_on_ && controller_.probe_unconfirmed(now);
++    }
++
+     /// A frame left (or was refused part way): the latch, the guard, a keyframe for the watch,
+     /// then the controller's record with the guard's flag
+     void sent(const frame_t &f) {
+@@ -254,6 +353,11 @@ namespace pyrovision_link_rate_signals {
+       const std::uint64_t delivered_bps = controller_on_ ? std::uint64_t(controller_.snapshot().delivered_kbps) * 1000 : 0;
+       const std::uint64_t video_bps = std::uint64_t(kbps_) * 1000 * std::uint64_t(100 + std::max(fec_, 0)) / 100;
+       last_guarded_ = guard_.sent(f.at, f.large, f.unasked, std::uint64_t(f.wire_bytes) * 8, std::max(delivered_bps, video_bps), period_);
++      // D-4: a large frame the lifted latch paces drains for the guard's window; what is sent
++      // meanwhile goes at its pace too (pace())
++      if (f.large && latch_.state() == bl::state_e::lifted) {
++        drain_until_ = f.at + bl::guard_t::window_for(std::uint64_t(f.wire_bytes) * 8, std::max(delivered_bps, video_bps), period_);
++      }
+       if (f.keyframe) {
+         keyframes_[next_keyframe_] = f.frame;
+         next_keyframe_ = (next_keyframe_ + 1) % keyframes_.size();
+@@ -352,6 +456,14 @@ namespace pyrovision_link_rate_signals {
+       if (t.outside_fence && controller_on_) {
+         controller_.on_outside_fence(t.now);
+       }
++      // 0152 put a cut back (§5, 0175): the evidence held counts, and a time-only fence holds the
++      // faster pace's first frames
++      if (t.pacer.restores != restores_seen_) {
++        restores_seen_ = t.pacer.restores;
++        if (controller_on_) {
++          controller_.on_pacer_restored(t.now);
++        }
++      }
+       if (controller_on_ && t.rtt > duration::zero() && t.ack_age && *t.ack_age < lr::ping_fresh) {
+         controller_.on_ping(t.now - *t.ack_age);
+       }
+@@ -423,12 +535,13 @@ namespace pyrovision_link_rate_signals {
+       if (change.trigger) {
+         latch_trigger_ = change.trigger;
+       }
+-      // Nothing paces before 0175: the controller is told the pace didn't change, so no own fence
+-      // and no latch watch follow a latch that changed nothing
++      // The controller is told whether the pace really changed (0175): a latch that paces gets an
++      // own fence and the latch watch, a lift an own fence
++      const bool changed = pace_changed(change.from, change.to);
+       if (controller_on_ && change.to == bl::state_e::lifted) {
+-        controller_.on_unlatch(now, latch_paces);
++        controller_.on_unlatch(now, changed);
+       } else if (controller_on_) {
+-        controller_.on_latch(now, latch_paces, change.from != change.to);
++        controller_.on_latch(now, changed, change.from != change.to);
+       }
+       note(note_t {change, std::nullopt});
+     }
+@@ -448,6 +561,10 @@ namespace pyrovision_link_rate_signals {
+       // or one with no stamp keeps the episode open from when it is made (review C3's L-5; tick()
+       // read the controller's clock just before this, so the controller replaced below lost none)
+       last_evidence_ = std::max(last_evidence_.value_or(now), now);
++      // An applied cut is 0152's `external` (§5; nothing is applied before 0176)
++      if (rate_applies && (change.kind == lr::change_e::step_down || change.kind == lr::change_e::probe_failed)) {
++        ++external_;
++      }
+       if (armed_) {
+         armed_ = false;
+         ++decisions_;
+@@ -485,6 +602,10 @@ namespace pyrovision_link_rate_signals {
+     std::uint64_t cuts_ = 0;
+     std::optional<decision_t> last_;
+     std::vector<note_t> notes_;
++    std::uint64_t restores_seen_ = 0;  ///< 0152's `restored` count at the last tick (0175)
++    std::uint64_t external_ = 0;  ///< applied cuts (0175's count, 0176's cuts)
++    bool lifted_paces_drain_ = true;  ///< D-4 (0175's default)
++    std::optional<time_point> drain_until_;  ///< D-4: the last lifted large frame drains until
+   };
+ 
+   // --- What it shows ---
+@@ -521,9 +642,10 @@ namespace pyrovision_link_rate_signals {
+     char buffer[384];
+     if (n.latch) {
+       const auto &c = *n.latch;
+-      std::snprintf(buffer, sizeof(buffer), "pace latch %s -> %s%s%s (not acted on yet: nothing is paced)", std::string(bl::state_name(c.from)).c_str(),
++      static constexpr const char *paced[] = {"nothing paced", "keyframes and other large frames paced", "every frame paced"};
++      std::snprintf(buffer, sizeof(buffer), "pace latch %s -> %s%s%s (%s)", std::string(bl::state_name(c.from)).c_str(),
+                     std::string(bl::state_name(c.to)).c_str(), c.trigger ? ": " : "",
+-                    c.trigger ? std::string(bl::trigger_name(*c.trigger)).c_str() : "");
++                    c.trigger ? std::string(bl::trigger_name(*c.trigger)).c_str() : "", paced[paced_frames(c.to)]);
+       return buffer;
+     }
+     if (n.decision) {
+diff --git a/src/pyrovision_wifi_pacing.h b/src/pyrovision_wifi_pacing.h
+index f3d8a40..a604c88 100644
+--- a/src/pyrovision_wifi_pacing.h
++++ b/src/pyrovision_wifi_pacing.h
+@@ -678,6 +678,13 @@ namespace pyrovision_wifi_pacing {
+     /// The session's FEC percentage now (0147): a cut is tested on frames lost only if it didn't
+     /// rise from the start of the window that cut to the end of the window that tests it
+     int fec_percent = 0;
++    /// Pyrovision (N6, 0175, design §5): the link-rate controller's applied cuts so far (0 for a
++    /// session N6 isn't wired into, our TV's): one since the last tick discards the window in
++    /// progress, fences and drops a pending experiment, the pace kept and nothing learned
++    std::uint64_t external = 0;
++    /// Pyrovision (N6, 0175): the link-rate controller has a step out (false for a session N6 isn't
++    /// wired into): no probe starts while it does (a pause, the clean time kept)
++    bool hold_probes = false;
+   };
+ 
+   enum class reason_e {
+@@ -983,6 +990,32 @@ namespace pyrovision_wifi_pacing {
+       return tests_kept_;
+     }
+ 
++    /**
++     * Pyrovision (N6, 0175, design §3.2): a pace latch's 0152 stopped on its lift (not ticked since)
++     * resumes on the sustained re-latch: a fence and a fresh round-trip floor, the window and any
++     * experiment dropped (a probe's pace put back), clean time and runs of bad windows started
++     * again; its knee, its home (lowered or raised), its floor and its tolerated loss are kept.
++     * Never called for a session N6 isn't wired into
++     */
++    void resume(const clock::time_point now) {
++      if (!started_) {
++        return;
++      }
++      rtt_floor_ = rtt_floor_t {};
++      base_.reset();
++      experiment_.reset();
++      if (probing_) {
++        probing_ = false;
++        pace_ = std::clamp(stable_, floor_, std::max(ceiling_, floor_));
++      }
++      probe_clean_ = clock::duration::zero();
++      clean_since_.reset();
++      bad_streak_ = 0;
++      rtt_streak_ = 0;
++      next_tick_ = now;
++      fence_until_ = now + fence();
++    }
++
+     /// The sender calls tick() only when this is true (it gathers the sample under other locks)
+     bool due(const clock::time_point now) const {
+       return started_ && now >= next_tick_;
+@@ -996,6 +1029,8 @@ namespace pyrovision_wifi_pacing {
+       next_tick_ = s.now + tick_every;
+       rtt_floor_.add(s.now, s.rtt_ms);
+       fec_percent_ = s.fec_percent;
++      // Pyrovision (N6, 0175): hold probes while the link-rate controller has a step out
++      hold_probes_ = s.hold_probes;
+       if (fixed_) {
+         // wifi_pacing = fixed: default_multiple times the video (home, as without an estimate),
+         // following the bitrate, the encoder's output and the FEC percentage; at most an announced
+@@ -1009,6 +1044,15 @@ namespace pyrovision_wifi_pacing {
+         pace_ = stable_ = home_;
+         return note(change_t {from, pace_, reason_e::bounds, {}});
+       }
++      // Pyrovision (N6, 0175, design §5): the link-rate controller cut since the last tick: this
++      // window is its, not the pace's (no double cut); a fence, any experiment dropped, the pace kept
++      if (s.external != external_) {
++        external_ = s.external;
++        base_.reset();
++        fence_until_ = s.now + fence();
++        experiment_.reset();
++        probing_ = false;
++      }
+       if (s.large_frames != large_frames_) {
+         large_frames_ = s.large_frames;
+         last_large_at_ = s.now;
+@@ -1439,6 +1483,10 @@ namespace pyrovision_wifi_pacing {
+       if (now - *clean_since_ < wait || pace_ >= bound) {
+         return std::nullopt;
+       }
++      // Pyrovision (N6, 0175): one probe at a time across N6 and 0152 (§5): wait while N6's is out
++      if (hold_probes_) {
++        return std::nullopt;
++      }
+       const auto from = pace_;
+       const auto step = recovering ? std::int64_t(bound) - pace_ : std::max<std::int64_t>(min_step_kbps, std::int64_t(pace_) * step_percent / 100);
+       pace_ = int(std::min<std::int64_t>(bound, pace_ + step));
+@@ -1584,5 +1632,7 @@ namespace pyrovision_wifi_pacing {
+     std::uint64_t tests_without_frames_ = 0;
+     reason_e last_reason_ = reason_e::none;
+     std::uint64_t tests_kept_ = 0;  ///< Pyrovision (N6, 0174): cut tests that kept their cut
++    std::uint64_t external_ = 0;  ///< Pyrovision (N6, 0175): sample_t::external at the last tick
++    bool hold_probes_ = false;  ///< Pyrovision (N6, 0175): sample_t::hold_probes at the last tick
+   };
+ }  // namespace pyrovision_wifi_pacing
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 811b18a..7509cba 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -2890,6 +2890,12 @@ namespace stream {
+     // video's rate is the bitrate GET /bitrate set, or what the encoder really made over the last
+     // 2 s if more, with that FEC
+     sample.fec_percent = session.fec_adaptive.percent();
++    // Pyrovision (N6, 0175, pyrovision_link_rate_signals.h, design §5): the link-rate controller's
++    // applied cuts and its step out (0 and false for a session N6 isn't wired into: our TV's)
++    if (session.link_rate_wired) {
++      sample.external = session.link_rate_signals.external();
++      sample.hold_probes = session.link_rate_signals.hold_probes(now);
++    }
+     sample.demand_kbps = pyrovision_wifi_pacing::demand_kbps(session.pyro_bitrate_kbps.load(std::memory_order_relaxed), output_kbps,
+                                                              fec_recent.add(now, sample.fec_percent));
+     return sample;
+@@ -3067,6 +3073,11 @@ namespace stream {
+       std::uint64_t n6_unasked_seen = 0;
+       pyrovision_link_rate_signals::pacer_t n6_pacer;
+       bool n6_fence = false;
++      /// Pyrovision (N6, 0175), an N6 session's only: the latch's state at the last frame (0042's
++      /// backlog rules run while it paces anything) and 0152's `restored` changes so far (N6's
++      /// time-only fence)
++      pyrovision_burst_latch::state_e n6_latch = pyrovision_burst_latch::state_e::none;
++      std::uint64_t n6_restores = 0;
+     };
+     std::unordered_map<session_t *, pyro_sender_t> pyro_sender_by_session;
+     const auto test_refuse_every = pyrovision_send_refusal::test_refuse_every(std::getenv(pyrovision_send_refusal::test_env.data()));
+@@ -3152,6 +3163,11 @@ namespace stream {
+           sender.n6_pacer = pyrovision_link_rate_signals::pacer_view(session.wifi_pacing);
+           sender.n6_fence = sender.n6_fence || pyrovision_link_rate_signals::outside_fence(change, n6_kept, sender.n6_pacer.tests_kept);
+         }
++        // Pyrovision (N6, 0175): a cut 0152 put back is a time-only fence for N6 (§5)
++        if (session.link_rate_wired) {
++          sender.n6_restores += pyrovision_link_rate_signals::restored(change) ? 1 : 0;
++          sender.n6_pacer.restores = sender.n6_restores;
++        }
+         sender.wifi_pace_kbps = session.wifi_pacing.pace_kbps();
+         sender.wifi_large_pace_kbps = session.wifi_pacing.large_pace_kbps();
+         if (change) {
+@@ -3202,6 +3218,104 @@ namespace stream {
+ 
+     crypto::aes_t iv(12);
+ 
++    // Pyrovision (N6, 0175, pyrovision_link_rate_signals.h, design §3.2): a latched session's pace for
++    // the frame it popped (kbps of UDP payload; 0: the sender's own). Every frame at 0152's pace while
++    // provisional or sustained (its controller started at the first such frame in the mode
++    // wifi_pacing names, with no estimate, radio or announced link: home is twice the video; stopped
++    // on the lift; resumed with a fence and a fresh round-trip floor on the sustained re-latch);
++    // once lifted, a large frame (and with D-4 a frame sent while one drains) at 0040's pace for the
++    // keyframe link at the current bitrate. Called only for a session N6 is wired into, with no
++    // announced link (the caller's gate); 0152's lock is never taken under the FEC reports'
++    const auto link_rate_pace = [](session_t &session, pyro_sender_t &sender, video::packet_raw_t &frame, const bool large,
++                                   const std::uint64_t backlog_drops, const int fec_percent, const std::size_t datagram, const bool ipv6,
++                                   const std::chrono::steady_clock::time_point now) {
++      namespace wp = pyrovision_wifi_pacing;
++      namespace lrs = pyrovision_link_rate_signals;
++      lrs::pace_e pace;
++      pyrovision_burst_latch::state_e state;
++      {
++        std::lock_guard lg {session.fec_status_mutex};
++        state = session.link_rate_signals.latch().state();
++        pace = session.link_rate_signals.pace(large, now);
++      }
++      const auto seen = std::exchange(sender.n6_latch, state);
++      if (state == pyrovision_burst_latch::state_e::none) {
++        return 0;
++      }
++      if (seen == pyrovision_burst_latch::state_e::none && session.config.monitor.pyrovision_fec_cap) {
++        // D6: 0043's keyframe cap for twice the video while 0146 holds frames within full FEC
++        session.config.monitor.pyrovision_fec_cap->latched.store(true, std::memory_order_release);
++      }
++      if (!frame.decoder_nudge) {
++        sender.output.add(now, frame.data_size());  // what the encoder made: 0152's floor
++      }
++      // (wifi_pace never runs for such a session: its started flag is the latch's 0152)
++      const auto step = lrs::pacer_step(seen, state, sender.wifi_started);
++      if (step == lrs::pacer_step_e::stop) {
++        // Lifted: 0152 is no longer ticked, and N6 no longer waits for it
++        sender.n6_pacer = lrs::pacer_t {};
++        sender.n6_pacer.restores = sender.n6_restores;
++        BOOST_LOG(info) << "Link rate: "sv << session.video.peer.address() << " pace latch lifted: the adaptive pace stopped; keyframes and other large frames at "sv
++                        << pyrovision_link_pacing::ceiling_kbps(wp::keyframe_link_bps(session.pyro_bitrate_kbps.load(std::memory_order_relaxed), fec_percent), datagram, ipv6)
++                        << " kbps"sv;
++      }
++      if (pace == lrs::pace_e::keyframe_link) {
++        return pyrovision_link_pacing::ceiling_kbps(wp::keyframe_link_bps(session.pyro_bitrate_kbps.load(std::memory_order_relaxed), fec_percent), datagram, ipv6);
++      }
++      if (pace != lrs::pace_e::pacer) {
++        return 0;
++      }
++      std::optional<wp::change_t> change;
++      std::uint32_t rtt_floor_ms = 0;
++      if (step == lrs::pacer_step_e::start || step == lrs::pacer_step_e::resume || now >= sender.wifi_next_tick) {
++        // (the sample takes the FEC reports' lock: never under the pace's)
++        const auto sample = wifi_pacing_sample(session, now, sender.large_frames, backlog_drops, sender.output.kbps(now), sender.fec_percent);
++        sender.wifi_next_tick = now + wp::tick_every;
++        std::lock_guard lg {session.wifi_pacing_mutex};
++        auto &controller = session.wifi_pacing;
++        sender.wifi_started = true;
++        if (step == lrs::pacer_step_e::start && controller.started()) {
++          // 0152 runs already (defensive: the sender's state is per session and never evicted): keep it
++        } else if (step == lrs::pacer_step_e::start) {
++          const bool fixed = session.link_rate.announce.wifi_pacing == wp::mode_e::fixed;
++          const auto ceiling = pyrovision_link_pacing::combine(config::stream.pacing_max_bitrate_kbps, pyrovision_link_pacing::unannounced_kbps);
++          controller.start(now, 0, ceiling, 0, 0, false, sample.demand_kbps, fixed);
++          BOOST_LOG(info) << "Link rate: "sv << session.video.peer.address() << " pace latch: every frame paced; the adaptive pace"sv
++                          << wp::start_line(controller.snapshot(now), false, false, sample.demand_kbps, sample.fec_percent, datagram);
++        } else if (step == lrs::pacer_step_e::resume) {
++          controller.resume(now);
++          BOOST_LOG(info) << "Link rate: "sv << session.video.peer.address() << " pace latch sustained: the adaptive pace resumes at "sv
++                          << controller.pace_kbps() << " kbps (a fence, the round trip's floor learned again)"sv;
++        } else {
++          const std::uint64_t kept = controller.tests_kept();
++          change = controller.tick(sample);
++          sender.n6_fence = sender.n6_fence || lrs::outside_fence(change, kept, controller.tests_kept());
++          sender.n6_restores += lrs::restored(change) ? 1 : 0;
++          if (change) {
++            rtt_floor_ms = controller.snapshot(now).rtt_floor_ms;
++          }
++        }
++        sender.n6_pacer = lrs::pacer_view(controller);
++        sender.n6_pacer.restores = sender.n6_restores;
++        sender.wifi_pace_kbps = controller.pace_kbps();
++        sender.wifi_large_pace_kbps = controller.large_pace_kbps();
++      }
++      if (change) {
++        // As wifi_pace's: probes and bounds at debug, the rest at info, at most one line a second
++        if (!wp::log_at_info(*change)) {
++          BOOST_LOG(debug) << "Link rate: "sv << session.video.peer.address() << " pace "sv << wifi_pacing_change_text(*change, rtt_floor_ms);
++        } else if (now - sender.wifi_last_log >= 1s) {
++          BOOST_LOG(info) << "Link rate: "sv << session.video.peer.address() << " pace "sv << wifi_pacing_change_text(*change, rtt_floor_ms)
++                          << (sender.wifi_unlogged ? " (" + std::to_string(sender.wifi_unlogged) + " more changes since the last line)" : std::string {});
++          sender.wifi_last_log = now;
++          sender.wifi_unlogged = 0;
++        } else {
++          ++sender.wifi_unlogged;
++        }
++      }
++      return large ? sender.wifi_large_pace_kbps : sender.wifi_pace_kbps;
++    };
++
+     auto timer = platf::create_high_precision_timer();
+     if (!timer || !*timer) {
+       BOOST_LOG(error) << "Failed to create timer, aborting video broadcast thread";
+@@ -3305,7 +3419,10 @@ namespace stream {
+       // takes several frame intervals). The mail queue clears itself, every frame, when 32 are
+       // waiting; instead skip whole stale frames: those before a queued keyframe (the client
+       // needs nothing before it), or the whole backlog with a keyframe asked of the encoder.
+-      if (session->config.monitor.pyrovision_peer_link_bps &&
++      // Pyrovision (N6, 0175): and while an N6 session's pace latch paces anything (design §3.2,
++      // review 3's M-4; its state at the session's last frame)
++      const bool n6_paced = session->link_rate_wired ? pyro_sender.n6_latch != pyrovision_burst_latch::state_e::none : false;
++      if ((session->config.monitor.pyrovision_peer_link_bps || n6_paced) &&
+           session->config.monitor.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT) {
+         // One look under the queue's lock (0043): the frames waiting (decoder nudges don't
+         // count), whether a keyframe is among them, and on a drop only what is before the first
+@@ -3815,6 +3932,22 @@ namespace stream {
+           pyro_sender.large_frames.sent(packet->is_idr(), packet->data_size(), session->stats.idr_requests.load(std::memory_order_relaxed));
+         }
+ 
++        // Pyrovision (N6, 0175, pyrovision_link_rate_signals.h): an N6 session that announced no link
++        // takes 0040's ceiling path while its pace latch paces the frame (the sender's path is "an
++        // announced link or latched", design §3.2), after the frame's one classification
++        if (session->link_rate_wired && !pyrowave_session && !session->config.monitor.pyrovision_peer_link_bps) {
++          const auto n6_datagram = blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
++          const bool n6_large = pyro_sender.large_frames.count() != pyro_sender.n6_large_seen;
++          const auto n6_ceiling = link_rate_pace(*session, pyro_sender, *packet, n6_large, wire_timeline_state.backlogs_dropped, fecPercentage, n6_datagram,
++                                                 session->video.peer.address().is_v6(), packet_pop_timestamp);
++          if (n6_ceiling > 0) {
++            pacing_ceiling = pyrovision_link_pacing::combine(pacing_ceiling, n6_ceiling);
++            capped_batch_packets = pyrovision_link_pacing::burst_packets(pacing_ceiling, n6_datagram);
++            link_paced = pacing_ceiling > 0;
++            link_batch_ns = video_pacing_delay_ns(capped_batch_packets, n6_datagram, pacing_ceiling);
++          }
++        }
++
+         // Pyrovision: the pace for GET /api/stats (0: the sender's own; a Wi-Fi session's ordinary
+         // frames', not a large frame's)
+         session->pyro_pace_kbps.store(pyrowave_session                                ? 0 :
+diff --git a/src/video.cpp b/src/video.cpp
+index 98b6314..da2da17 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -1178,6 +1178,12 @@ namespace video {
+     return config.pyrovision_fec_cap && config.pyrovision_fec_cap->holding() ? config.pyrovision_fec_cap->full_fec_bytes() : 0;
+   }
+ 
++  /// Pyrovision (N6, 0175, pyrovision_fec_cap.h): a pace latch's keyframe cap for twice the video
++  /// holds now for @p config (false for a session N6 isn't wired into: the field is never set)
++  static bool latch_keyframe_cap(const config_t &config) {
++    return config.pyrovision_fec_cap && config.pyrovision_fec_cap->latch_holding();
++  }
++
+   /// Pyrovision: the session's FEC percentage now (its last frame's), for the encoder's buffers
+   static int session_fec_percent(const config_t &config) {
+     return config.pyrovision_fec_cap ? config.pyrovision_fec_cap->percent.load(std::memory_order_relaxed) : config::stream.fec_percentage;
+@@ -1197,19 +1203,22 @@ namespace video {
+     }
+     const auto wanted = fec_frame_cap_bytes(config);
+     const auto percent = session_fec_percent(config);
+-    if ((wanted != 0) == (session.fec_frame_cap_bytes != 0)) {
++    // Pyrovision (N6, 0175): and a pace latch's keyframe cap, which follows the FEC cap both ways
++    const bool latch = latch_keyframe_cap(config);
++    if ((wanted != 0) == (session.fec_frame_cap_bytes != 0) && latch == session.fec_frame_cap_latch) {
+       // The same state: the buffers depend on the percentage only while capped or paced (0043)
+       const bool sized_by_percent = wanted != 0 || config.pyrovision_peer_link_bps != 0;
+       if (!sized_by_percent || std::abs(percent - session.fec_frame_cap_percent) < fec_cap_percent_step) {
+         return;
+       }
+     }
+-    const auto result = session.set_fec_frame_cap(wanted, percent);
++    const auto result = session.set_fec_frame_cap(wanted, percent, latch);
+     if (result == encode_session_t::fec_cap_e::later) {
+       return;
+     }
+     session.fec_frame_cap_bytes = wanted;
+     session.fec_frame_cap_percent = percent;
++    session.fec_frame_cap_latch = latch;
+     if (result == encode_session_t::fec_cap_e::unsupported) {
+       BOOST_LOG(debug) << "FEC frame cap: "sv << (wanted ? "on" : "off") << " at "sv << percent << "%; the encoder keeps its own limits until it is rebuilt"sv;
+     }
+@@ -1384,13 +1393,14 @@ namespace video {
+      *        of set_bitrate, at the current bitrate). The others answer false: their buffer is
+      *        one frame already (FFmpeg NVENC, software), and a rebuild applies the cap anyway.
+      */
+-    fec_cap_e set_fec_frame_cap(std::size_t full_fec_bytes, int fec_percent) override {
++    fec_cap_e set_fec_frame_cap(std::size_t full_fec_bytes, int fec_percent, bool latch_keyframe_cap = false) override {
+ #if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
+       if (va_rate.display && avcodec_ctx && avcodec_ctx->codec && pyrovision_avcodec_rate::is_vaapi(avcodec_ctx->codec->name) &&
+           avcodec_ctx->rc_max_rate > 0) {
+         auto rule = va_rule;
+         rule.fec_frame_bytes = full_fec_bytes;
+         rule.fec_percentage = fec_percent;
++        rule.latch_keyframe_cap = latch_keyframe_cap;
+         // fields_for put the bitrate in rc_max_rate exactly (kbps x 1000)
+         const auto fields = pyrovision_avcodec_rate::fields_for(int(avcodec_ctx->rc_max_rate / 1000), rate_shape);
+         const auto hrd_bits = pyrovision_avcodec_rate::va_hrd_buffer_bits(fields, rule);
+@@ -1404,12 +1414,14 @@ namespace video {
+         va_rule = rule;
+         BOOST_LOG(info) << "FEC frame cap: VA-API rate-control buffer "sv << target.hrd_buffer_bits / 1000 << " kbit from the next picture ("sv
+                         << (full_fec_bytes ? "frames held within full FEC" : "the link is proven clean: the encoder's own buffer")
++                        << (latch_keyframe_cap ? ", keyframes capped for the pace latch" : "")
+                         << ", FEC "sv << fec_percent << "%)"sv;
+         return fec_cap_e::applied;
+       }
+ #endif
+       (void) full_fec_bytes;
+       (void) fec_percent;
++      (void) latch_keyframe_cap;
+       return fec_cap_e::unsupported;
+     }
+ 
+@@ -4771,6 +4783,22 @@ namespace video {
+         }
+       }
+ 
++      // Pyrovision (N6, 0175, pyrovision_fec_cap.h): a pace latch paces this session's keyframes
++      // (no link above): 0043's cap for twice the video while frames are held within full FEC
++      va_rule.latch_keyframe_cap = latch_keyframe_cap(config);
++      if (va_rule.latch_keyframe_cap && !link_bps && !keyframe_cap_off) {
++        const std::int64_t current = ctx->rc_buffer_size > 0 ? ctx->rc_buffer_size :
++                                     ctx->rc_max_rate > 0    ? ctx->rc_max_rate :
++                                                               ctx->bit_rate;
++        const auto latch_link_bps = pyrovision_wifi_pacing::keyframe_link_bps(ctx->bit_rate / 1000, va_rule.fec_percentage);
++        const auto capped = pyrovision_link_pacing::paced_buffer_bits(latch_link_bps, config.framerate, va_rule.fec_percentage, ctx->bit_rate, current);
++        if (capped < current) {
++          ctx->rc_buffer_size = static_cast<int>(capped);
++          BOOST_LOG(info) << "Link rate: rate-control buffer "sv << capped / 1000 << " kbit (was "sv << current / 1000
++                          << "), so a keyframe the pace latch paces leaves within a few frame intervals"sv;
++        }
++      }
++
+       // Pyrovision (pyrovision_fec_cap.h): until the link proves clean, frames keep full FEC: the
+       // rate-control buffer is held to 85 % of the full-FEC frame (never raised, at least two
+       // average frames). FFmpeg's VA-API default is a second of bitrate (1.7 MB keyframes at
+@@ -4890,6 +4918,7 @@ namespace video {
+     session->rate_shape = rate_shape;
+     session->fec_frame_cap_bytes = va_rule.fec_frame_bytes;
+     session->fec_frame_cap_percent = va_rule.fec_percentage;
++    session->fec_frame_cap_latch = va_rule.latch_keyframe_cap;  // Pyrovision (N6, 0175)
+ #if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
+     // FFmpeg VA-API: watch this session's display for live bitrate changes. vaapi.cpp opens a
+     // display per encoder; its AVVAAPIDeviceContext starts with the VADisplay.
+diff --git a/src/video.h b/src/video.h
+index d50780a..01e3fd2 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -360,9 +360,11 @@ namespace video {
+     /**
+      * @brief Pyrovision (pyrovision_fec_cap.h): hold the live encoder's rate-control buffer so
+      *        frames keep full FEC (@p full_fec_bytes), or give it its own buffer back (0), and
+-     *        size its paced-link keyframe buffer (0043) for @p fec_percent.
++     *        size its paced-link keyframe buffer (0043) for @p fec_percent. Pyrovision (N6,
++     *        0175): @p latch_keyframe_cap, a pace latch's keyframe cap for twice the video
++     *        (pyrovision_fec_cap.h's latch_holding; false for a session N6 isn't wired into).
+      */
+-    virtual fec_cap_e set_fec_frame_cap(std::size_t full_fec_bytes, int fec_percent) {
++    virtual fec_cap_e set_fec_frame_cap(std::size_t full_fec_bytes, int fec_percent, bool latch_keyframe_cap = false) {
+       return fec_cap_e::unsupported;
+     }
+ 
+@@ -370,6 +372,8 @@ namespace video {
+     /// and the FEC percentage its buffers were sized for
+     std::size_t fec_frame_cap_bytes = 0;
+     int fec_frame_cap_percent = 0;
++    /// Pyrovision (N6, 0175): a pace latch's keyframe cap is in the encoder's buffer now
++    bool fec_frame_cap_latch = false;
+   };
+ 
+   // encoders
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index 33301c1..2bc5c63 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -833,7 +833,7 @@
+     "vram_check_margin": "Graphics Memory Check Margin",
+     "vram_check_margin_desc": "MiB added to the free-memory level below which the graphics memory check refuses a stream (negative values refuse later). 0 uses the calibrated level.",
+     "wifi_pacing": "Wi-Fi Pacing",
+-    "wifi_pacing_desc": "Adaptive (default): a client on Wi-Fi gets each H.264, HEVC or AV1 frame spread at a pace that starts at its own estimate of its link (or twice the video's rate), slows down at once on loss and speeds up slowly while the link stays clean; keyframes go no faster than that start. The radio's rate and a link the client announces bound it, but it never goes under 1.25 times the video's rate. Fixed: twice the video's rate from the first frame, at most the pace for a link the client announces (never under 1.25 times the video), for comparisons. Off: as before, each frame leaves in one burst unless the client announces a link. Wired clients and PyroWave are not affected.",
++    "wifi_pacing_desc": "Adaptive (default): a client on Wi-Fi gets each H.264, HEVC or AV1 frame spread at a pace that starts at its own estimate of its link (or twice the video's rate), slows down at once on loss and speeds up slowly while the link stays clean; keyframes go no faster than that start. The radio's rate and a link the client announces bound it, but it never goes under 1.25 times the video's rate. Fixed: twice the video's rate from the first frame, at most the pace for a link the client announces (never under 1.25 times the video), for comparisons. A client that announces nothing and loses a keyframe or several frames in a burst is paced the same way: every frame until ten seconds stay clean, then keyframes and other large frames for the rest of the stream; if it loses video again after that, every frame for the rest of the stream. Off: as before, each frame leaves in one burst unless the client announces a link. A client that announces a wired link keeps its fixed pace, and PyroWave is not affected. Off also turns this off.",
+     "link_rate": "Link Rate",
+     "link_rate_desc": "Not active in this release yet: the host reads the choice and records which streams it would apply to, but it doesn't change any bitrate. Once active: Adaptive (default): for a client that doesn't set its own bitrate, H.264, HEVC and AV1 video would be lowered while the network loses frames that error correction can't repair, then raised step by step back to the client's bitrate while the link stays clean; never above it. Only encoders that change rate without a keyframe would be adjusted; if one ever couldn't, the host would stop adjusting that stream and put the client's bitrate back once, with a keyframe. A client that sets its own bitrate keeps it. Observe: the first decision of each episode would be logged and shown in the stats, the bitrate unchanged. Off: the host never changes the bitrate. Pyrovision TV (a stream that announces a Pyrovision attribute: version 0.2.2 always, older versions sometimes) and PyroWave are not affected.",
+     "wlr_capture_mode": "wlr Capture Mode",
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 06ca44e..ac5df23 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -975,6 +975,10 @@ sunshine_register_component(NAME test_component_pyrovision_link_rate_session TES
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_avcodec_rate.cpp")
+ # Pyrovision (N6, 0174): what a session feeds the link-rate controller and the latch, the observe record
+ sunshine_register_component(NAME test_component_pyrovision_link_rate_signals TEST_SOURCE unit/test_pyrovision_link_rate_signals.cpp)
++# Pyrovision (N6, 0175): the pace latch acts (its states through 0152, external, hold probes, the
++# restored fence, the keyframe cap field)
++sunshine_register_component(NAME test_component_pyrovision_latch_pace TEST_SOURCE unit/test_pyrovision_latch_pace.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_avcodec_rate.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_wlr_capture TEST_SOURCE unit/test_pyrovision_wlr_capture.cpp)
+diff --git a/tests/unit/pyrovision_n6_lines.py b/tests/unit/pyrovision_n6_lines.py
+index 5584fdd..8e6feeb 100644
+--- a/tests/unit/pyrovision_n6_lines.py
++++ b/tests/unit/pyrovision_n6_lines.py
+@@ -5,7 +5,12 @@ The data is pinned by its sha256 in test_pyrovision_link_rate_signals_wiring.py
+ code and this file must also edit the checker).
+ Generated from the patch's own diff. stream.cpp: whole lines inserted only, no release-36 line changed.
+ HEADERS_0174_REPLACED: the one 0170 line 0174 changes (README row 0174: a frame the record doesn't hold is no
+-rate evidence), put back before the pin. 0175 and 0176 add theirs beside them."""
++rate evidence), put back before the pin. 0175 and 0176 add theirs beside them.
++0175 (below, generated the same way from its own diff): STREAM_0175 and VIDEO_0175 (make_avcodec_encode_session)
++inserted whole; STREAM_0175_REPLACED the one release-36 line it changes (0042's gate, "an announced link or
++latched", README row 0175: its new form is pinned whole and its N6 operand is a wired ternary); HEADERS_0175 and
++HEADERS_0175_REPLACED (0170's two lines for review C2's L-6: guarded(), already 0174's, and watch_event()). A pin
++puts back 0175's replaced lines, takes out 0175's inserted lines, then 0174's, and compares with release 36."""
+ 
+ STREAM_0174 = {
+     "controlBroadcastThread": [
+@@ -342,3 +347,302 @@ RELEASE_38_0153 = {
+         ),
+     ],
+ }
++
++# --- 0175 (N6: the latch's actuation): its lines, beside 0174's (the same re-pinning rule) ---
++
++STREAM_0175 = {
++    'videoSendThread': [
++        (
++            "      /// Pyrovision (N6, 0175), an N6 session's only: the latch's state at the last frame (0042's\n"
++            "      /// backlog rules run while it paces anything) and 0152's `restored` changes so far (N6's\n"
++            '      /// time-only fence)\n'
++            '      pyrovision_burst_latch::state_e n6_latch = pyrovision_burst_latch::state_e::none;\n'
++            '      std::uint64_t n6_restores = 0;\n'
++        ),
++        (
++            '        // Pyrovision (N6, 0175): a cut 0152 put back is a time-only fence for N6 (§5)\n'
++            '        if (session.link_rate_wired) {\n'
++            '          sender.n6_restores += pyrovision_link_rate_signals::restored(change) ? 1 : 0;\n'
++            '          sender.n6_pacer.restores = sender.n6_restores;\n'
++            '        }\n'
++        ),
++        (
++            "    // Pyrovision (N6, 0175, pyrovision_link_rate_signals.h, design §3.2): a latched session's pace for\n"
++            "    // the frame it popped (kbps of UDP payload; 0: the sender's own). Every frame at 0152's pace while\n"
++            '    // provisional or sustained (its controller started at the first such frame in the mode\n'
++            '    // wifi_pacing names, with no estimate, radio or announced link: home is twice the video; stopped\n'
++            '    // on the lift; resumed with a fence and a fresh round-trip floor on the sustained re-latch);\n'
++            "    // once lifted, a large frame (and with D-4 a frame sent while one drains) at 0040's pace for the\n"
++            '    // keyframe link at the current bitrate. Called only for a session N6 is wired into, with no\n'
++            "    // announced link (the caller's gate); 0152's lock is never taken under the FEC reports'\n"
++            '    const auto link_rate_pace = [](session_t &session, pyro_sender_t &sender, video::packet_raw_t &frame, const bool large,\n'
++            '                                   const std::uint64_t backlog_drops, const int fec_percent, const std::size_t datagram, const bool ipv6,\n'
++            '                                   const std::chrono::steady_clock::time_point now) {\n'
++            '      namespace wp = pyrovision_wifi_pacing;\n'
++            '      namespace lrs = pyrovision_link_rate_signals;\n'
++            '      lrs::pace_e pace;\n'
++            '      pyrovision_burst_latch::state_e state;\n'
++            '      {\n'
++            '        std::lock_guard lg {session.fec_status_mutex};\n'
++            '        state = session.link_rate_signals.latch().state();\n'
++            '        pace = session.link_rate_signals.pace(large, now);\n'
++            '      }\n'
++            '      const auto seen = std::exchange(sender.n6_latch, state);\n'
++            '      if (state == pyrovision_burst_latch::state_e::none) {\n'
++            '        return 0;\n'
++            '      }\n'
++            '      if (seen == pyrovision_burst_latch::state_e::none && session.config.monitor.pyrovision_fec_cap) {\n'
++            "        // D6: 0043's keyframe cap for twice the video while 0146 holds frames within full FEC\n"
++            '        session.config.monitor.pyrovision_fec_cap->latched.store(true, std::memory_order_release);\n'
++            '      }\n'
++            '      if (!frame.decoder_nudge) {\n'
++            "        sender.output.add(now, frame.data_size());  // what the encoder made: 0152's floor\n"
++            '      }\n'
++            "      // (wifi_pace never runs for such a session: its started flag is the latch's 0152)\n"
++            '      const auto step = lrs::pacer_step(seen, state, sender.wifi_started);\n'
++            '      if (step == lrs::pacer_step_e::stop) {\n'
++            '        // Lifted: 0152 is no longer ticked, and N6 no longer waits for it\n'
++            '        sender.n6_pacer = lrs::pacer_t {};\n'
++            '        sender.n6_pacer.restores = sender.n6_restores;\n'
++            '        BOOST_LOG(info) << "Link rate: "sv << session.video.peer.address() << " pace latch lifted: the adaptive pace stopped; keyframes and other large frames at "sv\n'
++            '                        << pyrovision_link_pacing::ceiling_kbps(wp::keyframe_link_bps(session.pyro_bitrate_kbps.load(std::memory_order_relaxed), fec_percent), datagram, ipv6)\n'
++            '                        << " kbps"sv;\n'
++            '      }\n'
++            '      if (pace == lrs::pace_e::keyframe_link) {\n'
++            '        return pyrovision_link_pacing::ceiling_kbps(wp::keyframe_link_bps(session.pyro_bitrate_kbps.load(std::memory_order_relaxed), fec_percent), datagram, ipv6);\n'
++            '      }\n'
++            '      if (pace != lrs::pace_e::pacer) {\n'
++            '        return 0;\n'
++            '      }\n'
++            '      std::optional<wp::change_t> change;\n'
++            '      std::uint32_t rtt_floor_ms = 0;\n'
++            '      if (step == lrs::pacer_step_e::start || step == lrs::pacer_step_e::resume || now >= sender.wifi_next_tick) {\n'
++            "        // (the sample takes the FEC reports' lock: never under the pace's)\n"
++            '        const auto sample = wifi_pacing_sample(session, now, sender.large_frames, backlog_drops, sender.output.kbps(now), sender.fec_percent);\n'
++            '        sender.wifi_next_tick = now + wp::tick_every;\n'
++            '        std::lock_guard lg {session.wifi_pacing_mutex};\n'
++            '        auto &controller = session.wifi_pacing;\n'
++            '        sender.wifi_started = true;\n'
++            '        if (step == lrs::pacer_step_e::start && controller.started()) {\n'
++            "          // 0152 runs already (defensive: the sender's state is per session and never evicted): keep it\n"
++            '        } else if (step == lrs::pacer_step_e::start) {\n'
++            '          const bool fixed = session.link_rate.announce.wifi_pacing == wp::mode_e::fixed;\n'
++            '          const auto ceiling = pyrovision_link_pacing::combine(config::stream.pacing_max_bitrate_kbps, pyrovision_link_pacing::unannounced_kbps);\n'
++            '          controller.start(now, 0, ceiling, 0, 0, false, sample.demand_kbps, fixed);\n'
++            '          BOOST_LOG(info) << "Link rate: "sv << session.video.peer.address() << " pace latch: every frame paced; the adaptive pace"sv\n'
++            '                          << wp::start_line(controller.snapshot(now), false, false, sample.demand_kbps, sample.fec_percent, datagram);\n'
++            '        } else if (step == lrs::pacer_step_e::resume) {\n'
++            '          controller.resume(now);\n'
++            '          BOOST_LOG(info) << "Link rate: "sv << session.video.peer.address() << " pace latch sustained: the adaptive pace resumes at "sv\n'
++            '                          << controller.pace_kbps() << " kbps (a fence, the round trip\'s floor learned again)"sv;\n'
++            '        } else {\n'
++            '          const std::uint64_t kept = controller.tests_kept();\n'
++            '          change = controller.tick(sample);\n'
++            '          sender.n6_fence = sender.n6_fence || lrs::outside_fence(change, kept, controller.tests_kept());\n'
++            '          sender.n6_restores += lrs::restored(change) ? 1 : 0;\n'
++            '          if (change) {\n'
++            '            rtt_floor_ms = controller.snapshot(now).rtt_floor_ms;\n'
++            '          }\n'
++            '        }\n'
++            '        sender.n6_pacer = lrs::pacer_view(controller);\n'
++            '        sender.n6_pacer.restores = sender.n6_restores;\n'
++            '        sender.wifi_pace_kbps = controller.pace_kbps();\n'
++            '        sender.wifi_large_pace_kbps = controller.large_pace_kbps();\n'
++            '      }\n'
++            '      if (change) {\n'
++            "        // As wifi_pace's: probes and bounds at debug, the rest at info, at most one line a second\n"
++            '        if (!wp::log_at_info(*change)) {\n'
++            '          BOOST_LOG(debug) << "Link rate: "sv << session.video.peer.address() << " pace "sv << wifi_pacing_change_text(*change, rtt_floor_ms);\n'
++            '        } else if (now - sender.wifi_last_log >= 1s) {\n'
++            '          BOOST_LOG(info) << "Link rate: "sv << session.video.peer.address() << " pace "sv << wifi_pacing_change_text(*change, rtt_floor_ms)\n'
++            '                          << (sender.wifi_unlogged ? " (" + std::to_string(sender.wifi_unlogged) + " more changes since the last line)" : std::string {});\n'
++            '          sender.wifi_last_log = now;\n'
++            '          sender.wifi_unlogged = 0;\n'
++            '        } else {\n'
++            '          ++sender.wifi_unlogged;\n'
++            '        }\n'
++            '      }\n'
++            '      return large ? sender.wifi_large_pace_kbps : sender.wifi_pace_kbps;\n'
++            '    };\n'
++            '\n'
++        ),
++        (
++            "      // Pyrovision (N6, 0175): and while an N6 session's pace latch paces anything (design §3.2,\n"
++            "      // review 3's M-4; its state at the session's last frame)\n"
++            '      const bool n6_paced = session->link_rate_wired ? pyro_sender.n6_latch != pyrovision_burst_latch::state_e::none : false;\n'
++        ),
++        (
++            '        // Pyrovision (N6, 0175, pyrovision_link_rate_signals.h): an N6 session that announced no link\n'
++            '        // takes 0040\'s ceiling path while its pace latch paces the frame (the sender\'s path is "an\n'
++            '        // announced link or latched", design §3.2), after the frame\'s one classification\n'
++            '        if (session->link_rate_wired && !pyrowave_session && !session->config.monitor.pyrovision_peer_link_bps) {\n'
++            '          const auto n6_datagram = blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);\n'
++            '          const bool n6_large = pyro_sender.large_frames.count() != pyro_sender.n6_large_seen;\n'
++            '          const auto n6_ceiling = link_rate_pace(*session, pyro_sender, *packet, n6_large, wire_timeline_state.backlogs_dropped, fecPercentage, n6_datagram,\n'
++            '                                                 session->video.peer.address().is_v6(), packet_pop_timestamp);\n'
++            '          if (n6_ceiling > 0) {\n'
++            '            pacing_ceiling = pyrovision_link_pacing::combine(pacing_ceiling, n6_ceiling);\n'
++            '            capped_batch_packets = pyrovision_link_pacing::burst_packets(pacing_ceiling, n6_datagram);\n'
++            '            link_paced = pacing_ceiling > 0;\n'
++            '            link_batch_ns = video_pacing_delay_ns(capped_batch_packets, n6_datagram, pacing_ceiling);\n'
++            '          }\n'
++            '        }\n'
++            '\n'
++        ),
++    ],
++}
++
++STREAM_0175_REPLACED = {
++    'videoSendThread': [
++        (
++            (
++                '      if ((session->config.monitor.pyrovision_peer_link_bps || n6_paced) &&\n'
++            ),
++            (
++                '      if (session->config.monitor.pyrovision_peer_link_bps &&\n'
++            ),
++        ),
++    ],
++}
++
++VIDEO_0175 = {
++    'make_avcodec_encode_session': [
++        (
++            "      // Pyrovision (N6, 0175, pyrovision_fec_cap.h): a pace latch paces this session's keyframes\n"
++            "      // (no link above): 0043's cap for twice the video while frames are held within full FEC\n"
++            '      va_rule.latch_keyframe_cap = latch_keyframe_cap(config);\n'
++            '      if (va_rule.latch_keyframe_cap && !link_bps && !keyframe_cap_off) {\n'
++            '        const std::int64_t current = ctx->rc_buffer_size > 0 ? ctx->rc_buffer_size :\n'
++            '                                     ctx->rc_max_rate > 0    ? ctx->rc_max_rate :\n'
++            '                                                               ctx->bit_rate;\n'
++            '        const auto latch_link_bps = pyrovision_wifi_pacing::keyframe_link_bps(ctx->bit_rate / 1000, va_rule.fec_percentage);\n'
++            '        const auto capped = pyrovision_link_pacing::paced_buffer_bits(latch_link_bps, config.framerate, va_rule.fec_percentage, ctx->bit_rate, current);\n'
++            '        if (capped < current) {\n'
++            '          ctx->rc_buffer_size = static_cast<int>(capped);\n'
++            '          BOOST_LOG(info) << "Link rate: rate-control buffer "sv << capped / 1000 << " kbit (was "sv << current / 1000\n'
++            '                          << "), so a keyframe the pace latch paces leaves within a few frame intervals"sv;\n'
++            '        }\n'
++            '      }\n'
++            '\n'
++        ),
++        (
++            '    session->fec_frame_cap_latch = va_rule.latch_keyframe_cap;  // Pyrovision (N6, 0175)\n'
++        ),
++    ],
++}
++
++HEADERS_0175 = {
++    'src/pyrovision_wifi_pacing.h': [
++        (
++            "    /// Pyrovision (N6, 0175, design §5): the link-rate controller's applied cuts so far (0 for a\n"
++            "    /// session N6 isn't wired into, our TV's): one since the last tick discards the window in\n"
++            '    /// progress, fences and drops a pending experiment, the pace kept and nothing learned\n'
++            '    std::uint64_t external = 0;\n'
++            "    /// Pyrovision (N6, 0175): the link-rate controller has a step out (false for a session N6 isn't\n"
++            '    /// wired into): no probe starts while it does (a pause, the clean time kept)\n'
++            '    bool hold_probes = false;\n'
++        ),
++        (
++            '    /**\n'
++            "     * Pyrovision (N6, 0175, design §3.2): a pace latch's 0152 stopped on its lift (not ticked since)\n"
++            '     * resumes on the sustained re-latch: a fence and a fresh round-trip floor, the window and any\n'
++            "     * experiment dropped (a probe's pace put back), clean time and runs of bad windows started\n"
++            '     * again; its knee, its home (lowered or raised), its floor and its tolerated loss are kept.\n'
++            "     * Never called for a session N6 isn't wired into\n"
++            '     */\n'
++            '    void resume(const clock::time_point now) {\n'
++            '      if (!started_) {\n'
++            '        return;\n'
++            '      }\n'
++            '      rtt_floor_ = rtt_floor_t {};\n'
++            '      base_.reset();\n'
++            '      experiment_.reset();\n'
++            '      if (probing_) {\n'
++            '        probing_ = false;\n'
++            '        pace_ = std::clamp(stable_, floor_, std::max(ceiling_, floor_));\n'
++            '      }\n'
++            '      probe_clean_ = clock::duration::zero();\n'
++            '      clean_since_.reset();\n'
++            '      bad_streak_ = 0;\n'
++            '      rtt_streak_ = 0;\n'
++            '      next_tick_ = now;\n'
++            '      fence_until_ = now + fence();\n'
++            '    }\n'
++            '\n'
++        ),
++        (
++            '      // Pyrovision (N6, 0175): hold probes while the link-rate controller has a step out\n'
++            '      hold_probes_ = s.hold_probes;\n'
++        ),
++        (
++            '      // Pyrovision (N6, 0175, design §5): the link-rate controller cut since the last tick: this\n'
++            "      // window is its, not the pace's (no double cut); a fence, any experiment dropped, the pace kept\n"
++            '      if (s.external != external_) {\n'
++            '        external_ = s.external;\n'
++            '        base_.reset();\n'
++            '        fence_until_ = s.now + fence();\n'
++            '        experiment_.reset();\n'
++            '        probing_ = false;\n'
++            '      }\n'
++        ),
++        (
++            "      // Pyrovision (N6, 0175): one probe at a time across N6 and 0152 (§5): wait while N6's is out\n"
++            '      if (hold_probes_) {\n'
++            '        return std::nullopt;\n'
++            '      }\n'
++        ),
++        (
++            '    std::uint64_t external_ = 0;  ///< Pyrovision (N6, 0175): sample_t::external at the last tick\n'
++            '    bool hold_probes_ = false;  ///< Pyrovision (N6, 0175): sample_t::hold_probes at the last tick\n'
++        ),
++    ],
++    'src/pyrovision_link_rate.h': [
++        (
++            '    /**\n'
++            "     * Pyrovision (N6, 0175, design §4.2 and §5): 0152 put back a cut that didn't help (`restored`):\n"
++            "     * the evidence N6 held while it waited for that test counts (it isn't cleared), and the faster\n"
++            '     * pace after it gets a time-only fence: frames sent before now + fence_wait() are no new\n'
++            '     * evidence. The latch watch and its events are kept, no probe step moves, and an own fence\n'
++            '     * already later (or with its frame) stays as it is\n'
++            '     */\n'
++            '    void on_pacer_restored(const time_point now) {\n'
++            '      if (!active()) {\n'
++            '        return;\n'
++            '      }\n'
++            '      const auto at = now + fence_wait();\n'
++            '      if (fence_) {\n'
++            '        fence_->at = std::max(fence_->at, at);\n'
++            '      } else {\n'
++            '        fence_ = fence_t {std::nullopt, at, true};\n'
++            '      }\n'
++            '    }\n'
++            '\n'
++        ),
++        (
++            "    /// (0175, review C2's L-6: under a latch watch too, as watch_event's rule: it can't be shown to\n"
++            "    /// have been sent under the latch's pace)\n"
++        ),
++    ],
++}
++
++HEADERS_0175_REPLACED = {
++    'src/pyrovision_link_rate.h': [
++        (
++            (
++                '      return !s || (s->guarded && !watching(now));\n'
++            ),
++            (
++                '      return (!s || s->guarded) && !watching(now);\n'
++            ),
++        ),
++        (
++            (
++                "        // (0175: nor is one the record doesn't hold, which can't be shown to be sent after it)\n"
++                '        if (!s || *s->at < *latch_at_) {\n'
++            ),
++            (
++                '        if (s && *s->at < *latch_at_) {\n'
++            ),
++        ),
++    ],
++}
+diff --git a/tests/unit/test_pyrovision_burst_latch.cpp b/tests/unit/test_pyrovision_burst_latch.cpp
+index 72f5b8a..0562f09 100644
+--- a/tests/unit/test_pyrovision_burst_latch.cpp
++++ b/tests/unit/test_pyrovision_burst_latch.cpp
+@@ -645,8 +645,9 @@ TEST(PyrovisionBurstLatch, AProvisionalClockDoesntRestartForARepeatAboutAKeyfram
+ }
+ 
+ TEST(PyrovisionBurstLatch, CountingTheLiftsFramesFromTheLastLossIsAnOption) {
+-  // Decision D-3 (pending): the owner's "120 clean frames" counted from the last loss. The default
+-  // (Rubylight's) counts from the latch; the option is the sim's comparison arm
++  // Decision D-3 (owner, 2026-11-11): the owner's "120 clean frames" counted from the last loss, the
++  // default from 0175 (test_pyrovision_latch_pace.cpp); counting from the latch (Rubylight's) is the
++  // option, the sim's comparison arm
+   for (const bool from_loss : {false, true}) {
+     rig_t r;
+     r.latch.count_lift_frames_from_loss(from_loss);
+diff --git a/tests/unit/test_pyrovision_fec_cap_wiring.py b/tests/unit/test_pyrovision_fec_cap_wiring.py
+index 0e1d282..e0f0646 100644
+--- a/tests/unit/test_pyrovision_fec_cap_wiring.py
++++ b/tests/unit/test_pyrovision_fec_cap_wiring.py
+@@ -114,7 +114,8 @@ follow = body(video, "static void follow_fec_frame_cap(const config_t &config, e
+ check("if (result == encode_session_t::fec_cap_e::later) {\n      return;\n    }" in follow
+       and follow.find("fec_cap_e::later") < follow.find("session.fec_frame_cap_bytes = wanted;"),
+       "video.cpp: a cap the encoder can't take yet is asked again with the next frame, not recorded")
+-override = body(video, "fec_cap_e set_fec_frame_cap(std::size_t full_fec_bytes, int fec_percent) override {", "void set_hdr_metadata(")
++override = body(video, "fec_cap_e set_fec_frame_cap(std::size_t full_fec_bytes, int fec_percent, bool latch_keyframe_cap = false) override {",
++                "void set_hdr_metadata(")
+ check("rule.fec_frame_bytes = full_fec_bytes;" in override and "rule.fec_percentage = fec_percent;" in override
+       and "pyrovision_vaapi_rate::set_target(va_rate.display, target)" in override and "return fec_cap_e::later;" in override
+       and "va_rule = rule;" in override, "video.cpp: FFmpeg VA-API follows the flag live through the HRD rewrite, and keeps it for set_bitrate")
+diff --git a/tests/unit/test_pyrovision_latch_pace.cpp b/tests/unit/test_pyrovision_latch_pace.cpp
+new file mode 100644
+index 0000000..57f58de
+--- /dev/null
++++ b/tests/unit/test_pyrovision_latch_pace.cpp
+@@ -0,0 +1,789 @@
++/**
++ * @file tests/unit/test_pyrovision_latch_pace.cpp
++ * @brief Pyrovision (N6, 0175): the pace latch acts. Its states through 0152's controller
++ *        (pyrovision_link_rate_signals.h's pace(), pacer_step(), pace_changed()), 0152's `external`,
++ *        hold_probes and resume (pyrovision_wifi_pacing.h), the `restored` time-only fence
++ *        (pyrovision_link_rate.h's on_pacer_restored, through signals_t), decisions D-3 and D-4 as
++ *        the defaults, and the keyframe cap field (pyrovision_fec_cap.h, pyrovision_avcodec_rate's
++ *        va_hrd_buffer_bits). Each neutrality item for a session N6 isn't wired into (our TV's) is
++ *        a test here or the differential (0152's and 0146's own tests and traces, unchanged).
++ *
++ * Design §5's list (the 0170 half is in test_pyrovision_link_rate.cpp's PyrovisionLinkRateRestored
++ * and PyrovisionLinkRateDefer): an N6 cut and a bad 0152 window in one tick are one cut; deferred
++ * evidence counts after `restored` and is dropped after a kept cut; a probe that fails fences; a 0152
++ * cut inside the watch: the watch still fails; a lift stops 0152; the sustained re-latch resumes it
++ * with a fence. The fixed and adaptive latched cases (an overshooting encoder under the link, at
++ * 0152's floor) are 0172's sim arms, which run on 0175's code (test_pyrovision_link_rate_sim.cpp).
++ */
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++#include "src/pyrovision_avcodec_rate.h"
++#include "src/pyrovision_burst_latch.h"
++#include "src/pyrovision_fec_cap.h"
++#include "src/pyrovision_link_pacing.h"
++#include "src/pyrovision_link_rate.h"
++#include "src/pyrovision_link_rate_session.h"
++#include "src/pyrovision_link_rate_signals.h"
++#include "src/pyrovision_wifi_pacing.h"
++
++namespace {
++  namespace lr = pyrovision_link_rate;
++  namespace bl = pyrovision_burst_latch;
++  namespace lrs = pyrovision_link_rate_session;
++  namespace sig = pyrovision_link_rate_signals;
++  namespace wp = pyrovision_wifi_pacing;
++  namespace fc = pyrovision_fec_cap;
++  namespace ar = pyrovision_avcodec_rate;
++  using namespace std::chrono_literals;
++  using time_point = lr::time_point;
++
++  const time_point t0 = time_point {} + 1000h;
++  const auto period = std::chrono::microseconds(16'667);
++
++  // --- 0152's controller: external, hold_probes, resume ---
++
++  /// 0152's controller per 100 ms, as its own tests drive it (cumulative counters)
++  struct pacer_t {
++    wp::controller_t c;
++    time_point now = t0;
++    wp::sample_t s;
++    std::vector<wp::change_t> changes;
++
++    explicit pacer_t(const int start_kbps = 100000, const bool estimated = true) {
++      c.start(now, start_kbps, 780000, 0, 0, estimated, 48000, false);
++    }
++
++    /// One 100 ms step at @p loss; the change it made, if any
++    std::optional<wp::change_t> step(const double loss, const std::uint64_t large = 0) {
++      now += 100ms;
++      s.packets += 400;
++      s.bytes += 400 * 1408;
++      s.frames += 6;
++      s.lost_packets += std::uint64_t(std::lround(400 * loss));
++      s.large_frames += large;
++      s.unasked_large_frames += large;
++      s.rtt_ms = 4;
++      s.ack_age_ms = 50;
++      s.demand_kbps = 48000;
++      s.fps = 60;
++      s.fec_percent = 20;
++      s.now = now;
++      if (!c.due(now)) {
++        return std::nullopt;
++      }
++      const auto change = c.tick(s);
++      if (change) {
++        changes.push_back(*change);
++      }
++      return change;
++    }
++
++    void run(const double seconds, const double loss) {
++      for (int i = 0; i < int(std::lround(seconds * 10)); ++i) {
++        step(loss);
++      }
++    }
++
++    std::size_t count(const wp::reason_e reason) const {
++      return std::size_t(std::count_if(changes.begin(), changes.end(), [reason](const auto &c) {
++        return c.reason == reason;
++      }));
++    }
++  };
++
++  bool is_cut(const std::optional<wp::change_t> &c) {
++    return c && (c->reason == wp::reason_e::loss || c->reason == wp::reason_e::heavy_loss || c->reason == wp::reason_e::rtt);
++  }
++
++  TEST(PyrovisionLatchPace, AnN6CutAndABad0152WindowInOneTickAreOneCut) {
++    // Design §5: when N6 cuts, 0152 discards the window in progress, fences and drops a pending
++    // experiment; the sender ticks N6 first, so a bad 0152 window in the same tick never also cuts
++    // (The real sender ticks 0152 at a frame's pop, before N6's tick at its first block, so a 0152
++    // tick sees an N6 cut of the same frame only at its next tick, up to 100 ms later; review D1's
++    // M1, a requirement for 0176. This test is 0152's rule: a cut counted before its tick)
++    pacer_t p;
++    p.run(16, 0);  // clean: probes above home
++    ASSERT_GT(p.c.pace_kbps(), p.c.snapshot(p.now).home_kbps);
++    // Find the tick where the loss cuts, on a copy
++    std::optional<int> cut_at;
++    {
++      auto probe = p;
++      for (int i = 0; i < 30 && !cut_at; ++i) {
++        if (is_cut(probe.step(0.05))) {
++          cut_at = i;
++        }
++      }
++    }
++    ASSERT_TRUE(cut_at);
++    auto with_n6 = p;
++    for (int i = 0; i < *cut_at; ++i) {
++      ASSERT_FALSE(is_cut(with_n6.step(0.05)));
++    }
++    const auto pace = with_n6.c.pace_kbps();
++    with_n6.s.external += 1;  // N6 cut since 0152's last tick
++    const auto change = with_n6.step(0.05);
++    EXPECT_FALSE(change) << "one cut: N6's";
++    EXPECT_EQ(with_n6.c.pace_kbps(), pace) << "the pace is kept";
++    EXPECT_FALSE(with_n6.c.cut_under_test());
++    EXPECT_FALSE(with_n6.c.probe_pending());
++    // Fenced (300 ms at a 4 ms round trip): the next window opens after the fence, so no window
++    // closes for 700 ms (without the fence: 500 ms)
++    for (int i = 1; i <= 6; ++i) {
++      EXPECT_FALSE(is_cut(with_n6.step(0.3))) << i;
++    }
++    EXPECT_TRUE(is_cut(with_n6.step(0.3))) << "the first window after the fence";
++  }
++
++  TEST(PyrovisionLatchPace, AnN6CutDropsA0152CutUnderTestAndAProbeLearningNothing) {
++    pacer_t p;
++    p.run(16, 0);
++    for (int i = 0; i < 30 && !p.c.cut_under_test(); ++i) {
++      p.step(0.05);
++    }
++    ASSERT_TRUE(p.c.cut_under_test());
++    const auto cuts = p.c.snapshot(p.now).cuts;
++    const auto restores = p.c.snapshot(p.now).restores;
++    const auto kept = p.c.tests_kept();
++    const auto pace = p.c.pace_kbps();
++    p.s.external += 1;
++    p.step(0.05);
++    EXPECT_FALSE(p.c.cut_under_test());
++    EXPECT_EQ(p.c.pace_kbps(), pace);
++    EXPECT_EQ(p.c.tests_kept(), kept) << "nothing learned: no kept test";
++    EXPECT_EQ(p.c.snapshot(p.now).restores, restores);
++    EXPECT_EQ(p.c.snapshot(p.now).cuts, cuts);
++    // A probe out: dropped, its pace kept (sample_t::external's rule)
++    pacer_t q;
++    for (int i = 0; i < 200 && !q.c.probe_pending(); ++i) {
++      q.step(0);
++    }
++    ASSERT_TRUE(q.c.probe_pending());
++    const auto probe_pace = q.c.pace_kbps();
++    q.s.external += 1;
++    q.step(0);
++    EXPECT_FALSE(q.c.probe_pending());
++    EXPECT_EQ(q.c.pace_kbps(), probe_pace);
++  }
++
++  TEST(PyrovisionLatchPace, HoldProbesPausesA0152ProbeAndKeepsItsCleanTime) {
++    // Design §5: one probe at a time across N6 and 0152. A pause: the probe waits while N6 has a
++    // step out and goes at the next tick after it (the clean time kept: no whole hold again)
++    pacer_t control;
++    std::optional<time_point> first_probe;
++    for (int i = 0; i < 200 && !first_probe; ++i) {
++      if (const auto c = control.step(0); c && c->reason == wp::reason_e::probe) {
++        first_probe = control.now;
++      }
++    }
++    ASSERT_TRUE(first_probe);
++    pacer_t held;
++    held.s.hold_probes = true;
++    for (int i = 0; i < 200; ++i) {
++      const auto c = held.step(0);
++      ASSERT_FALSE(c && c->reason == wp::reason_e::probe) << "held";
++      if (held.now >= *first_probe + 3s) {
++        break;
++      }
++    }
++    held.s.hold_probes = false;
++    // The next window (500 ms), not a whole hold (4 s) later
++    std::optional<wp::change_t> c;
++    for (int i = 0; i < 5 && !c; ++i) {
++      c = held.step(0);
++    }
++    ASSERT_TRUE(c);
++    EXPECT_EQ(c->reason, wp::reason_e::probe) << "within one window of the release";
++  }
++
++  TEST(PyrovisionLatchPace, ExternalAndHoldProbesAtTheirDefaultsChangeNothing) {
++    // Neutrality: a session N6 isn't wired into (our TV's) gives 0 and false: 0152 decides as before.
++    // (A smoke test: the proof is 0152's own 72 tests and its 457-line debug trace, identical
++    // against release 40's header)
++    pacer_t a;
++    pacer_t b;
++    const auto loss_at = [](int i) {
++      return i % 97 < 6 ? 0.06 : i % 131 < 3 ? 0.2 : 0.0;
++    };
++    for (int i = 0; i < 1200; ++i) {
++      b.s.external = 0;
++      b.s.hold_probes = false;
++      const auto x = a.step(loss_at(i), i % 40 == 0);
++      const auto y = b.step(loss_at(i), i % 40 == 0);
++      ASSERT_EQ(x.has_value(), y.has_value()) << i;
++      if (x) {
++        EXPECT_EQ(x->reason, y->reason);
++        EXPECT_EQ(x->to_kbps, y->to_kbps);
++      }
++    }
++    EXPECT_GT(a.changes.size(), 10u);
++  }
++
++  TEST(PyrovisionLatchPace, ResumeFencesAndLearnsTheRoundTripAgainKeepingKneeHomeAndTolerance) {
++    pacer_t p;
++    p.run(16, 0);
++    // A failed probe above home leaves a knee; a cut that didn't help leaves a tolerated level
++    for (int i = 0; i < 400 && p.count(wp::reason_e::probe_failed) == 0; ++i) {
++      p.step(p.c.probe_pending() ? 0.05 : 0);
++    }
++    ASSERT_GT(p.count(wp::reason_e::probe_failed), 0u);
++    const auto before = p.c.snapshot(p.now);
++    ASSERT_GT(before.knee_kbps, 0);
++    ASSERT_GT(before.rtt_floor_ms, 0u);
++    // Stopped (the lift: no ticks), then resumed on the sustained re-latch
++    p.now += 30s;
++    p.c.resume(p.now);
++    const auto after = p.c.snapshot(p.now);
++    EXPECT_EQ(after.rtt_floor_ms, 0u) << "a fresh round-trip floor";
++    EXPECT_EQ(after.home_kbps, before.home_kbps);
++    EXPECT_EQ(after.home_percent, before.home_percent);
++    EXPECT_EQ(after.floor_kbps, before.floor_kbps);
++    EXPECT_DOUBLE_EQ(after.tolerated_loss, before.tolerated_loss);
++    EXPECT_EQ(p.c.snapshot(p.now - 30s + 1ms).knee_kbps, before.knee_kbps) << "the knee is kept (until its own hold ends)";
++    EXPECT_FALSE(p.c.cut_under_test());
++    EXPECT_FALSE(p.c.probe_pending());
++    // The fence (300 ms on the fresh floor): heavy loss right after the resume closes no window for
++    // 700 ms (without the fence: 600 ms, the first tick only opening one)
++    for (int i = 1; i <= 6; ++i) {
++      EXPECT_FALSE(is_cut(p.step(0.3))) << i;
++    }
++  }
++
++  TEST(PyrovisionLatchPace, ResumeStartsTheRunsOfBadWindowsAgain) {
++    // Review D1's L6 (K6): a bad window at home before the lift and one after the resume are not "a
++    // second bad window in a row" (which cuts at home)
++    const auto bad_then = [](const bool resume) {
++      pacer_t p(100000, true);  // home 100000, the pace at home
++      p.run(1, 0);  // windows close at 0.6 s and 1.1 s; the steps to 1.6 s make the next one bad
++      for (int i = 0; i < 6; ++i) {
++        EXPECT_FALSE(is_cut(p.step(0.05))) << "one bad window at home waits";
++      }
++      if (resume) {
++        p.now += 20s;
++        p.c.resume(p.now);
++      }
++      bool cut = false;
++      for (int i = 0; i < 8; ++i) {
++        cut = cut || is_cut(p.step(0.05));
++      }
++      return cut;
++    };
++    EXPECT_TRUE(bad_then(false)) << "control: a second bad window in a row cuts at home";
++    EXPECT_FALSE(bad_then(true)) << "after resume the run starts again";
++  }
++
++  TEST(PyrovisionLatchPace, ResumeDuringAProbePutsItsPaceBack) {
++    pacer_t p;
++    for (int i = 0; i < 200 && !p.c.probe_pending(); ++i) {
++      p.step(0);
++    }
++    ASSERT_TRUE(p.c.probe_pending());
++    const auto probe_pace = p.c.pace_kbps();
++    p.now += 20s;
++    p.c.resume(p.now);
++    EXPECT_FALSE(p.c.probe_pending());
++    EXPECT_LT(p.c.pace_kbps(), probe_pace);
++    // Never started: nothing to resume
++    wp::controller_t idle;
++    idle.resume(t0);
++    EXPECT_FALSE(idle.started());
++  }
++
++  // --- The latch's states (signals_t, the real latch) ---
++
++  lrs::eligibility_t parts(const lrs::rate_e rate, const bool latch) {
++    lrs::eligibility_t e;
++    e.rate = rate;
++    e.rate_reason = rate == lrs::rate_e::none ? "disabled" : "eligible";
++    e.latch = latch;
++    e.latch_reason = latch ? "eligible" : "paced";
++    return e;
++  }
++
++  lr::stream_t stream_of(const bool reports = true) {
++    lr::stream_t s;
++    s.bitrate_kbps = 20000;
++    s.fec_reports = reports;
++    s.packets.min_parity = 2;
++    s.rate_control = lr::rate_control_e::bitrate;
++    return s;
++  }
++
++  /// A session's signals, a frame every period: what the sender would do with each
++  struct session_t {
++    sig::signals_t<> s;
++    time_point now = t0;
++    std::uint32_t frame = 0;
++    lrs::rate_e rate = lrs::rate_e::none;
++    sig::pacer_t pacer;
++
++    explicit session_t(const bool latch = true, const lrs::rate_e r = lrs::rate_e::none):
++        rate {r} {
++      s.start(stream_of(), latch);
++    }
++
++    sig::tick_in_t tick() const {
++      sig::tick_in_t t;
++      t.now = now;
++      t.parts = parts(rate, true);
++      t.rate_control = lr::rate_control_e::bitrate;
++      t.fec = 20;
++      t.period = period;
++      t.current_kbps = 20000;
++      t.rtt = 4ms;
++      t.ack_age = 20ms;
++      t.pacer = pacer;
++      return t;
++    }
++
++    /// One frame: the tick, then its record (as stream.cpp's link_rate_frame); @return its number
++    std::uint32_t send(const bool keyframe = false, const bool large = false, const std::uint32_t wire_bytes = 44'000) {
++      now += period;
++      s.tick(tick());
++      sig::frame_t f;
++      f.frame = ++frame;
++      f.keyframe = keyframe;
++      f.large = large || keyframe;
++      f.unasked = f.large;
++      f.packets = wire_bytes / 1100;
++      f.wire_bytes = wire_bytes;
++      f.payload_bytes = wire_bytes;
++      f.at = now;
++      s.sent(f);
++      return frame;
++    }
++
++    void run(const double seconds) {
++      const auto end = now + std::chrono::duration_cast<lr::duration>(std::chrono::duration<double>(seconds));
++      while (now < end) {
++        send();
++      }
++    }
++
++    /// A refused keyframe: provisional from none, sustained once lifted
++    void refuse_keyframe() {
++      const auto k = send(true, true, 1'100'000);
++      s.refused(k, now + 1ms);
++    }
++  };
++
++  TEST(PyrovisionLatchPace, EachLatchStatePacesItsFrames) {
++    session_t d;
++    d.run(1);
++    EXPECT_EQ(d.s.pace(false, d.now), sig::pace_e::none);
++    EXPECT_EQ(d.s.pace(true, d.now), sig::pace_e::none);
++    d.refuse_keyframe();
++    ASSERT_EQ(d.s.latch().state(), bl::state_e::provisional);
++    EXPECT_EQ(d.s.pace(false, d.now), sig::pace_e::pacer);
++    EXPECT_EQ(d.s.pace(true, d.now), sig::pace_e::pacer);
++    d.run(10.5);
++    ASSERT_EQ(d.s.latch().state(), bl::state_e::lifted);
++    EXPECT_EQ(d.s.pace(false, d.now), sig::pace_e::none) << "ordinary frames unpaced again";
++    EXPECT_EQ(d.s.pace(true, d.now), sig::pace_e::keyframe_link) << "large frames at the keyframe link's pace";
++    d.refuse_keyframe();
++    ASSERT_EQ(d.s.latch().state(), bl::state_e::sustained);
++    EXPECT_EQ(d.s.pace(false, d.now), sig::pace_e::pacer);
++    d.run(60);
++    EXPECT_EQ(d.s.latch().state(), bl::state_e::sustained) << "for the rest of the session";
++    EXPECT_EQ(d.s.pace(false, d.now), sig::pace_e::pacer);
++    // The latch off (wifi_pacing = off, already paced): never
++    session_t off(false, lrs::rate_e::observe);
++    off.run(1);
++    const auto k = off.send(true, true, 1'100'000);
++    off.s.refused(k, off.now + 1ms);
++    EXPECT_EQ(off.s.latch().state(), bl::state_e::none);
++    EXPECT_EQ(off.s.pace(true, off.now), sig::pace_e::none);
++  }
++
++  TEST(PyrovisionLatchPace, D4IsTheDefaultLiftedPacesTheDrainWindowAndTheOptionRemains) {
++    for (const bool drain : {true, false}) {
++      session_t d;
++      if (!drain) {
++        d.s.lifted_paces_drain(false);
++      }
++      d.run(1);
++      d.refuse_keyframe();
++      d.run(10.5);
++      ASSERT_EQ(d.s.latch().state(), bl::state_e::lifted);
++      // A 1 MB keyframe at 24 Mbit/s (20 Mbps with 20 % FEC) drains for about 333 ms
++      d.send(true, true, 1'000'000);
++      const auto sent = d.now;
++      EXPECT_EQ(d.s.pace(false, sent + 100ms), drain ? sig::pace_e::keyframe_link : sig::pace_e::none) << drain;
++      EXPECT_EQ(d.s.pace(false, sent + 300ms), drain ? sig::pace_e::keyframe_link : sig::pace_e::none) << drain;
++      EXPECT_EQ(d.s.pace(false, sent + 400ms), sig::pace_e::none) << drain;
++      EXPECT_EQ(d.s.pace(true, sent + 400ms), sig::pace_e::keyframe_link) << drain;
++    }
++  }
++
++  TEST(PyrovisionLatchPace, ADrainWindowOpensOnlyWhileLifted) {
++    // Review D1's L6 (K7): a large frame sent while provisional, just before the lift, doesn't pace
++    // the lifted ordinary frames after it
++    session_t d;
++    d.run(1);
++    d.refuse_keyframe();
++    const auto latched = d.now;
++    while (d.now < latched + 10s - 3 * period) {
++      d.send();
++    }
++    ASSERT_EQ(d.s.latch().state(), bl::state_e::provisional);
++    d.send(false, true, 1'000'000);  // a large frame: its window would be about 333 ms
++    const auto large_at = d.now;
++    while (d.s.latch().state() == bl::state_e::provisional && d.now < large_at + 200ms) {
++      d.send();
++    }
++    ASSERT_EQ(d.s.latch().state(), bl::state_e::lifted);
++    EXPECT_EQ(d.s.pace(false, d.now), sig::pace_e::none);
++    EXPECT_EQ(d.s.pace(false, large_at + 300ms), sig::pace_e::none);
++  }
++
++  TEST(PyrovisionLatchPace, D3IsTheDefaultTheLiftsFramesCountFromTheLastLoss) {
++    // As 0171's CountingTheLiftsFramesFromTheLastLossIsAnOption, with no option set: the 120 frames
++    // count from the last loss (a still picture's 2 frames a second doesn't lift in 10 s)
++    bl::latch_t latch {true, true};
++    std::uint32_t frame = 0;
++    time_point now = t0;
++    const auto send = [&](const bool keyframe) {
++      ++frame;
++      now += period;
++      latch.sent(frame, keyframe, bl::keyframe_e::client, now);
++    };
++    send(true);
++    for (int i = 0; i < 300; ++i) {
++      send(false);
++    }
++    send(true);
++    ASSERT_TRUE(latch.unrecoverable(frame, period, now));
++    for (int i = 0; i < 540; ++i) {
++      send(false);
++    }
++    EXPECT_FALSE(latch.unrecoverable(frame, period, now));
++    const auto lost = now;
++    std::optional<bl::change_t> c;
++    for (int i = 1; i <= 20 && !c; ++i) {
++      frame += 1;
++      now = lost + 500ms * i;
++      latch.sent(frame, false, bl::keyframe_e::client, now);
++      c = latch.tick(now);
++    }
++    EXPECT_FALSE(c.has_value()) << "D-3: counted from the last loss";
++  }
++
++  TEST(PyrovisionLatchPace, PaceChangedOnEachTransitionAndNotOnARepeat) {
++    using s = bl::state_e;
++    EXPECT_TRUE(sig::pace_changed(s::none, s::provisional));
++    EXPECT_TRUE(sig::pace_changed(s::provisional, s::lifted));
++    EXPECT_TRUE(sig::pace_changed(s::lifted, s::sustained));
++    EXPECT_FALSE(sig::pace_changed(s::provisional, s::provisional));
++    EXPECT_FALSE(sig::pace_changed(s::sustained, s::sustained));
++    EXPECT_FALSE(sig::pace_changed(s::provisional, s::sustained)) << "every frame paced either way";
++  }
++
++  TEST(PyrovisionLatchPace, PacerStepStartsStopsAndResumes) {
++    using s = bl::state_e;
++    using st = sig::pacer_step_e;
++    EXPECT_EQ(sig::pacer_step(s::none, s::none, false), st::none);
++    EXPECT_EQ(sig::pacer_step(s::none, s::provisional, false), st::start);
++    EXPECT_EQ(sig::pacer_step(s::provisional, s::provisional, true), st::none);
++    EXPECT_EQ(sig::pacer_step(s::provisional, s::lifted, true), st::stop);
++    EXPECT_EQ(sig::pacer_step(s::lifted, s::lifted, true), st::none) << "stopped: no ticks";
++    EXPECT_EQ(sig::pacer_step(s::lifted, s::sustained, true), st::resume);
++    EXPECT_EQ(sig::pacer_step(s::sustained, s::sustained, true), st::none);
++    // The lift and the re-latch between two of the sender's frames: resumed all the same (review D1's L4)
++    EXPECT_EQ(sig::pacer_step(s::provisional, s::sustained, true), st::resume);
++  }
++
++  // --- What the controller hears (a recording stand-in) ---
++
++  std::vector<std::string> calls;
++
++  struct fake_controller_t {
++    bool step_out = false;
++    fake_controller_t() = default;
++
++    fake_controller_t(const bool, const lr::stream_t &, const int, const lr::duration) {}
++
++    void on_sent(std::uint32_t, std::uint32_t, std::uint32_t, time_point, bool) {}
++
++    void on_status(const lr::report_t &, time_point) {}
++
++    void on_unrecoverable(std::uint32_t, bool, time_point) {}
++
++    void on_keyframe_sent(std::uint32_t, time_point) {}
++
++    void on_send_loss(std::uint32_t, time_point) {}
++
++    void on_keyframe_request(bool, time_point, bool) {}
++
++    void on_invalidation(std::uint64_t, std::uint64_t, bool, time_point, bool) {}
++
++    void on_latch(time_point, bool was_fast, bool is_new) {
++      calls.push_back(std::string("on_latch:") + (was_fast ? "fast" : "same") + (is_new ? ":new" : ""));
++    }
++
++    void on_unlatch(time_point, bool now_fast) {
++      calls.push_back(std::string("on_unlatch:") + (now_fast ? "fast" : "same"));
++    }
++
++    void on_outside_fence(time_point) {
++      calls.push_back("on_outside_fence");
++    }
++
++    void on_pacer_restored(time_point) {
++      calls.push_back("on_pacer_restored");
++    }
++
++    void on_ping(time_point) {}
++
++    bool probe_unconfirmed(time_point) const {
++      return step_out;
++    }
++
++    std::optional<std::uint32_t> tick(const lr::tick_t &t) {
++      calls.push_back(std::string("tick") + (t.defer ? ":defer" : ""));
++      return std::nullopt;
++    }
++
++    std::optional<lr::change_t> take_change() {
++      return std::nullopt;
++    }
++
++    std::optional<time_point> last_evidence() const {
++      return std::nullopt;
++    }
++
++    lr::snapshot_t snapshot() const {
++      return {};
++    }
++  };
++
++  using fake_t = sig::signals_t<fake_controller_t>;
++
++  sig::tick_in_t fake_tick(const time_point now, const sig::pacer_t &pacer = {}) {
++    sig::tick_in_t t;
++    t.now = now;
++    t.parts = parts(lrs::rate_e::apply, true);
++    t.rate_control = lr::rate_control_e::bitrate;
++    t.period = period;
++    t.current_kbps = 20000;
++    t.pacer = pacer;
++    return t;
++  }
++
++  TEST(PyrovisionLatchPace, TheControllerIsToldThePaceChangedOnEachTransition) {
++    fake_t s;
++    s.start(stream_of(), true);
++    s.tick(fake_tick(t0));
++    std::uint32_t frame = 0;
++    time_point now = t0;
++    const auto send = [&](const bool key) {
++      sig::frame_t f;
++      f.frame = ++frame;
++      f.keyframe = key;
++      f.large = key;
++      f.packets = key ? 1000 : 40;
++      f.wire_bytes = f.packets * 1100;
++      now += period;
++      f.at = now;
++      s.tick(fake_tick(now));
++      s.sent(f);
++    };
++    send(true);
++    for (int i = 0; i < 60; ++i) {
++      send(false);
++    }
++    calls.clear();
++    send(true);
++    s.refused(frame, now + 1ms);  // provisional
++    for (int i = 0; i < 700; ++i) {
++      send(false);  // lifted
++    }
++    send(true);
++    s.refused(frame, now + 1ms);  // sustained
++    std::vector<std::string> latches;
++    std::copy_if(calls.begin(), calls.end(), std::back_inserter(latches), [](const std::string &c) {
++      return c.rfind("on_latch", 0) == 0 || c.rfind("on_unlatch", 0) == 0;
++    });
++    EXPECT_EQ(latches, (std::vector<std::string> {"on_latch:fast:new", "on_unlatch:fast", "on_latch:fast:new"}));
++    const auto notes = s.take_notes();
++    ASSERT_GE(notes.size(), 3u);
++    EXPECT_EQ(sig::note_text(notes[0]), "pace latch none -> provisional: a keyframe was lost on send (every frame paced)");
++    EXPECT_EQ(sig::note_text(notes[1]), "pace latch provisional -> lifted (keyframes and other large frames paced)");
++    EXPECT_EQ(sig::note_text(notes[2]), "pace latch lifted -> sustained: a keyframe was lost on send (every frame paced)");
++  }
++
++  TEST(PyrovisionLatchPace, A0152RestoreGivesOneTimeOnlyFenceAfterTheOutsideFence) {
++    fake_t s;
++    s.start(stream_of(), true);
++    s.tick(fake_tick(t0));
++    calls.clear();
++    sig::pacer_t pacer;
++    pacer.running = true;
++    pacer.restores = 1;
++    auto t = fake_tick(t0 + 100ms, pacer);
++    t.outside_fence = true;
++    s.tick(t);
++    EXPECT_EQ(calls, (std::vector<std::string> {"on_outside_fence", "on_pacer_restored", "tick"}));
++    calls.clear();
++    s.tick(fake_tick(t0 + 200ms, pacer));  // the same count: nothing more
++    EXPECT_EQ(calls, (std::vector<std::string> {"tick"}));
++    calls.clear();
++    pacer.restores = 2;
++    s.tick(fake_tick(t0 + 300ms, pacer));
++    EXPECT_EQ(calls, (std::vector<std::string> {"on_pacer_restored", "tick"}));
++    // A lift's cleared view keeps the count (the sender carries it): no fence from the stop
++    calls.clear();
++    sig::pacer_t stopped;
++    stopped.restores = 2;
++    s.tick(fake_tick(t0 + 400ms, stopped));
++    EXPECT_EQ(calls, (std::vector<std::string> {"tick"}));
++  }
++
++  TEST(PyrovisionLatchPace, ALiftStops0152SoN6NoLongerWaitsForIt) {
++    // Design §5: a lift stops 0152; the sender clears the view N6 reads, so a cut 0152 had under
++    // test when it stopped doesn't hold N6 (the controller's tick without defer)
++    fake_t s;
++    s.start(stream_of(), true);
++    sig::pacer_t testing;
++    testing.running = true;
++    testing.cut_under_test = true;
++    calls.clear();
++    s.tick(fake_tick(t0, testing));
++    EXPECT_EQ(calls.back(), "tick:defer");
++    sig::pacer_t stopped;  // pacer_step_e::stop: the view cleared
++    s.tick(fake_tick(t0 + 17ms, stopped));
++    EXPECT_EQ(calls.back(), "tick");
++    // And the restore count isn't a fence: 0 seen, 0 now
++    EXPECT_EQ(std::count(calls.begin(), calls.end(), "on_pacer_restored"), 0);
++  }
++
++  TEST(PyrovisionLatchPace, HoldProbesFollowsTheControllersStepAndExternalStaysZeroWithNothingApplied) {
++    fake_t s;
++    s.start(stream_of(), true);
++    EXPECT_FALSE(s.hold_probes(t0)) << "no controller yet";
++    s.tick(fake_tick(t0));
++    EXPECT_FALSE(s.hold_probes(t0));
++    s.controller().step_out = true;
++    EXPECT_TRUE(s.hold_probes(t0));
++    EXPECT_EQ(s.external(), 0u);
++    // The real controller and real loss, observed: decisions, but no cut applied, so 0152 hears none
++    session_t d(true, lrs::rate_e::apply);
++    d.run(3);
++    for (int i = 0; i < 6; ++i) {
++      const auto f = d.send();
++      d.s.report(lr::report_t {f, 40, 8, 20, 2}, f, true, d.now + 5ms);
++      d.run(0.2);
++    }
++    d.run(2);
++    EXPECT_GT(d.s.snapshot().cuts, 0u);
++    EXPECT_EQ(d.s.external(), 0u);
++    EXPECT_FALSE(d.s.hold_probes(d.now));
++  }
++
++  TEST(PyrovisionLatchPace, A0152CutInsideTheWatchStillFailsTheWatch) {
++    // Design §5: for 4 s after a latch that paces, a watch-failed cut doesn't wait for 0152's
++    // test: its question is whether pacing, 0152's included, helped
++    session_t d(true, lrs::rate_e::apply);
++    d.pacer.running = true;
++    d.run(2);
++    d.refuse_keyframe();
++    ASSERT_EQ(d.s.latch().state(), bl::state_e::provisional);
++    ASSERT_TRUE(d.s.controller().fence_at());
++    d.pacer.cut_under_test = true;  // 0152 cut and waits for its test
++    d.run(0.7);  // past the latch's own fence
++    for (int i = 0; i < 2; ++i) {
++      const auto f = d.send();
++      d.s.report(lr::report_t {f, 40, 8, 20, 2}, f, true, d.now + 5ms);
++      d.run(0.4);
++    }
++    d.run(0.3);
++    const auto snap = d.s.snapshot();
++    ASSERT_GE(snap.decisions, 1u) << "the watch failed: no wait for 0152";
++    ASSERT_TRUE(snap.last);
++    EXPECT_LE(snap.last->change.to_kbps, 20000u / 2) << "the failed watch's cut";
++    // The same without the latch watch (no latch): N6 holds the evidence for 0152's test
++    session_t w(false, lrs::rate_e::apply);
++    w.pacer.running = true;
++    w.run(2);
++    w.pacer.cut_under_test = true;
++    for (int i = 0; i < 3; ++i) {
++      const auto f = w.send();
++      w.s.report(lr::report_t {f, 40, 8, 20, 2}, f, true, w.now + 5ms);
++      w.run(0.1);
++    }
++    w.run(0.5);
++    EXPECT_EQ(w.s.snapshot().decisions, 0u) << "deferred";
++  }
++
++  // --- The keyframe cap field (0146's encoder_cap_t, 0043's cap; design §3.2's D6) ---
++
++  TEST(PyrovisionLatchPace, TheLatchCapFollows0146sCapBothWaysAndIsOffUnset) {
++    fc::encoder_cap_t cap;
++    EXPECT_TRUE(cap.holding());
++    EXPECT_FALSE(cap.latch_holding()) << "unset (every session N6 isn't wired into): nothing";
++    cap.latched.store(true);
++    EXPECT_TRUE(cap.latch_holding());
++    cap.capped.store(false);  // the link proven clean: off
++    EXPECT_FALSE(cap.latch_holding());
++    cap.capped.store(true);  // 0146's re-cap on loss: on again
++    EXPECT_TRUE(cap.latch_holding());
++    fc::encoder_cap_t test_off;
++    test_off.test_off = true;
++    test_off.latched.store(true);
++    EXPECT_FALSE(test_off.latch_holding());
++  }
++
++  TEST(PyrovisionLatchPace, TheVaapiBufferTakesTheLatchCapOnlyWhenSet) {
++    for (const bool own_buffer : {true, false}) {
++    ar::shape_t shape;
++    shape.no_rc_buf_limit = own_buffer;  // VA-API: FFmpeg's one second of buffer (else one frame)
++    for (const int kbps : {5000, 20000, 40000, 80000, 150000}) {
++      for (const int fec : {0, 20, 50}) {
++        for (const std::size_t fec_frame : {std::size_t(0), fc::full_fec_frame_bytes(1376, fec, 8)}) {
++          const auto fields = ar::fields_for(kbps, shape);
++          ar::va_buffer_rule_t rule;
++          rule.fec_percentage = fec;
++          rule.fec_frame_bytes = fec_frame;
++          const auto plain = ar::va_hrd_buffer_bits(fields, rule);
++          // Unset (every session but a latched one): as before
++          auto unset = rule;
++          unset.latch_keyframe_cap = false;
++          EXPECT_EQ(ar::va_hrd_buffer_bits(fields, unset), plain);
++          // Set: 0043's cap for twice the video, never raised; the FEC cap after it (the smaller wins)
++          auto latched = rule;
++          latched.latch_keyframe_cap = true;
++          const std::int64_t set = fields.set_rc_buffer_size ? fields.rc_buffer_size : 0;
++          const auto current = set > 0 ? set : fields.rc_max_rate > 0 ? fields.rc_max_rate : fields.bit_rate;
++          const auto link = wp::keyframe_link_bps(kbps, fec);
++          auto expect = std::min<std::int64_t>(current, pyrovision_link_pacing::paced_buffer_bits(link, 60, fec, fields.bit_rate, current));
++          if (fec_frame) {
++            expect = std::min(expect, pyrovision_fec_cap::capped_buffer_bits(expect, fec_frame, fields.bit_rate, 60));
++          }
++          EXPECT_EQ(ar::va_hrd_buffer_bits(fields, latched), expect) << kbps << " " << fec;
++          EXPECT_LE(ar::va_hrd_buffer_bits(fields, latched), plain);
++          // A link above (0040, or 0152's keyframe link) or the test switch: the latch adds nothing
++          auto linked = latched;
++          linked.link_bps = 100'000'000;
++          auto linked_plain = rule;
++          linked_plain.link_bps = 100'000'000;
++          EXPECT_EQ(ar::va_hrd_buffer_bits(fields, linked), ar::va_hrd_buffer_bits(fields, linked_plain));
++          auto off = latched;
++          off.keyframe_cap_off = true;
++          auto off_plain = rule;
++          off_plain.keyframe_cap_off = true;
++          EXPECT_EQ(ar::va_hrd_buffer_bits(fields, off), ar::va_hrd_buffer_bits(fields, off_plain));
++          if (own_buffer && kbps >= 40000 && fec_frame == 0) {
++            EXPECT_LT(ar::va_hrd_buffer_bits(fields, latched), plain) << "the cap bites on FFmpeg's own buffer " << kbps;
++          }
++        }
++      }
++    }
++    }
++  }
++}  // namespace
+diff --git a/tests/unit/test_pyrovision_link_rate.cpp b/tests/unit/test_pyrovision_link_rate.cpp
+index 54e6bb7..ec9574a 100644
+--- a/tests/unit/test_pyrovision_link_rate.cpp
++++ b/tests/unit/test_pyrovision_link_rate.cpp
+@@ -4300,3 +4300,111 @@ TEST(PyrovisionLinkRateLowest, TheRuleHoldsAfterAProbeFailsAtTheNewFec) {
+     EXPECT_EQ(again, 0u) << "fec 20 -> " << fec_after << ": " << rig.log();
+   }
+ }
++
++// ---- Pyrovision (N6, 0175): 0152's `restored`, a time-only fence (design §4.2, §5) ----
++
++TEST(PyrovisionLinkRateRestored, EvidenceHeldForThePacersTestCountsAfterRestored) {
++  // Design §5's unit test: deferred evidence counts after `restored` (and is dropped after a kept
++  // cut: EvidenceIsDroppedWhenThePacersChangeWasTheFix). The time-only fence clears nothing
++  rig_t rig(40'000);
++  rig.clean(2'000);
++  rig.defer = true;
++  rig.lose_three();
++  rig.clean(600);
++  ASSERT_TRUE(rig.changes.empty()) << rig.log();
++  ASSERT_TRUE(ta::triggered(rig.c, rig.now(), rig.fec));
++  rig.c.on_pacer_restored(rig.now());
++  EXPECT_TRUE(ta::triggered(rig.c, rig.now(), rig.fec)) << "the evidence held is kept";
++  rig.defer = false;
++  rig.clean(150);
++  ASSERT_EQ(rig.cuts(), 1u) << rig.log();
++  EXPECT_EQ(rig.changes[0].second.reason, "unrecoverable_frames");
++}
++
++TEST(PyrovisionLinkRateRestored, TheFenceHoldsNewEvidenceForFenceWaitOnly) {
++  rig_t rig(40'000);
++  rig.clean(2'000);
++  const auto at = rig.now();
++  rig.c.on_pacer_restored(at);
++  ASSERT_TRUE(rig.c.fence_at());
++  EXPECT_GE(*rig.c.fence_at(), at + lr::min_fence);
++  // Frames sent before the fence ends, reported lost: no evidence
++  EXPECT_FALSE(ta::counts(rig.c, rig.frame, rig.now()));
++  rig.lose_three();
++  rig.clean(100);
++  EXPECT_EQ(rig.cuts(), 0u) << rig.log();
++  // Past it, loss is evidence again
++  rig.clean(1'000);
++  rig.lose_three();
++  rig.clean(150);
++  EXPECT_EQ(rig.cuts(), 1u) << rig.log();
++}
++
++TEST(PyrovisionLinkRateRestored, ItKeepsTheLatchWatchAndItsVerdict) {
++  auto rig = reporting(58'988, true);
++  rig.c.on_latch(rig.now(), true, true);
++  rig.clean(20);
++  rig.c.on_keyframe_sent(rig.frame, rig.now());
++  rig.clean(80);
++  rig.c.on_keyframe_request(true, rig.now());
++  rig.clean(400);
++  rig.c.on_keyframe_request(true, rig.now());
++  ASSERT_TRUE(ta::latch_failed(rig.c));
++  rig.c.on_pacer_restored(rig.now());
++  EXPECT_TRUE(ta::latch_failed(rig.c));
++  EXPECT_TRUE(ta::watching(rig.c, rig.now()));
++  // Unlike an outside fence, the request already admitted is kept: the failed watch cuts deep on it
++  rig.clean(200);
++  ASSERT_EQ(rig.cuts(), 1u) << rig.log();
++  EXPECT_EQ(rig.changes[0].second.reason, "keyframe_requests") << rig.log();
++  EXPECT_LE(rig.changes[0].second.to_kbps, 58'988u / 2) << rig.log();
++}
++
++TEST(PyrovisionLinkRateRestored, ItMovesNoProbeStepAndNoOwnFenceBack) {
++  rig_t rig(40'000);
++  rig.clean(2'000);
++  rig.lose_three();
++  ASSERT_TRUE(until_probe(rig));
++  rig.clean(500);
++  const auto step = ta::first_step_at(rig.c);
++  const auto next = ta::next_probe(rig.c);
++  ASSERT_TRUE(step);
++  rig.c.on_pacer_restored(rig.now());
++  EXPECT_EQ(ta::first_step_at(rig.c), step);
++  EXPECT_EQ(ta::next_probe(rig.c), next);
++  EXPECT_TRUE(ta::probe_unconfirmed(rig.c, rig.now()));
++  // An own fence that ends later stays as it is
++  rig_t own(40'000);
++  own.clean(2'000);
++  own.lose_three();
++  own.clean(150);
++  ASSERT_EQ(own.cuts(), 1u) << own.log();
++  const auto fence = own.c.fence_at();
++  ASSERT_TRUE(fence);
++  own.c.on_pacer_restored(*fence - lr::min_fence - 1s);
++  EXPECT_EQ(own.c.fence_at(), fence);
++}
++
++TEST(PyrovisionLinkRateRestored, AFrameTheRecordDoesntHoldIsNoEvidenceUnderALatchWatchEither) {
++  // 0175's decision on review C2's L-6: such a frame (older than the ring, or sent before the
++  // controller started again) can't be shown to have been sent under the latch's pace, so it is no
++  // rate evidence and no watch event under a watch either (as a frame sent before the latch)
++  auto rig = reporting(58'988, true);
++  rig.c.on_latch(rig.now(), true, true);
++  rig.clean(700);  // past the latch's own fence, inside its watch
++  ASSERT_TRUE(ta::watching(rig.c, rig.now()));
++  const std::uint32_t unknown = rig.frame + 5000;  // never sent: not in the record
++  EXPECT_FALSE(ta::counts(rig.c, unknown, rig.now()));
++  unrecoverable(rig.c, unknown, rig.now());
++  rig.clean(300);
++  unrecoverable(rig.c, unknown + 1, rig.now());
++  EXPECT_FALSE(ta::latch_failed(rig.c));
++  rig.clean(300);
++  EXPECT_EQ(rig.cuts(), 0u) << rig.log();
++  // A frame sent under the latch still counts under the watch, guarded or not
++  rig.guard = true;
++  rig.clean(20);
++  EXPECT_TRUE(ta::counts(rig.c, rig.frame, rig.now()));
++  unrecoverable(rig.c, rig.frame, rig.now());
++  EXPECT_TRUE(ta::latch_failed(rig.c)) << "no keyframe through since the latch: it hasn't helped yet";
++}
+diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+index 571f24c..fe0fdb2 100644
+--- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+@@ -63,6 +63,9 @@ def load_n6_lines():
+ 
+ N6_LINES = load_n6_lines()
+ STREAM_0174 = N6_LINES["STREAM_0174"]  # 0174's inserted lines (the re-pinning rule)
++STREAM_0175 = N6_LINES["STREAM_0175"]  # 0175's inserted lines
++STREAM_0175_REPLACED = N6_LINES["STREAM_0175_REPLACED"]  # 0175's one changed release-36 line (0042's gate)
++VIDEO_0175 = N6_LINES["VIDEO_0175"]  # 0175's lines in make_avcodec_encode_session (the latch's keyframe cap)
+ RELEASE_38_0153 = N6_LINES["RELEASE_38_0153"]
+ 
+ ROOT = pathlib.Path(__file__).resolve().parents[2]
+@@ -264,8 +267,22 @@ pinned(body(stream, "  int fec_client_adapts_bitrate(const std::string &client_u
+ pinned(without(body(stream, "  void controlBroadcastThread(control_server_t *server) {", "  void recvThread(broadcast_ctx_t &ctx) {"),
+                STREAM_0174["controlBroadcastThread"], "stream.cpp controlBroadcastThread"),
+        "00d6bdf31fe6eb66fb59c5d9c6c32faaf6bc93dbb04603a74d403b17b0b54a29", "stream.cpp controlBroadcastThread (the reports, the requests, the round trip)")
+-pinned(without(body(stream, "  void videoSendThread(udp::socket &sock, safe::mail_raw_t::queue_t<video::packet_t> packets) {", "  void audioBroadcastThread("),
+-               STREAM_0174["videoSendThread"], "stream.cpp videoSendThread"),
++
++
++def put_back(text, pairs, where):
++    """text with each of an N6 patch's replaced lines put back (each new form there exactly once)"""
++    for new, old in pairs:
++        check(text.count(new) == 1, f"{where}: the replaced lines are there once ({text.count(new)}): {new.strip().splitlines()[-1][:80]}")
++        text = text.replace(new, old, 1)
++    return text
++
++
++# Re-pinned by 0175 too (its replaced line put back, its inserted lines taken out, then 0174's): the
++# digest is still release 36's
++video_send = body(stream, "  void videoSendThread(udp::socket &sock, safe::mail_raw_t::queue_t<video::packet_t> packets) {", "  void audioBroadcastThread(")
++video_send = without(put_back(video_send, STREAM_0175_REPLACED["videoSendThread"], "stream.cpp videoSendThread"), STREAM_0175["videoSendThread"],
++                     "stream.cpp videoSendThread (0175)")
++pinned(without(video_send, STREAM_0174["videoSendThread"], "stream.cpp videoSendThread"),
+        "96131a67b3878f8f22bfeec99ea160fd7ad054aa1823eadd956294d16c508417", "stream.cpp videoSendThread (the path, 0042, the classifier, 0152)")
+ 
+ # --- The takeover's callers ---
+@@ -303,7 +320,8 @@ AV_READ = """    // Pyrovision (N6): what the device's init_codec_options chose
+ """
+ AV_PUBLISH = """    publish_rate_control(config, encoder.name, device_rate_control);
+ """
+-pinned(without(avcodec, [AV_READ, AV_PUBLISH], "video.cpp make_avcodec_encode_session"), "f6e84dae343be550223a3e00ce8ab5a54effd386e68899884b8d9a65136fa962", "video.cpp make_avcodec_encode_session")
++pinned(without(without(avcodec, VIDEO_0175["make_avcodec_encode_session"], "video.cpp make_avcodec_encode_session (0175)"), [AV_READ, AV_PUBLISH],
++               "video.cpp make_avcodec_encode_session"), "f6e84dae343be550223a3e00ce8ab5a54effd386e68899884b8d9a65136fa962", "video.cpp make_avcodec_encode_session")
+ nvenc = body(video, "  std::unique_ptr<nvenc_encode_session_t> make_nvenc_encode_session(", "  using initialization_cancel_t")
+ NV_PUBLISH = """    // Pyrovision (N6): native NVENC is always CBR (nvenc_base.cpp)
+     publish_rate_control(client_config, "nvenc"sv, pyrovision_link_rate::rate_control_e::unknown);
+diff --git a/tests/unit/test_pyrovision_link_rate_signals.cpp b/tests/unit/test_pyrovision_link_rate_signals.cpp
+index 97c3e52..8003359 100644
+--- a/tests/unit/test_pyrovision_link_rate_signals.cpp
++++ b/tests/unit/test_pyrovision_link_rate_signals.cpp
+@@ -105,6 +105,14 @@ namespace {
+       calls.push_back("on_outside_fence");
+     }
+ 
++    void on_pacer_restored(time_point) {
++      calls.push_back("on_pacer_restored");
++    }
++
++    bool probe_unconfirmed(time_point) const {
++      return false;
++    }
++
+     void on_ping(time_point) {
+       calls.push_back("on_ping");
+     }
+@@ -242,7 +250,7 @@ namespace {
+     s.report(lr::report_t {10, 10, 2, 5, 1}, 10, true, t0 + 50ms);
+     // The guard is the frame's flag, recorded at on_sent: no call of its own here
+     EXPECT_EQ(calls, (std::vector<std::string> {"on_status:10", "latch.network_loss:10", "on_unrecoverable:10", "latch.unrecoverable:10",
+-                                                "on_latch:same:new"}));
++                                                "on_latch:fast:new"}));
+     // A loss the latch says isn't the network's (a host-change window): no E1, the latch still sees it
+     calls.clear();
+     s.latch().network = false;
+@@ -272,7 +280,7 @@ namespace {
+     calls.clear();
+     s.latch().next = bl::change_t {bl::state_e::none, bl::state_e::provisional, bl::trigger_e::repeated_request};
+     s.requested(t0 + 10ms);
+-    EXPECT_EQ(calls, (std::vector<std::string> {"latch.requested", "on_keyframe_request:network", "on_latch:same:new"}));
++    EXPECT_EQ(calls, (std::vector<std::string> {"latch.requested", "on_keyframe_request:network", "on_latch:fast:new"}));
+     calls.clear();
+     s.latch().network = false;  // a decoder's re-ask
+     s.requested(t0 + 20ms, std::make_pair(std::uint64_t(5), std::uint64_t(9)));
+@@ -300,7 +308,7 @@ namespace {
+     s.latch().next = bl::change_t {bl::state_e::none, bl::state_e::provisional, bl::trigger_e::keyframe_refused};
+     s.refused(30, t0 + 1ms);
+     // A keyframe (large): no E3 (ordinary frames only, §4.1); the latch takes it
+-    EXPECT_EQ(calls, (std::vector<std::string> {"latch.refused_on_send:30", "on_latch:same:new"}));
++    EXPECT_EQ(calls, (std::vector<std::string> {"latch.refused_on_send:30", "on_latch:fast:new"}));
+     s.sent(frame_of(31, t0 + 600ms));
+     calls.clear();
+     s.refused(31, t0 + 601ms);
+@@ -606,20 +614,20 @@ namespace {
+     EXPECT_EQ(d.unkept_fences, 0u);
+   }
+ 
+-  // --- Nothing acts in 0174 ---
++  // --- 0174 decided, 0175 paces the latch, no rate is applied before 0176 ---
+ 
+-  TEST(PyrovisionLinkRateSignals, NothingActsIn0174) {
+-    static_assert(!sig::latch_paces, "0175 paces the latch");
++  TEST(PyrovisionLinkRateSignals, TheLatchPacesFrom0175NoRateIsApplied) {
++    static_assert(sig::latch_paces, "0175 paces the latch");
+     static_assert(!sig::rate_applies, "0176 applies the bitrate");
+-    // A latch tells the controller the pace didn't change: no own fence, no watch
++    // A lift tells the controller the pace changed (0175): an own fence
+     fake_t s;
+     s.start(stream_of(), true);
+     s.tick(tick_at(t0));
+     calls.clear();
+     s.latch().next = bl::change_t {bl::state_e::provisional, bl::state_e::lifted, std::nullopt};
+     s.report(lr::report_t {1, 10, 2, 0, 0}, 1, true, t0);
+-    EXPECT_EQ(calls.back(), "on_unlatch:same");
+-    // The real controller: a latch sets no fence before 0175
++    EXPECT_EQ(calls.back(), "on_unlatch:fast");
++    // The real controller: a latch that paces sets the own fence and the watch (0175)
+     sig::signals_t<> real;
+     real.start(stream_of(), true);
+     real.tick(tick_at(t0));
+@@ -630,7 +638,8 @@ namespace {
+     real.sent(frame_of(10, t0 + 220ms, true));
+     real.refused(10, t0 + 230ms);  // a refused keyframe: provisional
+     EXPECT_EQ(real.latch().state(), bl::state_e::provisional);
+-    EXPECT_FALSE(real.controller().fence_at().has_value());
++    EXPECT_TRUE(real.controller().fence_at().has_value());
++    EXPECT_EQ(real.external(), 0u);  // nothing applied: 0152 hears no N6 cut
+   }
+ 
+   // --- Off sessions: the record and the tick return early ---
+diff --git a/tests/unit/test_pyrovision_link_rate_signals_wiring.py b/tests/unit/test_pyrovision_link_rate_signals_wiring.py
+index 63fe102..b98d6e3 100644
+--- a/tests/unit/test_pyrovision_link_rate_signals_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_signals_wiring.py
+@@ -21,9 +21,16 @@ rules are tested by test_component_pyrovision_link_rate_signals):
+   (except while a restore is pending, which nothing arms before 0176).
+ - The ping and the round trip: an N6 session gets 0152's 100 ms ping and round-trip publication in
+   a second, gated `if` (release 36's conditions untouched); control_ping_ms is ENet's interval as set.
+-- Nothing acts: the bitrate is raised and pyro_bitrate_kbps written only by /bitrate and the
+-  takeover's restore (0173's counts), nothing arms a restore or on_applied, latch_paces and
+-  rate_applies are false, and N6's lines in wifi_pace only read 0152 (const accessors).
++- No rate is applied: the bitrate is raised and pyro_bitrate_kbps written only by /bitrate and the
++  takeover's restore (0173's counts), nothing arms a restore or on_applied, rate_applies is false,
++  and N6's lines in wifi_pace only read 0152 (const accessors) and count its `restored` changes.
++- The latch acts (0175): latch_paces is true; the sender's path is "an announced link or latched" (a
++  gated block after the classifier, link_rate_pace), 0042's gate the same condition (its one changed
++  release-36 line, pinned whole, its N6 operand a wired ternary); 0152 is started, stopped and resumed
++  only by link_rate_pace, with no estimate, radio or link and the mode wifi_pacing names, its lock
++  never under the FEC reports'; sample_t's external and hold_probes are set only for a wired session;
++  0146's `latched` field is set only there, and 0170's two L-6 lines and 0152's 0175 lines are the
++  ones pyrovision_n6_lines.py names.
+ - The classifier: an N6 session's frame is classified once, after 0042's and the refusal skips,
+   nudges excluded, by wifi_pace's own call for a session 0152 paces, else by N6's.
+ - Locks: N6's state under the FEC reports' lock, logged outside it; nothing of N6's takes the pace's
+@@ -63,6 +70,11 @@ STREAM_0174 = N6_LINES["STREAM_0174"]
+ HEADERS_0174 = N6_LINES["HEADERS_0174"]
+ HEADERS_0174_REPLACED = N6_LINES["HEADERS_0174_REPLACED"]
+ RELEASE_38_0153 = N6_LINES["RELEASE_38_0153"]
++STREAM_0175 = N6_LINES["STREAM_0175"]
++STREAM_0175_REPLACED = N6_LINES["STREAM_0175_REPLACED"]
++VIDEO_0175 = N6_LINES["VIDEO_0175"]
++HEADERS_0175 = N6_LINES["HEADERS_0175"]
++HEADERS_0175_REPLACED = N6_LINES["HEADERS_0175_REPLACED"]
+ 
+ ROOT = pathlib.Path(__file__).resolve().parents[2]
+ failures = []
+@@ -106,14 +118,17 @@ def in_order(text, parts, where):
+ # pyrovision_n6_lines.py says which lines are 0174's: a paired edit of the code and that file could
+ # otherwise pass every pin. Its data is pinned here, so such an edit must also edit this checker.
+ # Re-pin it deliberately when 0175 or 0176 add their lines (and say so in their README rows).
+-N6_LINES_DIGEST = "95fca6beee887cdd11ed04a4ced4eae2b2a76e0f1910ae0fe8baba853d536e23"
++# 0175 re-pinned it (0174's data as it was, 0175's beside it; README row 0175)
++N6_LINES_DIGEST = "a722492638593187fd8a36a966fcc43bf758e9d4a498a8aacd96c4d22c8e7454"
+ 
+ 
+-def lines_digest(stream_0174, headers_0174, headers_replaced, release_38):
+-    return hashlib.sha256(repr((stream_0174, headers_0174, headers_replaced, release_38)).encode("utf-8")).hexdigest()
++def lines_digest(stream_0174, headers_0174, headers_replaced, release_38, *later):
++    """0174's data, then each later patch's (0175's five dicts)"""
++    return hashlib.sha256(repr((stream_0174, headers_0174, headers_replaced, release_38) + tuple(later)).encode("utf-8")).hexdigest()
+ 
+ 
+-actual_digest = lines_digest(STREAM_0174, HEADERS_0174, HEADERS_0174_REPLACED, RELEASE_38_0153)
++LATER = (STREAM_0175, STREAM_0175_REPLACED, VIDEO_0175, HEADERS_0175, HEADERS_0175_REPLACED)
++actual_digest = lines_digest(STREAM_0174, HEADERS_0174, HEADERS_0174_REPLACED, RELEASE_38_0153, *LATER)
+ check(actual_digest == N6_LINES_DIGEST, f"pyrovision_n6_lines.py: its data differs from what this check pinned (sha256 {actual_digest}); "
+                                         "a change to 0174's pinned lines must re-pin it here")
+ check({k: len(v) for k, v in STREAM_0174.items()} == {"controlBroadcastThread": 4, "videoSendThread": 9, "control_server_t::iterate": 1,
+@@ -121,6 +136,12 @@ check({k: len(v) for k, v in STREAM_0174.items()} == {"controlBroadcastThread":
+       {k: len(v) for k, v in HEADERS_0174.items()} == {"src/pyrovision_wifi_pacing.h": 3, "src/pyrovision_fec_status.h": 3,
+                                                        "src/pyrovision_stream_timings.h": 2, "src/pyrovision_link_rate.h": 7},
+       "pyrovision_n6_lines.py: 0174's snippets per function and header")
++check({k: len(v) for k, v in STREAM_0175.items()} == {"videoSendThread": 5} and
++      {k: len(v) for k, v in STREAM_0175_REPLACED.items()} == {"videoSendThread": 1} and
++      {k: len(v) for k, v in VIDEO_0175.items()} == {"make_avcodec_encode_session": 2} and
++      {k: len(v) for k, v in HEADERS_0175.items()} == {"src/pyrovision_wifi_pacing.h": 6, "src/pyrovision_link_rate.h": 2} and
++      {k: len(v) for k, v in HEADERS_0175_REPLACED.items()} == {"src/pyrovision_link_rate.h": 2},
++      "pyrovision_n6_lines.py: 0175's snippets per function and header")
+ 
+ stream = read("src/stream.cpp")
+ signals = read("src/pyrovision_link_rate_signals.h")
+@@ -184,8 +205,8 @@ def flag_problems(texts):
+     if sorted(s for _, s in sites) != sorted(FLAG_SITES) or any(path != "src/stream.cpp" for path, _ in sites):
+         out.append(f"link_rate_wired is written other than once, at alloc's start (and its declaration): {sites}")
+     users = {path: t.count("link_rate_wired") for path, t in texts.items() if "link_rate_wired" in t}
+-    if users != {"src/stream.cpp": 20}:
+-        out.append(f"link_rate_wired appears outside stream.cpp's 20 known places: {users}")
++    if users != {"src/stream.cpp": 24}:
++        out.append(f"link_rate_wired appears outside stream.cpp's 24 known places (0174's 20, 0175's 4): {users}")
+     announce = [path for path, t in texts.items() for _ in ANNOUNCE_WRITE.finditer(t)]
+     if announce != ["src/stream.cpp"] or "      session->link_rate.announce = config.pyrovision_link_rate;\n" not in st:
+         out.append(f"the session's N6 record (link_rate.announce) is written other than once, at alloc: {announce}")
+@@ -294,6 +315,13 @@ check("if (session.link_rate_wired) {\n      std::lock_guard lg {session.fec_sta
+ 
+ 
+ WIRED = r"session(?:->|\.)link_rate_wired"
++# 0175: the one release-36 condition N6 widens (0042's gate, "an announced link or latched"): its text
++# pinned whole, its N6 operand a wired ternary defined just before it (checked below); our TV's
++# sessions see n6_paced false, so the condition is release 36's
++OR_GATES = {"if ((session->config.monitor.pyrovision_peer_link_bps || n6_paced) &&"}
++N6_PACED = ("      const bool n6_paced = session->link_rate_wired ? pyro_sender.n6_latch != pyrovision_burst_latch::state_e::none : false;\n"
++            "      if ((session->config.monitor.pyrovision_peer_link_bps || n6_paced) &&\n"
++            "          session->config.monitor.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT) {\n")
+ 
+ 
+ def positive_guard(condition):
+@@ -318,9 +346,9 @@ def ungated(text):
+     lines = text.split("\n")
+     skip_blocks = ("static void link_rate_signals_start(", "static void link_rate_report(", "static void link_rate_frame(",
+                    "static void link_rate_refused(", "static void link_rate_log(", "static std::size_t link_rate_block_packets(",
+-                   "const auto link_rate_sent = [](")
++                   "const auto link_rate_sent = [](", "const auto link_rate_pace = [](")
+     n6 = re.compile(r"\bn6_|(?<![\w:])link_rate_signals\b(?!_start)|link_rate_report\(|link_rate_sent\(|link_rate_refused\(|link_rate_frame\(|link_rate_block_packets\("
+-                    r"|pacer_view\(|outside_fence\(|tests_kept\(|large_frames\.sent\(packet|link_rate_log\(")
++                    r"|pacer_view\(|outside_fence\(|tests_kept\(|large_frames\.sent\(packet|link_rate_log\(|link_rate_pace\(|restored\(change\)")
+     allowed = ("pyro_control_ping_ms.store(", "pyro_control_ping_ms.load(", "link_rate_signals_start(*session);")
+     out = []
+     depth_skip = None
+@@ -335,7 +363,7 @@ def ungated(text):
+         # (the definitions are recognised in code, never in a comment: review C3's L-2)
+         if depth_skip is None and pending_skip is None and any(code.startswith(b) for b in skip_blocks):
+             pending_skip = depth
+-        if depth_skip is None and pending_skip is None and n6.search(code) and not any(a in code for a in allowed) and \
++        if depth_skip is None and pending_skip is None and n6.search(code) and not any(a in code for a in allowed) and code.strip() not in OR_GATES and \
+                 not re.match(r"^(///|\*|/\*\*)", stripped):
+             is_field = bool(stack) and stack[-1].startswith("struct") and \
+                 re.match(r"^[\w:<>, ]+\s+(?:n6_\w+|link_rate_signals)(\s*=\s*[^;]+|\s*\{[^}]*\})?;$", code.strip())
+@@ -377,6 +405,9 @@ check(not hot, f"stream.cpp: every N6 line on a session's path is under a positi
+ # an N6 line, as a paired edit of stream.cpp and pyrovision_n6_lines.py would, is caught by the scan
+ # itself (and the paired edit by the data digest above). Each precondition pins the site's text
+ AFTER = "        if (session.link_rate_wired) {\n          sender.n6_pacer = pyrovision_link_rate_signals::pacer_view(session.wifi_pacing);"
++PATH_GATE = "        if (session->link_rate_wired && !pyrowave_session && !session->config.monitor.pyrovision_peer_link_bps) {\n          const auto n6_datagram"
++SAMPLE_GATE = "    if (session.link_rate_wired) {\n      sample.external = session.link_rate_signals.external();"
++RESTORES = "        if (session.link_rate_wired) {\n          sender.n6_restores += pyrovision_link_rate_signals::restored(change) ? 1 : 0;"
+ ASKED = "      if (session->link_rate_wired) {\n        pyro_sender.n6_sender_asked"
+ IDR = "        if (session->link_rate_wired) {\n          session->link_rate_signals.requested(now);"
+ RFI = "        if (session->link_rate_wired) {\n          session->link_rate_signals.requested(now, std::make_pair("
+@@ -405,6 +436,15 @@ BYPASSES = {
+     "a comment naming a skipped block (review C3's L-2)": (IDR, "        {  // static void link_rate_log(\n          session->link_rate_signals.requested(now);"),
+     "negated conjunction": ("        if (session->link_rate_wired && !sender_refused) {\n          link_rate_report(",
+                             "        if (!(session->link_rate_wired && !sender_refused)) {\n          link_rate_report("),
++    # 0175's lines
++    "Q1 the latched path ungated": (PATH_GATE, PATH_GATE.replace("session->link_rate_wired && ", "")),
++    "Q2 the latched path negated": (PATH_GATE, PATH_GATE.replace("(session->link_rate_wired", "(!session->link_rate_wired")),
++    "Q3 the sample's N6 fields ungated": (SAMPLE_GATE, SAMPLE_GATE.replace("if (session.link_rate_wired) ", "")),
++    "Q4 the sample's N6 fields in an else": (SAMPLE_GATE, SAMPLE_GATE.replace("{\n", "{\n    } else {\n", 1)),
++    "Q5 wifi_pace's restore count negated": (RESTORES, RESTORES.replace("(session.link_rate_wired)", "(!session.link_rate_wired)")),
++    "Q6 0042's N6 operand inverted": (N6_PACED, N6_PACED.replace("= session->link_rate_wired ?", "= !session->link_rate_wired ?")),
++    "Q7 0042's N6 operand without its ternary": (N6_PACED, N6_PACED.replace("session->link_rate_wired ? pyro_sender.n6_latch != pyrovision_burst_latch::state_e::none : false",
++                                                                          "pyro_sender.n6_latch != pyrovision_burst_latch::state_e::none")),
+ }
+ for name, (gated, bypass) in BYPASSES.items():
+     check(stream.count(gated) == 1 and ungated(stream.replace(gated, bypass)) != [], f"the gate scan catches {name}")
+@@ -418,14 +458,20 @@ check(read("src/pyrovision_wifi_pacing.h").count(H1[0]) == 1 and read("src/pyrov
+       "the header bypasses' sites are there (0152's tick, 0170's on_unrecoverable)")
+ for name, (gated, bypass) in BYPASSES.items():
+     paired = {k: [t.replace(gated, bypass) for t in v] for k, v in STREAM_0174.items()}
+-    check(lines_digest(paired, HEADERS_0174, HEADERS_0174_REPLACED, RELEASE_38_0153) != N6_LINES_DIGEST or
+-          not any(gated in t for v in STREAM_0174.values() for t in v),
+-          f"the digest catches {name} made as a paired edit")
++    paired_0175 = {k: [t.replace(gated, bypass) for t in v] for k, v in STREAM_0175.items()}
++    paired_replaced = {k: [(n.replace(gated, bypass), o) for n, o in v] for k, v in STREAM_0175_REPLACED.items()}
++    touched = any(gated in t for v in list(STREAM_0174.values()) + list(STREAM_0175.values()) for t in v) or \
++        any(gated in n for v in STREAM_0175_REPLACED.values() for n, _ in v)
++    check(lines_digest(paired, HEADERS_0174, HEADERS_0174_REPLACED, RELEASE_38_0153, paired_0175, paired_replaced, *LATER[2:]) != N6_LINES_DIGEST or
++          not touched, f"the digest catches {name} made as a paired edit")
+ for name, path, added in (("H1 an early return in 0152's tick()", "src/pyrovision_wifi_pacing.h", H1[1][len(H1[0]):]),
+                           ("H2b an early return in 0170's on_unrecoverable", "src/pyrovision_link_rate.h", H2B[1][len(H2B[0]):])):
+     paired = {k: list(v) + ([added] if k == path else []) for k, v in HEADERS_0174.items()}
+-    check(lines_digest(STREAM_0174, paired, HEADERS_0174_REPLACED, RELEASE_38_0153) != N6_LINES_DIGEST,
++    check(lines_digest(STREAM_0174, paired, HEADERS_0174_REPLACED, RELEASE_38_0153, *LATER) != N6_LINES_DIGEST,
+           f"the digest catches {name} made as a paired edit")
++    paired = {k: list(v) + ([added] if k == path else []) for k, v in HEADERS_0175.items()}
++    check(lines_digest(STREAM_0174, HEADERS_0174, HEADERS_0174_REPLACED, RELEASE_38_0153, *LATER[:3], paired, LATER[4]) != N6_LINES_DIGEST,
++          f"the digest catches {name} made as a paired edit of 0175's lines")
+ 
+ # signals_t: the record and the tick return early while neither part is on
+ for method in ("void sent(const frame_t &f) {", "void report(const std::optional<lr::report_t> &block,", "void requested(const time_point now,",
+@@ -493,8 +539,11 @@ for needle, allowed in (("note_applied(", {"pyrovision_link_rate_session.h"}), (
+                         ("on_applied(", {"pyrovision_link_rate.h"})):
+     found = [p.name for p in src_files if p.name not in allowed and needle in p.read_text(encoding="utf-8", errors="replace")]
+     check(not found, f"0174 actuates nothing: no {needle} outside {sorted(allowed)} ({found})")
+-check("inline constexpr bool latch_paces = false;" in signals and "inline constexpr bool rate_applies = false;" in signals,
+-      "pyrovision_link_rate_signals.h: the latch paces nothing (0175) and no rate is applied (0176)")
++check("inline constexpr bool latch_paces = true;" in signals and "inline constexpr bool rate_applies = false;" in signals,
++      "pyrovision_link_rate_signals.h: the latch paces (0175) and no rate is applied (0176)")
++check(signals.count("++external_;") == 1 and
++      "if (rate_applies && (change.kind == lr::change_e::step_down || change.kind == lr::change_e::probe_failed)) {\n        ++external_;" in signals,
++      "pyrovision_link_rate_signals.h: 0152 hears only applied cuts (none before 0176)")
+ check(not re.search(r"bitrate|pace_kbps|wifi_pacing\.(start|tick)|monitor\.", body(signals, "template<class Controller", "// --- What it shows ---")),
+       "pyrovision_link_rate_signals.h: signals_t writes no bitrate and moves no pace")
+ frame_helper = helpers["link_rate_frame"]
+@@ -502,16 +551,18 @@ check(not re.search(r"bitrate_events|pyro_bitrate_kbps\.store|pyro_pace_kbps|wif
+       "stream.cpp link_rate_frame: reads the bitrate, changes neither it nor the pace")
+ sender = body(stream, "  void videoSendThread(udp::socket &sock, safe::mail_raw_t::queue_t<video::packet_t> packets) {", "  void audioBroadcastThread(")
+ wifi_pace = body(sender, "const auto wifi_pace = [](session_t &session, pyro_sender_t &sender,", "\n    };\n")
+-n6_in_pace = "".join(s for s in STREAM_0174["videoSendThread"] if s in wifi_pace)
+-# All three of 0174's insertions in wifi_pace are there unchanged, and nothing else of N6's
++n6_in_pace = "".join(s for s in STREAM_0174["videoSendThread"] + STREAM_0175["videoSendThread"] if s in wifi_pace)
++# All three of 0174's insertions in wifi_pace are there unchanged, 0175's one (the restore count),
++# and nothing else of N6's
+ check(sum(1 for s in STREAM_0174["videoSendThread"] if s in wifi_pace) == 3, "stream.cpp wifi_pace: 0174's three insertions are there as pinned")
++check(sum(1 for s in STREAM_0175["videoSendThread"] if s in wifi_pace) == 1, "stream.cpp wifi_pace: 0175's one insertion is there as pinned")
+ rest = wifi_pace
+-for s in STREAM_0174["videoSendThread"]:
++for s in STREAM_0174["videoSendThread"] + STREAM_0175["videoSendThread"]:
+     rest = rest.replace(s, "")
+ check(not re.search(r"n6|link_rate", rest), "stream.cpp wifi_pace: nothing of N6's outside 0174's pinned insertions")
+ check(n6_in_pace != "" and "lock" not in n6_in_pace.replace("// ", "") and
+       set(re.findall(r"session\.wifi_pacing\.(\w+)\(", n6_in_pace)) <= {"tests_kept"} and
+-      set(re.findall(r"pyrovision_link_rate_signals::(\w+)\(", n6_in_pace)) <= {"pacer_view", "outside_fence"},
++      set(re.findall(r"pyrovision_link_rate_signals::(\w+)\(", n6_in_pace)) <= {"pacer_view", "outside_fence", "restored"},
+       "stream.cpp wifi_pace: N6's lines only read 0152 (const accessors), take no lock")
+ 
+ in_order(wifi_pace, ["const std::uint64_t n6_kept = session.link_rate_wired ? session.wifi_pacing.tests_kept() : 0;",
+@@ -608,6 +659,11 @@ HEADERS = {
+ }
+ for path, digest in HEADERS.items():
+     text = read(path)
++    # 0175's first (its replaced lines put back, its inserted lines out), then 0174's
++    for new, old in HEADERS_0175_REPLACED.get(path, []):
++        check(text.count(new) == 1, f"{path}: 0175's replaced lines are there once: {new.strip()[:70]}")
++        text = text.replace(new, old, 1)
++    text = without(text, HEADERS_0175.get(path, []), f"{path} (0175)")
+     for new, old in HEADERS_0174_REPLACED.get(path, []):
+         check(text.count(new) == 1, f"{path}: 0174's replaced lines are there once: {new.strip()[:70]}")
+         text = text.replace(new, old, 1)
+@@ -639,6 +695,101 @@ scrape = body(stream, "  static video_pacing_reservation_t pacing_reservation_fo
+ check(scrape != "" and "link_rate" not in scrape and "N6" not in scrape,
+       "stream.cpp: nothing of N6's between pacing_reservation_for_config and set_bitrate_for_sessions (test_video_pacing_integration.py)")
+ 
++# --- The latch acts (0175) ---
++
++# 0042's gate: "an announced link or latched", its one changed release-36 line (pinned whole, an N6
++# operand that is a wired ternary: release 36's condition for a session N6 isn't wired into)
++check(sender.count(N6_PACED) == 1 and stream.count("n6_paced") == 2, "stream.cpp: 0042's gate takes the latch's state through a wired ternary, once")
++check([n for v in STREAM_0175_REPLACED.values() for n, _ in v] == [N6_PACED.split("\n")[1] + "\n"],
++      "pyrovision_n6_lines.py: 0175's one replaced release-36 line is 0042's gate")
++# The path: a gated block after the classifier, the one call of link_rate_pace
++path_block = body(sender, PATH_GATE, "// Pyrovision: the pace for GET /api/stats")
++in_order(sender, [n6_classify, PATH_GATE, "session->pyro_pace_kbps.store("], "stream.cpp: the latched path after the frame's one classification")
++check(sender.count("link_rate_pace(*session, pyro_sender,") == 1 and "link_rate_pace(*session, pyro_sender," in path_block and
++      "pacing_ceiling = pyrovision_link_pacing::combine(pacing_ceiling, n6_ceiling);" in path_block,
++      "stream.cpp: the latch's pace comes from link_rate_pace, called once, in the wired path block, combined with the operator's ceiling")
++pace = body(sender, "const auto link_rate_pace = [](session_t &session, pyro_sender_t &sender,", "\n    };\n")
++fec_lock = pace.find("std::lock_guard lg {session.fec_status_mutex};")
++pace_lock = pace.find("std::lock_guard lg {session.wifi_pacing_mutex};")
++check(0 <= fec_lock < pace.find("\n      }\n", fec_lock) < pace.find("wifi_pacing_sample(") < pace_lock and pace.count("lock_guard") == 2,
++      "stream.cpp link_rate_pace: the latch read under the FEC reports' lock, released, the sample, then 0152's lock (never nested)")
++check("controller.start(now, 0, ceiling, 0, 0, false, sample.demand_kbps, fixed);" in pace and
++      "const bool fixed = session.link_rate.announce.wifi_pacing == wp::mode_e::fixed;" in pace and
++      "if (step == lrs::pacer_step_e::start) {" in pace and "} else if (step == lrs::pacer_step_e::resume) {\n          controller.resume(now);" in pace,
++      "stream.cpp link_rate_pace: 0152 starts with no estimate, radio or link in the mode wifi_pacing names, and resumes on the sustained re-latch")
++check("if (step == lrs::pacer_step_e::stop) {\n        // Lifted: 0152 is no longer ticked, and N6 no longer waits for it\n        sender.n6_pacer = lrs::pacer_t {};" in pace,
++      "stream.cpp link_rate_pace: a lift stops 0152 and clears what N6 reads of it")
++check(not re.search(r"monitor\.\w+\s*(?:=(?!=)|\|=)|bitrate_events|pyro_bitrate_kbps\.store|pyro_pace_kbps", pace),
++      "stream.cpp link_rate_pace: writes no config, no bitrate, no stats pace")
++srcs = source_texts()
++for needle, where in (("controller.resume(", {"src/stream.cpp": 1}), ("->latched.store(", {"src/stream.cpp": 1}), ("sample.external = ", {"src/stream.cpp": 1}),
++                      ("sample.hold_probes = ", {"src/stream.cpp": 1}), ("fec_frame_cap_latch = ", {"src/video.cpp": 2, "src/video.h": 1})):
++    found = {path: t.count(needle) for path, t in srcs.items() if needle in t}
++    check(found == where, f"src: {needle} only where 0175 puts it ({found})")
++check("session.config.monitor.pyrovision_fec_cap->latched.store(true, std::memory_order_release);" in pace,
++      "stream.cpp: 0146's latch field set only by a wired session's sender, once it latches")
++sample_fn = body(stream, "static pyrovision_wifi_pacing::sample_t wifi_pacing_sample(", "return sample;")
++check(0 <= sample_fn.find("std::lock_guard lg {session.fec_status_mutex};") < sample_fn.find(SAMPLE_GATE),
++      "stream.cpp wifi_pacing_sample: N6's external and hold_probes under the FEC reports' lock, for a wired session only")
++# 0152's 0175 lines: fields at 0 and false, branches on them, resume() (never called for our TV: the
++# one call is link_rate_pace's)
++wp_0175 = "".join(HEADERS_0175["src/pyrovision_wifi_pacing.h"])
++check("std::uint64_t external = 0;" in wp_0175 and "bool hold_probes = false;" in wp_0175 and "if (s.external != external_) {" in wp_0175 and
++      "if (hold_probes_) {\n        return std::nullopt;\n      }" in wp_0175 and "void resume(const clock::time_point now) {" in wp_0175 and
++      set(re.findall(r"\b(\w+_) = ", wp_0175)) <= {"external_", "hold_probes_", "rtt_floor_", "probing_", "pace_", "probe_clean_", "bad_streak_",
++                                                   "rtt_streak_", "next_tick_", "fence_until_"},
++      "pyrovision_wifi_pacing.h: 0175's lines are the sample's two fields (0 and false), branches on them, and resume()")
++check(set(re.findall(r"(\w+_) = ", wp_0175.split("void resume(")[0] + wp_0175.split("void resume(")[1].split("\n    }\n", 1)[1])) <=
++      {"external_", "hold_probes_", "fence_until_", "probing_"},
++      "pyrovision_wifi_pacing.h: outside resume(), 0175 changes 0152's state only on an N6 cut (external)")
++
++# The keyframe cap field on our TV's encoder path (0146's encoder_cap_t, follow_fec_frame_cap, the
++# VA-API override and its HRD rule): pinned whole at 0175's text (release 40's with exactly 0175's
++# lines added, README row 0175); the field is false unless a wired session's sender latched it, so
++# each new condition is release 40's for our TV
++CAP_PINS = {
++    ("src/video.cpp", "  static void follow_fec_frame_cap(const config_t &config, encode_session_t &session) {", "\n  }\n"):
++        "620902c1a10a45d78b6303513de105bfeade069d37855ec7d063e4d7fedaf1ce",
++    ("src/video.cpp", "  static bool latch_keyframe_cap(const config_t &config) {", "\n  }\n"):
++        "fe6b57a34584abf5d5c35b596421f865f7e90547fe2ea1259390bc4eecbb0c90",
++    ("src/video.cpp", "    fec_cap_e set_fec_frame_cap(std::size_t full_fec_bytes, int fec_percent, bool latch_keyframe_cap = false) override {", "\n    }\n"):
++        "92b38becf170bca9ca02e7326c75bf40eef6648d91a88fd3d3d76780b83f3435",
++    ("src/pyrovision_avcodec_rate.cpp", "  std::int64_t va_hrd_buffer_bits(const fields_t &fields, const va_buffer_rule_t &rule) {", "\n  }\n"):
++        "9508c522e14d2da7d0e0e965070a1ab20a91b1a250a31ec7bba12b6d5db6c54a",
++    ("src/pyrovision_fec_cap.h", "  struct encoder_cap_t {", "\n  };\n"): "192e050e8f7dc56cfa2394903a41282b703b0ef4696dacda0b6555ee99aad42b",
++}
++
++
++def cap_problems(texts):
++    out = []
++    for (path, start, end), digest in CAP_PINS.items():
++        if hashlib.sha256(body(texts.get(path, ""), start, end).encode("utf-8")).hexdigest() != digest:
++            out.append(f"{path} {start.strip()[:60]} differs from its pin")
++    # Review D1's L2: the rule's default (dead in production, where the open path assigns it, but the
++    # one edit the pins missed)
++    if texts.get("src/pyrovision_avcodec_rate.h", "").count("    bool latch_keyframe_cap = false;\n  };\n") != 1:
++        out.append("va_buffer_rule_t::latch_keyframe_cap isn't false by default")
++    uses = {path: t.count("latch_holding()") for path, t in texts.items() if "latch_holding()" in t}
++    if uses != {"src/pyrovision_fec_cap.h": 1, "src/video.cpp": 1}:
++        out.append(f"latch_holding() read other than by video.cpp's latch_keyframe_cap: {uses}")
++    return out
++
++
++for problem in cap_problems(srcs):
++    check(False, f"the keyframe cap field: {problem}")
++FOLLOW_IF = "    if ((wanted != 0) == (session.fec_frame_cap_bytes != 0) && latch == session.fec_frame_cap_latch) {\n"
++for name, (path, site, bypass) in {
++        "the latch condition dropped": ("src/video.cpp", FOLLOW_IF, FOLLOW_IF.replace(" && latch == session.fec_frame_cap_latch", " && true")),
++        "the field read ungated": ("src/video.cpp", "    return config.pyrovision_fec_cap && config.pyrovision_fec_cap->latch_holding();\n",
++                                   "    return config.pyrovision_fec_cap && config.pyrovision_fec_cap->holding();\n"),
++        "the field on by default": ("src/pyrovision_fec_cap.h", "    std::atomic<bool> latched {false};\n", "    std::atomic<bool> latched {true};\n"),
++        "the rule's default on (review D1's L2)": ("src/pyrovision_avcodec_rate.h", "    bool latch_keyframe_cap = false;\n", "    bool latch_keyframe_cap = true;\n"),
++}.items():
++    mutated = dict(srcs)
++    check(mutated[path].count(site) == 1, f"the cap check's self-test site is there once: {name}")
++    mutated[path] = mutated[path].replace(site, bypass, 1)
++    check(cap_problems(mutated) != [], f"the cap check catches {name}")
++
+ # --- The stats ---
+ 
+ confighttp = read("src/confighttp_pyrovision.cpp")
+@@ -651,8 +802,9 @@ for key in ("state", "reason", "latch", "ceiling_kbps", "kbps", "delivered_kbps"
+ check("if (!info.link_rate) {\n        return nullptr;\n      }" in link_json, "confighttp_pyrovision.cpp: link_rate is null where N6 isn't wired")
+ 
+ cmake = read("tests/CMakeLists.txt")
+-check("test_component_pyrovision_link_rate_signals" in cmake and "regression_link_rate_signals_wiring" in cmake,
+-      "tests/CMakeLists.txt: the unit test and this check are registered")
++check("test_component_pyrovision_link_rate_signals" in cmake and "regression_link_rate_signals_wiring" in cmake and
++      "test_component_pyrovision_latch_pace" in cmake,
++      "tests/CMakeLists.txt: the unit tests (0174's, 0175's) and this check are registered")
+ 
+ for failure in failures:
+     print("FAIL:", failure)
+diff --git a/tests/unit/test_pyrovision_link_rate_sim.cpp b/tests/unit/test_pyrovision_link_rate_sim.cpp
+index 3d046ea..e988737 100644
+--- a/tests/unit/test_pyrovision_link_rate_sim.cpp
++++ b/tests/unit/test_pyrovision_link_rate_sim.cpp
+@@ -34,16 +34,16 @@
+  *    on_ping at each ENet acknowledgement, tick with defer); per report on_status, then
+  *    on_unrecoverable for a network loss (latch_t::network_loss), then the latch's trigger and
+  *    on_latch; per request latch_t::requested, then on_keyframe_request.
+- *  - N6 and 0152, sim-local in place of 0175's accessors: the test reads 0152's private state (a
+- *    probe out, a cut under test, its pace at its floor) through a `private` define around its
+- *    header (formally ill-formed, benign on GCC/Clang: every standard header is included first; a
+- *    test-only model). A probe or a cut under test sets tick_t::defer, 0152's pace at its floor
++ *  - N6 and 0152, through 0175's own interface (until 0175 this was sim-local): 0152's accessors
++ *    (a probe out, a cut under test, its pace at its floor) set tick_t::defer and
+  *    tick_t::pacer_at_floor (the controller waits at most max_defer, and not at all at the floor);
+- *    probe_failed, send_queue and a test resolved with no change (kept) are an outside fence;
+- *    bounds and raise_worn_off nothing; an N6 cut discards 0152's window in progress (base_,
+- *    fence, experiment). While N6 has a step out (probe_unconfirmed) 0152's clean time restarts so
+- *    its probe waits, its windows judged as usual: a stand-in for 0175's hold_probes. A sustained
+- *    latch resumes 0152 with a fence and a fresh round-trip floor.
++ *    0174's outside_fence() (probe_failed, send_queue, a cut test that kept its cut) is an outside
++ *    fence, bounds and raise_worn_off nothing; 0152's `restored` gives N6 its time-only fence
++ *    (on_pacer_restored); an N6 cut is 0152's sample_t::external (its window discarded, a fence, an
++ *    experiment dropped); while N6 has a step out (probe_unconfirmed) sample_t::hold_probes pauses
++ *    0152's probes; a lift stops 0152 (no ticks), and the sustained latch resumes it
++ *    (controller_t::resume: a fence and a fresh round-trip floor). Decisions D-3 and D-4 are the
++ *    defaults (0175), their options compared in their arms.
+  *  - 0147: held at 20 % for the main arms (N6 sessions keep fec_percentage); the §6 arms add
+  *    B (the range from N6's first cut), F2 (the range while limited, revoked sim-locally:
+  *    full range off, the percentage back to at least the configured one, the decay clocks reset)
+@@ -52,7 +52,7 @@
+  * Seeds and lengths: a short default (PV_SIM_FULL=1 runs the long matrix); PV_SIM_DEBUG=1 prints
+  * each run's changes.
+  */
+-// Standard headers first: the `private` define below must reach only 0152's and 0147's headers
++// Standard headers first: the `private` define below must reach only 0147's header
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -77,14 +77,14 @@
+ 
+ #include "src/pyrovision_fec_cap.h"
+ #include "src/pyrovision_link_pacing.h"
+-// Sim-local stand-in for 0175's accessors (0152's probe and cut under test, discarding its window)
+-// and for 0177's revoke_full_range: this test reads and sets their private state
++#include "src/pyrovision_wifi_pacing.h"
++// Sim-local stand-in for 0177's revoke_full_range: this test reads and sets 0147's private state
+ #define private public
+ #include "src/pyrovision_adaptive_fec.h"
+-#include "src/pyrovision_wifi_pacing.h"
+ #undef private
+ #include "src/pyrovision_burst_latch.h"
+ #include "src/pyrovision_link_rate.h"
++#include "src/pyrovision_link_rate_signals.h"
+ #include "src/stream_protocol.h"
+ 
+ #include <gtest/gtest.h>
+@@ -103,6 +103,7 @@ namespace {
+   namespace lr = pyrovision_link_rate;
+   namespace bl = pyrovision_burst_latch;
+   namespace wp = pyrovision_wifi_pacing;
++  namespace sig = pyrovision_link_rate_signals;
+   namespace lp = pyrovision_link_pacing;
+   namespace afec = pyrovision_adaptive_fec;
+   namespace fc = pyrovision_fec_cap;
+@@ -158,6 +159,31 @@ namespace {
+     double reorder = 0;  ///< share of the blocks rebuilt whole that are reported with data still on the way
+     /// The capacity from a time on: {from_s, mbps}, in order
+     std::vector<std::pair<double, double>> steps;
++    /// Random loss in a window, {from_s, to_s, loss}, in place of random_loss there (0175's
++    /// `restored` arm: loss no pace changes)
++    std::vector<std::tuple<double, double, double>> loss_bursts;
++
++    /// The control stream's round trip raised in a window, {from_s, to_s, extra ms}: a queue the
++    /// video doesn't cross (another flow's, on the way back), so no pace changes it
++    std::vector<std::tuple<double, double, double>> rtt_bursts;
++
++    double loss_at(const double t) const {
++      for (const auto &[from, to, loss] : loss_bursts) {
++        if (t >= from && t < to) {
++          return loss;
++        }
++      }
++      return random_loss;
++    }
++
++    double extra_rtt_at(const double t) const {
++      for (const auto &[from, to, ms] : rtt_bursts) {
++        if (t >= from && t < to) {
++          return ms / 1000;
++        }
++      }
++      return 0;
++    }
+   };
+ 
+   std::vector<double> capacity_trace(const link_cfg_t &l, const double seconds, const std::uint32_t seed) {
+@@ -217,13 +243,13 @@ namespace {
+     bool idr_storm = false;  ///< the client asks for a keyframe every 100 ms whatever it gets
+     bool tuner = false;  ///< the client sets its own bitrate (0152's model of the TV's tuner)
+     double offset_s = 0;  ///< when its frames start, within a frame interval
+-    /// Sim-local variant for 0175: while lifted, the frames sent while a paced large frame drains
++    /// Decision D-4 (0175's default): while lifted, the frames sent while a paced large frame drains
+     /// (the guard's window) go at its pace too
+-    bool lifted_paces_drain = false;
++    bool lifted_paces_drain = true;  ///< decision D-4, 0175's default (pyrovision_link_rate_signals.h)
+     /// A variant without the deferral (N6 never told 0152 tests a pace)
+     bool no_defer = false;
+-    /// Decision D-3: the lift's 120 frames counted from the last loss (else from the latch)
+-    bool lift_from_loss = false;
++    /// Decision D-3 (0175's default): the lift's 120 frames counted from the last loss (else from the latch)
++    bool lift_from_loss = true;  ///< 0175's default (pyrovision_burst_latch.h)
+     /// Decision D-5: a latch in the stream's first startup_s starts no watch (a fence only, as a lift's)
+     bool exempt_startup_watch = false;
+     double startup_s = 2;
+@@ -281,6 +307,9 @@ namespace {
+     std::vector<std::pair<double, bl::state_e>> latch_log;
+     std::uint64_t send_queue_raises = 0;
+     std::uint64_t pacer_cuts = 0;
++    std::uint64_t restored_fences = 0;  ///< 0152's `restored`, a time-only fence for N6 (0175)
++    std::uint64_t restored_fence_moved = 0;  ///< ... that moved N6's fence's end
++    std::uint64_t deferred_after_restored = 0;  ///< deferred episodes whose evidence counted after a restore
+     std::uint64_t tuner_steps = 0;
+     std::vector<double> tuner_step_times;
+     std::vector<double> wire_bits;  ///< offered, per second
+@@ -356,6 +385,7 @@ namespace {
+     bool deferring = false;
+     bool deferred_evidence = false;
+     bool deferred_fence = false;
++    bool deferred_restored = false;  ///< 0152 put its cut back while N6 deferred (0175)
+     double deferred_since = 0;
+     // The lifted pace's drain window (lifted_paces_drain)
+     double drain_until = -1;
+@@ -435,7 +465,7 @@ namespace {
+           return std::nullopt;
+         }
+         tokens -= wire_bytes;
+-        if (unit(rng) < link.random_loss) {
++        if (unit(rng) < link.loss_at(a)) {
+           return std::nullopt;
+         }
+         return a + base() / 2;
+@@ -446,7 +476,7 @@ namespace {
+         return std::nullopt;
+       }
+       ap_free = std::max(a, ap_free) + wire_bytes * 8 / c;
+-      if (unit(rng) < link.random_loss) {
++      if (unit(rng) < link.loss_at(a)) {
+         return std::nullopt;
+       }
+       return ap_free + base() / 2;
+@@ -474,7 +504,7 @@ namespace {
+         if (s.next_ping > until) {
+           return;
+         }
+-        const double rtt = w.base() + w.queued(s.next_ping + 0.0001);
++        const double rtt = w.base() + w.queued(s.next_ping + 0.0001) + w.link.extra_rtt_at(s.next_ping);
+         s.ping_ack = s.next_ping + rtt;
+         s.ping_rtt_ms = std::uint32_t(std::max(1.0, std::round(rtt * 1000)));
+       } else if (s.ping_ack <= until) {
+@@ -540,13 +570,8 @@ namespace {
+       ++s.st.sustained;
+       s.n6.on_latch(now, true, true);
+       if (s.cfg.pacing != pacing_e::off) {
+-        // Resumes with a fence and a fresh round-trip floor; keeps its knee, home and tolerance
+-        s.pacer.rtt_floor_ = wp::rtt_floor_t {};
+-        s.pacer.base_.reset();
+-        s.pacer.experiment_.reset();
+-        s.pacer.probing_ = false;
+-        s.pacer.next_tick_ = now;
+-        s.pacer.fence_until_ = now + s.pacer.fence();
++        // 0175: resumes with a fence and a fresh round-trip floor; keeps its knee, home and tolerance
++        s.pacer.resume(now);
+         s.pacer_running = true;
+       }
+     }
+@@ -701,10 +726,10 @@ namespace {
+       tk.period = period;
+       tk.current_kbps = std::uint32_t(s.target_kbps);
+       tk.busy = busy_now;
+-      tk.defer = !s.cfg.no_defer && s.pacer_running && (s.pacer.probing_ || s.pacer.experiment_.has_value());
++      tk.defer = !s.cfg.no_defer && s.pacer_running && (s.pacer.probe_pending() || s.pacer.cut_under_test());
+       // 0175's input: 0152's pace at its floor (the controller then doesn't wait; it also waits at
+       // most max_defer once it holds evidence)
+-      tk.pacer_at_floor = s.pacer_running && s.pacer.pace_ <= s.pacer.floor_;
++      tk.pacer_at_floor = s.pacer_running && s.pacer.at_floor();
+       // The deferral's episodes: evidence held, and what became of it
+       const bool evidence = lr::test_access::evidence(s.n6, now, fec_percent);
+       if (evidence) {
+@@ -717,10 +742,11 @@ namespace {
+       }
+       if (tk.defer && !tk.pacer_at_floor) {
+         if (!s.deferring) {
+-          log(s, start, std::string("defer on: ") + (s.pacer.probing_ ? "0152 probe" : "0152 cut under test") + ", pace " + std::to_string(s.pacer.pace_));
++          log(s, start, std::string("defer on: ") + (s.pacer.probe_pending() ? "0152 probe" : "0152 cut under test") + ", pace " + std::to_string(s.pacer.pace_kbps()));
+           s.deferring = true;
+           s.deferred_evidence = false;
+           s.deferred_fence = false;
++          s.deferred_restored = false;
+           s.deferred_since = start;
+         }
+         if (evidence && !s.deferred_evidence) {
+@@ -734,6 +760,7 @@ namespace {
+           s.st.deferred_longest = std::max(s.st.deferred_longest, start - s.deferred_since);
+           if (evidence) {
+             ++s.st.deferred_counted;
++            s.st.deferred_after_restored += s.deferred_restored ? 1 : 0;
+           } else if (s.deferred_fence) {
+             ++s.st.deferred_fenced;
+           } else {
+@@ -772,15 +799,9 @@ namespace {
+         const bool cut = c->kind == lr::change_e::step_down || c->kind == lr::change_e::probe_failed;
+         if (cut) {
+           s.apply_pending = true;
+-          if (s.pacer_running) {
+-            // 0152 discards the window in progress (sample_t's `external`, 0175)
+-            s.pacer.base_.reset();
+-            s.pacer.fence_until_ = now + s.pacer.fence();
+-            s.pacer.experiment_.reset();
+-            if (s.pacer.probing_) {
+-              s.pacer.probing_ = false;
+-            }
+-          }
++          // 0175: 0152 discards the window an N6 cut fell in, fences and drops a pending experiment
++          // at its next tick (sample_t::external)
++          s.sample.external += 1;
+         } else if (c->kind == lr::change_e::probe) {
+           s.apply_pending = false;
+         }
+@@ -797,26 +818,19 @@ namespace {
+       s.sample.demand_kbps = wp::demand_kbps(s.applied_kbps, s.output.kbps(now), fec_recent_max);
+       s.sample.fps = fps;
+       if (s.pacer.due(now)) {
+-        const bool testing = s.pacer.experiment_.has_value();
+-        // "Hold probes" while N6 has a step out (0175's sample_t field), sim-locally: 0152's clean
+-        // time restarts, so its probe waits; its windows are judged as usual and it fences nothing
+-        // (review A1's M-5: reverting a probe after the fact left 0152 fenced and blind). A
+-        // restart, not a pause: once N6's steps clear 0152 waits a whole hold again before it
+-        // probes, more conservative than a hold_probes that pauses (review A2's L3)
+-        if (!s.pacer.probing_ && s.n6.probe_unconfirmed(now)) {
+-          s.pacer.clean_since_.reset();
+-        }
++        const auto kept = s.pacer.tests_kept();
++        // 0175: no 0152 probe starts while N6 has a step out (sample_t::hold_probes, a pause: its
++        // clean time is kept and its windows judged as usual; review A1's M-5, A2's L3)
++        s.sample.hold_probes = s.n6.probe_unconfirmed(now);
+         auto change = s.pacer.tick(s.sample);
+         bool fence = false;
+         if (change && change->reason != wp::reason_e::bounds) {
+           log(s, start, std::string("0152 ") + std::string(wp::reason_name(change->reason)) + " " + std::to_string(change->from_kbps) + " -> " + std::to_string(change->to_kbps));
+         }
++        // 0174's rule, as stream.cpp: probe_failed, send_queue and a cut test that kept its cut
++        fence = sig::outside_fence(change, kept, s.pacer.tests_kept());
+         if (change) {
+           switch (change->reason) {
+-            case wp::reason_e::probe_failed:
+-            case wp::reason_e::send_queue:
+-              fence = true;
+-              break;
+             case wp::reason_e::loss:
+             case wp::reason_e::heavy_loss:
+             case wp::reason_e::rtt:
+@@ -828,13 +842,20 @@ namespace {
+           if (change->reason == wp::reason_e::send_queue) {
+             ++s.st.send_queue_raises;
+           }
+-        } else if (testing && !s.pacer.experiment_) {
+-          fence = true;  // the test kept its cut: the pace was the cause
+         }
+         if (fence) {
+           s.n6.on_outside_fence(now);
+           s.deferred_fence = s.deferred_fence || s.deferring;
+         }
++        // 0175: a cut put back (`restored`): the evidence N6 held counts, the faster pace gets a
++        // time-only fence (on_pacer_restored)
++        if (sig::restored(change)) {
++          const auto before = s.n6.fence_at();
++          s.n6.on_pacer_restored(now);
++          ++s.st.restored_fences;
++          s.st.restored_fence_moved += s.n6.fence_at() != before ? 1 : 0;
++          s.deferred_restored = s.deferred_restored || s.deferring;
++        }
+       }
+       pace_kbps = s.pacer.pace_kbps();
+     }
+@@ -1086,7 +1107,7 @@ namespace {
+         if (s.pacer_running) {
+           ++s.st.paced_seconds;
+           const auto made = wp::demand_kbps(0, s.output.kbps(at(double(k) / fps)), s.fec.percent());
+-          s.st.pace_under_output += s.pacer.pace_ < made;
++          s.st.pace_under_output += s.pacer.pace_kbps() < made;
+         }
+       }
+     }
+@@ -1137,6 +1158,9 @@ namespace {
+     std::uint64_t deferred_fenced = 0;
+     std::uint64_t deferred_expired = 0;
+     double deferred_longest = 0;
++    std::uint64_t restored_fences = 0;
++    std::uint64_t restored_fence_moved = 0;
++    std::uint64_t deferred_after_restored = 0;
+     int runs = 0;
+   };
+ 
+@@ -1172,6 +1196,9 @@ namespace {
+       s.deferred_fenced += st.deferred_fenced;
+       s.deferred_expired += st.deferred_expired;
+       s.deferred_longest = std::max(s.deferred_longest, st.deferred_longest);
++      s.restored_fences += st.restored_fences;
++      s.restored_fence_moved += st.restored_fence_moved;
++      s.deferred_after_restored += st.deferred_after_restored;
+       ++s.runs;
+     }
+     const double n = std::max(1, s.runs);
+@@ -1200,6 +1227,10 @@ namespace {
+       std::printf("  %-46s deferred with evidence %llu: counted %llu, fenced %llu, expired %llu; longest %.2f s\n", "", (unsigned long long) s.deferred_episodes,
+                   (unsigned long long) s.deferred_counted, (unsigned long long) s.deferred_fenced, (unsigned long long) s.deferred_expired, s.deferred_longest);
+     }
++    if (s.restored_fences) {
++      std::printf("  %-46s 0152 restored %llu (time-only fences), deferred evidence counted after one %llu\n", "", (unsigned long long) s.restored_fences,
++                  (unsigned long long) s.deferred_after_restored);
++    }
+   }
+ 
+   std::uint32_t seeds() {
+@@ -1294,12 +1325,13 @@ TEST(PyrovisionLinkRateSim, AFittingStreamUnpacedBehindAShallowQueue) {
+   EXPECT_GT(n6.periodic_after_lift, 0u);
+   EXPECT_EQ(n6.periodic_lost_after_lift, 0u);
+   EXPECT_LT(n6.not_shown_per_min, base.not_shown_per_min);
+-  // Finding: once lifted, the ordinary frames sent while a paced keyframe drains go unpaced into the
+-  // queue it fills, and three lost within 2 s sustain the latch. The sim-local variant paces them too
+-  c.lifted_paces_drain = true;
+-  const auto drain = summarize(runs(hop(100, 256 * kib), {c}, seconds(90, 150)));
+-  print_row("variant: lifted paces the drain window too", drain);
+-  EXPECT_LE(drain.sustained, n6.sustained);
++  // Decision D-4 (0175's default): once lifted, the ordinary frames sent while a paced keyframe
++  // drains go at its pace too; unpaced (the option) they go into the queue it fills, and three lost
++  // within 2 s sustain the latch
++  c.lifted_paces_drain = false;
++  const auto large_only = summarize(runs(hop(100, 256 * kib), {c}, seconds(90, 150)));
++  print_row("option: lifted paces large frames only", large_only);
++  EXPECT_LE(n6.sustained, large_only.sustained);
+ }
+ 
+ TEST(PyrovisionLinkRateSim, AnIdrStormAtTheLimitersRateCutsNothing) {
+@@ -1488,6 +1520,33 @@ TEST(PyrovisionLinkRateSim, TheDeferralsCostWhenLatched) {
+   }
+ }
+ 
++TEST(PyrovisionLinkRateSim, A0152CutThatDidntHelpIsRestoredAndTheEvidenceN6HeldCounts) {
++  // 0175's time-only fence (design §4.2, §5): loss no pace changes (8 % random loss with the round
++  // trip up 40 ms on the way back, on a link with room) while the latch is sustained and its watch
++  // is over. 0152 cuts, N6 defers to its test, the test finds the loss unchanged and 0152 puts the
++  // pace back (`restored`); the evidence N6 held counts after it, behind a time-only fence
++  // (on_pacer_restored), and N6 cuts. (Without the round trip's rise N6 holds no evidence there:
++  // FEC rebuilds the blocks and rebuilt blocks count only while it is up; with frames lost, the
++  // keyframes the client asks for make 0152 cut again instead of putting the pace back)
++  auto l = hop(200, 1024 * kib, 4);
++  l.loss_bursts = {{10, 12, 0.2}, {30, 32, 0.2}, {50, 54, 0.08}, {70, 74, 0.08}, {90, 94, 0.08}};
++  l.rtt_bursts = {{50, 54, 40}, {70, 74, 40}, {90, 94, 40}};
++  session_cfg_t c;
++  c.ask_kbps = 40'000;
++  const auto secs = seconds(110, 110);
++  const auto rs = runs(l, {c}, secs);
++  std::printf("\n0152's `restored` and N6's held evidence: 200 Mbit/s, 1 MiB, 40 Mbps; 20 %% loss at 10-12 and 30-32 s (provisional, sustained), then "
++              "8 %% random loss and the round trip 40 ms up at 50-54, 70-74 and 90-94 s (%u seeds x %.0f s)\n",
++              seeds(), secs);
++  const auto s = summarize(rs);
++  print_row("N6 (link_rate adaptive, latch)", s);
++  EXPECT_GT(s.restored_fences, 0u) << "0152 put a cut back";
++  EXPECT_GT(s.restored_fence_moved, 0u) << "its time-only fence moved N6's fence";
++  std::printf("  time-only fences that moved N6's fence: %llu of %llu\n", (unsigned long long) s.restored_fence_moved, (unsigned long long) s.restored_fences);
++  EXPECT_GT(s.deferred_after_restored, 0u) << "N6's deferred evidence counted after a restore";
++  EXPECT_EQ(s.deferred_expired, 0u);
++}
++
+ TEST(PyrovisionLinkRateSim, OnTheWifiModelALimitedStreamReturnsToItsCeiling) {
+   // 150 Mbps with fades; 20 Mbps for 30-60 s; ceiling within 60 s of the return
+   auto l = wifi(150, 1024 * kib, 0.4, 0.3, 0.001);
+@@ -1770,7 +1829,7 @@ TEST(PyrovisionLinkRateSim, DecisionD3TheLiftsFramesFromTheLatchOrFromTheLastLos
+       const auto rs = runs(link, {c}, seconds(90, 150));
+       const auto lifts = lift_times(rs);
+       const auto s = summarize(rs);
+-      std::printf("  %-34s lifts %zu: %.1f / %.1f / %.1f / %.1f; sustained %.2f; unshown/m %.1f\n", from_loss ? "120 frames from the last loss" : "120 frames from the latch (now)",
++      std::printf("  %-34s lifts %zu: %.1f / %.1f / %.1f / %.1f; sustained %.2f; unshown/m %.1f\n", from_loss ? "120 frames from the last loss (default)" : "120 frames from the latch (option)",
+                   lifts.size(), quantile(lifts, 0), quantile(lifts, 0.5), quantile(lifts, 0.9), quantile(lifts, 1), s.sustained, s.not_shown_per_min);
+     }
+   }
+@@ -1796,7 +1855,7 @@ TEST(PyrovisionLinkRateSim, DecisionD4TheLiftedPaceAndItsLatency) {
+     m /= double(std::max<std::size_t>(delay.size(), 1));
+     const auto s = summarize(rs);
+     std::printf("  %-38s sustained %.2f per run, unshown/m %.1f; send delay mean %.2f p95 %.2f p99 %.2f (%zu frames)\n",
+-                drain ? "large frames and their drain window" : "large frames only (now)", s.sustained, s.not_shown_per_min, m, quantile(delay, 0.95),
++                drain ? "large frames and their drain window (default)" : "large frames only (option)", s.sustained, s.not_shown_per_min, m, quantile(delay, 0.95),
+                 quantile(delay, 0.99), delay.size());
+   }
+ }
+@@ -1876,7 +1935,7 @@ TEST(PyrovisionLinkRateSim, TheWaitAgainstThe0152ModelStaysWithinItsBound) {
+   // Decision D-1 (round A5): fences always honoured, so N6 waits at most one 0152 test, typically
+   // max_defer + one fence wait, longer only while 0152 keeps changing its pace. Against the real
+   // 0152 here, from N6's first trigger to its action (round A5, 64 seeds an arm: 2.62, 3.65, 3.02
+-  // and 3.35 s at 4, 40, 300 and 500 ms); asserted with a margin
++  // and 3.35 s at 4, 40, 300 and 500 ms; 3.30 at 500 ms on 0175's interface); asserted with a margin
+   // 64 seeds an arm in the full matrix (the pinned figures), 4 by default
+   const std::uint32_t n = full_matrix() ? 64 : 4;
+   for (const double rtt : {4., 40., 300., 500.}) {
+@@ -1917,8 +1976,10 @@ TEST(PyrovisionLinkRateSim, TheWaitAgainstThe0152ModelStaysWithinItsBound) {
+     EXPECT_FALSE(waits.empty());
+     EXPECT_LE(worst, 4.0) << "rtt " << rtt;
+     if (full_matrix()) {
+-      // Pinned (64 seeds, deterministic per seed): 2.62 / 3.65 / 3.02 / 3.35 s at 4 / 40 / 300 / 500 ms
+-      const double pinned = rtt == 4. ? 2.62 : rtt == 40. ? 3.65 : rtt == 300. ? 3.02 : 3.35;
++      // Pinned (64 seeds, deterministic per seed): 2.62 / 3.65 / 3.02 / 3.30 s at 4 / 40 / 300 / 500 ms
++      // (0175: 3.35 s at 500 ms before, with the sim-local stand-ins for its interface; the margin
++      // is unchanged)
++      const double pinned = rtt == 4. ? 2.62 : rtt == 40. ? 3.65 : rtt == 300. ? 3.02 : 3.30;
+       EXPECT_NEAR(worst, pinned, 0.005) << "rtt " << rtt;
+     }
+   }
+-- 
+2.56.0
+

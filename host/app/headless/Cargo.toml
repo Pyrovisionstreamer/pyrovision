@@ -1,0 +1,22 @@
+[package]
+name = "pyrovision-headless"
+description = "Pyrovision Host without a desktop: the link server, pairing on a local socket"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# No Tauri, GTK, WebKit or libsoup: only the Host's core and crates already in its tree
+[dependencies]
+serde_json = "1"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+
+# The program is unix-only (elsewhere its main only says so): the core is not used there
+[target.'cfg(unix)'.dependencies]
+pyrovision-host-core = { path = "../core" }
+libc = "0.2.191"
+
+# The core's mock engine (core/tests/common) and a TV's calls, in tests/serve.rs
+[dev-dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

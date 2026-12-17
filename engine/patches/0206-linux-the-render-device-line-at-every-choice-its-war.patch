@@ -1,0 +1,127 @@
+From 089cd8b65740f754de8c379c8a4c04c07116e9d1 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 22:59:00 +0000
+Subject: [PATCH] linux: the render device line at every choice, its warning
+ once per change
+
+0200 logged "render device: ..." only when the choice changed, usually once at
+start. The engine's log rotates at 2 MiB and /api/logs returns only the current
+file, so on a long-running engine the Host's Graphics chip check lost the line
+and showed Unknown until a restart. kept_choice_t::keep() now returns what to
+log: the line at every choice (each capture start and the encoder probe, which
+runs at every session start) and the choice's warning only when the line
+changed.
+
+---
+ src/platform/linux/misc.cpp                   | 11 +++++-----
+ src/platform/linux/render_device.h            | 19 +++++++++++-----
+ .../platform/linux/test_render_device.cpp     | 22 +++++++++++++------
+ 3 files changed, 34 insertions(+), 18 deletions(-)
+
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+index 209751d..f93a32b 100644
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -1830,12 +1830,11 @@ namespace platf {
+ 
+       auto &state = render_device_state();
+       std::lock_guard lock(state.mutex);
+-      // One line when the choice changes (a capture that reinitializes chooses again)
+-      if (state.kept.keep(std::move(choice), std::move(request.adapter_name))) {
+-        BOOST_LOG(info) << state.kept.logged;
+-        if (!state.kept.current->warning.empty()) {
+-          BOOST_LOG(warning) << state.kept.current->warning;
+-        }
++      // The line at every choice, its warning once per change (Pyrovision 0206, kept_choice_t::keep)
++      const auto to_log = state.kept.keep(std::move(choice), std::move(request.adapter_name));
++      BOOST_LOG(info) << to_log.line;
++      if (!to_log.warning.empty()) {
++        BOOST_LOG(warning) << to_log.warning;
+       }
+       return path;
+     }
+diff --git a/src/platform/linux/render_device.h b/src/platform/linux/render_device.h
+index 1c3e5dd..626f278 100644
+--- a/src/platform/linux/render_device.h
++++ b/src/platform/linux/render_device.h
+@@ -353,15 +353,24 @@ namespace platf::drm_topology {
+     std::string adapter_name;  ///< the adapter_name current was chosen with
+     std::string logged;  ///< describe() of the last choice logged
+ 
+-    /// Keeps @p choice (made with @p with_adapter_name); true when its log line differs from the
+-    /// last one logged (log describe(*current) and its warning then: one line per change)
+-    bool keep(choice_t choice, std::string with_adapter_name) {
++    /// What the caller logs for a choice it keeps
++    struct to_log_t {
++      std::string line;  ///< describe(): logged at every choice
++      std::string warning;  ///< the choice's warning when the line changed, else empty
++    };
++
++    /// Keeps @p choice (made with @p with_adapter_name). Pyrovision 0206: the line is logged at
++    /// every choice (each capture start and the encoder probe), not only when it changes: the
++    /// engine's log rotates at 2 MiB and the Host's Graphics chip check reads only the current
++    /// file. The warning stays once per change.
++    to_log_t keep(choice_t choice, std::string with_adapter_name) {
+       auto line = describe(choice);
+       const bool changed = line != logged;
+-      logged = std::move(line);
++      logged = line;
+       adapter_name = std::move(with_adapter_name);
++      to_log_t out {std::move(line), changed ? choice.warning : std::string {}};
+       current = std::move(choice);
+-      return changed;
++      return out;
+     }
+ 
+     /// The kept node; nullopt before the first choice or once adapter_name changed (choose again)
+diff --git a/tests/unit/platform/linux/test_render_device.cpp b/tests/unit/platform/linux/test_render_device.cpp
+index 287179d..85aad19 100644
+--- a/tests/unit/platform/linux/test_render_device.cpp
++++ b/tests/unit/platform/linux/test_render_device.cpp
+@@ -215,28 +215,36 @@ TEST_F(RenderDevice, CardsSortByNumberAndTheLogLineNamesTheGpu) {
+ }
+ 
+ // Pyrovision 0200: the engine keeps one choice (buffers and encoder on one GPU); a capture that
+-// starts or the probe chooses again, and an adapter_name change asks for a new choice
++// starts or the probe chooses again, and an adapter_name change asks for a new choice. 0206: the
++// line at every choice, the warning once per change
+ TEST_F(RenderDevice, TheChoiceIsKeptUntilChosenAgainOrAdapterNameChanges) {
+   two_gpus("connected", "connected", false);
+   platf::drm_topology::kept_choice_t kept;
+   EXPECT_FALSE(kept.kept(""));
+-  EXPECT_TRUE(kept.keep(choose(), ""));
+-  EXPECT_EQ(kept.logged, "render device: " + node("renderD128") + " (0000:03:00.0, 1002:7550; reason: boot display with a connected output)");
++  const auto first = kept.keep(choose(), "");
++  EXPECT_EQ(first.line, "render device: " + node("renderD128") + " (0000:03:00.0, 1002:7550; reason: boot display with a connected output)");
++  EXPECT_EQ(kept.logged, first.line);
+   EXPECT_EQ(kept.kept(""), node("renderD128"));
+   // The card's monitor goes away: the kept choice stays until a capture or the probe chooses again
+   std::ofstream(root / "class/card1-DP-1/status") << "disconnected\n";
+   EXPECT_EQ(kept.kept(""), node("renderD128"));
+-  EXPECT_TRUE(kept.keep(choose(), ""));
++  EXPECT_NE(kept.keep(choose(), "").line, first.line);
+   EXPECT_EQ(kept.kept(""), node("renderD129"));
+-  // The same choice again: no second log line
+-  EXPECT_FALSE(kept.keep(choose(), ""));
++  // Pyrovision 0206: the same choice again logs its line again (the log rotates at 2 MiB and the
++  // Host reads only the current file)
++  EXPECT_EQ(kept.keep(choose(), "").line, kept.logged);
+   // adapter_name set (the config applied): the kept choice no longer answers
+   EXPECT_FALSE(kept.kept(node("renderD128")));
+   platf::drm_topology::request_t request;
+   request.adapter_name = node("renderD128");
+-  EXPECT_TRUE(kept.keep(choose(request), request.adapter_name));
++  const auto pinned = kept.keep(choose(request), request.adapter_name);
+   EXPECT_EQ(kept.kept(node("renderD128")), node("renderD128"));
+   EXPECT_FALSE(kept.current->warning.empty());
++  EXPECT_EQ(pinned.warning, kept.current->warning);
++  // The same pinned choice again: its line again, its warning only once per change
++  const auto again = kept.keep(choose(request), request.adapter_name);
++  EXPECT_EQ(again.line, pinned.line);
++  EXPECT_TRUE(again.warning.empty());
+   EXPECT_FALSE(kept.kept(""));
+ }
+ 
+-- 
+2.56.0
+

@@ -1,0 +1,126 @@
+From 622edae27965c911d1cf3adddca54b24910f7395 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 01:20:53 +0000
+Subject: [PATCH] confighttp: a stop early in start-up ends the configuration
+ server at once
+
+A SIGTERM early in start-up made the engine wait the shutdown watchdog's
+full 10 s and end with its forced shutdown (SIGTRAP). Main reaches the
+early return after the start-up encoder probe and joins the configuration
+server's thread, but that thread was started after the shutdown event was
+raised: confighttp::start saw the event at once and called server.stop()
+before the server's start() had opened its acceptor, so the stop did
+nothing; start() then restarted its io_context and served until the
+watchdog. Simple-Web-Server's stop() acts only on an open acceptor.
+
+confighttp::start now records when the server's thread has ended and,
+after the shutdown event, stops the server again every 50 ms until it has.
+Measured on a test instance (pv-instance, encoder probing, SIGTERM 0.2 s
+and 0.5 s after start): before, 10.2 s and the watchdog's line in 2 of 2;
+after, 1.4 to 1.7 s in 5 of 5, no watchdog line (the rest is the encoder
+probe, which does not look at the shutdown event). Covered by
+regression_confighttp_stop_wiring (source checks; confighttp::start is not
+built into a unit test).
+
+nvhttp::start stops its two servers the same way, but main checks the
+shutdown event just before it starts them; it is not changed here.
+---
+ src/confighttp.cpp                            | 13 +++++-
+ tests/CMakeLists.txt                          |  3 ++
+ .../test_pyrovision_confighttp_stop_wiring.py | 41 +++++++++++++++++++
+ 3 files changed, 56 insertions(+), 1 deletion(-)
+ create mode 100644 tests/unit/test_pyrovision_confighttp_stop_wiring.py
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 9a28656..dbbeaf4 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -1779,12 +1779,23 @@ namespace confighttp {
+         return;
+       }
+     };
+-    std::thread tcp {accept_and_run, &server};
++    std::atomic_bool tcp_finished {false};
++    std::thread tcp {[&]() {
++      accept_and_run(&server);
++      tcp_finished = true;
++    }};
+ 
+     // Wait for any event
+     shutdown_event->view();
+ 
++    // Pyrovision (0253): a stop before the server's start() has opened its acceptor does nothing,
++    // and start() then serves until the shutdown watchdog fires (a stop early in start-up waited
++    // the full 10 s). Stop again every 50 ms until the server's thread has ended.
+     server.stop();
++    while (!tcp_finished) {
++      std::this_thread::sleep_for(50ms);
++      server.stop();
++    }
+ 
+     tcp.join();
+     blocking_route_pool.stop();
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 9cb3b04..12f8950 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1501,6 +1501,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: a keyframe at once when the PC's own socket refuses a frame
+     add_test(NAME regression_send_refusal_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_send_refusal_wiring.py")
++    # Pyrovision (0253): a stop early in start-up ends the configuration server at once
++    add_test(NAME regression_confighttp_stop_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_confighttp_stop_wiring.py")
+     # Pyrovision: each stream's 5 s timings line
+     add_test(NAME regression_stream_timings_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_stream_timings_wiring.py")
+diff --git a/tests/unit/test_pyrovision_confighttp_stop_wiring.py b/tests/unit/test_pyrovision_confighttp_stop_wiring.py
+new file mode 100644
+index 0000000..c8e6424
+--- /dev/null
++++ b/tests/unit/test_pyrovision_confighttp_stop_wiring.py
+@@ -0,0 +1,41 @@
++#!/usr/bin/env python3
++"""Pyrovision (0253): a stop early in start-up ends the configuration server at once (confighttp.cpp).
++
++Simple-Web-Server's stop() does nothing before start() has opened the acceptor, and start() then
++restarts its io_context and serves until the shutdown watchdog fires (10 s). confighttp::start
++is not built into a unit test, so these are source checks:
++- the server's thread records when it has ended;
++- after the shutdown event, start() stops the server, then stops it again every 50 ms until that
++  thread has ended, and only then joins it.
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++text = (ROOT / "src/confighttp.cpp").read_text(encoding="utf-8")
++first = text.find("auto accept_and_run = [&](auto *server) {")
++last = text.find("blocking_route_pool.stop();", first) if first >= 0 else -1
++part = text[first:last] if last >= 0 else ""
++
++check("std::thread tcp {[&]() {\n      accept_and_run(&server);\n      tcp_finished = true;\n    }};" in part,
++      "confighttp.cpp: the server's thread sets tcp_finished when accept_and_run returns")
++wait = part.find("shutdown_event->view();")
++loop = part.find("    server.stop();\n    while (!tcp_finished) {\n      std::this_thread::sleep_for(50ms);\n      server.stop();\n    }\n")
++join = part.find("tcp.join();")
++check(0 <= wait < loop < join,
++      "confighttp.cpp: after the shutdown event the server is stopped until its thread has ended, then joined")
++check(part.count("server.stop();") == 2,
++      "confighttp.cpp: no other stop of the server (the retry loop is the only one after the first)")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+-- 
+2.56.0
+

@@ -1,0 +1,480 @@
+# Pyrovision release: on a vX.Y.Z tag (made by scripts/release.py tag), check the versions
+# and build every release artifact from that tag, with the release-only checks on:
+#   - versions: scripts/release.py check --tag, the public source archive (the tag's public
+#               snapshot, scripts/public-export.py archive and check-archive), the notes, and
+#               the Host's licence as its own file (scripts/release.py host-licence)
+#   - engine:   the Arch package (pyrovision: the engine for the
+#               distribution CUDA list, with unit tests, and pyrovision-host), plus the
+#               engine's Corresponding Source bundle (upstream Vibepollo with the Linux and
+#               Windows builds' submodules and FFmpeg sources, engine/, the build scripts;
+#               scripts/ci/check-source-bundle.sh proves it complete)
+#   - host:     deb, rpm, AppImage (other distributions)
+#   - tv:       release APK (the sideload build) and the Google Play App Bundle (the Play
+#               build), both unsigned: the user signs the APK, the release-only repository
+#               the bundle (docs/release.md); the bundle's 64-bit libraries and its
+#               BundleConfig.pb pass Play's 16 KB page check
+#               (scripts/ci/check-elf-alignment.py), plus the
+#               Corresponding Source of its prebuilt PyroWave library (the upstream trees
+#               tv/tools/build-pyrowave.sh builds it from; scripts/ci/check-tv-source-bundle.sh
+#               proves them the pinned ones and the shipped libraries recorded from them),
+#               and the scrub of the APK's own source (scripts/ci/check-tv-source.sh)
+# Each job checks size budgets, licence files (--release: nothing optional) and, for the
+# engine, the root auto-installer's rules. Artifacts are kept 90 days at most (the server's
+# limit), which is not long enough for the GPL: publish them as in docs/release.md.
+# workflow_dispatch runs the same on a branch as a dry run (the tag check is skipped).
+# Runner labels: archlinux and ubuntu-latest (docs/ci.md).
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+env:
+  CUDA_ARCHITECTURES: dist
+  PACKAGE_BUDGET_MB: '35'
+  HOST_APPIMAGE_BUDGET_MB: '110'
+  TV_APK_BUDGET_MB: '30'
+  # The App Bundle carries the full native debug symbols for Play (BUNDLE-METADATA): 9.4 MB
+  # for 0.2.3
+  TV_AAB_BUDGET_MB: '20'
+  RETENTION_DAYS: '90'
+  # Toolchains: keep them the same as host-app.yml and tv-app.yml
+  RUST_VERSION: '1.100.0'
+  NODE_VERSION: '24'
+  JAVA_VERSION: '17'
+  ANDROID_PACKAGES: >-
+    platform-tools
+    platforms;android-37.0
+    build-tools;37.0.0
+    ndk;30.0.16248370
+  CMDLINE_TOOLS_ZIP: commandlinetools-linux-16111833_latest.zip
+  ANDROID_HOME: /opt/android-sdk
+
+# The job token reads the code and nothing else (docs/ci.md, "Actions token")
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # the previous release tag
+
+      - name: Versions
+        run: |
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            python3 scripts/release.py check --tag "$GITHUB_REF_NAME"
+          else
+            echo "::warning::not a tag ($GITHUB_REF_NAME): dry run"
+            python3 scripts/release.py check
+          fi
+          python3 scripts/ci/check-engine-package.py --source-only
+
+      # The public source archive is the tag's public snapshot (scripts/public-export.py archive:
+      # host/ included; no docs/ or ci/, the export's rewrites and check), never git archive of
+      # this private tree; check-archive fails on anything the snapshot doesn't hold. Both need
+      # the public URL and the PYROVISION_PUBLIC_DENYLIST secret, as the engine job's bundle does.
+      - name: Source archive and notes
+        env:
+          CI: 'true'
+          PYROVISION_PUBLIC_URL: https://github.com/Pyrovisionstreamer/pyrovision
+          PYROVISION_PUBLIC_DENYLIST: ${{ secrets.PYROVISION_PUBLIC_DENYLIST }}
+        run: |
+          version=$(< VERSION)
+          mkdir -p out
+          work="$GITHUB_WORKSPACE/source-archive-work"
+          python3 scripts/public-export.py archive "out/pyrovision-$version-source.tar.gz" \
+            --prefix "pyrovision-$version" --work "$work"
+          python3 scripts/public-export.py check-archive "out/pyrovision-$version-source.tar.gz" \
+            --prefix "pyrovision-$version" --work "$work"
+          python3 scripts/release.py notes > "out/RELEASE-NOTES-$version.txt"
+          cat "out/RELEASE-NOTES-$version.txt"
+          # The Host's licence as its own release file (the site's Open source page links to it
+          # on the release page): host/app/LICENSE at the tag, byte for byte, under
+          # pyrovision-host-X.Y.Z-LICENSE.txt; the check fails the release when it is missing,
+          # differs or isn't in SHA256SUMS-source.txt
+          python3 scripts/release.py host-licence out
+          (cd out && sha256sum -- * > SHA256SUMS-source.txt && cat SHA256SUMS-source.txt)
+          python3 scripts/release.py host-licence --check out --sums out/SHA256SUMS-source.txt
+
+      - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+        with:
+          name: pyrovision-source
+          path: out/
+          if-no-files-found: error
+          retention-days: ${{ env.RETENTION_DAYS }}
+
+  engine:
+    needs: versions
+    # PV_FAST_LABEL: the fast runners (pv-fast), as engine.yml's build job (docs/ci.md, "The
+    # fast-runner switch"); unset, archlinux as before
+    runs-on: ${{ vars.PV_FAST_LABEL || 'archlinux' }}
+    container:
+      image: archlinux:base-devel-20261108.0.623074
+      # Some TLS tests hold over a thousand sockets open; Docker's default soft limit is 1024
+      options: --ulimit nofile=65536:65536
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Same packages as engine.yml, plus openssl-3 by name: the package links OpenSSL 3 (the
+      # PKGBUILD's _openssl=3) beside Arch's OpenSSL 4 (engine.yml's image has it through python)
+      - name: Install build dependencies
+        run: |
+          pacman -Syy --noconfirm --needed archlinux-keyring
+          pacman -Syu --noconfirm --needed \
+            git nodejs npm jq xorg-server-xvfb cmake ninja cuda python python-jinja shaderc \
+            appstream appstream-glib desktop-file-utils rust webkit2gtk-4.1 libsoup3 \
+            avahi curl gcc-libs glib2 gtk3 hicolor-icon-theme libayatana-appindicator libcap \
+            libdrm libevdev libglvnd libmfx libnotify libpipewire libpulse libva libx11 \
+            libxcb libxext libxfixes libxrandr libxtst mesa miniupnpc numactl openssl opus \
+            qt6-base qt6-svg sqlite udev vulkan-headers vulkan-icd-loader wayland which boost zstd \
+            openssl-3
+          pacman -Scc --noconfirm
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Samples this job's anonymous memory until its last step (scripts/ci/job-memory.sh)
+      - name: Memory sampler
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/job-memory.sh" start || true
+
+      # makepkg runs from a work tree of the checkout at a fixed path, not from the checkout:
+      # the package's .BUILDINFO records its builddir and startdir (makepkg's pwd -P, so a
+      # symlink doesn't help), and the checkout's path names the repository's owner, which a
+      # package for testers must not. A work tree, not a copy of engine/packaging/arch: the
+      # PKGBUILD finds the repository (the Host's sources, engine/UPSTREAM) with git from its
+      # own folder, and without one it would package no Host
+      - name: Prepare the build user
+        run: |
+          useradd -m builder
+          git config --system --add safe.directory '*'
+          git branch -f ci-build HEAD
+          git worktree add --detach /build/pyrovision ci-build
+          chown -R builder: "$GITHUB_WORKSPACE" /build/pyrovision
+          echo "PYROVISION_SOURCE=git+file://$GITHUB_WORKSPACE#branch=ci-build" >> "$GITHUB_ENV"
+          echo "PKG_DIR=/build/pyrovision/engine/packaging/arch" >> "$GITHUB_ENV"
+          echo "ENGINE_SRC=/build/pyrovision/engine/packaging/arch/src/pyrovision/engine" >> "$GITHUB_ENV"
+          # Compile jobs for the memory this job may use, 2.5 GB each (scripts/ci/build-jobs.sh)
+          echo "BUILD_JOBS=$(bash scripts/ci/build-jobs.sh)" >> "$GITHUB_ENV"
+          # LTO link processes per link: the job's CPUs, at most 8 (scripts/ci/test-jobs.sh);
+          # -flto=auto alone would start one per online CPU (32 on the Ubuntu runner)
+          echo "PV_LTO_JOBS=$(bash scripts/ci/test-jobs.sh 8)" >> "$GITHUB_ENV"
+
+      # Every patch file has its README row and every row its patch (reserved rows aside);
+      # engine/scripts/apply.sh then applies the queue strictly, as the Windows build checks it
+      - name: Patch index
+        run: python3 scripts/ci/check-patch-index.py
+
+      - name: Fetch sources and apply patches (makepkg --nobuild)
+        run: cd "$PKG_DIR" && runuser -u builder -- env PYROVISION_SOURCE="$PYROVISION_SOURCE" makepkg --nobuild --noconfirm
+
+      # The build-deps FFmpeg sources the Linux and Windows builds compile, at its pins, for the
+      # Corresponding Source (engine/scripts/build-ffmpeg.sh; AMF's headers are Windows-only; no
+      # x264, x265 or SVT-AV1), and so the package carries FFmpeg's licence files
+      - name: Fetch the FFmpeg sources
+        run: runuser -u builder -- scripts/ci/engine-source.sh fetch "$ENGINE_SRC"
+
+      # The unit tests' X server: Xvfb on a display of this job's own, DISPLAY set for makepkg
+      # (runuser keeps it); the step fails if it doesn't come up (scripts/ci/with-xvfb.sh: the
+      # jobs on a runner share its abstract sockets, so a fixed :1 could be another job's)
+      - name: Build, test and package (makepkg --noextract)
+        run: |
+          source /etc/profile  # cuda's PATH
+          cd "$PKG_DIR"
+          chown -R builder: src
+          "$GITHUB_WORKSPACE/scripts/ci/with-xvfb.sh" runuser -u builder -- env PYROVISION_SOURCE="$PYROVISION_SOURCE" \
+            CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS" PV_LTO_JOBS="$PV_LTO_JOBS" _run_unit_tests=true \
+            _cuda_architectures="$CUDA_ARCHITECTURES" makepkg --noextract --noconfirm
+          rm -f pyrovision-debug-*.pkg.tar.zst
+          package=(pyrovision-[0-9]*.pkg.tar.zst)
+          (( ${#package[@]} == 1 )) \
+            || { echo "::error::expected one package, got: $(echo *.pkg.tar.zst)"; exit 1; }
+          echo "PACKAGE=$PKG_DIR/${package[0]}" >> "$GITHUB_ENV"
+          # As the build user: the engine's startup capability check refuses root here
+          runuser -u builder -- "$ENGINE_SRC/work/build/vibepollo" --version
+          /opt/cuda/bin/cuobjdump --list-elf --list-ptx "$ENGINE_SRC/work/build/vibepollo" || true
+
+      # The package's metadata (.BUILDINFO: builddir, startdir, the build environment; .PKGINFO)
+      # holds none of the scrub's terms (the denylist below, PYROVISION_PUBLIC_DENYLIST): only
+      # those two files, not the programs, whose address constants and the like the scrub
+      # would flag. .MTREE lists the package's own paths only
+      - name: Package metadata names no one
+        env:
+          CI: 'true'
+          PYROVISION_PUBLIC_DENYLIST: ${{ secrets.PYROVISION_PUBLIC_DENYLIST }}
+        run: |
+          meta="$GITHUB_WORKSPACE/package-metadata"
+          rm -rf "$meta" && mkdir -p "$meta"
+          bsdtar -xf "$PACKAGE" -C "$meta" .BUILDINFO .PKGINFO
+          python3 scripts/public-export.py scrub "$meta" --check-only
+
+      - name: Size budget, licence files, auto-installer
+        run: |
+          status=0
+          scripts/ci/check-size.sh 'Package' "$PACKAGE_BUDGET_MB" "$PACKAGE" || status=1
+          scripts/ci/check-licences.sh --release engine "$PACKAGE" || status=1
+          scripts/ci/check-licences.sh --release host "$PACKAGE" || status=1
+          python3 scripts/ci/check-engine-package.py "$PACKAGE" || status=1
+          python3 scripts/ci/test-installer.py "$PACKAGE" || status=1
+          python3 scripts/ci/check-package-openssl.py "$PACKAGE" || status=1
+          exit $status
+
+      # Complete on its own (docs/release.md, "Windows GPL source bundle"): upstream with the
+      # Linux and Windows builds' submodules, engine/, the build scripts, scrubbed like the
+      # public snapshots (whose GitHub URL the private one becomes). The check rebuilds the
+      # tree from the bundle alone and configures it.
+      # The scrub's denylist (scripts/public-export.py: personal tokens beyond the commit
+      # identities, one per line, # comments) is the owner's ~/.config/pyrovision/public-denylist,
+      # never committed: in CI it comes from the repository secret PYROVISION_PUBLIC_DENYLIST
+      # (Settings > Actions > Secrets; paste the file's contents). Without it the scrub fails
+      # closed and so does this step. The Windows installer is built off CI
+      # (engine/scripts/build-windows.sh); its record must name this bundle's patched tree
+      # (check-source-bundle.sh --windows-build, docs/release.md).
+      - name: Corresponding Source bundle
+        env:
+          CI: 'true'
+          PYROVISION_PUBLIC_URL: https://github.com/Pyrovisionstreamer/pyrovision
+          PYROVISION_PUBLIC_DENYLIST: ${{ secrets.PYROVISION_PUBLIC_DENYLIST }}
+        run: |
+          mkdir -p out
+          cp "$PACKAGE" out/
+          scripts/ci/engine-source.sh bundle "$ENGINE_SRC" out
+          cat out/SOURCES.txt
+          CHECK_DIR="$GITHUB_WORKSPACE/source-bundle-check" \
+            scripts/ci/check-source-bundle.sh out/pyrovision-engine-*-source.tar.zst --configure
+          (cd out && sha256sum -- * > SHA256SUMS-engine.txt && cat SHA256SUMS-engine.txt)
+          # The upload action refuses ':' in file names and the package names carry the epoch
+          # (pyrovision-2:...): the packages go in a tar under their own names, and
+          # SHA256SUMS-engine.txt still lists each one
+          (cd out && tar -cf pyrovision-arch-packages.tar -- *.pkg.tar.zst && rm -- *.pkg.tar.zst && tar -tvf pyrovision-arch-packages.tar)
+
+      - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+        with:
+          name: pyrovision-engine-release
+          path: out/
+          if-no-files-found: error
+          retention-days: ${{ env.RETENTION_DAYS }}
+
+      # memory.peak, oom_kill, anon and the sampled anon maximum of this job, also when it failed;
+      # never fails it (scripts/ci/job-memory.sh, docs/ci.md "Job memory")
+      - name: Memory of this job
+        if: always()
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/job-memory.sh" report || true
+
+  host:
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      APP_DIR: host/app
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system packages
+        run: |
+          sudo=; [[ $EUID -ne 0 ]] && sudo=sudo
+          $sudo apt-get update
+          $sudo apt-get install -y --no-install-recommends \
+            build-essential curl wget file pkg-config patchelf xdg-utils rpm \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libssl-dev libxdo-dev
+
+      - name: Install Rust
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # No cache restore: a release is built from clean inputs
+      - name: Test and build the Linux bundles
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          # no install scripts: the build needs none (fsevents, the only package with one, is
+          # macOS-only); a dependency update can't run code at install time (docs/ci.md)
+          npm ci --ignore-scripts
+          npm run build
+          cargo test --workspace --locked
+          # THIRD-PARTY-NOTICES must match the lock files of the tag (scripts/host-notices.py)
+          cargo fetch --locked
+          python3 "$GITHUB_WORKSPACE/scripts/host-notices.py" --check
+          # and the Windows app's (the MSI carries it; build-windows.sh refuses any other)
+          python3 "$GITHUB_WORKSPACE/scripts/host-notices.py" --check --target x86_64-pc-windows-msvc --output THIRD-PARTY-NOTICES.windows
+          npx tauri build --bundles deb,rpm,appimage
+
+      - name: Size budget and licence files
+        working-directory: ${{ env.APP_DIR }}/target/release/bundle
+        run: |
+          shopt -s nullglob
+          status=0
+          "$GITHUB_WORKSPACE/scripts/ci/check-size.sh" 'Host AppImage' "$HOST_APPIMAGE_BUDGET_MB" appimage/*.AppImage || status=1
+          "$GITHUB_WORKSPACE/scripts/ci/check-licences.sh" --release host deb/*.deb rpm/*.rpm appimage/*.AppImage || status=1
+          exit $status
+
+      - name: Collect
+        run: |
+          mkdir -p out
+          cp "$APP_DIR"/target/release/bundle/{deb/*.deb,rpm/*.rpm,appimage/*.AppImage} out/
+          (cd out && sha256sum -- * > SHA256SUMS-host.txt && cat SHA256SUMS-host.txt)
+
+      - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+        with:
+          name: pyrovision-host-release
+          path: out/
+          if-no-files-found: error
+          retention-days: ${{ env.RETENTION_DAYS }}
+
+  tv:
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # the whole history: the scrubs' forbidden author names come from it (a shallow clone
+          # fails them closed)
+          fetch-depth: 0
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Install the Android SDK and NDK
+        run: |
+          sudo=; [[ $EUID -ne 0 ]] && sudo=sudo
+          $sudo mkdir -p "$ANDROID_HOME" && $sudo chown "$(id -u):$(id -g)" "$ANDROID_HOME"
+          curl -sSfLo /tmp/cmdline-tools.zip "https://dl.google.com/android/repository/$CMDLINE_TOOLS_ZIP"
+          unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          mv /tmp/cmdline-tools/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+          sdkmanager=$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager
+          # Newer command-line tools no longer need (or accept) --licenses
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          # shellcheck disable=SC2086
+          "$sdkmanager" --install $ANDROID_PACKAGES
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+      - name: PyroWave reference frame is not the placeholder
+        # A build with the placeholder pyrowave_reference_data.h fails the PyroWave self-test on
+        # every device. No override here (tv/tools/make-pyrowave-reference.sh makes the real one).
+        run: python3 -I -B tv/tools/pyrowave/reference_tool.py check --require-measured
+
+      # The prebuilt PyroWave library's Corresponding Source (docs/release.md): the upstream trees
+      # as pinned (PyroWave, the shader fix commits and their parents, Granite, volk,
+      # Vulkan-Headers), fetched from github.com by the build script, fsck'ed and hashed against
+      # their commits, with SOURCES.txt. The check proves the bundle holds exactly those trees,
+      # that the checked-in PROVENANCE names the pins and records the shipped libraries' sha256
+      # (tv-app's pyrowave job proves the libraries are what the sources build), and runs the
+      # public scrub over the bundle's own files, which fails closed without the denylist: this
+      # job needs the PYROVISION_PUBLIC_DENYLIST secret, as the engine job does. Any failure
+      # fails the release.
+      - name: TV PyroWave library source bundle
+        env:
+          CI: 'true'
+          PYROVISION_PUBLIC_DENYLIST: ${{ secrets.PYROVISION_PUBLIC_DENYLIST }}
+        run: |
+          if ! command -v zstd > /dev/null; then
+            sudo=; [[ $EUID -ne 0 ]] && sudo=sudo
+            $sudo apt-get update -qq
+            $sudo apt-get install -y -qq --no-install-recommends zstd
+          fi
+          export PV_SCRATCH=$HOME/pv-dev
+          mkdir -p tv-source
+          tv/tools/build-pyrowave.sh --source-bundle tv-source
+          bundles=(tv-source/pyrovision-tv-pyrowave-*-source.tar.zst)
+          (( ${#bundles[@]} == 1 )) && [[ -f ${bundles[0]} ]] \
+            || { echo "::error::expected one TV source bundle, got: ${bundles[*]}"; exit 1; }
+          CHECK_DIR="$GITHUB_WORKSPACE/tv-source-check" scripts/ci/check-tv-source-bundle.sh "${bundles[0]}"
+          cat tv-source/SOURCES-tv-pyrowave.txt
+
+      # The APK's own Corresponding Source, tv/ and LICENSE as `git archive` gives them (the
+      # tester extras attach it next to the APK): the public scrub over it, with tv/'s listed
+      # test addresses and numeric data (scripts/public-export.py TV_ALLOWED_IPS,
+      # HEX_DATA_TOKENS). Fails closed without the PYROVISION_PUBLIC_DENYLIST secret, and any
+      # hit fails the release.
+      - name: TV app source scrub
+        env:
+          CI: 'true'
+          PYROVISION_PUBLIC_DENYLIST: ${{ secrets.PYROVISION_PUBLIC_DENYLIST }}
+        run: CHECK_DIR="$GITHUB_WORKSPACE/tv-app-source-check" scripts/ci/check-tv-source.sh HEAD
+
+      # bundleRelease: the App Bundle Google Play takes (docs/release.md, "Store uploads"), from
+      # the same release build type as the APK (ABI filter, bundle {} and native debug symbols
+      # in tv/app/build.gradle), built as the Play build (-Ppyro.store=play: no update notice,
+      # decision D3) in a second run, so the APK stays the sideload build. Its unit tests run
+      # again with the property (StoreBuildTest checks the flag against it).
+      # -Ppyro.signing=none: unsigned whatever key files the runner account has
+      # (docs/release.md, "TV signing keys")
+      - name: Test and build the release APK and the Play App Bundle
+        working-directory: tv
+        run: |
+          rm -f local.properties
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace -Ppyro.signing=none testDebugUnitTest assembleRelease
+          ./gradlew --no-daemon --stacktrace -Ppyro.signing=none -Ppyro.store=play testDebugUnitTest bundleRelease
+
+      # The App Bundle also gets Play's 16 KB page check of its 64-bit libraries (every LOAD
+      # segment 16 KB-aligned, GNU_RELRO safe on 16 KB pages)
+      - name: Size budget, licence files and 16 KB pages
+        run: |
+          shopt -s nullglob
+          apks=(tv/app/build/outputs/apk/release/*.apk)
+          aabs=(tv/app/build/outputs/bundle/release/*.aab)
+          (( ${#apks[@]} )) || { echo "::error::no release APK"; exit 1; }
+          (( ${#aabs[@]} )) || { echo "::error::no release App Bundle"; exit 1; }
+          status=0
+          scripts/ci/check-size.sh 'TV APK' "$TV_APK_BUDGET_MB" "${apks[@]}" || status=1
+          scripts/ci/check-size.sh 'TV App Bundle' "$TV_AAB_BUDGET_MB" "${aabs[@]}" || status=1
+          scripts/ci/check-licences.sh --release tv "${apks[@]}" "${aabs[@]}" || status=1
+          python3 -I scripts/ci/check-elf-alignment.py "${aabs[@]}" || status=1
+          exit $status
+
+      # app-release-unsigned.apk and app-release.aab (AGP names an unsigned bundle like a signed
+      # one): both become pyrovision-tv-X.Y.Z-release-unsigned.*
+      - name: Collect
+        run: |
+          version=$(< VERSION)
+          mkdir -p out
+          for f in tv/app/build/outputs/apk/release/*.apk; do
+            name=${f##*/}
+            cp "$f" "out/pyrovision-tv-$version-${name#app-}"
+          done
+          for f in tv/app/build/outputs/bundle/release/*.aab; do
+            cp "$f" "out/pyrovision-tv-$version-release-unsigned.aab"
+          done
+          cp tv-source/pyrovision-tv-pyrowave-"$version"-source.tar.zst tv-source/SOURCES-tv-pyrowave.txt out/
+          (cd out && sha256sum -- * > SHA256SUMS-tv.txt && cat SHA256SUMS-tv.txt)
+
+      - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+        with:
+          name: pyrovision-tv-release
+          path: out/
+          if-no-files-found: error
+          retention-days: ${{ env.RETENTION_DAYS }}

@@ -1,0 +1,111 @@
+From 1b3715f40a6f91fdd0e1eae9dc04963aff7b64f4 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 02:07:55 +0000
+Subject: [PATCH] vaapi: low_power 0 when the driver has no low-power
+ entrypoint, so the first encoder open doesn't fail and retry
+
+---
+ src/platform/linux/vaapi.cpp                  |  3 +
+ tests/CMakeLists.txt                          |  3 +
+ .../test_pyrovision_vaapi_low_power_wiring.py | 61 +++++++++++++++++++
+ 3 files changed, 67 insertions(+)
+ create mode 100644 tests/unit/test_pyrovision_vaapi_low_power_wiring.py
+
+diff --git a/src/platform/linux/vaapi.cpp b/src/platform/linux/vaapi.cpp
+index 55b116d..d2b1cef 100644
+--- a/src/platform/linux/vaapi.cpp
++++ b/src/platform/linux/vaapi.cpp
+@@ -250,6 +250,9 @@ namespace va {
+         av_dict_set_int(options, "low_power", 1, 0);
+       } else {
+         BOOST_LOG(info) << "Using normal encoding mode"sv;
++        // Pyrovision: the driver has no low-power entrypoint (radeonsi), so the common options'
++        // low_power 1 would only make FFmpeg's first open fail and retry with the fallback options
++        av_dict_set_int(options, "low_power", 0, 0);
+       }
+ 
+       VAConfigAttrib rc_attr = {VAConfigAttribRateControl};
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index bd96f84..5f4c449 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1498,6 +1498,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision (N6, 0174): the link-rate controller's and the latch's signals, nothing acting, our TV untouched
+     add_test(NAME regression_link_rate_signals_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_link_rate_signals_wiring.py")
++    # Pyrovision (0192): VA-API asks for low_power only when the driver has a low-power entrypoint
++    add_test(NAME regression_vaapi_low_power_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_vaapi_low_power_wiring.py")
+     # Pyrovision: dscp_tagging turns DSCP tags off on the stream sockets
+     add_test(NAME regression_dscp_tagging
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_dscp_tagging.py")
+diff --git a/tests/unit/test_pyrovision_vaapi_low_power_wiring.py b/tests/unit/test_pyrovision_vaapi_low_power_wiring.py
+new file mode 100644
+index 0000000..75efd6c
+--- /dev/null
++++ b/tests/unit/test_pyrovision_vaapi_low_power_wiring.py
+@@ -0,0 +1,61 @@
++#!/usr/bin/env python3
++"""Pyrovision (0192): VA-API asks for low_power only when the driver has a low-power entrypoint.
++
++Source checks (init_codec_options needs a VA display, so it is not built into a unit test):
++- With VAEntrypointEncSliceLP the device sets low_power 1, as before.
++- Without it (radeonsi) the device sets low_power 0, so the common options' 1 does not make
++  FFmpeg's first open fail and retry with the fallback options.
++- The device's options are written after the common and fallback options and nothing sets
++  options between them and avcodec_open2, so the device's value is the one FFmpeg opens with.
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++# The checks pin the exact branch text on purpose: a reworded branch must be looked at again
++vaapi = read("src/platform/linux/vaapi.cpp")
++codec_options = body(vaapi, "void init_codec_options(AVCodecContext *ctx, AVDictionary **options) override {", "int set_frame(")
++lp = body(codec_options, "if (va_entrypoint == VAEntrypointEncSliceLP) {", "} else {")
++check('BOOST_LOG(info) << "Using LP encoding mode"sv;' in lp and 'av_dict_set_int(options, "low_power", 1, 0);' in lp and
++      lp.count("av_dict_set") == 1,
++      "vaapi.cpp: with a low-power entrypoint the device sets low_power 1")
++normal = body(codec_options, '} else {\n        BOOST_LOG(info) << "Using normal encoding mode"sv;', "\n      }\n")
++check('av_dict_set_int(options, "low_power", 0, 0);' in normal and normal.count("av_dict_set") == 1,
++      "vaapi.cpp: without a low-power entrypoint the device sets low_power 0")
++check(codec_options.count('"low_power"') == 2, "vaapi.cpp: low_power is set in those two branches only")
++
++video = read("src/video.cpp")
++session = body(video, "for (int retries = 0; retries < 2; retries++) {", "// Successfully opened the codec")
++fallback = session.find("for (auto &option : video_format.fallback_options) {")
++device = session.find("encode_device->init_codec_options(ctx.get(), &options);")
++open_ = session.find("auto status = avcodec_open2(ctx.get(), codec, &options);")
++check(0 <= session.find("for (auto &option : video_format.common_options) {") < fallback < device < open_,
++      "video.cpp: the device's options are written after the common and fallback options, before the open")
++between = session[device + 1:open_] if 0 <= device < open_ else "options"
++between = between.replace("init_codec_options(ctx.get(), &options);", "")
++check(not any(token in between for token in ("options", "handle_option(", "av_dict_set")),
++      "video.cpp: nothing sets an option between the device's options and avcodec_open2")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+-- 
+2.56.0
+

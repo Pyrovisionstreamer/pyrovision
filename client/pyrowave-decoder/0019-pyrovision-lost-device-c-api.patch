@@ -1,0 +1,104 @@
+From: Pyrovision
+Subject: [PATCH] C API: pyrowave_device_is_lost(), PYROWAVE_ERROR_DEVICE_LOST
+
+On top of 0017 (and 0018, whose Device::is_lost() it reports). Client only.
+
+- pyrowave_device_is_lost(): true once Granite marked the device lost (a failed submit, or a
+  GPU wait past its 5 s bound).
+- PYROWAVE_ERROR_DEVICE_LOST (-9): pyrowave_decoder_decode_gpu_buffer(), its _with_context_timing
+  variant and pyrowave_decoder_decode_cpu_buffer_synchronous() return it on a lost device
+  (checked before the frame context is advanced, after it, and after the submit / readback
+  wait) instead of decoding, so the client can drop the device and make a new one.
+
+New code (c) 2026 Pyrovision Inc., MIT.
+
+diff --git a/pyrowave.h b/pyrowave.h
+index b5e6934..84fc373 100644
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -52,6 +52,10 @@ typedef enum pyrowave_result
+ 	PYROWAVE_ERROR_NOT_IMPLEMENTED = -6,
+ 	PYROWAVE_ERROR_UNSUPPORTED_EXTERNAL_HANDLE = -7,
+ 	PYROWAVE_ERROR_FAILED_EXTERNAL_HANDLE = -8,
++	// Pyrovision (patch 0019): the device stopped answering (patch 0018: a failed submit, or a
++	// GPU wait past its bound). It never comes back: destroy the codecs and the device and make
++	// new ones (pyrowave_device_is_lost() says the same).
++	PYROWAVE_ERROR_DEVICE_LOST = -9,
+ 	PYROWAVE_ERROR_INT_MAX = 0x7fffffff
+ } pyrowave_result;
+ 
+@@ -674,6 +678,13 @@ pyrowave_device_load_pipeline_cache(pyrowave_device device, const void *data, si
+ PYROWAVE_PUBLIC_API size_t
+ pyrowave_device_get_pipeline_cache(pyrowave_device device, void *data, size_t size);
+ 
++// Pyrovision (patch 0019): true once the device is lost (patch 0018's Device::is_lost(): a
++// failed submit, or a GPU wait that ran out of its 5 s bound). Every decode on it then returns
++// PYROWAVE_ERROR_DEVICE_LOST without touching the GPU. Destroy its codecs and the device and
++// create new ones; destroying doesn't wait on a lost device.
++PYROWAVE_PUBLIC_API bool
++pyrowave_device_is_lost(pyrowave_device device);
++
+ // Throws away all queued packets.
+ PYROWAVE_PUBLIC_API void pyrowave_decoder_clear(pyrowave_decoder decoder);
+ 
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index e968fd1..38094e5 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -535,6 +535,12 @@ size_t pyrowave_device_get_pipeline_cache(pyrowave_device device, void *data, si
+ 	return file.size();
+ }
+ 
++// Pyrovision (patch 0019).
++bool pyrowave_device_is_lost(pyrowave_device device)
++{
++	return device && device->device.is_lost();
++}
++
+ void pyrowave_device_destroy(pyrowave_device device)
+ {
+ 	Util::set_thread_logging_interface(&null_logger);
+@@ -1786,8 +1792,13 @@ pyrowave_decoder_decode_gpu_buffer_with_context_timing(pyrowave_decoder decoder,
+ 
+ 	Util::set_thread_logging_interface(&null_logger);
+ 	auto *device = decoder->device;
++	// Pyrovision (patch 0019): a lost device never finishes anything; say so instead of decoding.
++	if (device->is_lost())
++		return PYROWAVE_ERROR_DEVICE_LOST;
+ 	auto before_context = context_wait_us ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+ 	device->next_frame_context();
++	if (device->is_lost())
++		return PYROWAVE_ERROR_DEVICE_LOST;
+ 	if (context_wait_us)
+ 		*context_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+ 			std::chrono::steady_clock::now() - before_context).count();
+@@ -1881,7 +1892,8 @@ pyrowave_decoder_decode_gpu_buffer_with_context_timing(pyrowave_decoder decoder,
+ 
+ 	pyrowave_device_signal_semaphore(device, decoder->pyro_device->queue_type, release);
+ 
+-	return PYROWAVE_SUCCESS;
++	// Pyrovision (patch 0019): the submit itself can be what failed.
++	return device->is_lost() ? PYROWAVE_ERROR_DEVICE_LOST : PYROWAVE_SUCCESS;
+ }
+ 
+ pyrowave_result
+@@ -1901,6 +1913,9 @@ pyrowave_decoder_decode_cpu_buffer_synchronous(pyrowave_decoder decoder, const p
+ 
+ 	Util::set_thread_logging_interface(&null_logger);
+ 	auto *device = decoder->device;
++	// Pyrovision (patch 0019).
++	if (device->is_lost())
++		return PYROWAVE_ERROR_DEVICE_LOST;
+ 
+ 	if (buffers->width != decoder->width || buffers->height != decoder->height)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+@@ -2048,6 +2063,9 @@ pyrowave_decoder_decode_cpu_buffer_synchronous(pyrowave_decoder decoder, const p
+ 	Fence fence;
+ 	device->submit(cmd, &fence);
+ 	fence->wait();
++	// Pyrovision (patch 0019): the wait is bounded (patch 0018); after a loss there is no picture.
++	if (device->is_lost())
++		return PYROWAVE_ERROR_DEVICE_LOST;
+ 
+ 	for (int plane = 0; plane < 3; plane++)
+ 	{

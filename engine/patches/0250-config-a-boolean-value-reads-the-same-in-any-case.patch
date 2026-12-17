@@ -1,0 +1,93 @@
+From 9910e02616a978dda33747f8b04629edd94a7dc9 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 00:58:59 +0000
+Subject: [PATCH] config: a boolean value reads the same in any case
+
+A config boolean was case-sensitive: "Enabled", "True" or "On" read as false.
+Upstream's to_bool ran std::for_each with a lambda that returned the
+lowered character and dropped it, so the value was never lowered.
+config::config_bool_value (config_key.h) lowers a copy with std::transform
+and compares it with the same words as before (true, yes, enable, enabled,
+on, or any value holding a "1"); to_bool calls it. Covered by
+ConfigParse.BooleanValuesIgnoreCase.
+---
+ src/config.cpp                   | 11 +----------
+ src/config_key.h                 | 16 ++++++++++++++++
+ tests/unit/test_config_parse.cpp | 10 ++++++++++
+ 3 files changed, 27 insertions(+), 10 deletions(-)
+
+diff --git a/src/config.cpp b/src/config.cpp
+index ed37644..8a7bd3b 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -1432,16 +1432,7 @@ namespace config {
+   }
+ 
+   bool to_bool(std::string &boolean) {
+-    std::for_each(std::begin(boolean), std::end(boolean), [](char ch) {
+-      return (char) std::tolower(ch);
+-    });
+-
+-    return boolean == "true"sv ||
+-           boolean == "yes"sv ||
+-           boolean == "enable"sv ||
+-           boolean == "enabled"sv ||
+-           boolean == "on"sv ||
+-           (std::find(std::begin(boolean), std::end(boolean), '1') != std::end(boolean));
++    return config_bool_value(boolean);
+   }
+ 
+   void bool_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, bool &input) {
+diff --git a/src/config_key.h b/src/config_key.h
+index 4230efe..dfbf752 100644
+--- a/src/config_key.h
++++ b/src/config_key.h
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <cctype>
+ #include <string>
++#include <string_view>
+ 
+ namespace config {
+   inline std::string normalize_config_key(std::string key) {
+@@ -12,4 +13,19 @@ namespace config {
+     key.erase(key.begin(), first_ascii);
+     return key;
+   }
++
++  /// Pyrovision (0250): a config boolean in any case ("Enabled", "TRUE" and "On" are true).
++  /// Upstream lowered a copy of each character and threw it away, so only lower-case words matched.
++  inline bool config_bool_value(std::string value) {
++    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
++      return (char) std::tolower(ch);
++    });
++    using namespace std::string_view_literals;
++    return value == "true"sv ||
++           value == "yes"sv ||
++           value == "enable"sv ||
++           value == "enabled"sv ||
++           value == "on"sv ||
++           value.find('1') != std::string::npos;
++  }
+ }  // namespace config
+diff --git a/tests/unit/test_config_parse.cpp b/tests/unit/test_config_parse.cpp
+index 4d5d3c1..0a1078b 100644
+--- a/tests/unit/test_config_parse.cpp
++++ b/tests/unit/test_config_parse.cpp
+@@ -15,3 +15,13 @@ TEST(ConfigParse, NormalizesUtf8BomPrefixedKeys) {
+ TEST(ConfigParse, NormalizesMojibakeBomPrefixedKeys) {
+   EXPECT_EQ(config::normalize_config_key(std::string("\xC3\xAF\xC2\xBB\xC2\xBF") + "virtual_display_mode"), "virtual_display_mode");
+ }
++
++// Pyrovision (0250): a boolean value reads the same in any case
++TEST(ConfigParse, BooleanValuesIgnoreCase) {
++  for (const char *value : {"true", "True", "TRUE", "yes", "Yes", "enable", "Enable", "enabled", "Enabled", "ENABLED", "on", "On", "ON", "1"}) {
++    EXPECT_TRUE(config::config_bool_value(value)) << value;
++  }
++  for (const char *value : {"false", "False", "no", "No", "disabled", "Disabled", "off", "Off", "0", ""}) {
++    EXPECT_FALSE(config::config_bool_value(value)) << value;
++  }
++}
+-- 
+2.56.0
+

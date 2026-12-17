@@ -1,0 +1,58 @@
+From b86411f4ee27d5b4ac56d9d0863a3473196ad77d Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 22 Oct 2026 00:18:40 +0000
+Subject: [PATCH 11/13] wlgrab: refuse outputs without a mode instead of
+ spinning
+
+An output with a 0x0 viewport (a monitor in DPMS-off deep sleep, or one the
+compositor lost after a failed modeset) passed wlr_t::init, failed at the
+first capture and sent the async reinit loop round again with its retry
+counter reset, rebuilding the encoder about every 50 ms. On the Pyrovision
+desk that was 120% CPU, gigabytes of memory churn and hundreds of rotated
+logs while the monitors were dark. Refusing the output in init sends the
+caller through the existing display retry backoff (50 ms up to 2 s) until
+the output has a mode again, and logs the first refusal and then every
+power of two.
+
+---
+ src/platform/linux/wlgrab.cpp | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/src/platform/linux/wlgrab.cpp b/src/platform/linux/wlgrab.cpp
+index 147dacc..c38f9b3 100644
+--- a/src/platform/linux/wlgrab.cpp
++++ b/src/platform/linux/wlgrab.cpp
+@@ -3,6 +3,8 @@
+  * @brief Definitions for wlgrab capture.
+  */
+ // standard includes
++#include <atomic>
++#include <cstdint>
+ #include <thread>
+ #include <optional>
+ 
+@@ -98,6 +100,21 @@ namespace wl {
+       width = monitor->viewport.width;
+       height = monitor->viewport.height;
+ 
++      // Pyrovision: an output with no mode (a monitor in DPMS-off deep sleep, or one the
++      // compositor lost after a failed modeset) still shows up with a 0x0 viewport. Capturing
++      // it fails at once, and the reinit loop would rebuild the encoder every 50 ms forever
++      // (120% CPU and gigabytes of churn were seen). Refusing it here sends the caller
++      // through its display retry backoff (up to 2 s) until the output has a mode again.
++      if (width <= 0 || height <= 0) {
++        static std::atomic<std::uint64_t> zero_size_refusals {0};
++        const auto n = ++zero_size_refusals;
++        if ((n & (n - 1)) == 0) {  // the first refusal, then every power of two
++          BOOST_LOG(warning) << "[wlgrab] Output "sv << display_name << " has no mode ("sv << width << 'x' << height
++                             << "); waiting for it ("sv << n << " refusals so far)"sv;
++        }
++        return -1;
++      }
++
+       this->env_width = ::wl::env_width;
+       this->env_height = ::wl::env_height;
+ 
+-- 
+2.56.0
+

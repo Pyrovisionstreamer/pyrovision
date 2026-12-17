@@ -1,0 +1,288 @@
+From 941c1ddd56eaeb11a478b5a2007f2349c995e2d0 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 01:22:19 +0000
+Subject: [PATCH 74/75] video: a device's fixed mode is the stream's size too,
+ when the client can take it
+
+A device's mode in Pyrovision Host ("Fixed 1920x1080@60", the client
+record's display_mode) set the PC display's mode, but the encoder kept the
+size the client asked for in its RTSP ANNOUNCE: the VM's Fire TV asked for
+3840x2160 and got the 1080p desktop upscaled to 4K by the PC. The stream is
+now the fixed size when that fits inside the request with the same aspect
+ratio; otherwise (larger, or another shape) it keeps the client's size and
+the PC scales as before. Never for PyroWave: its decoders reject a size
+other than the one they were made for, so the client would get a black
+screen. The frame rate stays the client's. The size is kept apart from the
+launch's width/height, which a scale factor changes.
+
+Limits: on Linux the engine sets no display mode, so a fixed mode only
+downscales the stream; a client joining another's stream and an app's
+resolution_override are encoded the same way; the client's own statistics
+still show the size it asked for.
+
+Tests: test_component_pyrovision_stream_size,
+regression_stream_size_wiring (source check of the ANNOUNCE wiring).
+---
+ src/nvhttp.cpp                             |  4 ++
+ src/pyrovision_stream_size.h               | 43 ++++++++++++++++++
+ src/rtsp.cpp                               | 13 ++++++
+ src/rtsp.h                                 |  4 ++
+ tests/CMakeLists.txt                       |  4 ++
+ tests/unit/test_pyrovision_stream_size.cpp | 37 +++++++++++++++
+ tests/unit/test_stream_size_wiring.py      | 53 ++++++++++++++++++++++
+ 7 files changed, 158 insertions(+)
+ create mode 100644 src/pyrovision_stream_size.h
+ create mode 100644 tests/unit/test_pyrovision_stream_size.cpp
+ create mode 100644 tests/unit/test_stream_size_wiring.py
+
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 94144ca..4297791 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -2972,6 +2972,7 @@ namespace nvhttp {
+       }
+       BOOST_LOG(info) << "Display mode for client ["sv << verified_client->name << "] requested to ["sv << requested_mode_text << ']';
+ 
++      launch_session->client_display_mode_size.reset();
+       if (verified_client->display_mode.empty()) {
+         launch_session->client_display_mode_override = false;
+       } else if (const auto display_mode = parse_display_mode(verified_client->display_mode)) {
+@@ -2981,6 +2982,9 @@ namespace nvhttp {
+         launch_session->height = display_mode->height;
+         launch_session->client_display_mode_override = true;
+         launch_session->client_display_refresh_millihz = display_mode->refresh_millihz;
++        // Pyrovision: and the stream's size (rtsp's ANNOUNCE), which width/height may not stay
++        // (a scale factor changes them to the render size)
++        launch_session->client_display_mode_size = pyrovision_stream_size::dimensions_t {display_mode->width, display_mode->height};
+         BOOST_LOG(info) << "Display mode for client ["sv << verified_client->name << "] overridden to ["sv << verified_client->display_mode << ']';
+       } else {
+         BOOST_LOG(warning) << "Failed to parse client display mode override: " << verified_client->display_mode;
+diff --git a/src/pyrovision_stream_size.h b/src/pyrovision_stream_size.h
+new file mode 100644
+index 0000000..df4f5b6
+--- /dev/null
++++ b/src/pyrovision_stream_size.h
+@@ -0,0 +1,43 @@
++/**
++ * @file src/pyrovision_stream_size.h
++ * @brief The size a stream is encoded at: a device's fixed mode is the stream's size too, when
++ *        the client can take it.
++ *
++ * A device's mode in Pyrovision Host ("Fixed 1920x1080@60", the client record's `display_mode`)
++ * set the PC display's mode (Windows), but the encoder kept the size the client asked for in its
++ * RTSP ANNOUNCE (`clientViewportWd`/`Ht`). A TV asking for 3840x2160 then got a 1080p desktop
++ * upscaled to 4K by the PC: four times the pixels to encode and send for nothing.
++ *
++ * The fixed size is used only when it fits inside the request and has its aspect ratio: a client
++ * sizes its decoder and its picture for what it asked for, so a larger stream, or one of another
++ * shape, keeps the client's size as before (the PC scales and letterboxes). PyroWave never takes
++ * it (rtsp.cpp): its decoders reject a size other than the one they were made for.
++ */
++#pragma once
++
++#include <cstdint>
++#include <optional>
++
++namespace pyrovision_stream_size {
++  struct dimensions_t {
++    int width = 0;
++    int height = 0;
++
++    friend bool operator==(const dimensions_t &, const dimensions_t &) = default;
++  };
++
++  /**
++   * @param requested What the client asked for in its ANNOUNCE.
++   * @param fixed The device's fixed mode, if it has one.
++   * @return The fixed size when it is one, fits inside @p requested and has its aspect ratio;
++   *         else @p requested.
++   */
++  inline dimensions_t encoded(const dimensions_t requested, const std::optional<dimensions_t> &fixed) {
++    if (!fixed || fixed->width <= 0 || fixed->height <= 0 || requested.width <= 0 || requested.height <= 0) {
++      return requested;
++    }
++    const bool fits = fixed->width <= requested.width && fixed->height <= requested.height;
++    const bool same_shape = std::int64_t {fixed->width} * requested.height == std::int64_t {fixed->height} * requested.width;
++    return fits && same_shape ? *fixed : requested;
++  }
++}  // namespace pyrovision_stream_size
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index 854f6b3..95eded7 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -220,6 +220,7 @@ namespace rtsp_stream {
+     snapshot->gcpersist = gcpersist;
+     snapshot->client_display_mode_override = client_display_mode_override;
+     snapshot->client_display_refresh_millihz = client_display_refresh_millihz;
++    snapshot->client_display_mode_size = client_display_mode_size;
+     snapshot->enable_hdr = enable_hdr;
+     snapshot->prefer_sdr_10bit = prefer_sdr_10bit;
+     snapshot->force_sdr = force_sdr;
+@@ -2375,6 +2376,18 @@ namespace rtsp_stream {
+     }
+ 
+     const bool pyrowave_session = config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;
++    // Pyrovision: a device's fixed mode is the stream's size too, when it fits inside the request
++    // with its aspect ratio (pyrovision_stream_size.h); never for PyroWave, whose decoders reject a
++    // size other than the one they were made for
++    if (!pyrowave_session) {
++      if (const auto encoded = pyrovision_stream_size::encoded({config.monitor.width, config.monitor.height}, session->client_display_mode_size);
++          encoded.width != config.monitor.width || encoded.height != config.monitor.height) {
++        BOOST_LOG(info) << "Streaming at the device's fixed mode "sv << encoded.width << 'x' << encoded.height
++                        << " instead of the "sv << config.monitor.width << 'x' << config.monitor.height << " it asked for"sv;
++        config.monitor.width = encoded.width;
++        config.monitor.height = encoded.height;
++      }
++    }
+     if (pyrowave_session) {
+       // Aurora's adaptive-FEC attribute or our record-framing feature bit selects
+       // record framing; other PyroWave clients get length-prefixed frames.
+diff --git a/src/rtsp.h b/src/rtsp.h
+index a9f60dc..b1f7ba8 100644
+--- a/src/rtsp.h
++++ b/src/rtsp.h
+@@ -7,6 +7,7 @@
+ // standard includes
+ #include "config.h"
+ #include "framegen_policy.h"
++#include "pyrovision_stream_size.h"
+ #include "remote_session.h"
+ 
+ #include <array>
+@@ -111,6 +112,9 @@ namespace rtsp_stream {
+     // Exact refresh requested by a per-client display-mode override, expressed
+     // in millihertz. The existing fps field remains the legacy stream cadence.
+     std::uint32_t client_display_refresh_millihz = 0;
++    // Pyrovision: the size of that override, which the stream is encoded at too (the ANNOUNCE's
++    // viewport is the client's own size); unset without an override
++    std::optional<pyrovision_stream_size::dimensions_t> client_display_mode_size;
+     bool client_requests_virtual_display;
+     // A transport joining another client's running game cannot change host-wide stream settings.
+     bool secondary_game_client = false;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index efedfa8..0836d24 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -916,6 +916,7 @@ sunshine_register_component(NAME test_component_pyrovision_gpu_memory TEST_SOURC
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_gpu_memory.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_admission_wait TEST_SOURCE unit/test_pyrovision_admission_wait.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_control_key TEST_SOURCE unit/test_pyrovision_control_key.cpp)
++sunshine_register_component(NAME test_component_pyrovision_stream_size TEST_SOURCE unit/test_pyrovision_stream_size.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_close_app TEST_SOURCE unit/test_pyrovision_close_app.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_cancel_scope.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_client_record TEST_SOURCE unit/test_pyrovision_client_record.cpp
+@@ -1400,6 +1401,9 @@ if(Python3_Interpreter_FOUND)
+     endif()
+     add_test(NAME regression_client_facing_text
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_client_facing_text.py")
++    # Pyrovision (0074): a device's fixed mode reaches the encoder, never for PyroWave
++    add_test(NAME regression_stream_size_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_stream_size_wiring.py")
+     # Pyrovision (0054): Windows per_client defaults, NVENC wait, audio warning (code not built here).
+     add_test(NAME regression_windows_per_client_followups
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_windows_per_client_followups.py")
+diff --git a/tests/unit/test_pyrovision_stream_size.cpp b/tests/unit/test_pyrovision_stream_size.cpp
+new file mode 100644
+index 0000000..7e1d938
+--- /dev/null
++++ b/tests/unit/test_pyrovision_stream_size.cpp
+@@ -0,0 +1,37 @@
++/**
++ * @file tests/unit/test_pyrovision_stream_size.cpp
++ * @brief A device's fixed mode is the size its stream is encoded at, when the client can take it.
++ */
++#include "src/pyrovision_stream_size.h"
++
++#include <gtest/gtest.h>
++
++using pyrovision_stream_size::dimensions_t;
++using pyrovision_stream_size::encoded;
++
++TEST(PyrovisionStreamSize, AFixedModeThatFitsWithTheSameShapeIsTheStreamsSize) {
++  // The VM's Fire TV: asked for 4K, fixed at 1080p on Devices
++  EXPECT_EQ(encoded({3840, 2160}, dimensions_t {1920, 1080}), (dimensions_t {1920, 1080}));
++  EXPECT_EQ(encoded({1920, 1080}, dimensions_t {1920, 1080}), (dimensions_t {1920, 1080}));
++}
++
++TEST(PyrovisionStreamSize, OneLargerThanAskedKeepsTheClientsSize) {
++  EXPECT_EQ(encoded({1280, 720}, dimensions_t {2560, 1440}), (dimensions_t {1280, 720}));
++  EXPECT_EQ(encoded({1920, 1080}, dimensions_t {1920, 1200}), (dimensions_t {1920, 1080}));
++}
++
++TEST(PyrovisionStreamSize, OneOfAnotherShapeKeepsTheClientsSize) {
++  // 16:10 inside a 16:9 request, 4:3 inside it: the client's picture would be stretched
++  EXPECT_EQ(encoded({3840, 2160}, dimensions_t {1920, 1200}), (dimensions_t {3840, 2160}));
++  EXPECT_EQ(encoded({3840, 2160}, dimensions_t {1024, 768}), (dimensions_t {3840, 2160}));
++}
++
++TEST(PyrovisionStreamSize, WithoutOneTheClientsSizeStays) {
++  EXPECT_EQ(encoded({3840, 2160}, std::nullopt), (dimensions_t {3840, 2160}));
++}
++
++TEST(PyrovisionStreamSize, ASizeThatIsntOneLeavesTheClients) {
++  EXPECT_EQ(encoded({3840, 2160}, dimensions_t {0, 1080}), (dimensions_t {3840, 2160}));
++  EXPECT_EQ(encoded({3840, 2160}, dimensions_t {1920, -1}), (dimensions_t {3840, 2160}));
++  EXPECT_EQ(encoded({0, 0}, dimensions_t {1920, 1080}), (dimensions_t {0, 0}));
++}
+diff --git a/tests/unit/test_stream_size_wiring.py b/tests/unit/test_stream_size_wiring.py
+new file mode 100644
+index 0000000..d0cfee6
+--- /dev/null
++++ b/tests/unit/test_stream_size_wiring.py
+@@ -0,0 +1,53 @@
++#!/usr/bin/env python3
++"""Pyrovision (0074): a device's fixed mode reaches the encoder, and only where it may.
++
++Source checks: nvhttp.cpp keeps the fixed mode's size on the launch session, the launch's startup
++copy carries it, and rtsp.cpp's ANNOUNCE applies it through pyrovision_stream_size::encoded (the
++fit and aspect check) and never for a PyroWave stream, whose decoders reject another size.
++Removing any of that wiring fails here.
++"""
++
++import pathlib
++import re
++import sys
++
++root = pathlib.Path(__file__).resolve().parents[2]
++read = lambda rel: (root / rel).read_text(encoding="utf-8")
++failures = []
++
++nvhttp = read("src/nvhttp.cpp")
++if not re.search(r"launch_session->client_display_mode_size = pyrovision_stream_size::dimensions_t \{display_mode->width, display_mode->height\};", nvhttp):
++    failures.append("nvhttp.cpp: a parsed per-client display_mode must set client_display_mode_size")
++if "launch_session->client_display_mode_size.reset();" not in nvhttp:
++    failures.append("nvhttp.cpp: a launch without a fixed mode must clear client_display_mode_size")
++
++rtsp = read("src/rtsp.cpp")
++if "snapshot->client_display_mode_size = client_display_mode_size;" not in rtsp:
++    failures.append("rtsp.cpp: clone_for_startup must carry client_display_mode_size")
++announce = re.search(r"bool cmd_announce\(.*?\n  \}\n", rtsp, re.S)
++if not announce:
++    failures.append("rtsp.cpp: cmd_announce not found")
++else:
++    body = announce.group(0)
++    pw = body.find("const bool pyrowave_session = config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;")
++    guard = re.search(
++        r"if \(!pyrowave_session\) \{\s*(?://[^\n]*\s*)*if \(const auto encoded = pyrovision_stream_size::encoded\("
++        r"\{config\.monitor\.width, config\.monitor\.height\}, session->client_display_mode_size\);"
++        r".*?config\.monitor\.width = encoded\.width;\s*config\.monitor\.height = encoded\.height;",
++        body, re.S)
++    if pw < 0 or not guard:
++        failures.append("rtsp.cpp: the ANNOUNCE must apply pyrovision_stream_size::encoded to the stream size, guarded by !pyrowave_session")
++    elif guard.start() < pw:
++        failures.append("rtsp.cpp: the fixed size must be applied after the bitstream format is known")
++    if body.count("pyrovision_stream_size::encoded(") != 1:
++        failures.append("rtsp.cpp: the fixed size must be applied in one place only")
++
++helper = read("src/pyrovision_stream_size.h")
++if "fixed->width <= requested.width && fixed->height <= requested.height" not in helper or \
++        "fixed->width} * requested.height == std::int64_t {fixed->height} * requested.width" not in helper:
++    failures.append("pyrovision_stream_size.h: the fixed size must fit inside the request with its aspect ratio")
++
++if failures:
++    print("\n".join(failures))
++    sys.exit(1)
++print("Fixed-mode stream size wiring: all checks passed")
+-- 
+2.56.0
+

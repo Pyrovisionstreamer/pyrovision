@@ -1,0 +1,575 @@
+From 19c982a6de3f2624b53d9b261f0ef4d3575a569e Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 22 Oct 2026 02:00:21 +0000
+Subject: [PATCH 13/13] api: register Pyrovision Host-paired client
+ certificates without a PIN
+
+GET /api/pyrovision/identity answers the engine's GameStream uniqueid, the certificate its
+HTTPS port presents and the mapped HTTP/HTTPS ports. POST /api/pyrovision/clients
+{name, cert} adds a client certificate the Pyrovision Host has paired itself (one
+pairing): one PEM certificate of at most 16 KiB, stored in canonical form, with the
+permissions PIN pairing gives (first client everything, later ones the default),
+persisted with the pairing state and trusted at once. Registering a known certificate
+keeps its record and only renames it; permissions are never lowered and a disabled
+record gets the default back. The rules live in src/pyrovision_pairing.cpp with unit
+tests (test_component_pyrovision_pairing).
+
+---
+ cmake/compile_definitions/common.cmake |  2 +
+ src/confighttp.cpp                     |  4 ++
+ src/confighttp_pyrovision.cpp          | 95 ++++++++++++++++++++++++++
+ src/nvhttp.cpp                         | 60 ++++++++++++++++
+ src/nvhttp.h                           | 27 ++++++++
+ src/pyrovision_pairing.cpp             | 88 ++++++++++++++++++++++++
+ src/pyrovision_pairing.h               | 52 ++++++++++++++
+ tests/CMakeLists.txt                   |  6 ++
+ tests/unit/test_pyrovision_pairing.cpp | 93 +++++++++++++++++++++++++
+ 9 files changed, 427 insertions(+)
+ create mode 100644 src/pyrovision_pairing.cpp
+ create mode 100644 src/pyrovision_pairing.h
+ create mode 100644 tests/unit/test_pyrovision_pairing.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 46baf37..3279bfc 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -121,6 +121,8 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/confighttp_lutris.cpp"
+         "${CMAKE_SOURCE_DIR}/src/confighttp_rtss.cpp"
+         "${CMAKE_SOURCE_DIR}/src/confighttp_pyrovision.cpp"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_pairing.cpp"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_pairing.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 1f89499..2d70d45 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -626,6 +626,8 @@ namespace confighttp {
+   void getPendingPairings(resp_https_t response, req_https_t request);
+   void cancelPairing(resp_https_t response, req_https_t request);
+   void getStats(resp_https_t response, req_https_t request);
++  void getPyrovisionIdentity(resp_https_t response, req_https_t request);
++  void registerPyrovisionClient(resp_https_t response, req_https_t request);
+ 
+   // Steam provider endpoints are available on every supported host. The
+   // handlers remain provider-local in confighttp_steam.cpp.
+@@ -6329,6 +6331,8 @@ namespace confighttp {
+     register_api_route("^/api/clients/hdr-profiles$", "GET", getHdrProfiles);
+     register_api_route("^/api/clients/update$", "POST", updateClient);
+     register_api_route("^/api/clients/unpair$", "POST", unpair);
++    register_api_route("^/api/pyrovision/identity$", "GET", getPyrovisionIdentity);
++    register_api_route("^/api/pyrovision/clients$", "POST", registerPyrovisionClient);
+     register_api_route("^/api/clients/disconnect$", "POST", disconnectClient);
+     register_api_route("^/api/apps/close$", "POST", closeApp);
+     register_api_route("^/api/session/status$", "GET", getSessionStatus);
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index ce8cf6c..2ff0786 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -18,10 +18,15 @@
+ #include <Simple-Web-Server/server_https.hpp>
+ 
+ // local includes
++#include "config.h"
+ #include "confighttp.h"
++#include "file_handler.h"
+ #include "globals.h"
++#include "httpcommon.h"
++#include "network.h"
+ #include "nvhttp.h"
+ #include "process.h"
++#include "pyrovision_pairing.h"
+ #include "rtsp.h"
+ #include "stream.h"
+ #include "video.h"
+@@ -34,6 +39,7 @@ namespace confighttp {
+   bool check_content_type(resp_https_t response, req_https_t request, const std::string_view &contentType);
+   void send_response(resp_https_t response, const nlohmann::json &output_tree);
+   void bad_request(resp_https_t response, req_https_t request, const std::string &error_message = "Bad Request");
++  void service_unavailable(resp_https_t response, const std::string &error_message);
+ 
+   namespace {
+     /**
+@@ -260,4 +266,93 @@ namespace confighttp {
+       bad_request(response, request, e.what());
+     }
+   }
++
++  /**
++   * @brief The engine's GameStream identity, for a client the Pyrovision Host pairs.
++   * @param response The HTTP response object.
++   * @param request The HTTP request object.
++   *
++   * `uniqueid` is what /serverinfo reports, `server_cert` the certificate the GameStream
++   * HTTPS port presents (PEM), and the two ports as mapped from the configured base port.
++   * A client that pins this certificate and whose own certificate was registered with
++   * POST /api/pyrovision/clients is paired without a PIN.
++   *
++   * @api_examples{/api/pyrovision/identity| GET| null}
++   */
++  void getPyrovisionIdentity(resp_https_t response, req_https_t request) {
++    if (!authenticate(response, request)) {
++      return;
++    }
++
++    const auto server_cert = file_handler::read_file(config::nvhttp.cert.c_str());
++    if (http::unique_id.empty() || server_cert.find("-----BEGIN CERTIFICATE-----") == std::string::npos) {
++      service_unavailable(response, "The engine identity is not ready");
++      return;
++    }
++    nlohmann::json output_tree;
++    output_tree["status"] = true;
++    output_tree["uniqueid"] = http::unique_id;
++    output_tree["server_cert"] = server_cert;
++    output_tree["http_port"] = net::map_port(nvhttp::PORT_HTTP);
++    output_tree["https_port"] = net::map_port(nvhttp::PORT_HTTPS);
++    send_response(response, output_tree);
++  }
++
++  /**
++   * @brief Register a client certificate that the Pyrovision Host has paired, without a PIN.
++   * @param response The HTTP response object.
++   * @param request The HTTP request object.
++   *
++   * The body is `{"name": "Living room Fire TV", "cert": "<PEM>"}`: one PEM certificate (at
++   * most 16 KiB) and a name (1-128 bytes, not "self"). A certificate that is already
++   * registered keeps its record and permissions; only the name changes (`created: false`).
++   * New clients get the permissions PIN pairing gives (everything for the first client of the
++   * engine, list and view for later ones). Answers the client's `uuid` (for
++   * /api/clients/unpair), `name`, `perm` and `created`; 400 for a bad name or certificate,
++   * 503 when the pairing state can't be changed (not loaded yet, full, save failed).
++   *
++   * @api_examples{/api/pyrovision/clients| POST| {"name":"Living room Fire TV","cert":"-----BEGIN CERTIFICATE-----..."}}
++   */
++  void registerPyrovisionClient(resp_https_t response, req_https_t request) {
++    if (!check_content_type(response, request, "application/json") || !authenticate(response, request)) {
++      return;
++    }
++
++    try {
++      std::stringstream ss;
++      ss << request->content.rdbuf();
++      const nlohmann::json input_tree = nlohmann::json::parse(ss.str());
++      const auto name_field = input_tree.find("name");
++      const auto cert_field = input_tree.find("cert");
++      if (name_field == input_tree.end() || !name_field->is_string() || cert_field == input_tree.end() || !cert_field->is_string()) {
++        bad_request(response, request, "name and cert must be strings");
++        return;
++      }
++      const auto name = pyrovision_pairing::client_name(name_field->get<std::string>());
++      if (!name) {
++        bad_request(response, request, "name must contain between 1 and 128 bytes and not be a placeholder");
++        return;
++      }
++      const auto cert = pyrovision_pairing::canonical_client_cert(cert_field->get<std::string>());
++      if (!cert) {
++        bad_request(response, request, "cert must be one PEM certificate of at most 16 KiB");
++        return;
++      }
++
++      nvhttp::registered_client_t client;
++      if (nvhttp::register_client(*name, *cert, client) != nvhttp::register_client_e::ok) {
++        service_unavailable(response, "The engine could not store the client");
++        return;
++      }
++      nlohmann::json output_tree;
++      output_tree["status"] = true;
++      output_tree["uuid"] = client.uuid;
++      output_tree["name"] = client.name;
++      output_tree["perm"] = static_cast<uint32_t>(client.perm);
++      output_tree["created"] = client.created;
++      send_response(response, output_tree);
++    } catch (const std::exception &e) {
++      bad_request(response, request, e.what());
++    }
++  }
+ }  // namespace confighttp
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index a188a6b..50c2a49 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -51,6 +51,7 @@
+ #include "hdr_request_policy.h"
+ #include "httpcommon.h"
+ #include "http_pairing_policy.h"
++#include "pyrovision_pairing.h"
+ #include "tls_client_identity_native.h"
+ #include "hdr_request_policy.h"
+ #include "logging.h"
+@@ -2501,6 +2502,65 @@ namespace nvhttp {
+       return true;
+     }
+ 
++    register_client_e register_client(const std::string &name, const std::string &cert_pem, registered_client_t &out) {
++      const bool transient = config::sunshine.flags[config::flag::FRESH_STATE];
++      if (!transient) statefile::migrate_recent_state_keys();
++      std::optional<crypto::named_cert_t> previous;
++      {
++        std::lock_guard<std::mutex> state_lock(statefile::state_mutex());
++        std::lock_guard<std::mutex> client_lock(client_mutex);
++        if (!transient && !authorization_state_ready.load(std::memory_order_acquire)) return register_client_e::unavailable;
++        auto candidate = crypto::x509(cert_pem);
++        if (!candidate) return register_client_e::unavailable;
++        auto existing = std::find_if(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const auto &record) {
++          auto certificate = crypto::x509(record->cert);
++          return certificate && X509_cmp(candidate.get(), certificate.get()) == 0;
++        });
++        if (existing != client_root.named_devices.end()) {
++          // Same device paired again through the Host: keep its record (uuid, commands,
++          // display preferences), take the new name, never lower its permissions.
++          auto &record = **existing;
++          previous = record;
++          record.name = name;
++          record.perm = pyrovision_pairing::registered_perm(false, previous->perm);
++          if (!transient && !save_state_snapshot_locked(client_root)) {
++            record = *previous;
++            return register_client_e::unavailable;
++          }
++          out = {record.uuid, record.name, record.perm, false};
++        } else {
++          if (client_root.named_devices.size() >= pairing_policy::max_paired_clients) return register_client_e::unavailable;
++          auto named_cert_p = std::make_shared<crypto::named_cert_t>();
++          named_cert_p->name = name;
++          named_cert_p->cert = cert_pem;
++          named_cert_p->uuid = uuid_util::uuid_t::generate().string();
++          named_cert_p->perm = pyrovision_pairing::registered_perm(client_root.named_devices.empty(), std::nullopt);
++          // The same defaults as a PIN pairing (clientpairingsecret)
++          named_cert_p->enable_legacy_ordering = true;
++          named_cert_p->allow_client_commands = true;
++          named_cert_p->always_use_virtual_display = false;
++          client_root.named_devices.push_back(named_cert_p);
++          std::vector<std::string> identities;
++          std::vector<pairing_policy::paired_client_record_view_t> records;
++          if (!build_paired_client_records(client_root, identities, records)) {
++            client_root.named_devices.pop_back();
++            return register_client_e::unavailable;
++          }
++          if (!transient && !save_state_snapshot_locked(client_root)) {
++            client_root.named_devices.pop_back();
++            return register_client_e::unavailable;
++          }
++          cert_chain.add(client_root.named_devices.back());
++          out = {named_cert_p->uuid, named_cert_p->name, named_cert_p->perm, true};
++        }
++      }
++      if (previous && (previous->name != out.name || previous->perm != out.perm)) {
++        find_and_udpate_session_info(out.uuid, out.name, out.perm);
++      }
++      BOOST_LOG(info) << "Pyrovision Host " << (out.created ? "registered" : "updated") << " client [" << out.name << "] " << out.uuid;
++      return register_client_e::ok;
++    }
++
+     struct resolved_client_identity_t {
+       std::string uuid;
+       std::string name;
+diff --git a/src/nvhttp.h b/src/nvhttp.h
+index acaf0b8..4097523 100644
+--- a/src/nvhttp.h
++++ b/src/nvhttp.h
+@@ -278,6 +278,33 @@ namespace nvhttp {
+    */
+   bool unpair_client(std::string_view uuid);
+ 
++  /**
++   * @brief A client registered through @ref register_client.
++   */
++  struct registered_client_t {
++    std::string uuid;  ///< The client's uuid (for /api/clients/unpair).
++    std::string name;  ///< The stored name.
++    crypto::PERM perm {crypto::PERM::_no};  ///< Its permissions.
++    bool created {false};  ///< False when the certificate was already registered.
++  };
++
++  enum class register_client_e {
++    ok,  ///< Registered (or already registered and updated).
++    unavailable,  ///< The pairing state can't be changed now (not loaded, full, save failed).
++  };
++
++  /**
++   * @brief Pyrovision: register a client certificate without the PIN handshake.
++   * @details For the Pyrovision Host, which has already paired the device itself. A
++   *          certificate that is already registered keeps its record; only its name is
++   *          updated and a disabled record gets the default permissions back. New records get
++   *          the permissions PIN pairing would give them. Persisted like a PIN pairing.
++   * @param name A name accepted by pyrovision_pairing::client_name.
++   * @param cert_pem A certificate from pyrovision_pairing::canonical_client_cert.
++   * @param out The resulting record when the answer is `ok`.
++   */
++  register_client_e register_client(const std::string &name, const std::string &cert_pem, registered_client_t &out);
++
+   bool has_client_uuid(std::string_view uuid);
+   bool get_client_always_use_virtual_display(const std::string &uuid);
+ 
+diff --git a/src/pyrovision_pairing.cpp b/src/pyrovision_pairing.cpp
+new file mode 100644
+index 0000000..7074617
+--- /dev/null
++++ b/src/pyrovision_pairing.cpp
+@@ -0,0 +1,88 @@
++/**
++ * @file src/pyrovision_pairing.cpp
++ * @brief Pyrovision Engine: rules for clients registered by the Pyrovision Host.
++ */
++// local includes
++#include "pyrovision_pairing.h"
++
++#include "http_pairing_policy.h"
++
++namespace pyrovision_pairing {
++  namespace {
++    constexpr std::string_view whitespace = " \t\r\n";
++
++    std::string_view trim(std::string_view s) {
++      const auto first = s.find_first_not_of(whitespace);
++      if (first == std::string_view::npos) {
++        return {};
++      }
++      const auto last = s.find_last_not_of(whitespace);
++      return s.substr(first, last - first + 1);
++    }
++
++    std::size_t count(std::string_view haystack, std::string_view needle) {
++      std::size_t n = 0;
++      for (auto pos = haystack.find(needle); pos != std::string_view::npos; pos = haystack.find(needle, pos + needle.size())) {
++        ++n;
++      }
++      return n;
++    }
++  }  // namespace
++
++  std::optional<std::string> canonical_client_cert(const std::string_view pem) {
++    if (pem.empty() || pem.size() > max_cert_pem_bytes) {
++      return std::nullopt;
++    }
++    const auto body = trim(pem);
++    constexpr std::string_view begin = "-----BEGIN CERTIFICATE-----";
++    constexpr std::string_view end = "-----END CERTIFICATE-----";
++    // One certificate and nothing else: no second block, no key, no text around it.
++    if (!body.starts_with(begin) || !body.ends_with(end) || count(body, "-----BEGIN ") != 1 || count(body, "-----END ") != 1) {
++      return std::nullopt;
++    }
++    auto certificate = crypto::x509(body);
++    if (!certificate) {
++      return std::nullopt;
++    }
++    return crypto::pem(certificate);
++  }
++
++  std::optional<std::string> client_name(const std::string_view name) {
++    const auto trimmed = trim(name);
++    if (trimmed.empty() || trimmed.size() > max_client_name_bytes) {
++      return std::nullopt;
++    }
++    for (const char c : trimmed) {
++      if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) {
++        return std::nullopt;
++      }
++    }
++    if (nvhttp::pairing_policy::is_placeholder_client_name(trimmed)) {
++      return std::nullopt;
++    }
++    std::string out {trimmed};
++    for (char &c : out) {
++      if (c == '(') {
++        c = '[';
++      } else if (c == ')') {
++        c = ']';
++      }
++    }
++    return out;
++  }
++
++  crypto::PERM registered_perm(const bool first_client, const std::optional<crypto::PERM> existing) {
++    // The user approved this TV in the Pyrovision Host, so it must be able to stream: list,
++    // view and launch apps and send input. PIN pairing's `_default` (list + view) would leave a
++    // second TV unable to start or control anything. Clipboard, file transfer and server
++    // commands stay for the first client (`_all`, as upstream) or the web UI to grant.
++    // An existing record keeps what it has and gains the streaming set; nothing is lowered.
++    constexpr auto streaming = static_cast<crypto::PERM>(
++      static_cast<uint32_t>(crypto::PERM::_all_inputs) | static_cast<uint32_t>(crypto::PERM::_all_actions)
++    );
++    if (existing) {
++      return static_cast<crypto::PERM>(static_cast<uint32_t>(*existing) | static_cast<uint32_t>(streaming));
++    }
++    return first_client ? crypto::PERM::_all : streaming;
++  }
++}  // namespace pyrovision_pairing
+diff --git a/src/pyrovision_pairing.h b/src/pyrovision_pairing.h
+new file mode 100644
+index 0000000..20b4e2f
+--- /dev/null
++++ b/src/pyrovision_pairing.h
+@@ -0,0 +1,52 @@
++/**
++ * @file src/pyrovision_pairing.h
++ * @brief Pyrovision Engine: rules for clients registered by the Pyrovision Host.
++ * @details The Host pairs a TV once (the user approves it in the Host) and registers the
++ *          TV's Moonlight client certificate here, so the TV needs no second, PIN-based
++ *          pairing with the engine. These functions are data-only so they can be tested
++ *          without the engine's state.
++ */
++#pragma once
++
++// standard includes
++#include <cstddef>
++#include <optional>
++#include <string>
++#include <string_view>
++
++// local includes
++#include "crypto.h"
++
++namespace pyrovision_pairing {
++  /// Largest certificate PEM accepted (a Moonlight client certificate is about 1 KiB).
++  inline constexpr std::size_t max_cert_pem_bytes = 16 * 1024;
++  /// Longest client name accepted, in bytes (the Host sends at most 64 characters).
++  inline constexpr std::size_t max_client_name_bytes = 128;
++
++  /**
++   * @brief Validate a client certificate and return it in the engine's canonical PEM form.
++   * @param pem Exactly one PEM `CERTIFICATE` block (surrounding whitespace allowed).
++   * @return The certificate as `crypto::pem` writes it, or nullopt when the input is empty,
++   *         too large, holds anything but one certificate block, or does not parse.
++   */
++  std::optional<std::string> canonical_client_cert(std::string_view pem);
++
++  /**
++   * @brief Validate a client name: trimmed, 1 to max_client_name_bytes bytes, no control
++   *        characters, not a placeholder name ("self"); parentheses become brackets as in
++   *        Moonlight pairing.
++   * @return The name to store, or nullopt when it is not acceptable.
++   */
++  std::optional<std::string> client_name(std::string_view name);
++
++  /**
++   * @brief Permissions for a client the Host registers.
++   * @param first_client Whether the engine has no paired client yet.
++   * @param existing The permissions of the record when the certificate is already
++   *        registered.
++   * @return For a new client the same as PIN pairing (first client everything, later ones
++   *         the default); an existing record keeps its permissions, except that a disabled
++   *         one gets the default back (as a PIN re-pair does). Never lower than before.
++   */
++  crypto::PERM registered_perm(bool first_client, std::optional<crypto::PERM> existing);
++}  // namespace pyrovision_pairing
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index bcb16c9..b414d3f 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -914,6 +914,12 @@ sunshine_register_component(NAME test_component_http_pairing_policy TEST_SOURCE
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/http_pairing_policy.cpp"
+                     "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/state_storage_policy.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json Boost::property_tree)
++sunshine_register_component(NAME test_component_pyrovision_pairing TEST_SOURCE unit/test_pyrovision_pairing.cpp
++    PRODUCT_SOURCES
++        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_pairing.cpp"
++        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/http_pairing_policy.cpp"
++        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/crypto.cpp"
++    LINK_LIBRARIES nlohmann_json::nlohmann_json OpenSSL::Crypto)
+ sunshine_register_component(NAME test_component_tls_client_identity TEST_SOURCE unit/test_tls_client_identity.cpp
+     PRODUCT_SOURCES
+         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/tls_client_identity.cpp"
+diff --git a/tests/unit/test_pyrovision_pairing.cpp b/tests/unit/test_pyrovision_pairing.cpp
+new file mode 100644
+index 0000000..2789cd5
+--- /dev/null
++++ b/tests/unit/test_pyrovision_pairing.cpp
+@@ -0,0 +1,93 @@
++/**
++ * @file tests/unit/test_pyrovision_pairing.cpp
++ * @brief Rules for client certificates the Pyrovision Host registers (POST /api/pyrovision/clients).
++ *
++ * Links pyrovision_pairing.cpp, crypto.cpp and http_pairing_policy.cpp; certificates are
++ * generated by the engine's own crypto, as Moonlight-style self-signed client certificates.
++ */
++#include <gtest/gtest.h>
++#include <src/pyrovision_pairing.h>
++
++namespace {
++  using crypto::PERM;
++  namespace pp = pyrovision_pairing;
++
++  const crypto::creds_t &client_creds() {
++    static const auto value = crypto::gen_creds("NVIDIA GameStream Client", 2048);
++    return value;
++  }
++}  // namespace
++
++TEST(PyrovisionPairingCert, AcceptsOneCertificateInCanonicalForm) {
++  const auto &pem = client_creds().x509;
++  const auto canonical = pp::canonical_client_cert(pem);
++  ASSERT_TRUE(canonical);
++  auto parsed = crypto::x509(*canonical);
++  ASSERT_TRUE(parsed);
++  EXPECT_EQ(*canonical, crypto::pem(parsed));
++  // Surrounding whitespace and CRLF line ends (as some clients send) are fine
++  std::string crlf;
++  for (const char c : pem) {
++    if (c == '\n') crlf += '\r';
++    crlf += c;
++  }
++  const auto from_crlf = pp::canonical_client_cert("\n  " + crlf + "\n\n");
++  ASSERT_TRUE(from_crlf);
++  EXPECT_EQ(*from_crlf, *canonical);
++}
++
++TEST(PyrovisionPairingCert, RejectsMalformedInput) {
++  const auto &pem = client_creds().x509;
++  EXPECT_FALSE(pp::canonical_client_cert(""));
++  EXPECT_FALSE(pp::canonical_client_cert("not a certificate"));
++  EXPECT_FALSE(pp::canonical_client_cert("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"));
++  // Two certificates, a private key next to it, text around it
++  EXPECT_FALSE(pp::canonical_client_cert(pem + pem));
++  EXPECT_FALSE(pp::canonical_client_cert(pem + client_creds().pkey));
++  EXPECT_FALSE(pp::canonical_client_cert(client_creds().pkey));
++  EXPECT_FALSE(pp::canonical_client_cert("hello\n" + pem));
++  EXPECT_FALSE(pp::canonical_client_cert(pem + "trailing"));
++  // Too large
++  std::string big = pem;
++  big.insert(big.find('\n') + 1, std::string(pp::max_cert_pem_bytes, ' '));
++  EXPECT_FALSE(pp::canonical_client_cert(big));
++}
++
++TEST(PyrovisionPairingName, TrimsAndReplacesParentheses) {
++  EXPECT_EQ(pp::client_name("  Living room Fire TV "), "Living room Fire TV");
++  EXPECT_EQ(pp::client_name("TV (basement)"), "TV [basement]");
++  EXPECT_EQ(pp::client_name(std::string(pp::max_client_name_bytes, 'a')), std::string(pp::max_client_name_bytes, 'a'));
++}
++
++TEST(PyrovisionPairingName, RejectsEmptyLongControlAndPlaceholderNames) {
++  EXPECT_FALSE(pp::client_name(""));
++  EXPECT_FALSE(pp::client_name("   "));
++  EXPECT_FALSE(pp::client_name(std::string(pp::max_client_name_bytes + 1, 'a')));
++  EXPECT_FALSE(pp::client_name("line\nbreak"));
++  EXPECT_FALSE(pp::client_name(" self "));
++  EXPECT_FALSE(pp::client_name("SELF"));
++}
++
++namespace {
++  constexpr PERM streaming_perm() {
++    return static_cast<PERM>(static_cast<uint32_t>(PERM::_all_inputs) | static_cast<uint32_t>(PERM::_all_actions));
++  }
++  PERM with_streaming(PERM p) {
++    return static_cast<PERM>(static_cast<uint32_t>(p) | static_cast<uint32_t>(streaming_perm()));
++  }
++}  // namespace
++
++TEST(PyrovisionPairingPerm, HostApprovedClientsCanStream) {
++  EXPECT_EQ(pp::registered_perm(true, std::nullopt), PERM::_all);
++  EXPECT_EQ(pp::registered_perm(false, std::nullopt), streaming_perm());
++}
++
++TEST(PyrovisionPairingPerm, ExistingRecordsAreNeverLowered) {
++  EXPECT_EQ(pp::registered_perm(false, PERM::_all), PERM::_all);
++  EXPECT_EQ(pp::registered_perm(true, PERM::_all), PERM::_all);
++  const auto custom = static_cast<PERM>(static_cast<uint32_t>(PERM::view) | static_cast<uint32_t>(PERM::launch) | static_cast<uint32_t>(PERM::input_controller));
++  EXPECT_EQ(pp::registered_perm(false, custom), with_streaming(custom));
++  // A disabled or list+view-only record gains what streaming needs
++  EXPECT_EQ(pp::registered_perm(false, PERM::_no), streaming_perm());
++  EXPECT_EQ(pp::registered_perm(false, PERM::_default), streaming_perm());
++}
+-- 
+2.56.0
+

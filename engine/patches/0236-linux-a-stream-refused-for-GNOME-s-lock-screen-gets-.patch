@@ -1,0 +1,480 @@
+From 32c6b68c98e57443a1bcdce462c2f946eed92315 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 01 Dec 2026 06:16:57 +0000
+Subject: [PATCH] linux: a stream refused for GNOME's lock screen gets its own
+ status (412)
+
+GNOME closes every screen capture session when its screen locks and refuses new ones until
+someone unlocks it at the PC: Mutter's CreateSession answers "Session creation inhibited"
+(meta-dbus-session-manager.c), which xdg-desktop-portal-gnome turns into response code 2,
+keeping the text in its own log (remotedesktop.c). A client then saw a generic capture
+failure, or with a cached encoder probe a launch that worked and a stream that never started.
+
+- /launch and /resume ask before their encoder probe whether the stream's capture is the
+  portal's (no capture display() tries first, no private display) and GNOME's lock screen is
+  up (org.gnome.ScreenSaver.GetActive, 1 s, no auto-start). If so they answer status 412 with
+  "The PC is locked. Unlock it at the PC to stream." and log why. 423 is the reconnect guard's.
+- The portal's CreateSession logs "Session creation inhibited" when it answers 2 with the lock
+  screen up.
+- Nothing changes when nothing answers GetActive (not GNOME, no session bus) or for another
+  capture (KWin, wlr, KMS, X11, Gamescope, NvFBC).
+- Decisions in desktop_lock_policy.h (test_component_linux_desktop_lock_policy); wiring check
+  regression_desktop_lock.
+---
+ src/nvhttp.cpp                                | 26 ++++++
+ src/platform/linux/desktop_lock_policy.h      | 71 +++++++++++++++
+ src/platform/linux/misc.cpp                   | 52 +++++++++--
+ src/platform/linux/portalgrab.cpp             | 25 +++++
+ tests/CMakeLists.txt                          |  5 +
+ .../linux/test_desktop_lock_policy.cpp        | 38 ++++++++
+ .../linux/test_kmsgrab_initialization.py      |  1 +
+ tests/unit/test_pyrovision_desktop_lock.py    | 91 +++++++++++++++++++
+ 8 files changed, 303 insertions(+), 6 deletions(-)
+ create mode 100644 src/platform/linux/desktop_lock_policy.h
+ create mode 100644 tests/unit/platform/linux/test_desktop_lock_policy.cpp
+ create mode 100644 tests/unit/test_pyrovision_desktop_lock.py
+
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index eebd15a..696ce23 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -94,6 +94,7 @@
+   #include "src/platform/linux/display_backend.h"
+   #include "platform/linux/display_power.h"
+   #include "platform/linux/private_display_resume_policy.h"
++  #include "platform/linux/desktop_lock_policy.h"
+ #endif
+ 
+ #include "process.h"
+@@ -5402,6 +5403,19 @@ namespace nvhttp {
+ #endif
+ 
+ 
++#ifdef __linux__
++        // Pyrovision 0236: GNOME refuses screen capture while its lock screen is up; say so
++        // instead of a capture failure, so the client can ask for an unlock
++        if (platf::capture_refused_while_locked(launch_session->virtual_display)) {
++          BOOST_LOG(error) << "Refusing the stream: GNOME's screen is locked and it shares no screen until someone unlocks it at the PC; answering "sv
++                           << desktop_lock::launch_status;
++          tree.put("root.<xmlattr>.status_code", desktop_lock::launch_status);
++          tree.put("root.<xmlattr>.status_message", std::string(desktop_lock::launch_message));
++          tree.put("root.gamesession", 0);
++          return;
++        }
++#endif
++
+         // Probe encoders again before streaming to ensure our chosen
+         // encoder matches the active GPU (which could have changed
+         // due to hotplugging, driver crash, primary monitor change,
+@@ -6184,6 +6198,18 @@ namespace nvhttp {
+ #endif
+       }
+ 
++#ifdef __linux__
++      // Pyrovision 0236: as in launch, a locked GNOME screen refuses the capture
++      if (!launch_session->input_only && platf::capture_refused_while_locked(launch_session->virtual_display)) {
++        BOOST_LOG(error) << "Refusing the resume: GNOME's screen is locked and it shares no screen until someone unlocks it at the PC; answering "sv
++                         << desktop_lock::launch_status;
++        tree.put("root.resume", 0);
++        tree.put("root.<xmlattr>.status_code", desktop_lock::launch_status);
++        tree.put("root.<xmlattr>.status_message", std::string(desktop_lock::launch_message));
++        return;
++      }
++#endif
++
+       // Probe encoders again before streaming to ensure our chosen
+       // encoder matches the active GPU (which could have changed
+       // due to hotplugging, driver crash, primary monitor change,
+diff --git a/src/platform/linux/desktop_lock_policy.h b/src/platform/linux/desktop_lock_policy.h
+new file mode 100644
+index 0000000..9a9522d
+--- /dev/null
++++ b/src/platform/linux/desktop_lock_policy.h
+@@ -0,0 +1,71 @@
++/**
++ * @file src/platform/linux/desktop_lock_policy.h
++ * @brief Pyrovision 0236: a stream refused because GNOME's screen is locked.
++ *
++ * GNOME closes every screen capture session when its screen locks and refuses new ones until
++ * someone unlocks it at the PC: the lock screen's session mode has allowScreencast false
++ * (gnome-shell js/ui/sessionMode.js), Shell then inhibits remote access (js/ui/main.js,
++ * _sessionUpdated), and Mutter's CreateSession answers "Session creation inhibited"
++ * (src/backends/meta-dbus-session-manager.c). xdg-desktop-portal-gnome turns that error into
++ * response code 2 and keeps the text in its own log (src/remotedesktop.c,
++ * handle_create_session), so the engine cannot read it from the portal. It asks Shell instead:
++ * org.gnome.ScreenSaver.GetActive is true while the lock screen is up (js/ui/shellDBus.js),
++ * and the lock screen pushes the session mode that inhibits capture (js/ui/screenShield.js,
++ * activate).
++ *
++ * /launch and /resume then refuse with their own status, so a client can say "Unlock the PC
++ * to stream" instead of a generic capture failure.
++ */
++#pragma once
++
++#include <optional>
++#include <string_view>
++
++namespace desktop_lock {
++  /**
++   * @brief The /launch and /resume status for a locked desktop. 412 Precondition Failed: the
++   * PC must be unlocked first. 423 is taken (pyrovision_reconnect_guard.h), 503 and 507 too.
++   */
++  inline constexpr int launch_status = 412;
++
++  /**
++   * @brief The status_message that goes with launch_status.
++   */
++  inline constexpr std::string_view launch_message = "The PC is locked. Unlock it at the PC to stream.";
++
++  /**
++   * @brief Whether a stream's capture is the XDG portal's.
++   * @param portal_source The portal was selected at startup.
++   * @param source_before_portal A capture that display() tries before the portal was selected
++   *        (Gamescope, NvFBC, wlr, KMS or X11).
++   * @param private_output The stream asks for a private display, which may go to KMS instead.
++   */
++  inline constexpr bool portal_is_capture(bool portal_source, bool source_before_portal, bool private_output) {
++    return portal_source && !source_before_portal && !private_output;
++  }
++
++  /**
++   * @brief Whether to refuse the stream for the lock.
++   * @param portal_capture The stream's capture is the portal's (portal_is_capture).
++   * @param lock_screen_active GNOME's answer to org.gnome.ScreenSaver.GetActive; empty when
++   *        nothing answered (not GNOME, or no session bus): the stream goes on as before.
++   */
++  inline constexpr bool refuse(bool portal_capture, std::optional<bool> lock_screen_active) {
++    return portal_capture && lock_screen_active.value_or(false);
++  }
++}  // namespace desktop_lock
++
++namespace platf {
++  /**
++   * @brief Pyrovision 0236: the stream's capture is the portal's and GNOME's lock screen is up,
++   * so GNOME would refuse the capture session (misc.cpp).
++   * @param private_output The stream asks for a private display.
++   */
++  bool capture_refused_while_locked(bool private_output);
++
++  /**
++   * @brief Pyrovision 0236: org.gnome.ScreenSaver.GetActive on the session bus, within 1 s;
++   * empty when nothing answered (portalgrab.cpp, built with the portal capture only).
++   */
++  std::optional<bool> gnome_lock_screen_active();
++}  // namespace platf
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+index f3bc4af..ed231a2 100644
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -53,6 +53,7 @@
+ #endif
+ 
+ // local includes
++#include "desktop_lock_policy.h"
+ #include "graphics.h"
+ #include "misc.h"
+ #include "pyrowave_device_select.h"
+@@ -1226,6 +1227,11 @@ namespace platf {
+   }  // namespace source
+ 
+   static std::bitset<source::MAX_FLAGS> sources;
++#ifdef SUNSHINE_BUILD_PORTAL
++  // Pyrovision 0236: init() chose the portal, whether or not it answered (no permission yet,
++  // or GNOME's lock screen refused it: 0231 then asks in the background)
++  static bool portal_wanted = false;
++#endif
+ 
+ #ifdef SUNSHINE_BUILD_GAMESCOPE
+   bool gamescope_capture_selected() {
+@@ -1323,6 +1329,39 @@ namespace platf {
+ #endif
+   }
+ 
++  bool capture_refused_while_locked(const bool private_output) {
++    // Pyrovision 0236: display()'s order; the portal is the capture only when no source
++    // before it is (KWin is selected only when nothing else is). With no source at all, the
++    // portal init() chose is still the capture to be: it refused at startup (an engine started
++    // on a locked screen) and 0231 restarts the engine once it is granted.
++#ifdef SUNSHINE_BUILD_PORTAL
++    const bool portal_source = sources[source::PORTAL] || (portal_wanted && sources.none());
++    bool before = false;
++#ifdef SUNSHINE_BUILD_GAMESCOPE
++    before = before || sources[source::GAMESCOPE];
++#endif
++#ifdef SUNSHINE_BUILD_CUDA
++    before = before || sources[source::NVFBC];
++#endif
++#ifdef SUNSHINE_BUILD_WAYLAND
++    before = before || sources[source::WAYLAND];
++#endif
++#ifdef SUNSHINE_BUILD_DRM
++    before = before || sources[source::KMS];
++#endif
++#ifdef SUNSHINE_BUILD_X11
++    before = before || sources[source::X11];
++#endif
++    if (!desktop_lock::portal_is_capture(portal_source, before, private_output)) {
++      return false;
++    }
++    return desktop_lock::refuse(true, gnome_lock_screen_active());
++#else
++    (void) private_output;
++    return false;
++#endif
++  }
++
+   std::vector<std::string> display_names(mem_type_e hwdevice_type) {
+ #ifdef SUNSHINE_BUILD_GAMESCOPE
+     if (sources[source::GAMESCOPE]) {
+@@ -1701,15 +1740,16 @@ namespace platf {
+     }
+ #endif
+ #ifdef SUNSHINE_BUILD_PORTAL
+-    if (linux_private_display_capture::probe_portal(
+-          config::video.capture.empty(), config::video.capture == "portal",
+-          native_compositor_selected,
++    portal_wanted = linux_private_display_capture::probe_portal(
++      config::video.capture.empty(), config::video.capture == "portal",
++      native_compositor_selected,
+ #ifdef SUNSHINE_BUILD_DRM
+-          sources[source::KMS]
++      sources[source::KMS]
+ #else
+-          false
++      false
+ #endif
+-        ) && verify_portal()) {
++    );
++    if (portal_wanted && verify_portal()) {
+       sources[source::PORTAL] = true;
+     }
+ #endif
+diff --git a/src/platform/linux/portalgrab.cpp b/src/platform/linux/portalgrab.cpp
+index bdb3e43..d11b59e 100644
+--- a/src/platform/linux/portalgrab.cpp
++++ b/src/platform/linux/portalgrab.cpp
+@@ -11,6 +11,7 @@
+ #include <unistd.h>
+ 
+ // local includes
++#include "desktop_lock_policy.h"
+ #include "pipewire.cpp"
+ #include "portal_token_policy.h"
+ #include "src/globals.h"
+@@ -485,6 +486,11 @@ namespace portal {
+ 
+       if (response_code != 0) {
+         BOOST_LOG(error) << "[portalgrab] " << session_type << " CreateSession failed with response code: "sv << response_code;
++        // Pyrovision 0236: GNOME's portal answers 2 for Mutter's "Session creation inhibited"
++        // (the lock screen is up) and keeps the text in its own log
++        if (response_code == 2 && platf::gnome_lock_screen_active().value_or(false)) {
++          BOOST_LOG(error) << "[portalgrab] GNOME's screen is locked: it shares no screen until someone unlocks it at the PC (Session creation inhibited)"sv;
++        }
+         return -1;
+       }
+ 
+@@ -1022,6 +1028,25 @@ namespace portal {
+ }  // namespace portal
+ 
+ namespace platf {
++  std::optional<bool> gnome_lock_screen_active() {
++    g_autoptr(GError) err = nullptr;
++    g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
++    if (!bus) {
++      return std::nullopt;
++    }
++    // No auto-start: only a running GNOME Shell answers
++    g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
++      bus, "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver", "GetActive", nullptr,
++      G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, nullptr, &err
++    );
++    if (!reply) {
++      return std::nullopt;
++    }
++    gboolean active = FALSE;
++    g_variant_get(reply, "(b)", &active);
++    return active != FALSE;
++  }
++
+   std::shared_ptr<display_t> portal_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
+     using enum platf::mem_type_e;
+     if (!pipewire::pipewire_display_t::init_pipewire_and_check_hwdevice_type(hwdevice_type)) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 0c91458..3438d75 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -874,6 +874,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     sunshine_register_component(NAME test_component_linux_capture_status TEST_SOURCE unit/platform/linux/test_capture_status.cpp)
+     # Pyrovision (0235): the portal capture's saved restore token
+     sunshine_register_component(NAME test_component_linux_portal_token_policy TEST_SOURCE unit/platform/linux/test_portal_token_policy.cpp)
++    # Pyrovision (0236): a stream refused because GNOME's screen is locked
++    sunshine_register_component(NAME test_component_linux_desktop_lock_policy TEST_SOURCE unit/platform/linux/test_desktop_lock_policy.cpp)
+     sunshine_register_component(NAME test_component_linux_private_display_capture_policy TEST_SOURCE unit/platform/linux/test_private_display_capture_policy.cpp)
+     sunshine_register_component(NAME test_component_linux_private_display_restore_policy TEST_SOURCE unit/platform/linux/test_private_display_restore_policy.cpp
+         LINK_LIBRARIES nlohmann_json::nlohmann_json)
+@@ -1526,6 +1528,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision (0235): the portal capture's saved restore token is kept until a new one comes
+     add_test(NAME regression_portal_token
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_portal_token.py")
++    # Pyrovision (0236): /launch and /resume refuse with their own status while GNOME's screen is locked
++    add_test(NAME regression_desktop_lock
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_desktop_lock.py")
+     # Pyrovision: a stream the PC ends tells its client so before it disconnects
+     add_test(NAME regression_host_end_termination
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_host_end_termination.py")
+diff --git a/tests/unit/platform/linux/test_desktop_lock_policy.cpp b/tests/unit/platform/linux/test_desktop_lock_policy.cpp
+new file mode 100644
+index 0000000..56bdd99
+--- /dev/null
++++ b/tests/unit/platform/linux/test_desktop_lock_policy.cpp
+@@ -0,0 +1,38 @@
++/**
++ * @file tests/unit/platform/linux/test_desktop_lock_policy.cpp
++ * @brief Pyrovision 0236: a stream refused because GNOME's screen is locked.
++ */
++#include "../../../tests_common.h"
++
++#include <src/platform/linux/desktop_lock_policy.h>
++
++using desktop_lock::portal_is_capture;
++using desktop_lock::refuse;
++
++// portal_is_capture(portal_source, source_before_portal, private_output)
++
++TEST(DesktopLockPolicy, ThePortalIsTheCaptureOnlyWhenNothingComesBeforeIt) {
++  EXPECT_TRUE(portal_is_capture(true, false, false));
++  // wlr, KMS, X11 (and so on) capture before the portal: GNOME's lock does not stop them
++  EXPECT_FALSE(portal_is_capture(true, true, false));
++  // KWin or no capture at all
++  EXPECT_FALSE(portal_is_capture(false, false, false));
++  // a private display may go to KMS
++  EXPECT_FALSE(portal_is_capture(true, false, true));
++}
++
++TEST(DesktopLockPolicy, OnlyAnActiveLockScreenRefusesThePortal) {
++  EXPECT_TRUE(refuse(true, true));
++  EXPECT_FALSE(refuse(true, false));
++  // nothing answered: not GNOME, or no session bus; the stream goes on as before
++  EXPECT_FALSE(refuse(true, std::nullopt));
++  // another capture: no refusal, whatever the lock screen says
++  EXPECT_FALSE(refuse(false, true));
++  EXPECT_FALSE(refuse(false, std::nullopt));
++}
++
++TEST(DesktopLockPolicy, ItsOwnStatus) {
++  // a client tells it apart: not the reconnect guard's 423, not 503 or the memory refusal's 507
++  EXPECT_EQ(desktop_lock::launch_status, 412);
++  EXPECT_EQ(desktop_lock::launch_message, "The PC is locked. Unlock it at the PC to stream.");
++}
+diff --git a/tests/unit/platform/linux/test_kmsgrab_initialization.py b/tests/unit/platform/linux/test_kmsgrab_initialization.py
+index 8f422a4..66cb6a3 100644
+--- a/tests/unit/platform/linux/test_kmsgrab_initialization.py
++++ b/tests/unit/platform/linux/test_kmsgrab_initialization.py
+@@ -71,6 +71,7 @@ struct adapter_id_t {};
+ struct deinit_t {};
+ namespace source { enum { KMS, WAYLAND, KWIN, PORTAL, MAX_FLAGS }; }
+ inline std::bitset<source::MAX_FLAGS> sources;
++inline bool portal_wanted = false;  // 0236
+ namespace fake {
+   bool pool=true, kwin=false, wl=false, portal=false, kms_available=true, direct_fails=false, all_fail=false, enumeration_throws=false;
+   std::string virtual_card="card2";
+diff --git a/tests/unit/test_pyrovision_desktop_lock.py b/tests/unit/test_pyrovision_desktop_lock.py
+new file mode 100644
+index 0000000..381cd3a
+--- /dev/null
++++ b/tests/unit/test_pyrovision_desktop_lock.py
+@@ -0,0 +1,91 @@
++#!/usr/bin/env python3
++"""Pyrovision (0236): a stream refused because GNOME's screen is locked.
++
++GNOME refuses screen capture sessions while its lock screen is up (Mutter: "Session creation
++inhibited"); its portal answers response code 2 and keeps that text in its own log. Source
++checks (the decision itself is in desktop_lock_policy.h, tested by
++test_component_linux_desktop_lock_policy):
++- /launch and /resume ask capture_refused_while_locked() before their encoder probe (a cached
++  probe would skip the capture and launch a stream that cannot start), and answer with
++  desktop_lock::launch_status and its message.
++- The question goes to org.gnome.ScreenSaver.GetActive, bounded, without auto-starting anything.
++- The portal's CreateSession logs the lock when it answers 2 with the lock screen up.
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++policy = read("src/platform/linux/desktop_lock_policy.h")
++check("inline constexpr int launch_status = 412;" in policy, "the lock has its own status, 412")
++guard = read("src/pyrovision_reconnect_guard.h")
++check("refusal_status = 412" not in guard, "the reconnect guard does not use 412")
++
++nvhttp = read("src/nvhttp.cpp")
++for name, start, end, probe in (
++    ("launch", "    void launch(bool &host_audio, resp_https_t response, req_https_t request, int current_appid) {",
++     "\n    }\n", "encoder_probe_failed = video::probe_encoders();"),
++    ("resume", "  void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, "
++     "const bool normal_app_transition, const bool launched_from_applist) {",
++     "\n  }\n", "encoder_probe_failed = video::probe_encoders();"),
++):
++    handler = body(nvhttp, start, end)
++    refusal = handler.find("platf::capture_refused_while_locked(launch_session->virtual_display)")
++    first_probe = handler.find(probe)
++    check(refusal >= 0, f"{name} asks whether the lock refuses the capture")
++    check(0 <= refusal < first_probe, f"{name} asks before its encoder probe")
++    after = handler[refusal:refusal + 800]
++    check("tree.put(\"root.<xmlattr>.status_code\", desktop_lock::launch_status);" in after
++          and "desktop_lock::launch_message" in after and "return;" in after,
++          f"{name} answers the lock's status and message")
++check("tree.put(\"root.resume\", 0);" in body(nvhttp, "Refusing the resume: GNOME", "return;"),
++      "a refused resume says resume 0")
++
++misc = read("src/platform/linux/misc.cpp")
++refused = body(misc, "  bool capture_refused_while_locked(const bool private_output) {", "\n  }\n")
++for source in ("GAMESCOPE", "NVFBC", "WAYLAND", "KMS", "X11"):
++    check(f"before = before || sources[source::{source}];" in refused,
++          f"a {source} capture comes before the portal")
++check("const bool portal_source = sources[source::PORTAL] || (portal_wanted && sources.none());" in refused
++      and "desktop_lock::portal_is_capture(portal_source, before, private_output)" in refused,
++      "only the portal capture is refused, also the one GNOME refused at startup")
++start = body(misc, "  std::unique_ptr<deinit_t> init() {", "\n  }\n")
++check("portal_wanted = linux_private_display_capture::probe_portal(" in start
++      and "if (portal_wanted && verify_portal()) {" in start,
++      "init() keeps that it chose the portal, whether or not the portal answered")
++check("gnome_lock_screen_active()" in refused, "it asks GNOME's lock screen")
++
++portal = read("src/platform/linux/portalgrab.cpp")
++active = body(portal, "  std::optional<bool> gnome_lock_screen_active() {", "\n  }\n")
++check('"org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver", "GetActive"' in active,
++      "it asks org.gnome.ScreenSaver.GetActive")
++check("G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000," in active, "the question is bounded and starts nothing")
++create = body(portal, "    int create_portal_session(", "\n    }\n")
++check("response_code == 2 && platf::gnome_lock_screen_active().value_or(false)" in create
++      and "Session creation inhibited" in create,
++      "a CreateSession refused on a locked screen says so in the log")
++
++if failures:
++    for failure in failures:
++        print("FAIL:", failure)
++    sys.exit(1)
++print("ok")
+-- 
+2.56.0
+

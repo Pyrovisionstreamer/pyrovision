@@ -1,0 +1,272 @@
+import com.android.build.api.artifact.SingleArtifact
+
+import javax.inject.Inject
+
+apply plugin: 'com.android.application'
+
+def pyroStore = (project.findProperty('pyro.store') ?: '').toString()
+if (!(pyroStore in ['', 'play'])) {
+    throw new GradleException("pyro.store: unknown value '${pyroStore}' (unset or 'play')")
+}
+
+android {
+    ndkVersion "30.0.16248370"
+
+    compileSdk 37
+    buildToolsVersion "37.0.0"
+
+    namespace 'ca.pyrovision.tv'
+
+    defaultConfig {
+        applicationId "ca.pyrovision.tv"
+
+        minSdk 30
+        targetSdk 36
+
+        versionName "0.2.4"
+        versionCode = 16
+
+        buildConfigField "boolean", "ROOT_BUILD", "false"
+        buildConfigField "boolean", "UPDATE_NOTICES", pyroStore == "play" ? "false" : "true"
+        externalNativeBuild {
+            ndkBuild {
+                arguments "PRODUCT_FLAVOR=nonRoot"
+            }
+        }
+
+        ndk.debugSymbolLevel = 'FULL'
+    }
+
+    buildFeatures {
+        buildConfig = true
+        resValues = true
+    }
+
+    compileOptions {
+        encoding "UTF-8"
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+        coreLibraryDesugaringEnabled true
+    }
+
+    lint {
+        disable 'MissingTranslation'
+        lintConfig file('lint.xml')
+    }
+
+    bundle {
+        language {
+            enableSplit = false
+        }
+        density {
+            enableSplit = false
+        }
+    }
+
+    def pyroSigning = (project.findProperty('pyro.signing') ?: '').toString()
+    if (!(pyroSigning in ['', 'home', 'env', 'none'])) {
+        throw new GradleException("pyro.signing: unknown value '${pyroSigning}' (home, env, none or unset)")
+    }
+    def keyDir = new File(System.getenv('PYRO_KEY_DIR') ?: new File(System.getProperty('user.home'), '.local/share/pyrovision/keys').path)
+    def keyRole = pyroStore == 'play'
+            ? [config: 'pyroPlayUpload', file: 'play-upload.properties', env: 'PYRO_UPLOAD_']
+            : [config: 'pyroRelease', file: 'release.properties', env: 'PYRO_RELEASE_']
+    def keyProps = new File(keyDir, keyRole.file)
+    def signingFrom = pyroSigning ?: (pyroStore == '' && keyProps.exists() ? 'home' : 'none')
+    def pyroReleaseSigning = null
+    if (signingFrom == 'home') {
+        if (!keyProps.exists()) {
+            throw new GradleException("pyro.signing=home: ${keyProps} not found")
+        }
+        def p = new Properties()
+        keyProps.withInputStream { p.load(it) }
+        def missing = ['storeFile', 'storePassword', 'keyAlias', 'keyPassword'].findAll { !p.getProperty(it) }
+        if (missing) {
+            throw new GradleException("pyro.signing=home: ${keyProps} has no ${missing.join(', ')}")
+        }
+        pyroReleaseSigning = signingConfigs.create(keyRole.config) {
+            storeFile new File(keyProps.parentFile, p.getProperty("storeFile"))
+            storePassword p.getProperty("storePassword")
+            keyAlias p.getProperty("keyAlias")
+            keyPassword p.getProperty("keyPassword")
+        }
+    } else if (signingFrom == 'env') {
+        def env = { String n -> System.getenv(keyRole.env + n) ?: null }
+        def missing = ['STORE_PASSWORD', 'KEY_ALIAS', 'KEY_PASSWORD'].findAll { !env(it) }
+        if (!env('STORE_FILE') == !env('STORE_BASE64')) {
+            missing.add(0, 'STORE_FILE or STORE_BASE64 (exactly one)')
+        }
+        if (missing) {
+            throw new GradleException("pyro.signing=env: set ${missing.collect { keyRole.env + it }.join(', ')}")
+        }
+        def store = env('STORE_FILE') ? new File(env('STORE_FILE')) : null
+        if (store == null) {
+            def dir = project.layout.buildDirectory.dir('pyro-signing').get().asFile
+            dir.mkdirs()
+            dir.setReadable(false, false); dir.setReadable(true, true)
+            dir.setExecutable(false, false); dir.setExecutable(true, true)
+            store = new File(dir, "${keyRole.config}.keystore")
+            store.delete()
+            store.createNewFile()
+            store.setReadable(false, false); store.setReadable(true, true)
+            try {
+                store.bytes = Base64.mimeDecoder.decode(env('STORE_BASE64'))
+            } catch (IllegalArgumentException ignored) {
+                throw new GradleException("pyro.signing=env: ${keyRole.env}STORE_BASE64 is not base64")
+            }
+        } else if (!store.isFile()) {
+            throw new GradleException("pyro.signing=env: ${keyRole.env}STORE_FILE names no file")
+        }
+        pyroReleaseSigning = signingConfigs.create(keyRole.config) {
+            storeFile store
+            storePassword env('STORE_PASSWORD')
+            keyAlias env('KEY_ALIAS')
+            keyPassword env('KEY_PASSWORD')
+        }
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix ".debug"
+            resValue "string", "app_label", "Pyrovision (Debug)"
+            buildConfigField "boolean", "AC3_OUTPUT", "true"
+        }
+        release {
+            resValue "string", "app_label", "Pyrovision"
+            buildConfigField "boolean", "AC3_OUTPUT", "false"
+            if (pyroReleaseSigning != null) {
+                signingConfig pyroReleaseSigning
+            }
+
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+
+            ndk.abiFilters.addAll(['armeabi-v7a', 'arm64-v8a'])
+        }
+    }
+
+    externalNativeBuild {
+        ndkBuild {
+            path "src/main/jni/Android.mk"
+        }
+    }
+
+    testOptions {
+        unitTests {
+            returnDefaultValues = true
+            all {
+                inputs.files('src/main/AndroidManifest.xml',
+                        'src/main/jni/moonlight-core/callbacks.c',
+                        'src/main/jni/moonlight-core/simplejni.c',
+                        'src/main/jni/pyrowave-renderer/pyrowave_renderer.cpp')
+                inputs.dir('src/main/res/layout')
+                inputs.dir('src/main/res/xml')
+                systemProperty 'pyro.store', pyroStore
+            }
+        }
+    }
+
+    packaging {
+        resources {
+            excludes += '/META-INF/*.md'
+            excludes += ['/org/bouncycastle/pqc/legacy/picnic/lowmcL*.bin.properties',
+                         '/org/bouncycastle/x509/CertPathReviewerMessages*.properties',
+                         '/org/bouncycastle/pkix/CertPathReviewerMessages*.properties']
+        }
+    }
+}
+
+abstract class PyroLicenceAssets extends DefaultTask {
+    @InputFiles
+    @PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract ConfigurableFileCollection getTexts()
+
+    @OutputDirectory
+    abstract DirectoryProperty getOutputDir()
+
+    @Inject
+    abstract FileSystemOperations getFs()
+
+    @TaskAction
+    void copy() {
+        fs.sync {
+            from texts
+            into outputDir.dir('licenses')
+        }
+    }
+}
+
+abstract class PyroNoAc3InRelease extends DefaultTask {
+    static final List<String> BANNED = ['libavcodec.so', 'libavutil.so', 'libpyroac3.so']
+
+    @InputFiles
+    @PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract ConfigurableFileCollection getPackages()
+
+    @TaskAction
+    void check() {
+        def files = packages.asFileTree.matching { include '**/*.apk', '**/*.aab' }.files
+        if (files.isEmpty()) {
+            throw new GradleException("${name}: no release APK or AAB to check")
+        }
+        files.each { f ->
+            def bad = []
+            new java.util.zip.ZipFile(f).withCloseable { z ->
+                z.entries().each { e ->
+                    def base = e.name.substring(e.name.lastIndexOf('/') + 1)
+                    if (base in BANNED) bad << e.name
+                }
+            }
+            if (bad) {
+                throw new GradleException("${f.name} holds the AC-3 encoder (${bad.join(', ')}); " +
+                        "release builds must not until counsel clears the AC-3 patents (tv/app/build.gradle)")
+            }
+            logger.lifecycle("${name}: ${f.name}: no AC-3 encoder library")
+        }
+    }
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        def name = variant.name.substring(0, 1).toUpperCase() + variant.name.substring(1)
+        if (variant.buildType == 'release') {
+            variant.packaging.jniLibs.excludes.addAll(['**/libavcodec.so', '**/libavutil.so', '**/libpyroac3.so'])
+            def apkCheck = tasks.register("pyroNoAc3${name}Apk", PyroNoAc3InRelease) {
+                packages.from(variant.artifacts.get(SingleArtifact.APK.INSTANCE))
+            }
+            def aabCheck = tasks.register("pyroNoAc3${name}Bundle", PyroNoAc3InRelease) {
+                packages.from(variant.artifacts.get(SingleArtifact.BUNDLE.INSTANCE))
+            }
+            tasks.matching { it.name == "assemble${name}" }.configureEach { it.dependsOn(apkCheck) }
+            tasks.matching { it.name == "bundle${name}" }.configureEach { it.dependsOn(aabCheck) }
+        }
+        def licences = tasks.register("pyroLicenceAssets${name}", PyroLicenceAssets) {
+            texts.from(rootProject.file('LICENSE.txt'), rootProject.file('NOTICE'))
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(licences, { it.outputDir })
+
+        def merged = variant.artifacts.get(SingleArtifact.ASSETS.INSTANCE)
+        tasks.withType(Test).matching { it.name == "test${name}UnitTest" }.configureEach { test ->
+            test.inputs.dir(merged).withPropertyName('pyroMergedAssets').withPathSensitivity(PathSensitivity.RELATIVE)
+            test.inputs.dir('src/main/assets').withPropertyName('pyroSourceAssets').withPathSensitivity(PathSensitivity.RELATIVE)
+            test.jvmArgumentProviders.add({ ["-Dpyro.mergedAssets=${merged.get().asFile.absolutePath}".toString()] }
+                    as CommandLineArgumentProvider)
+        }
+    }
+}
+
+dependencies {
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.85.2'
+    implementation 'org.bouncycastle:bcpkix-jdk18on:1.85'
+    implementation 'org.jcodec:jcodec:0.2.5'
+    implementation 'com.squareup.okhttp3:okhttp:5.5.0'
+    implementation 'org.jmdns:jmdns:3.6.3'
+    implementation files('libs/ShieldControllerExtensions-1.0.1.aar')
+    implementation 'io.nayuki:qrcodegen:1.8.0'
+
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'com.squareup.okhttp3:mockwebserver:5.5.0'
+    testImplementation 'org.json:json:20250517'
+}

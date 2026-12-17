@@ -1,0 +1,705 @@
+From e6e5c54d241abafbb36887519fbd109e81bfe68c Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 23:35:08 +0000
+Subject: [PATCH] nvhttp, stream: no automatic reconnect for 30 s after the PC
+ ended a client's stream
+
+Pyrovision. The Pyrovision TV reconnects by itself after a lost connection
+(its automatic stream recovery, N7) and marks that /resume with
+pyrovision_reconnect=1. When the PC had ended the client's stream on purpose
+and the client didn't hear it (its network dropped meanwhile, or the
+termination was lost), that resume undid the end: Pyrovision Host's
+per-device Disconnect leaves the app running for the others, so the TV came
+straight back.
+
+For 30 s after an end, keyed by the paired client's uuid
+(src/pyrovision_reconnect_guard.h), a marked /resume from that client is
+refused with 423 and "The PC ended this device's stream. Start it again to
+reconnect." (410 is already "App terminated."). The ends:
+- POST /api/clients/disconnect for that client (the Host's Disconnect),
+  opened before the disconnect, also when the client has no session (its
+  network dropped);
+- POST /api/apps/close: without a client (End for everyone) for every
+  client, with one for that client; before the close;
+- a graceful stop of one of the client's sessions, the stop that sends
+  0x80030023 (0120: the app exiting, a Quit that ends the app, the engine
+  stopping, a revoked permission). A dropped client's plain stop and an error
+  stop open nothing.
+The check comes right after /resume's identity and permission checks, before
+anything else happens. A resume without the marker (someone pressing
+Continue) is never refused; once it or any launch is admitted (after the
+revoked-authorization recheck and the RTSP admission) it clears the client's
+window, so a later drop of the stream the user started reconnects; one
+refused there (403, 409) leaves the window open.
+End for everyone's window is cleared per client the same way. The registry
+is in memory: an engine restart forgets it (no app runs then anyway).
+
+Tests: test_component_pyrovision_reconnect_guard (each end kind opens the
+window and refuses a marked resume; a resume without the marker goes ahead;
+a user's resume or launch clears it, only for that client, and not when it
+came before the end; expiry at 30 s; per client; the latest end counts;
+nothing without an end or a uuid; pruning; the marker and the refusal);
+regression_reconnect_guard_hooks (source check: where resume, launch, the two
+routes and request_stop use it, the refusal before any side effect, the
+clears only after the 403 recheck and the 409 admission in resume and both
+launch paths, a dropped client's plain stop); regression_stream_disconnect_lifecycle, whose
+request_stop now imports the guard: a graceful stop (graceful_delivery,
+graceful_wins) opens its client's window, a dropped client's plain stop
+(transport_failure, failure_wins) doesn't.
+---
+ cmake/compile_definitions/common.cmake        |   1 +
+ src/confighttp.cpp                            |  12 ++
+ src/nvhttp.cpp                                |  28 +++
+ src/pyrovision_reconnect_guard.h              | 120 +++++++++++++
+ src/stream.cpp                                |   7 +
+ tests/CMakeLists.txt                          |   4 +
+ .../unit/test_pyrovision_reconnect_guard.cpp  | 162 ++++++++++++++++++
+ .../test_pyrovision_reconnect_guard_hooks.py  | 117 +++++++++++++
+ .../test_stream_disconnect_lifecycle.cpp.in   |   2 +
+ .../unit/test_stream_disconnect_lifecycle.py  |  15 +-
+ 10 files changed, 466 insertions(+), 2 deletions(-)
+ create mode 100644 src/pyrovision_reconnect_guard.h
+ create mode 100644 tests/unit/test_pyrovision_reconnect_guard.cpp
+ create mode 100644 tests/unit/test_pyrovision_reconnect_guard_hooks.py
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 1cb6317..85f8d64 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -150,6 +150,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_input_grace.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_text_input.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_end.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_reconnect_guard.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 11d3368..81d0cd5 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -51,6 +51,7 @@
+ #include "confighttp.h"
+ #include "pyrovision_client_record.h"
+ #include "pyrovision_control_key.h"
++#include "pyrovision_reconnect_guard.h"
+ #include "crypto.h"
+ #include "file_handler.h"
+ #include "globals.h"
+@@ -769,6 +770,14 @@ namespace confighttp {
+       bad_request(response, request, e.what());
+       return;
+     }
++    // Pyrovision: no automatic reconnect undoes this (pyrovision_reconnect_guard.h): End for
++    // everyone opens the window for every client, a device's own End for that device; before
++    // the close, so a client that drops during it can't come back in between
++    pyrovision_reconnect_guard::registry().ended(
++      client_uuid.empty() ? pyrovision_reconnect_guard::end_e::end_for_everyone : pyrovision_reconnect_guard::end_e::disconnect,
++      client_uuid,
++      std::chrono::steady_clock::now()
++    );
+     const auto ended = nvhttp::end_streams_and_app(client_uuid);
+     nlohmann::json output_tree;
+     output_tree["status"] = true;
+@@ -816,6 +825,9 @@ namespace confighttp {
+       const nlohmann::json input_tree = nlohmann::json::parse(ss);
+       nlohmann::json output_tree;
+       const std::string uuid = input_tree.value("uuid", "");
++      // Pyrovision: the client's automatic reconnect must not undo this (pyrovision_reconnect_guard.h),
++      // even when its stream is away right now (a dropped network): no session to stop then
++      pyrovision_reconnect_guard::registry().ended(pyrovision_reconnect_guard::end_e::disconnect, uuid, std::chrono::steady_clock::now());
+       output_tree["status"] = nvhttp::disconnect_client(uuid);
+       send_response(response, output_tree);
+     } catch (std::exception &e) {
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 047d31c..b4a13e3 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -57,6 +57,7 @@
+ #include "pyrovision_close_app.h"
+ #include "pyrovision_gpu_memory.h"
+ #include "pyrovision_quiet_host.h"
++#include "pyrovision_reconnect_guard.h"
+ #include "pyrovision_vram_check.h"
+ #include "pyrovision_pairing.h"
+ #include "tls_client_identity_native.h"
+@@ -4999,6 +5000,9 @@ namespace nvhttp {
+           )
+         );
+         tree.put("root.gamesession", 1);
++        // Pyrovision: an admitted launch (launch_session_raise above) clears this client's
++        // reconnect window (pyrovision_reconnect_guard.h)
++        pyrovision_reconnect_guard::registry().user_started(request_client_identity.uuid, std::chrono::steady_clock::now());
+         return;
+       }
+       std::unique_lock normal_transition_lock {normal_http_app_transition_mutex};
+@@ -5570,6 +5574,9 @@ namespace nvhttp {
+         tree.put("root.gamesession", 0);
+         return;
+       }
++      // Pyrovision: an admitted launch clears this client's reconnect window
++      // (pyrovision_reconnect_guard.h); one refused above (403, 409) leaves it open
++      pyrovision_reconnect_guard::registry().user_started(request_client_identity.uuid, std::chrono::steady_clock::now());
+ #if defined(_WIN32) || defined(__linux__)
+       virtual_display_teardown_guard.disable();
+ #endif
+@@ -5632,6 +5639,22 @@ namespace nvhttp {
+       return;
+     }
+ 
++    // Pyrovision: the PC ended this client's stream moments ago, and this resume is the client's
++    // automatic reconnect (pyrovision_reconnect_guard.h): refused, so it doesn't undo the end. A
++    // resume without the marker (someone pressing Continue) goes ahead.
++    const bool pyro_reconnect = pyrovision_reconnect_guard::marked(
++      get_arg(request->parse_query_string(), pyrovision_reconnect_guard::marker_arg.data(), "")
++    );
++    if (pyrovision_reconnect_guard::registry().refuses(request_client_identity.uuid, pyro_reconnect, std::chrono::steady_clock::now())) {
++      BOOST_LOG(info) << "Refusing client ["sv << request_client_identity.uuid
++                      << "]'s automatic reconnect: the PC ended its stream less than "sv
++                      << pyrovision_reconnect_guard::window.count() << " s ago"sv;
++      tree.put("root.resume", 0);
++      tree.put("root.<xmlattr>.status_code", pyrovision_reconnect_guard::refusal_status);
++      tree.put("root.<xmlattr>.status_message", std::string {pyrovision_reconnect_guard::refusal_message});
++      return;
++    }
++
+     // proc_t::terminate() leaves the app id at -1 and nothing resets it to 0, so any
+     // non-positive id means nothing is running. Comparing against 0 alone would let a
+     // stale /resume run the whole resume path for an app that no longer exists.
+@@ -6256,6 +6279,11 @@ namespace nvhttp {
+       tree.put("root.<xmlattr>.status_message", "RTSP pending session admission was rejected");
+       return;
+     }
++    // Pyrovision: a resume or launch someone started, admitted, clears this client's reconnect
++    // window (pyrovision_reconnect_guard.h); one refused above (403, 409) leaves it open
++    if (!pyro_reconnect) {
++      pyrovision_reconnect_guard::registry().user_started(request_client_identity.uuid, std::chrono::steady_clock::now());
++    }
+ #ifdef _WIN32
+     if (retained_recovery_pending) {
+       // The handler owns stream_lifecycle_mutex() from before the old capture
+diff --git a/src/pyrovision_reconnect_guard.h b/src/pyrovision_reconnect_guard.h
+new file mode 100644
+index 0000000..efe2ceb
+--- /dev/null
++++ b/src/pyrovision_reconnect_guard.h
+@@ -0,0 +1,120 @@
++/**
++ * @file src/pyrovision_reconnect_guard.h
++ * @brief Pyrovision: no automatic reconnect for 30 s after the PC ended a client's stream.
++ *
++ * The Pyrovision TV reconnects by itself after a lost connection (its automatic stream
++ * recovery), and marks that /resume with pyrovision_reconnect=1. When the PC ended the client's
++ * stream on purpose and the client didn't hear it (its network dropped meanwhile, or the
++ * termination was lost), such a resume would undo the end: Pyrovision Host's per-device
++ * Disconnect leaves the app running for the others. So, for 30 s after an end, keyed by the
++ * paired client's uuid:
++ *  - POST /api/clients/disconnect for that client (Pyrovision Host's Disconnect);
++ *  - POST /api/apps/close without a client (End for everyone): every client;
++ *  - a graceful stop of one of its sessions, the stop that sends 0x80030023 (0120: the app
++ *    exiting, a Quit that ends the app, the engine stopping, a revoked permission),
++ * a marked resume from that client is refused with 423 and refusal_message. A resume without the
++ * marker is someone pressing Continue: it always goes ahead, and when it (or a launch) succeeds it
++ * clears the client's window, so its own later drop can reconnect again.
++ */
++#pragma once
++
++#include <chrono>
++#include <iterator>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace pyrovision_reconnect_guard {
++  using clock = std::chrono::steady_clock;
++
++  /// The query parameter an automatic reconnect's /resume carries ("1")
++  inline constexpr std::string_view marker_arg = "pyrovision_reconnect";
++  /// How long after an end a marked resume is refused
++  inline constexpr std::chrono::seconds window {30};
++  /// The refusal's status and message (the TV goes Home with "The PC ended the stream.")
++  inline constexpr int refusal_status = 423;
++  inline constexpr std::string_view refusal_message = "The PC ended this device's stream. Start it again to reconnect.";
++
++  /// The marker's value: only "1" marks an automatic reconnect
++  inline bool marked(const std::string_view value) {
++    return value == "1";
++  }
++
++  /// What ended a stream on the PC's side
++  enum class end_e {
++    disconnect,  ///< POST /api/clients/disconnect for one client
++    end_for_everyone,  ///< POST /api/apps/close without a client: every client
++    pc_end,  ///< a graceful stop of one of the client's sessions (0x80030023)
++  };
++
++  class registry_t {
++  public:
++    /// An end at @p now; @p client_uuid is ignored for end_for_everyone, and an empty one opens nothing
++    void ended(const end_e kind, const std::string &client_uuid, const clock::time_point now) {
++      std::lock_guard lock {mutex_};
++      prune(now);
++      if (kind == end_e::end_for_everyone) {
++        everyone_ = now;
++      } else if (!client_uuid.empty()) {
++        ended_[client_uuid] = now;
++      }
++    }
++
++    /// A launch or a resume without the marker from @p client_uuid succeeded at @p now
++    void user_started(const std::string &client_uuid, const clock::time_point now) {
++      std::lock_guard lock {mutex_};
++      prune(now);
++      if (!client_uuid.empty()) {
++        cleared_[client_uuid] = now;
++      }
++    }
++
++    /// Whether a resume from @p client_uuid (@p marked: it carries the marker) is refused at @p now
++    bool refuses(const std::string &client_uuid, const bool is_marked, const clock::time_point now) const {
++      if (!is_marked || client_uuid.empty()) {
++        return false;
++      }
++      std::lock_guard lock {mutex_};
++      std::optional<clock::time_point> since = everyone_;
++      if (const auto it = ended_.find(client_uuid); it != ended_.end() && (!since || it->second > *since)) {
++        since = it->second;
++      }
++      if (!since || now < *since || now - *since >= window) {
++        return false;
++      }
++      const auto cleared = cleared_.find(client_uuid);
++      return cleared == cleared_.end() || cleared->second < *since;
++    }
++
++  private:
++    /// Forgets what can no longer refuse anything (an end older than the window, and a clear
++    /// older than every end that could still count), so the maps stay small
++    void prune(const clock::time_point now) {
++      const auto old = [&](const clock::time_point t) {
++        return now - t >= window;
++      };
++      for (auto it = ended_.begin(); it != ended_.end();) {
++        it = old(it->second) ? ended_.erase(it) : std::next(it);
++      }
++      if (everyone_ && old(*everyone_)) {
++        everyone_.reset();
++      }
++      for (auto it = cleared_.begin(); it != cleared_.end();) {
++        it = old(it->second) ? cleared_.erase(it) : std::next(it);
++      }
++    }
++
++    mutable std::mutex mutex_;
++    std::map<std::string, clock::time_point> ended_;
++    std::optional<clock::time_point> everyone_;
++    std::map<std::string, clock::time_point> cleared_;
++  };
++
++  /// The engine's registry
++  inline registry_t &registry() {
++    static registry_t r;
++    return r;
++  }
++}  // namespace pyrovision_reconnect_guard
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 930bc7c..9003d48 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -53,6 +53,7 @@ extern "C" {
+ #include "nvhttp.h"
+ #include "platform/common.h"
+ #include "process.h"
++#include "pyrovision_reconnect_guard.h"
+ #include "pyrowave_policy.h"
+ #include "pyrowave_bandwidth.h"
+ #include "pyrowave_protocol.h"
+@@ -4093,6 +4094,12 @@ namespace stream {
+       if (!session.stop_reason.compare_exchange_strong(expected, reason)) {
+         return;
+       }
++      // Pyrovision: a graceful stop sends the client 0x80030023, the PC's own end (0120): its
++      // automatic reconnect must not undo it (pyrovision_reconnect_guard.h). A dropped client's
++      // plain stop and an error stop open nothing.
++      if (reason == stop_reason_e::graceful) {
++        pyrovision_reconnect_guard::registry().ended(pyrovision_reconnect_guard::end_e::pc_end, session.device_uuid, std::chrono::steady_clock::now());
++      }
+ 
+       // The first cancellation owns the reason. Publish it and media shutdown
+       // before STOPPING lets the control owner detach this session. In
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index ae4b304..569fe0b 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -943,6 +943,7 @@ sunshine_register_component(NAME test_component_pyrovision_quiet_host TEST_SOURC
+     DEFINITIONS "PYROVISION_CONFIG_CPP=\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src/config.cpp\"")
+ sunshine_register_component(NAME test_component_pyrovision_nvenc_wait TEST_SOURCE unit/test_pyrovision_nvenc_wait.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_control_timeout TEST_SOURCE unit/test_pyrovision_control_timeout.cpp)
++sunshine_register_component(NAME test_component_pyrovision_reconnect_guard TEST_SOURCE unit/test_pyrovision_reconnect_guard.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_output_mode TEST_SOURCE unit/test_pyrovision_output_mode.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/video_policy.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json)
+@@ -1426,6 +1427,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: a stream the PC ends tells its client so before it disconnects
+     add_test(NAME regression_host_end_termination
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_host_end_termination.py")
++    # Pyrovision: no automatic reconnect for 30 s after the PC ended a client's stream
++    add_test(NAME regression_reconnect_guard_hooks
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_reconnect_guard_hooks.py")
+     # Pyrovision (0121): PyroWave's rate control counts only the saving an RDOperation carries
+     add_test(NAME regression_pyrowave_rdo_saving_clamp
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrowave_rdo_saving_clamp.py")
+diff --git a/tests/unit/test_pyrovision_reconnect_guard.cpp b/tests/unit/test_pyrovision_reconnect_guard.cpp
+new file mode 100644
+index 0000000..37b0840
+--- /dev/null
++++ b/tests/unit/test_pyrovision_reconnect_guard.cpp
+@@ -0,0 +1,162 @@
++/**
++ * @file tests/unit/test_pyrovision_reconnect_guard.cpp
++ * @brief No automatic reconnect for 30 s after the PC ended a client's stream.
++ */
++#include "../tests_common.h"
++
++#include "src/pyrovision_reconnect_guard.h"
++
++#include <chrono>
++#include <string>
++
++using namespace std::chrono_literals;
++using pyrovision_reconnect_guard::end_e;
++using pyrovision_reconnect_guard::registry_t;
++
++namespace {
++  const pyrovision_reconnect_guard::clock::time_point t0 {std::chrono::hours {1}};
++  const std::string tv = "0f1d8c2e-tv";
++  const std::string phone = "77ab01c3-phone";
++}  // namespace
++
++// --- One test per end kind: the window opens and a marked resume is refused ---
++
++TEST(PyrovisionReconnectGuard, TheHostsDisconnectRefusesThatClientsAutomaticReconnect) {
++  registry_t r;
++  r.ended(end_e::disconnect, tv, t0);
++  EXPECT_TRUE(r.refuses(tv, true, t0));
++  EXPECT_TRUE(r.refuses(tv, true, t0 + 2s));
++}
++
++TEST(PyrovisionReconnectGuard, EndForEveryoneRefusesEveryClientsAutomaticReconnect) {
++  registry_t r;
++  r.ended(end_e::end_for_everyone, "", t0);
++  EXPECT_TRUE(r.refuses(tv, true, t0 + 1s));
++  EXPECT_TRUE(r.refuses(phone, true, t0 + 1s));
++  // a client the engine has never seen is refused too: the end was for everyone
++  EXPECT_TRUE(r.refuses("someone-else", true, t0 + 1s));
++}
++
++TEST(PyrovisionReconnectGuard, APcEndRefusesItsClientsAutomaticReconnect) {
++  // a graceful stop of one of the client's sessions: 0x80030023 went out (0120)
++  registry_t r;
++  r.ended(end_e::pc_end, tv, t0);
++  EXPECT_TRUE(r.refuses(tv, true, t0 + 500ms));
++}
++
++// --- What still works --------------------------------------------------------------
++
++TEST(PyrovisionReconnectGuard, AResumeWithoutTheMarkerStillWorksInsideTheWindow) {
++  // someone pressing Continue on the TV right after the PC ended the stream
++  registry_t r;
++  r.ended(end_e::disconnect, tv, t0);
++  r.ended(end_e::end_for_everyone, "", t0);
++  EXPECT_FALSE(r.refuses(tv, false, t0));
++  EXPECT_FALSE(r.refuses(tv, false, t0 + 1s));
++}
++
++TEST(PyrovisionReconnectGuard, AUsersSuccessfulResumeClearsTheWindow) {
++  registry_t r;
++  r.ended(end_e::disconnect, tv, t0);
++  r.user_started(tv, t0 + 3s);
++  // the stream the user started drops: its automatic reconnect goes ahead
++  EXPECT_FALSE(r.refuses(tv, true, t0 + 5s));
++  // a new end opens it again
++  r.ended(end_e::pc_end, tv, t0 + 6s);
++  EXPECT_TRUE(r.refuses(tv, true, t0 + 7s));
++}
++
++TEST(PyrovisionReconnectGuard, AUsersResumeTheEngineRefusedLeavesTheWindowOpen) {
++  // nvhttp clears only once a resume or launch is admitted (regression_reconnect_guard_hooks): a
++  // user's resume refused by the 403 recheck or the RTSP admission (409) makes no user_started
++  registry_t r;
++  r.ended(end_e::disconnect, tv, t0);
++  const bool admitted = false;  // launch_session_raise() refused it
++  if (admitted) {
++    r.user_started(tv, t0 + 1s);
++  }
++  EXPECT_TRUE(r.refuses(tv, true, t0 + 2s));
++  // the next one is admitted: then it clears
++  r.user_started(tv, t0 + 3s);
++  EXPECT_FALSE(r.refuses(tv, true, t0 + 4s));
++}
++
++TEST(PyrovisionReconnectGuard, AUsersResumeClearsOnlyTheirOwnWindowAfterEndForEveryone) {
++  registry_t r;
++  r.ended(end_e::end_for_everyone, "", t0);
++  r.user_started(tv, t0 + 1s);
++  EXPECT_FALSE(r.refuses(tv, true, t0 + 2s));
++  EXPECT_TRUE(r.refuses(phone, true, t0 + 2s));
++}
++
++TEST(PyrovisionReconnectGuard, AStartBeforeTheEndDoesntClearIt) {
++  registry_t r;
++  r.user_started(tv, t0);
++  r.ended(end_e::disconnect, tv, t0 + 10s);
++  EXPECT_TRUE(r.refuses(tv, true, t0 + 11s));
++}
++
++TEST(PyrovisionReconnectGuard, TheWindowEndsAfter30Seconds) {
++  registry_t r;
++  r.ended(end_e::disconnect, tv, t0);
++  EXPECT_TRUE(r.refuses(tv, true, t0 + 30s - 1ms));
++  EXPECT_FALSE(r.refuses(tv, true, t0 + 30s));
++  EXPECT_FALSE(r.refuses(tv, true, t0 + 5min));
++  registry_t all;
++  all.ended(end_e::end_for_everyone, "", t0);
++  EXPECT_TRUE(all.refuses(tv, true, t0 + 29s));
++  EXPECT_FALSE(all.refuses(tv, true, t0 + 30s));
++}
++
++TEST(PyrovisionReconnectGuard, TheWindowIsPerClient) {
++  registry_t r;
++  r.ended(end_e::disconnect, tv, t0);
++  r.ended(end_e::pc_end, tv, t0);
++  EXPECT_FALSE(r.refuses(phone, true, t0 + 1s));
++  EXPECT_TRUE(r.refuses(tv, true, t0 + 1s));
++}
++
++TEST(PyrovisionReconnectGuard, TheLatestEndCounts) {
++  registry_t r;
++  r.ended(end_e::end_for_everyone, "", t0);
++  r.ended(end_e::disconnect, tv, t0 + 20s);
++  EXPECT_TRUE(r.refuses(tv, true, t0 + 40s));  // 20 s after the Disconnect
++  EXPECT_FALSE(r.refuses(phone, true, t0 + 40s));  // 40 s after End for everyone
++}
++
++TEST(PyrovisionReconnectGuard, NothingWithoutAnEndOrAClient) {
++  registry_t r;
++  EXPECT_FALSE(r.refuses(tv, true, t0));
++  r.ended(end_e::disconnect, "", t0);  // no uuid: nothing opens
++  r.ended(end_e::pc_end, "", t0);
++  EXPECT_FALSE(r.refuses(tv, true, t0));
++  r.ended(end_e::end_for_everyone, "", t0);
++  EXPECT_FALSE(r.refuses("", true, t0));  // no identity: never refused here (403 elsewhere)
++  EXPECT_FALSE(r.refuses(tv, true, t0 - 1s));  // before the end
++}
++
++TEST(PyrovisionReconnectGuard, OldEntriesAreForgotten) {
++  registry_t r;
++  r.ended(end_e::disconnect, tv, t0);
++  r.user_started(phone, t0);
++  // a later call prunes them; a new end for the phone then counts in full
++  r.ended(end_e::pc_end, phone, t0 + 31s);
++  EXPECT_FALSE(r.refuses(tv, true, t0 + 31s));
++  EXPECT_TRUE(r.refuses(phone, true, t0 + 32s));
++}
++
++TEST(PyrovisionReconnectGuard, TheMarkerAndTheRefusal) {
++  EXPECT_EQ(pyrovision_reconnect_guard::marker_arg, "pyrovision_reconnect");
++  EXPECT_TRUE(pyrovision_reconnect_guard::marked("1"));
++  EXPECT_FALSE(pyrovision_reconnect_guard::marked(""));
++  EXPECT_FALSE(pyrovision_reconnect_guard::marked("0"));
++  EXPECT_FALSE(pyrovision_reconnect_guard::marked("true"));
++  // distinct from every status /resume and /launch answered before (410 is "App terminated.")
++  EXPECT_EQ(pyrovision_reconnect_guard::refusal_status, 423);
++  EXPECT_EQ(pyrovision_reconnect_guard::refusal_message, "The PC ended this device's stream. Start it again to reconnect.");
++  EXPECT_EQ(pyrovision_reconnect_guard::window, 30s);
++}
++
++TEST(PyrovisionReconnectGuard, TheEngineHasOneRegistry) {
++  EXPECT_EQ(&pyrovision_reconnect_guard::registry(), &pyrovision_reconnect_guard::registry());
++}
+diff --git a/tests/unit/test_pyrovision_reconnect_guard_hooks.py b/tests/unit/test_pyrovision_reconnect_guard_hooks.py
+new file mode 100644
+index 0000000..979f6c3
+--- /dev/null
++++ b/tests/unit/test_pyrovision_reconnect_guard_hooks.py
+@@ -0,0 +1,117 @@
++#!/usr/bin/env python3
++"""Pyrovision: no automatic reconnect for 30 s after the PC ended a client's stream.
++
++Source checks of where pyrovision_reconnect_guard.h is used (nvhttp's /resume and /launch, the
++config API's routes and the session stop are not built into a unit test; the registry itself is
++test_component_pyrovision_reconnect_guard):
++- /resume refuses a marked resume (pyrovision_reconnect=1) inside the window with the guard's own
++  status and message, right after the identity and permission checks and before anything else
++  happens (no app lookup, display or session work);
++- a resume without the marker is never refused by it, and an admitted one clears the window, as
++  every admitted /launch does: only after the revoked-authorization recheck (403) and the RTSP
++  admission (409), so a user's resume or launch refused there leaves the window open;
++- POST /api/clients/disconnect opens the window for that client before it disconnects it, also
++  when the client has no session (its network dropped);
++- POST /api/apps/close opens it for everyone without a client (End for everyone) and for that
++  client with one, before the close;
++- a graceful stop (0x80030023, 0120's PC ends) opens it for the session's client once the stop
++  reason is its own; a dropped client's plain stop and an error stop don't.
++"""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++guard = read("src/pyrovision_reconnect_guard.h")
++check('marker_arg = "pyrovision_reconnect"' in guard, "the marker is pyrovision_reconnect")
++check("window {30}" in guard, "the window is 30 s")
++check("refusal_status = 423;" in guard, "the refusal is 423")
++
++nvhttp = read("src/nvhttp.cpp")
++# the definitions, not the forward declarations
++resume = body(nvhttp, "  void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, const bool",
++              "\n  void cancel(resp_https_t response, req_https_t request) {")
++check(resume != "", "nvhttp.cpp: resume() found")
++permission = resume.find('permission_denied_status_message(verified_client, "View stream"sv)')
++marker = resume.find("pyrovision_reconnect_guard::marked(")
++refuse = resume.find("pyrovision_reconnect_guard::registry().refuses(request_client_identity.uuid, pyro_reconnect,")
++no_app = resume.find('"No running app to resume"')
++check(0 <= permission < marker < refuse < no_app,
++      "nvhttp.cpp: resume() reads the marker and asks the guard after the permission check, before the running-app check")
++refusal = resume[refuse:no_app]
++check("pyrovision_reconnect_guard::refusal_status" in refusal and "pyrovision_reconnect_guard::refusal_message" in refusal
++      and 'tree.put("root.resume", 0);' in refusal and "return;" in refusal,
++      "nvhttp.cpp: a refused resume answers the guard's status and message and stops there")
++check(not re.search(r"proc::|launch_session|rtsp_stream::|display", refusal.split("return;")[0]),
++      "nvhttp.cpp: nothing happens before the refusal")
++clears = [m.start() for m in re.finditer(r"registry\(\)\.user_started\(request_client_identity\.uuid,", resume)]
++check(len(clears) == 1, "nvhttp.cpp: resume() clears the window in one place")
++cleared = clears[0] if clears else -1
++check("if (!pyro_reconnect) {" in resume[max(0, cleared - 120):cleared],
++      "nvhttp.cpp: only a resume without the marker clears the window")
++revoked = resume.find('"Paired client authorization was revoked before stream admission"')
++admission = resume.find('"RTSP pending session admission was rejected"')
++check(0 <= revoked < cleared and 0 <= admission < cleared,
++      "nvhttp.cpp: resume() clears the window only once admitted: a 403 or 409 refusal leaves it open")
++check("return;" in resume[admission:cleared], "nvhttp.cpp: the refused resume returns before the clear")
++
++launch = body(nvhttp, "    void launch(bool &host_audio, resp_https_t response, req_https_t request, int current_appid) {",
++              "  void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, const bool")
++# launch() has two admissions (a remote role's and the app's); each clears only after it succeeded
++raises = [m.start() for m in re.finditer(r"if \(!rtsp_stream::launch_session_raise\(launch_session\)\) \{", launch)]
++clears = [m.start() for m in re.finditer(r"registry\(\)\.user_started\(request_client_identity\.uuid,", launch)]
++check(len(raises) == 2 and len(clears) == 2, "nvhttp.cpp: launch() has two admissions and two clears")
++for raised, cleared in zip(raises, clears):
++    refused = launch.find('"RTSP pending session admission was rejected"', raised)
++    check(raised < refused < cleared and "return;" in launch[refused:cleared],
++          "nvhttp.cpp: launch() clears the window only once admitted: a 409 refusal leaves it open")
++    revoked = launch.rfind('"Paired client authorization was revoked before stream admission"', 0, raised)
++    check(0 <= revoked < raised, "nvhttp.cpp: launch()'s 403 recheck comes before the admission and the clear")
++check("refuses(" not in launch, "nvhttp.cpp: a launch is never refused by the guard")
++
++config = read("src/confighttp.cpp")
++disconnect = body(config, "  void disconnectClient(resp_https_t response, req_https_t request) {", "  void updateClient(")
++opened = disconnect.find("registry().ended(pyrovision_reconnect_guard::end_e::disconnect, uuid,")
++check(0 <= opened < disconnect.find("nvhttp::disconnect_client(uuid)"),
++      "confighttp.cpp: /api/clients/disconnect opens the client's window before it disconnects it")
++close = body(config, "  void closeApp(resp_https_t response, req_https_t request) {", "  void getClients(")
++opened = close.find("pyrovision_reconnect_guard::registry().ended(")
++check(0 <= opened < close.find("nvhttp::end_streams_and_app(client_uuid)"),
++      "confighttp.cpp: /api/apps/close opens the window before the close")
++check("client_uuid.empty() ? pyrovision_reconnect_guard::end_e::end_for_everyone : pyrovision_reconnect_guard::end_e::disconnect"
++      in close, "confighttp.cpp: End for everyone without a client, that client's window with one")
++
++stream = read("src/stream.cpp")
++request_stop = body(stream, "static void request_stop(session_t &session, const stop_reason_e reason) {", "void stop(session_t &session) {")
++won = request_stop.find("compare_exchange_strong(expected, reason)")
++opened = request_stop.find("registry().ended(pyrovision_reconnect_guard::end_e::pc_end, session.device_uuid,")
++check(0 <= won < opened, "stream.cpp: request_stop opens the client's window once the stop reason is its own")
++check(re.search(r"if \(reason == stop_reason_e::graceful\) \{\s*pyrovision_reconnect_guard::registry\(\)\.ended\(", request_stop),
++      "stream.cpp: only a graceful stop (0x80030023) opens it")
++ping_timeout = body(stream, "if (now > session->pingTimeout) {", "if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING) {")
++check("session::stop(*session);" in ping_timeout and "graceful_stop" not in ping_timeout,
++      "stream.cpp: a dropped client is stopped plainly, so its automatic reconnect goes ahead")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+diff --git a/tests/unit/test_stream_disconnect_lifecycle.cpp.in b/tests/unit/test_stream_disconnect_lifecycle.cpp.in
+index 084f547..e5d9922 100644
+--- a/tests/unit/test_stream_disconnect_lifecycle.cpp.in
++++ b/tests/unit/test_stream_disconnect_lifecycle.cpp.in
+@@ -546,11 +546,13 @@ int main(int argc, char **argv) {
+       f.drain();
+       f.drain();
+       f.completed(true);
++      /* PRODUCTION_RECONNECT_OPENED */
+     } else if (name == "transport_failure" || name == "failure_wins") {
+       stream::session::stop(session);
+       if (name == "failure_wins") stream::session::graceful_stop(session);
+       f.drain();
+       f.completed(false);
++      /* PRODUCTION_RECONNECT_CLOSED */
+     } else if (name == "racing_failure_wins" || name == "racing_graceful_wins") {
+       const bool graceful_first = name == "racing_graceful_wins";
+       during_input_reset = [&] {
+diff --git a/tests/unit/test_stream_disconnect_lifecycle.py b/tests/unit/test_stream_disconnect_lifecycle.py
+index 93096d3..e597294 100644
+--- a/tests/unit/test_stream_disconnect_lifecycle.py
++++ b/tests/unit/test_stream_disconnect_lifecycle.py
+@@ -81,15 +81,20 @@ def program(root, revision=None):
+         marks_before_stop(rtsp, "void clear(bool all = true, bool preserve_pending_launch = false)")
+         marks_before_stop(rtsp, "client_disconnect_result_t disconnect_client(")
+         marks_before_stop(nvhttp, "void stop_session(stream::session_t &session, bool graceful)")
++    # Pyrovision (0122): a graceful stop opens its client's reconnect window (request_stop)
++    reconnect_guard = "pyrovision_reconnect_guard::" in stream
+     snippets = {
+         "STATE": block(header, "enum class state_e : int") + ";",
+         "REASON": (block(stream, "enum class stop_reason_e") + ";" if "enum class stop_reason_e" in stream else "")
+                   # Pyrovision 0046: request_stop publishes the session's end for its audio
+                   + ("\n" + "\n".join(line for line in read("src/pyrovision_session_end.h").splitlines() if not line.startswith("#"))
+-                     + "\n  namespace audio { using end_e = pyrovision_session_end::kind_e; }" if "pyrovision_session_end::" in stream else ""),
++                     + "\n  namespace audio { using end_e = pyrovision_session_end::kind_e; }" if "pyrovision_session_end::" in stream else "")
++                  + ("\n" + "\n".join(line for line in read("src/pyrovision_reconnect_guard.h").splitlines() if not line.startswith("#"))
++                     if reconnect_guard else ""),
+         "REASON_FIELD": ("std::atomic<stop_reason_e> stop_reason {stop_reason_e::none};" if "enum class stop_reason_e" in stream else "")
+                         + (" std::atomic_bool pyro_dropped {false}; std::atomic_int pyro_end {0};" if "pyro_end" in stream else "")
+-                        + (" std::atomic_bool pyro_explicit {false};" if "pyro_explicit" in stream else ""),
++                        + (" std::atomic_bool pyro_explicit {false};" if "pyro_explicit" in stream else "")
++                        + (' std::string device_uuid {"lifecycle-client"};' if reconnect_guard else ""),
+         "REQUEST_STOP": block(stream, "static void request_stop(session_t &session,") if "static void request_stop(" in stream else "",
+         "WIRE_HEADER": block(stream, "struct control_header_v2") + ";",
+         "WIRE_TERMINATION": block(stream, "struct control_terminate_t") + ";",
+@@ -140,6 +145,12 @@ def program(root, revision=None):
+         "RTSP_WITHOUT_RESULT": block(rtsp, "bool disconnect_client_sessions("),
+         "PAUSE_GATE": block(stream, "if (!rtsp_pending && !webrtc_active)"),
+         "PAUSE_ADMISSION": pause,
++        "RECONNECT_OPENED": ('require(stream::pyrovision_reconnect_guard::registry().refuses(session.device_uuid, true, '
++                             'std::chrono::steady_clock::now()), "a graceful stop opens its client\'s reconnect window (0122)");'
++                             if reconnect_guard else ""),
++        "RECONNECT_CLOSED": ('require(!stream::pyrovision_reconnect_guard::registry().refuses(session.device_uuid, true, '
++                             'std::chrono::steady_clock::now()), "a dropped client\'s plain stop opens no reconnect window (0122)");'
++                             if reconnect_guard else ""),
+     }
+     template = pathlib.Path(__file__).with_suffix(".cpp.in").read_text()
+     for name, body in snippets.items():
+-- 
+2.56.0
+

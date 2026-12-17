@@ -1,0 +1,319 @@
+From bad8d22fa80f297f9606458070cee6a886cd069b Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 02 Nov 2026 00:34:13 +0000
+Subject: [PATCH 41/42] stream: rate-limit a client's IDR storm
+
+Pyrovision. Upstream raises an IDR for every IDX_REQUEST_IDR_FRAME, and moonlight-common-c
+asks again with every frame that arrives while it waits for one (VideoDepacketizer). When a
+link loses part of every keyframe, every frame becomes an IDR: on the Hisense's 100 Mbps
+Ethernet (2026-11-01, before 0040) the PC sent ~330 Mbps, 8x the configured 40, which only
+made the loss worse until the stream ended with -101.
+
+Each session keeps a limiter on the control thread (src/pyrovision_idr_limiter.h): the
+first 3 requests within a second are served at once, as upstream does; from the 4th on, an
+IDR is raised at most once per 500 ms. A request held back is not dropped: it is raised as
+soon as its interval has passed, by the client's next request or by the control loop's next
+pass (at most 150 ms later). So a storm costs at most about 2 IDRs a second, and recovery
+from a single loss is unchanged. RFI (IDX_INVALIDATE_REF_FRAMES), PyroWave (no IDRs) and the
+host's own IDRs (request_idr_for_all_sessions: display switch) are untouched. Logged as
+"IDR storm: ..." the first time and every 20th held request.
+
+test_component_pyrovision_idr_limiter: occasional requests are served at once, three quick
+ones too, the fourth is held and raised 500 ms after the last IDR (by the loop or a later
+request, once), a 10 s storm at 60 requests a second raises 21 to 23 IDRs instead of 600, and
+the limit ends with the storm.
+
+---
+ cmake/compile_definitions/common.cmake     |   1 +
+ src/pyrovision_idr_limiter.h               |  84 ++++++++++++++++
+ src/stream.cpp                             |  21 ++++
+ tests/CMakeLists.txt                       |   1 +
+ tests/unit/test_pyrovision_idr_limiter.cpp | 108 +++++++++++++++++++++
+ 5 files changed, 215 insertions(+)
+ create mode 100644 src/pyrovision_idr_limiter.h
+ create mode 100644 tests/unit/test_pyrovision_idr_limiter.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 2f0989d..995178d 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -144,6 +144,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_output_mode.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_probe_cache.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_link_pacing.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_idr_limiter.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/pyrovision_idr_limiter.h b/src/pyrovision_idr_limiter.h
+new file mode 100644
+index 0000000..a6a8f5d
+--- /dev/null
++++ b/src/pyrovision_idr_limiter.h
+@@ -0,0 +1,84 @@
++/**
++ * @file src/pyrovision_idr_limiter.h
++ * @brief Pyrovision: a client's IDR requests can't turn into an IDR storm.
++ *
++ * Upstream raises an IDR for every IDX_REQUEST_IDR_FRAME. moonlight-common-c asks again for
++ * every frame that arrives while it waits for one, so on a link that loses part of each
++ * keyframe (a 100 Mbps port fed gigabit bursts) every frame became an IDR: about 8x the bitrate,
++ * more loss, and the stream ended with -101 (no complete keyframe in 10 s). The first
++ * storm_requests requests within storm_window are served at once, as upstream does; past that
++ * an IDR is raised at most once per storm_interval. A request held back is not lost: it is
++ * raised as soon as the interval has passed (by the next request or the control loop, due()).
++ * Control thread only (no locking).
++ */
++#pragma once
++
++#include <array>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++
++namespace pyrovision_idr {
++  using namespace std::chrono_literals;
++  using clock = std::chrono::steady_clock;
++
++  /// More requests than this within storm_window is a storm
++  inline constexpr std::size_t storm_requests = 3;
++  inline constexpr clock::duration storm_window = 1s;
++  /// During a storm, at most one IDR per this interval
++  inline constexpr clock::duration storm_interval = 500ms;
++
++  enum class action_e {
++    raise,  ///< raise an IDR now
++    hold,  ///< a storm: the IDR is raised by due() (or a later request) when the interval has passed
++  };
++
++  class limiter_t {
++  public:
++    /// A client's IDR request at @p now
++    action_e request(clock::time_point now) {
++      const bool storm = count_ == storm_requests && now - recent_[next_] < storm_window;
++      recent_[next_] = now;
++      next_ = (next_ + 1) % storm_requests;
++      count_ = count_ < storm_requests ? count_ + 1 : count_;
++      if (!storm || !last_raised_ || now - *last_raised_ >= storm_interval) {
++        last_raised_ = now;
++        pending_ = false;
++        return action_e::raise;
++      }
++      if (!pending_) {
++        ++held_;
++      }
++      pending_ = true;
++      return action_e::hold;
++    }
++
++    /// A held request whose interval has passed: raise it now (true) and count it raised
++    bool due(clock::time_point now) {
++      if (!pending_ || (last_raised_ && now - *last_raised_ < storm_interval)) {
++        return false;
++      }
++      pending_ = false;
++      last_raised_ = now;
++      return true;
++    }
++
++    /// Times a storm held a request back (for the log)
++    std::uint32_t held() const {
++      return held_;
++    }
++
++    bool pending() const {
++      return pending_;
++    }
++
++  private:
++    std::array<clock::time_point, storm_requests> recent_ {};  ///< the last requests, a ring
++    std::size_t next_ = 0;  ///< the oldest of them once count_ is full
++    std::size_t count_ = 0;
++    std::optional<clock::time_point> last_raised_;
++    bool pending_ = false;
++    std::uint32_t held_ = 0;
++  };
++}  // namespace pyrovision_idr
+diff --git a/src/stream.cpp b/src/stream.cpp
+index e22dfe0..2a48dc2 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -57,6 +57,7 @@ extern "C" {
+ #include "pyrowave_protocol.h"
+ #include "pyrovision_control_wake.h"
+ #include "pyrovision_decoder_nudge.h"
++#include "pyrovision_idr_limiter.h"
+ #include "pyrovision_link_pacing.h"
+ #include "pyrovision_session_hook.h"
+ #include "remote_display_topology.h"
+@@ -756,6 +757,9 @@ namespace stream {
+     std::mutex pyro_latency_mutex;
+     pyrovision_latency::window_t pyro_latency;
+ 
++    /// Pyrovision, control thread only: the client's IDR requests (pyrovision_idr_limiter.h)
++    pyrovision_idr::limiter_t idr_limiter;
++
+ #if defined(_WIN32) || defined(__linux__)
+     struct {
+       bool active = false;
+@@ -1620,6 +1624,18 @@ namespace stream {
+       if (session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT) {
+         return;
+       }
++      // Pyrovision: more than 3 requests in a second get at most one IDR per 500 ms; the one
++      // held back is raised by the control loop below when its turn comes
++      const auto held_before = session->idr_limiter.held();
++      if (session->idr_limiter.request(std::chrono::steady_clock::now()) == pyrovision_idr::action_e::hold) {
++        const auto held = session->idr_limiter.held();
++        if (held != held_before && (held == 1 || held % 20 == 0)) {
++          BOOST_LOG(warning) << "IDR storm: the client asks for keyframes faster than it receives them; at most one IDR per "sv
++                             << std::chrono::duration_cast<std::chrono::milliseconds>(pyrovision_idr::storm_interval).count()
++                             << " ms ("sv << held << " held so far)"sv;
++        }
++        return;
++      }
+       session->video.idr_events->raise(true);
+     });
+ 
+@@ -2040,6 +2056,11 @@ namespace stream {
+             if (session->remote_role != remote_session::role_e::game) {
+               has_processless_live_session = true;
+             }
++            // Pyrovision: an IDR request a storm held back, once its interval has passed
++            if (session->idr_limiter.due(now) && session->video.idr_events) {
++              session->video.idr_events->raise(true);
++            }
++
+             auto &feedback_queue = session->control.feedback_queue;
+             while (feedback_queue->peek()) {
+               auto feedback_msg = feedback_queue->pop();
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 5920441..ba68eb0 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -943,6 +943,7 @@ sunshine_register_component(NAME test_component_pyrovision_probe_cache TEST_SOUR
+ sunshine_register_component(NAME test_component_pyrovision_dmabuf_modifiers TEST_SOURCE unit/test_pyrovision_dmabuf_modifiers.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOURCE unit/test_pyrovision_link_pacing.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp")
++sunshine_register_component(NAME test_component_pyrovision_idr_limiter TEST_SOURCE unit/test_pyrovision_idr_limiter.cpp)
+ # A real hook child (sh) and waitid: Linux
+ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     sunshine_register_component(NAME test_component_pyrovision_session_hook TEST_SOURCE unit/test_pyrovision_session_hook.cpp
+diff --git a/tests/unit/test_pyrovision_idr_limiter.cpp b/tests/unit/test_pyrovision_idr_limiter.cpp
+new file mode 100644
+index 0000000..297ac7c
+--- /dev/null
++++ b/tests/unit/test_pyrovision_idr_limiter.cpp
+@@ -0,0 +1,108 @@
++/**
++ * @file tests/unit/test_pyrovision_idr_limiter.cpp
++ * @brief Pyrovision: a client's IDR requests can't turn into an IDR storm.
++ */
++#include "src/pyrovision_idr_limiter.h"
++
++#include <gtest/gtest.h>
++
++namespace {
++  using namespace std::chrono_literals;
++  using pyrovision_idr::action_e;
++  using pyrovision_idr::clock;
++  using pyrovision_idr::limiter_t;
++
++  const clock::time_point t0 {};
++
++  /// The client's loop while it waits for a keyframe: a request with every frame (60 fps), and
++  /// the control loop's pass every 150 ms; returns how many IDRs were raised in @p span
++  int storm(limiter_t &limiter, clock::time_point start, clock::duration span, int *held = nullptr) {
++    int raised = 0;
++    auto next_pass = start;
++    for (auto t = start; t < start + span; t += 16667us) {
++      while (next_pass <= t) {
++        raised += limiter.due(next_pass);
++        next_pass += 150ms;
++      }
++      if (limiter.request(t) == action_e::raise) {
++        ++raised;
++      } else if (held) {
++        ++*held;
++      }
++    }
++    return raised;
++  }
++}  // namespace
++
++TEST(PyrovisionIdrLimiter, OccasionalRequestsAreServedAtOnce) {
++  limiter_t limiter;
++  for (int i = 0; i < 20; ++i) {
++    EXPECT_EQ(limiter.request(t0 + i * 400ms), action_e::raise) << i;  // 2.5 per second
++  }
++  EXPECT_EQ(limiter.held(), 0u);
++  EXPECT_FALSE(limiter.due(t0 + 10s));
++}
++
++TEST(PyrovisionIdrLimiter, ThreeQuickRequestsAreServedAsUpstreamDoes) {
++  limiter_t limiter;
++  EXPECT_EQ(limiter.request(t0), action_e::raise);
++  EXPECT_EQ(limiter.request(t0 + 17ms), action_e::raise);
++  EXPECT_EQ(limiter.request(t0 + 33ms), action_e::raise);
++  // the fourth within a second is a storm
++  EXPECT_EQ(limiter.request(t0 + 50ms), action_e::hold);
++  EXPECT_TRUE(limiter.pending());
++  EXPECT_EQ(limiter.held(), 1u);
++}
++
++TEST(PyrovisionIdrLimiter, AHeldRequestIsRaisedWhenItsIntervalHasPassed) {
++  limiter_t limiter;
++  for (auto t : {0ms, 17ms, 33ms}) {
++    limiter.request(t0 + t);
++  }
++  EXPECT_EQ(limiter.request(t0 + 50ms), action_e::hold);
++  EXPECT_FALSE(limiter.due(t0 + 300ms));
++  EXPECT_FALSE(limiter.due(t0 + 532ms));
++  EXPECT_TRUE(limiter.due(t0 + 533ms));  // 500 ms after the last IDR (33 ms)
++  EXPECT_FALSE(limiter.pending());
++  EXPECT_FALSE(limiter.due(t0 + 2s));  // raised once only
++}
++
++TEST(PyrovisionIdrLimiter, ALaterRequestTakesTheHeldOnesTurn) {
++  limiter_t limiter;
++  for (auto t : {0ms, 17ms, 33ms}) {
++    limiter.request(t0 + t);
++  }
++  EXPECT_EQ(limiter.request(t0 + 50ms), action_e::hold);
++  EXPECT_EQ(limiter.request(t0 + 300ms), action_e::hold);
++  EXPECT_EQ(limiter.held(), 1u);  // one held request, not two
++  EXPECT_EQ(limiter.request(t0 + 540ms), action_e::raise);
++  EXPECT_FALSE(limiter.pending());
++  EXPECT_FALSE(limiter.due(t0 + 2s));
++}
++
++TEST(PyrovisionIdrLimiter, AStormGetsAtMostTwoIdrsASecond) {
++  // The Hisense on 100 Mbps Ethernet before pacing: every frame lost a piece, so the client
++  // asked with every frame for 10 s (upstream: 600 IDRs, every frame a keyframe)
++  limiter_t limiter;
++  int held = 0;
++  const int raised = storm(limiter, t0, 10s, &held);
++  EXPECT_LE(raised, 3 + 2 * 10);
++  EXPECT_GE(raised, 3 + 2 * 10 - 2);
++  EXPECT_GT(held, 500);
++  // and each second on its own: 2 at most once the storm runs
++  limiter_t second;
++  storm(second, t0, 2s);
++  EXPECT_LE(storm(second, t0 + 2s, 1s), 2);
++}
++
++TEST(PyrovisionIdrLimiter, TheLimitEndsWithTheStorm) {
++  limiter_t limiter;
++  storm(limiter, t0, 3s);
++  // a quiet second (the keyframe arrived), then requests one at a time again
++  const auto later = t0 + 3s + 1100ms;
++  limiter.due(later);  // whatever was held is raised by the next control pass
++  EXPECT_EQ(limiter.request(later + 100ms), action_e::raise);
++  EXPECT_EQ(limiter.request(later + 117ms), action_e::raise);
++  EXPECT_EQ(limiter.request(later + 133ms), action_e::raise);
++  EXPECT_EQ(limiter.request(later + 150ms), action_e::hold);
++}
+-- 
+2.56.0
+

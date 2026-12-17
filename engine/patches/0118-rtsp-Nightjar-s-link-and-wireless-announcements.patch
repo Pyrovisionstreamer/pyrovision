@@ -1,0 +1,217 @@
+From 308f2eb7cc2af5fa328dba5f0390e81602f4e815 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 14:43:50 +0000
+Subject: [PATCH 118/120] rtsp: Nightjar's link and wireless announcements
+
+Pyrovision.
+- Nightjar (Rubylight's client) announces its link as
+  x-ss-video[0].pyrowaveLinkMbps for every codec, where Vibepollo read it for
+  PyroWave only. It now sets the same per-session link as our
+  x-ss-video[0].pyrovisionLinkMbps (0040), so H.264/HEVC/AV1 video is paced to
+  it; ours wins when it gives a link (pyrovision_link_pacing::
+  announced_link_mbps). PyroWave keeps its own use of it as before.
+- x-rl-video[0].clientWireless (1: the client's route to the host is wireless;
+  absent: not known) is recorded on the session, logged, and shown as
+  `client_wireless` in GET /api/session. Nothing paces by it yet.
+
+No control message ids are added.
+
+Test: test_component_pyrovision_link_pacing (the alias, ours winning, invalid
+values giving way; the wireless values).
+
+---
+ src/confighttp_pyrovision.cpp              |  1 +
+ src/pyrovision_link_pacing.h               | 27 +++++++++++++++++++
+ src/rtsp.cpp                               | 31 +++++++++++++++++-----
+ src/stream.cpp                             |  1 +
+ src/stream.h                               |  1 +
+ src/video.h                                |  3 +++
+ tests/unit/test_pyrovision_link_pacing.cpp | 26 ++++++++++++++++++
+ 7 files changed, 84 insertions(+), 6 deletions(-)
+
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index d74e76a..08f4c45 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -207,6 +207,7 @@ namespace confighttp {
+         {"codec", codec_api_name(info.video_format)},
+         {"hdr", info.hdr},
+         {"yuv444", info.yuv444},
++        {"client_wireless", info.client_wireless},
+         {"client_uuid", info.client_uuid},
+         {"frames", info.host_latency.frames},
+         {"host_latency_ms", latency_json(info.host_latency)},
+diff --git a/src/pyrovision_link_pacing.h b/src/pyrovision_link_pacing.h
+index ed6174e..dae5506 100644
+--- a/src/pyrovision_link_pacing.h
++++ b/src/pyrovision_link_pacing.h
+@@ -23,6 +23,12 @@
+ namespace pyrovision_link_pacing {
+   /// SDP attribute: the client's link in Mbps (every codec)
+   inline constexpr std::string_view ANNOUNCE_ATTRIBUTE = "x-ss-video[0].pyrovisionLinkMbps";
++  /// The same for Nightjar (Rubylight's client), which announces its link under the PyroWave
++  /// name for every codec; it counts when ANNOUNCE_ATTRIBUTE gives no link (announced_link_mbps)
++  inline constexpr std::string_view ALIAS_ATTRIBUTE = "x-ss-video[0].pyrowaveLinkMbps";
++  /// Nightjar's "my route to the host is wireless": 1, or absent (not known). Recorded and shown
++  /// in /api/session; nothing paces by it yet
++  inline constexpr std::string_view WIRELESS_ATTRIBUTE = "x-rl-video[0].clientWireless";
+   /// Same bounds as pyrowaveLinkMbps and PYROVISION_PEER_LINK_MBPS
+   inline constexpr std::uint32_t max_link_mbps = 400000;
+   /// Share of the link video may use while it is being sent (audio, control and the switch's
+@@ -47,6 +53,27 @@ namespace pyrovision_link_pacing {
+     return static_cast<std::uint32_t>(value);
+   }
+ 
++  /// The link a client announced: ANNOUNCE_ATTRIBUTE's when it gives one, else ALIAS_ATTRIBUTE's
++  inline std::optional<std::uint32_t> announced_link_mbps(const std::optional<std::string_view> ours, const std::optional<std::string_view> alias) {
++    if (ours) {
++      if (const auto mbps = parse_mbps(*ours)) {
++        return mbps;
++      }
++    }
++    return alias ? parse_mbps(*alias) : std::nullopt;
++  }
++
++  /// WIRELESS_ATTRIBUTE's value: 1 wireless, 0 not said; anything else is ignored
++  inline std::optional<bool> parse_wireless(const std::string_view text) {
++    if (text == "1") {
++      return true;
++    }
++    if (text == "0") {
++      return false;
++    }
++    return std::nullopt;
++  }
++
+   /// Bytes one video datagram takes on the wire
+   inline std::size_t wire_bytes(std::size_t datagram_bytes, bool ipv6) {
+     return datagram_bytes + ethernet_udp_overhead + (ipv6 ? 40 : 20);
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index e781268..f256a02 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -2509,14 +2509,33 @@ namespace rtsp_stream {
+ 
+     // Pyrovision link pacing (pyrovision_link_pacing.h): the client's link, for every codec.
+     // stream.cpp paces H.264/HEVC/AV1 video to it; PyroWave keeps pyrowaveLinkMbps.
+-    if (const auto it = args.find(pyrovision_link_pacing::ANNOUNCE_ATTRIBUTE); it != args.end()) {
+-      if (const auto mbps = pyrovision_link_pacing::parse_mbps(it->second)) {
+-        config.monitor.pyrovision_peer_link_bps = std::uint64_t(*mbps) * 1'000'000;
+-        BOOST_LOG(info) << "Client announced its link: "sv << *mbps << " Mbps"sv;
+-      } else {
+-        BOOST_LOG(warning) << "Ignoring "sv << pyrovision_link_pacing::ANNOUNCE_ATTRIBUTE << "=["sv << it->second
++    // Nightjar announces its link as pyrowaveLinkMbps for every codec: it counts when
++    // pyrovisionLinkMbps gives none
++    {
++      const auto attribute = [&args](const std::string_view name) -> std::optional<std::string_view> {
++        const auto it = args.find(name);
++        return it == args.end() ? std::nullopt : std::make_optional(it->second);
++      };
++      const auto ours = attribute(pyrovision_link_pacing::ANNOUNCE_ATTRIBUTE);
++      const auto alias = attribute(pyrovision_link_pacing::ALIAS_ATTRIBUTE);
++      if (ours && !pyrovision_link_pacing::parse_mbps(*ours)) {
++        BOOST_LOG(warning) << "Ignoring "sv << pyrovision_link_pacing::ANNOUNCE_ATTRIBUTE << "=["sv << *ours
+                            << "], expected 1 to "sv << pyrovision_link_pacing::max_link_mbps;
+       }
++      if (const auto mbps = pyrovision_link_pacing::announced_link_mbps(ours, alias)) {
++        config.monitor.pyrovision_peer_link_bps = std::uint64_t(*mbps) * 1'000'000;
++        const bool aliased = !ours || !pyrovision_link_pacing::parse_mbps(*ours);
++        BOOST_LOG(info) << "Client announced its link: "sv << *mbps << " Mbps"sv << (aliased ? " (pyrowaveLinkMbps)"sv : ""sv);
++      }
++      // Recorded and shown in /api/session; nothing paces by it yet
++      if (const auto wireless = attribute(pyrovision_link_pacing::WIRELESS_ATTRIBUTE)) {
++        if (const auto value = pyrovision_link_pacing::parse_wireless(*wireless)) {
++          config.monitor.pyrovision_client_wireless = *value;
++          BOOST_LOG(info) << "Client says its route to the host is "sv << (*value ? "wireless"sv : "not known"sv);
++        } else {
++          BOOST_LOG(warning) << "Ignoring "sv << pyrovision_link_pacing::WIRELESS_ATTRIBUTE << "=["sv << *wireless << "], expected 0 or 1"sv;
++        }
++      }
+     }
+     // TEST ONLY, as 0002 for PyroWave: PYROVISION_PEER_LINK_MBPS stands in for a client that
+     // announces no link, so loopback tests can pace H.264/HEVC/AV1 like a slow client's
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 8121fd7..0c7623f 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -1021,6 +1021,7 @@ namespace stream {
+                  !session->config.monitor.prefer_sdr_10bit &&
+                  !session->config.monitor.force_sdr;
+       info.yuv444 = session->config.monitor.chromaSamplingType != 0;
++      info.client_wireless = session->config.monitor.pyrovision_client_wireless;
+       info.audio_channels = session->audio_disabled ? 0 : session->config.audio.channels;
+       info.state = state_name(session->state.load(std::memory_order_relaxed));
+ 
+diff --git a/src/stream.h b/src/stream.h
+index 26a038d..bd45127 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -173,6 +173,7 @@ namespace stream {
+     int dynamic_range;  // Encoder bit depth: 0=8-bit, 1=10-bit
+     bool hdr;
+     bool yuv444;
++    bool client_wireless;  // Pyrovision: the client said its route is wireless (x-rl-video[0].clientWireless)
+     int audio_channels;
+     std::string stream_gpu_model;
+     std::string state;
+diff --git a/src/video.h b/src/video.h
+index fb53f61..2e95304 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -90,6 +90,9 @@ namespace video {
+     // Pyrovision (pyrovision_link_pacing.h): the client's link (x-ss-video[0].pyrovisionLinkMbps),
+     // which H.264/HEVC/AV1 video is paced to; 0 = not announced (the sender's own pace)
+     std::uint64_t pyrovision_peer_link_bps = 0;
++    // Pyrovision: the client said its route to the host is wireless (x-rl-video[0].clientWireless);
++    // /api/session shows it, nothing paces by it yet
++    bool pyrovision_client_wireless = false;
+     // Highest loss-free frame pace the client calibrated (0 = not calibrated).
+     std::uint64_t pyrowave_peer_pace_bps = 0;
+     // Pyrovision: the client asked for decoder nudges and may get them (pyrovision_decoder_nudge.h):
+diff --git a/tests/unit/test_pyrovision_link_pacing.cpp b/tests/unit/test_pyrovision_link_pacing.cpp
+index b556541..31ab4b5 100644
+--- a/tests/unit/test_pyrovision_link_pacing.cpp
++++ b/tests/unit/test_pyrovision_link_pacing.cpp
+@@ -8,6 +8,8 @@
+ #include <algorithm>
+ #include <cstdint>
+ #include <gtest/gtest.h>
++#include <optional>
++#include <string_view>
+ #include <vector>
+ 
+ namespace {
+@@ -88,6 +90,30 @@ TEST(PyrovisionLinkPacing, TheAnnouncementIsAWholeNumberOfMbps) {
+   }
+ }
+ 
++TEST(PyrovisionLinkPacing, NightjarsPyroWaveNameCountsForEveryCodec) {
++  // Ours alone, the alias alone, both (ours wins), neither
++  EXPECT_EQ(lp::announced_link_mbps("100", std::nullopt), 100u);
++  EXPECT_EQ(lp::announced_link_mbps(std::nullopt, "2500"), 2500u);
++  EXPECT_EQ(lp::announced_link_mbps("100", "2500"), 100u);
++  EXPECT_EQ(lp::announced_link_mbps(std::nullopt, std::nullopt), std::nullopt);
++  // An announcement that is no link gives way to one that is
++  EXPECT_EQ(lp::announced_link_mbps("fast", "866"), 866u);
++  EXPECT_EQ(lp::announced_link_mbps("0", "866"), 866u);
++  EXPECT_EQ(lp::announced_link_mbps("100", "0"), 100u);
++  EXPECT_EQ(lp::announced_link_mbps("fast", "slow"), std::nullopt);
++  EXPECT_EQ(lp::announced_link_mbps(std::nullopt, "400001"), std::nullopt);
++  EXPECT_EQ(lp::ALIAS_ATTRIBUTE, "x-ss-video[0].pyrowaveLinkMbps");
++}
++
++TEST(PyrovisionLinkPacing, NightjarsWirelessFlag) {
++  EXPECT_EQ(lp::parse_wireless("1"), true);
++  EXPECT_EQ(lp::parse_wireless("0"), false);
++  for (const std::string_view text : {"", "2", "true", "01", " 1", "-1"}) {
++    EXPECT_EQ(lp::parse_wireless(text), std::nullopt) << text;
++  }
++  EXPECT_EQ(lp::WIRELESS_ATTRIBUTE, "x-rl-video[0].clientWireless");
++}
++
+ TEST(PyrovisionLinkPacing, NothingAnnouncedKeepsTheSendersOwnPace) {
+   EXPECT_EQ(lp::ceiling_kbps(0, encrypted_datagram, false), 0);
+   EXPECT_EQ(lp::combine(0, 0), 0);
+-- 
+2.56.0
+

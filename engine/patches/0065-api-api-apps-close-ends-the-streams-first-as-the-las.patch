@@ -1,0 +1,247 @@
+From 586c8f3a2c50756c4ded5412d88be791eff6d886 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 14:28:40 +0000
+Subject: [PATCH 65/68] api: /api/apps/close ends the streams first, as the
+ last Quit does
+
+The Host's End for everyone (and Restore displays on Windows, which then
+calls terminate_virtual) closes the app through /api/apps/close, which only
+ran proc_t::terminate. The stream it was ending still counted as a live
+session there (has_shared_runtime_owner: running_sessions and the RTSP
+session list), so with exactly one stream it logged "Deferring display
+revert after app termination because another streaming session is still
+active" (Windows: also the virtual display's removal) and left both to that
+stream's own end. Seen on the Windows VM; reproduced on the Linux test
+instance with one headless client (test-loopback.sh quit).
+
+It now ends things in the order the last client's Quit (/cancel) uses:
+rtsp_stream::terminate_sessions (synchronous), the app if it still runs,
+then cleanup_virtual_display_if_idle (nvhttp::end_streams_and_app,
+src/pyrovision_close_app.h).
+
+Test: test_component_pyrovision_close_app.
+---
+ cmake/compile_definitions/common.cmake   |  1 +
+ src/confighttp.cpp                       |  3 +-
+ src/nvhttp.cpp                           | 25 +++++++++
+ src/nvhttp.h                             |  6 ++
+ src/pyrovision_close_app.h               | 29 ++++++++++
+ tests/CMakeLists.txt                     |  1 +
+ tests/unit/test_pyrovision_close_app.cpp | 71 ++++++++++++++++++++++++
+ 7 files changed, 135 insertions(+), 1 deletion(-)
+ create mode 100644 src/pyrovision_close_app.h
+ create mode 100644 tests/unit/test_pyrovision_close_app.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 3839ca5..0612912 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -136,6 +136,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_client_record.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_close_app.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_control_key.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_quiet_host.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_output_mode.h"
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index b35944a..1d5e30e 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -750,7 +750,8 @@ namespace confighttp {
+ 
+     print_req(request);
+ 
+-    proc::proc.terminate();
++    // Pyrovision: the streams first, as the last client's Quit does (pyrovision_close_app.h)
++    nvhttp::end_streams_and_app();
+     nlohmann::json output_tree;
+     output_tree["status"] = true;
+     send_response(response, output_tree);
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 3c379b3..15d7ddd 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -54,6 +54,7 @@
+ #include "pyrovision_admission_wait.h"
+ #include "pyrovision_avcodec_rate.h"
+ #include "pyrovision_cancel_scope.h"
++#include "pyrovision_close_app.h"
+ #include "pyrovision_gpu_memory.h"
+ #include "pyrovision_quiet_host.h"
+ #include "pyrovision_vram_check.h"
+@@ -7301,6 +7302,30 @@ namespace nvhttp {
+     return false;
+   }
+ 
++  void end_streams_and_app() {
++#ifdef _WIN32
++    // As cancel(): held through session teardown, app termination and the final display cleanup
++    stream::session::cleanup_reservation_t cleanup_reservation;
++#endif
++    pyrovision_close_app::run(
++      []() {
++        // Synchronous: the sessions have joined when it returns
++        rtsp_stream::terminate_sessions();
++      },
++      []() {
++        return proc::proc.running() > 0;
++      },
++      []() {
++        proc::proc.terminate();
++      },
++      []() {
++#if defined(_WIN32) || defined(__linux__)
++        cleanup_virtual_display_if_idle();
++#endif
++      }
++    );
++  }
++
+   bool disconnect_client(const std::string &uuid) {
+     // Capture the generation before stopping transport. The join path may
+     // retain it for Resume, while a newer launch admitted after this point
+diff --git a/src/nvhttp.h b/src/nvhttp.h
+index 4097523..424b0f1 100644
+--- a/src/nvhttp.h
++++ b/src/nvhttp.h
+@@ -348,6 +348,12 @@ namespace nvhttp {
+    */
+   bool disconnect_client(const std::string &uuid);
+ 
++  /**
++   * @brief Pyrovision: end every stream, then the app, then release the displays nobody uses any
++   *        more, as the last client's Quit does (`POST /api/apps/close`, src/pyrovision_close_app.h).
++   */
++  void end_streams_and_app();
++
+   /**
+    * @brief Whether a paired client is opted into 10-bit SDR instead of HDR.
+    */
+diff --git a/src/pyrovision_close_app.h b/src/pyrovision_close_app.h
+new file mode 100644
+index 0000000..e0e2ee9
+--- /dev/null
++++ b/src/pyrovision_close_app.h
+@@ -0,0 +1,29 @@
++/**
++ * @file src/pyrovision_close_app.h
++ * @brief `POST /api/apps/close` (the Host's End for everyone, and Restore displays on Windows)
++ *        ends things in the order the last client's Quit (`/cancel`) does: the streams first,
++ *        then the app, then the displays nobody uses any more.
++ *
++ * It used to end only the app. Its termination then still counted the stream it was ending as
++ * a live session, so it deferred the display revert (and on Windows the virtual display's
++ * removal) "because another streaming session is still active" with one stream in all, and left
++ * them to that stream's own end.
++ */
++#pragma once
++
++namespace pyrovision_close_app {
++  /**
++   * @param end_streams Ends every stream and waits for them (`rtsp_stream::terminate_sessions`).
++   * @param app_running Whether an app still runs (it may have ended meanwhile).
++   * @param end_app Ends the app (`proc::proc.terminate`).
++   * @param release_displays Removes and restores what no stream uses any more.
++   */
++  template<class EndStreams, class AppRunning, class EndApp, class ReleaseDisplays>
++  void run(EndStreams &&end_streams, AppRunning &&app_running, EndApp &&end_app, ReleaseDisplays &&release_displays) {
++    end_streams();
++    if (app_running()) {
++      end_app();
++    }
++    release_displays();
++  }
++}  // namespace pyrovision_close_app
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 519ed9c..df7c85b 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -912,6 +912,7 @@ sunshine_register_component(NAME test_component_pyrovision_gpu_memory TEST_SOURC
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_gpu_memory.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_admission_wait TEST_SOURCE unit/test_pyrovision_admission_wait.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_control_key TEST_SOURCE unit/test_pyrovision_control_key.cpp)
++sunshine_register_component(NAME test_component_pyrovision_close_app TEST_SOURCE unit/test_pyrovision_close_app.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_client_record TEST_SOURCE unit/test_pyrovision_client_record.cpp
+     LINK_LIBRARIES nlohmann_json::nlohmann_json)
+ sunshine_register_component(NAME test_component_pyrovision_quiet_host TEST_SOURCE unit/test_pyrovision_quiet_host.cpp
+diff --git a/tests/unit/test_pyrovision_close_app.cpp b/tests/unit/test_pyrovision_close_app.cpp
+new file mode 100644
+index 0000000..28359f1
+--- /dev/null
++++ b/tests/unit/test_pyrovision_close_app.cpp
+@@ -0,0 +1,71 @@
++/**
++ * @file tests/unit/test_pyrovision_close_app.cpp
++ * @brief `POST /api/apps/close` ends the streams before the app, so the app's end sees no stream.
++ */
++#include "src/pyrovision_close_app.h"
++
++#include <gtest/gtest.h>
++#include <string>
++#include <vector>
++
++namespace {
++  // The engine's view as the steps run: live streams, and what the app's end found
++  struct engine_t {
++    int streams = 0;
++    bool app = false;
++    std::vector<std::string> steps;
++    int streams_when_app_ended = -1;
++    bool displays_released_with_streams = false;
++
++    void close() {
++      pyrovision_close_app::run(
++        [this]() {
++          steps.push_back("streams");
++          streams = 0;
++        },
++        [this]() {
++          return app;
++        },
++        [this]() {
++          steps.push_back("app");
++          // proc_t::terminate defers the display revert while it counts a stream
++          streams_when_app_ended = streams;
++          app = false;
++        },
++        [this]() {
++          steps.push_back("displays");
++          displays_released_with_streams = streams != 0;
++        }
++      );
++    }
++  };
++}  // namespace
++
++TEST(PyrovisionCloseApp, OneStreamIsNotAnotherStreamWhenTheAppEnds) {
++  engine_t engine {.streams = 1, .app = true};
++  engine.close();
++  EXPECT_EQ(engine.steps, (std::vector<std::string> {"streams", "app", "displays"}));
++  // Was 1: "another streaming session is still active" with only the one being ended
++  EXPECT_EQ(engine.streams_when_app_ended, 0);
++  EXPECT_FALSE(engine.displays_released_with_streams);
++}
++
++TEST(PyrovisionCloseApp, TwoStreamsEndBeforeTheApp) {
++  engine_t engine {.streams = 2, .app = true};
++  engine.close();
++  EXPECT_EQ(engine.streams_when_app_ended, 0);
++}
++
++TEST(PyrovisionCloseApp, AnAppThatEndedMeanwhileIsntEndedAgain) {
++  engine_t engine {.streams = 1, .app = false};
++  engine.close();
++  EXPECT_EQ(engine.steps, (std::vector<std::string> {"streams", "displays"}));
++}
++
++TEST(PyrovisionCloseApp, AnAppWithNoStreamStillEnds) {
++  // Windows: a game left running with no stream keeps the monitors off
++  engine_t engine {.streams = 0, .app = true};
++  engine.close();
++  EXPECT_EQ(engine.steps, (std::vector<std::string> {"streams", "app", "displays"}));
++  EXPECT_FALSE(engine.app);
++}
+-- 
+2.56.0
+

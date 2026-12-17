@@ -1,0 +1,1751 @@
+From 037abafe25ff82111b3041f3e8761cd4c31394bd Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 16:05:07 +0000
+Subject: [PATCH 150/151] wlr capture: event-driven capture with
+ copy_with_damage on a faster output
+
+Pyrovision. Port of LizardByte/Sunshine PR #5883 ("fix(linux/wlr): capture
+frames when the compositor has them", merged as d23354d4, by
+superuser404notfound, GPL-3.0), adapted to this tree's wlr capture.
+
+Paced wlr capture sleeps to the engine's own frame clock and then asks with a
+plain copy, which makes the compositor commit at a time the engine chose. The
+application's next frame and that request compete for the same commit, so the
+encoder can get one picture twice and never see another: microstutter that no
+client statistic shows. On an output that refreshes at least 1.5 times as fast
+as the stream, and when the compositor offers screencopy version 3, capture now
+asks with copy_with_damage: the compositor answers when the output has a new
+picture. The first frame, the first after a cursor toggle and a refresh for a
+joining consumer are still plain copies, so a still desktop has a picture at
+once. On an output at the stream's own rate (a 59.94 Hz monitor, PYRO-1 at
+60 Hz for 60 fps) the paced copy stays, as upstream measured copy_with_damage
+worse there. The decision and its log line come at capture init:
+"[wlgrab] Frame capture: event-driven (copy_with_damage) (output 165 Hz,
+stream 60 fps, screencopy version 3, wlr_capture_mode = auto)" or "paced".
+The config option wlr_capture_mode = auto | paced (default auto, documented in
+docs/configuration.md and named in en.json) keeps the paced copy everywhere as
+a field fallback.
+
+The rules are in src/pyrovision_wlr_capture.h. Kept from upstream: the 1.5x
+threshold, the rate budget's form (each captured frame moves
+the earliest next request on by one stream interval, so a source faster than
+the stream is held to the stream's rate), compositor timestamps used only when
+they lie within one interval before now (Hyprland 0.56 stamps with its steady
+clock, which is CLOCK_MONOTONIC like ours), no sleep longer than one interval,
+and the request decisions with upstream's two review fixes (a pending request
+is replaced by a plain copy when the cursor setting changed; with nothing out,
+a changed setting asks outright).
+
+Changed from upstream:
+- A captured frame may charge the budget up to one stream interval plus one
+  output refresh before its own time (damage_slack), where upstream allowed a
+  quarter interval. A compositor commits on its vblanks, so while a source
+  changes at least as often as the stream, its next commit after a request
+  comes within one of its intervals plus one refresh; with less slack the
+  budget slipped at every longer wait. In a model compositor (the unit test's
+  simulate()) upstream's rule lost 25 % of a 60 fps source's frames on a
+  165 Hz output (45 fps), 20 % at 144 Hz, 22 % at 120 Hz with 2 ms of
+  frame-time jitter, captured sources at 1.03 to 1.5 times the stream rate at
+  48 to 58 fps on 144-240 Hz, and a source changing every vblank at 55 fps on
+  165 Hz; the PR itself reports 43 fps at 90 Hz and 57 at 240 Hz with an
+  earlier form. With this slack, in the same model: sources at 1.03 to 1.5
+  times the stream's rate are captured at the stream's rate (within 1 %) on
+  every output and stream rate event-driven capture runs at (90-240 Hz; 60, 90
+  and 120 fps), steady or with 2 ms of jitter, with capture round trips under
+  one refresh, and of 6 ms at 60 fps or below 166 Hz; a source at or below
+  the stream's rate loses no frame (60 fps on 90-240 Hz; at the rate, also
+  120 fps on 240 Hz); a source changing every vblank is captured at the
+  stream's rate (60 fps on 90-240 Hz, 120 fps on 240 Hz). Known limit: the
+  slack covers neither the request flight nor frame-time jitter, so a 240 Hz
+  output streaming at 90 fps with a slow round trip (5-8 ms) and 2 ms of
+  jitter captures a 99-108 fps source a few percent under the stream's rate
+  (88.8-88.9 fps in the review's model); at 180-200 Hz a 6 ms round trip
+  itself skips commits, whatever the slack. The long-run rate stays capped: each frame moves the budget on by a
+  whole interval, so captured frames i < j are at least (j - i - 1) intervals
+  less one output refresh apart, and any n consecutive stream intervals hold
+  at most n + 2 frames, one more than a capture at exactly the stream's rate.
+  That extra frame comes where a burst starts after a pause; how soon after
+  the frame before it is the compositor's (one commit per vblank), not the
+  budget's.
+- The gate is screencopy version 3, not 2: copy_with_damage arrived in 2, but
+  this capture copies into a DMA-BUF only after buffer_done (version 3), so it
+  captures nothing on a version 2 compositor in either mode.
+- A request that outlived a timeout is kept in both modes, as upstream, and
+  withdrawn with dmabuf_t::cancel(), which returns its slot to the capture ring
+  (0029) instead of freeing upstream's per-frame buffer. Before this, paced
+  capture asked again after every 1 s timeout (an output that stopped
+  committing) while the first request still held a slot: the second request's
+  buffer_done overwrote the next frame's fd (a leak) and lease (the first slot
+  freed while the compositor could still write into it).
+- The capture reports is_event_driven_capture() and implements request_refresh()
+  (Vibepollo's hooks for KMS presentation events): when a consumer joins a still
+  desktop, the video capture thread asks for a fresh picture, and a request
+  waiting for damage gives way to a plain copy. Without it a second client
+  joining a still desktop would get the black placeholder until something
+  moved.
+- An event-driven capture waits at most 50 ms per call (upstream: 1 s), so the
+  capture thread's housekeeping between calls (POST /api/display switches, a
+  joining client, the end of the stream) is not held up on a still desktop.
+  Paced capture keeps 1 s.
+- The capture starts again (capture_e::reinit) when the captured output's
+  refresh changes at the same size, such as 165 to 60 Hz, since the mode and
+  the slack were decided for the old refresh; and when the compositor removes
+  the output's global, as a request out on it would never be answered
+  (Hyprland drops it). The display's init then decides again, or refuses the
+  name and backs off.
+- The screencopy global is bound at most at the version this build knows (3).
+- The two capture loops (RAM and VRAM backends) are one loop in wlr_t.
+- Timing trace kind=cap records gain damage=0|1 (whether that request waited
+  for damage; copy_ns to ready_ns then includes the wait).
+- PYROVISION_TEST_WLR_CAPTURE=paced|damage (test only, logged as a warning)
+  forces paced capture (the old behaviour, for a before/after comparison in one
+  build) or event-driven capture on any output whose compositor offers it. It
+  wins over wlr_capture_mode.
+
+On a still desktop an event-driven capture delivers nothing; the encoders
+repeat the last picture every 1/minimum_fps_target (20 fps by default:
+config.cpp minimum_fps_target, video.cpp's max_frametime in encode_run and
+encode_run_pyrowave), as on Windows' desktop duplication. Before, paced capture
+made the compositor render and copy the same picture at the stream rate.
+
+Hyprland 0.56.2 (read, not run): screencopy manager version 3; copy_with_damage
+skips the damageMonitor() a plain copy does and is answered at the output's
+next commit, which any damage, and on atomic DRM a hardware cursor move (it
+schedules a frame), causes; the damage it reports is always the whole frame; a
+session with no frame copied for 500 ms is marked not sharing (an IPC
+"screencast" 0 event, then 1 at the next frame), and a request made while not
+sharing forces a frame. So on a still desktop, third-party "screen sharing"
+indicators that listen for screencast events may blink; on the test PC only
+Omarchy's remote-session plugin listens, and it shows nothing.
+
+Not changed: the capture ring (0029), explicit DMA-BUF modifiers and their
+history (0039), the refusal of outputs without a mode (0011), the native NVENC
+encode device (0015), display_prepare_cmd (0038), PyroWave zero-copy and the
+VA-API EGL import (the frames reach them as before). 0039's steps that count
+frames (a ring proves itself with 60 frames over 2 s; a ring kept implicit by
+a backoff ends at its next copy) come later on a still desktop, where few
+frames are captured.
+
+Test: test_component_pyrovision_wlr_capture (28 tests): upstream's decision,
+budget, clock and request tests ported; the budget against a model compositor
+that commits on vblanks (as above: sources at and below the stream's rate at
+60 fps, plus 120 fps on 240 Hz at the rate; sources at 1.03-1.5 times the
+stream's rate on every event-driven output and stream rate, with and without
+jitter, round trips as above; bursts after pauses and hitches every half
+second on the same rates and round trips at four vblank phases; for the
+latter two, no two frames closer than the budget's guarantee and at most
+n + 2 frames in any sliding window of n intervals; upstream's
+quarter-interval slack shown losing frames; a slack of an interval plus two
+refreshes, or of 1.5 intervals, fails these);
+the request bookkeeping (request_tracker_t: joining consumers, a request that
+can't be withdrawn, a refresh while a plain copy is out); no sleep while a
+request is out; a refresh change deciding again; version 3; the config option
+and the test override; the 50 ms timeout. Not covered by unit tests:
+cancel()'s slot release and the output-removal path (Wayland and GBM). Not run
+against a compositor: the batch's measurement plan has the live checks.
+
+---
+ cmake/compile_definitions/common.cmake        |   1 +
+ docs/configuration.md                         |  32 +-
+ src/config.cpp                                |  15 +
+ src/config.h                                  |   4 +
+ src/platform/linux/wayland.cpp                |  63 +-
+ src/platform/linux/wayland.h                  |  22 +
+ src/platform/linux/wlgrab.cpp                 | 227 ++++--
+ src/pyrovision_wlr_capture.h                  | 269 +++++++
+ .../assets/web/public/assets/locale/en.json   |   2 +
+ tests/CMakeLists.txt                          |   1 +
+ tests/unit/test_pyrovision_wlr_capture.cpp    | 654 ++++++++++++++++++
+ 11 files changed, 1213 insertions(+), 77 deletions(-)
+ create mode 100644 src/pyrovision_wlr_capture.h
+ create mode 100644 tests/unit/test_pyrovision_wlr_capture.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 85f8d64..4e01112 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -144,6 +144,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_control_key.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_quiet_host.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_output_mode.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_wlr_capture.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_probe_cache.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_link_pacing.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_idr_limiter.h"
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 80c05d5..4025ead 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -2379,6 +2379,34 @@ back to a physical output, the virtual-only promotion is not applied.
+     </tr>
+ </table>
+ 
++### wlr_capture_mode
++
++<table>
++    <tr>
++        <td>Description</td>
++        <td colspan="2">
++            How `wlr` capture asks the compositor for frames. `auto`: on an output that refreshes at least
++            1.5 times as fast as the stream (and a compositor with wlr-screencopy version 3), it waits for the
++            compositor's next frame (copy_with_damage); on a still picture the encoder repeats the last frame at
++            `minimum_fps_target`. Otherwise, and always with `paced`, it asks for a frame on its own clock at the
++            stream's rate. `paced` is a fallback for a compositor that misbehaves with the first.
++            @note{Applies to Linux only.}
++        </td>
++    </tr>
++    <tr>
++        <td>Default</td>
++        <td colspan="2">@code{}
++            auto
++            @endcode</td>
++    </tr>
++    <tr>
++        <td>Example</td>
++        <td colspan="2">@code{}
++            wlr_capture_mode = paced
++            @endcode</td>
++    </tr>
++</table>
++
+ ## Network
+ 
+ ### upnp
+@@ -3290,7 +3318,9 @@ back to a physical output, the virtual-only promotion is not applied.
+     <tr>
+         <td>wlr</td>
+         <td>Capture for wlroots based Wayland compositors via wlr-screencopy-unstable-v1. It is possible to capture
+-            virtual displays in e.g. Hyprland using this method.
++            virtual displays in e.g. Hyprland using this method. On an output that refreshes at least 1.5 times
++            as fast as the stream, frames are captured when the compositor has a new one instead of on a clock of
++            the engine's own, which avoids repeated and missed frames (`wlr_capture_mode`).
+             @note{Applies to Linux only.}</td>
+     </tr>
+     <tr>
+diff --git a/src/config.cpp b/src/config.cpp
+index 8c2d63f..fcfd2dc 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -56,6 +56,7 @@
+ #include "process_catalog.h"
+ #include "pyrovision_adaptive_fec.h"
+ #include "pyrovision_quiet_host.h"
++#include "pyrovision_wlr_capture.h"
+ #include "rtsp.h"
+ #include "session_history.h"
+ #include "state_storage.h"
+@@ -988,6 +989,7 @@ namespace config {
+     true,  // gpu_priority_high (gpu_priority = high)
+     true,  // vram_check
+     0,  // vram_check_margin_mib
++    false,  // wlr_capture_paced (wlr_capture_mode = auto)
+   };
+ 
+   audio_t audio {
+@@ -2042,6 +2044,19 @@ namespace config {
+     // Pyrovision: the graphics memory check at launch and stream start
+     bool_f(vars, "vram_check", video.vram_check);
+     int_between_f(vars, "vram_check_margin", video.vram_check_margin_mib, {-4096, 4096});
++    {
++      // Pyrovision 0150: wlr capture's mode, auto (event-driven on a faster output) or paced
++      std::string wlr_capture_mode;
++      string_f(vars, "wlr_capture_mode", wlr_capture_mode);
++      if (!wlr_capture_mode.empty()) {
++        if (const auto mode = pyrovision_wlr_capture::parse_config_mode(wlr_capture_mode)) {
++          video.wlr_capture_paced = *mode == pyrovision_wlr_capture::config_mode_e::paced;
++        } else {
++          BOOST_LOG(warning) << "config: wlr_capture_mode is auto or paced, not ["sv << wlr_capture_mode << "]; keeping "sv
++                             << (video.wlr_capture_paced ? "paced"sv : "auto"sv);
++        }
++      }
++    }
+ 
+     // Cross-platform frame limiter options. Provider-specific RTSS settings below remain Windows-only.
+     bool_f(vars, "frame_limiter_enable", frame_limiter.enable);
+diff --git a/src/config.h b/src/config.h
+index 3c94a43..a5daa93 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -270,6 +270,10 @@ namespace config {
+     /// `vram_check_margin` (MiB, default 0): raises (or, negative, lowers) the free figure below
+     /// which the check refuses.
+     int vram_check_margin_mib;
++    /// `wlr_capture_mode = auto` (default): wlr capture asks the compositor for its next frame
++    /// (copy_with_damage) on an output at least 1.5 times as fast as the stream, else paces its
++    /// own copies; `paced` always paces (pyrovision_wlr_capture.h, a field fallback).
++    bool wlr_capture_paced;
+   };
+ 
+   struct audio_t {
+diff --git a/src/platform/linux/wayland.cpp b/src/platform/linux/wayland.cpp
+index 6756ab0..b7b54ca 100644
+--- a/src/platform/linux/wayland.cpp
++++ b/src/platform/linux/wayland.cpp
+@@ -177,6 +177,10 @@ namespace wl {
+   ) {
+     viewport.width = width;
+     viewport.height = height;
++    // Pyrovision 0150: the refresh decides whether capture can wait for damage
++    if (flags & WL_OUTPUT_MODE_CURRENT) {
++      refresh_mhz = refresh;
++    }
+ 
+     BOOST_LOG(info) << "[wayland] Resolution: "sv << width << 'x' << height;
+   }
+@@ -317,6 +321,7 @@ namespace wl {
+           (wl_output *) wl_registry_bind(registry, id, &wl_output_interface, 2)
+         )
+       );
++      monitors.back()->global_name = id;  // Pyrovision 0150
+     } else if (!std::strcmp(interface, zxdg_output_manager_v1_interface.name)) {
+       BOOST_LOG(info) << "[wayland] Found interface: "sv << interface << '(' << id << ") version "sv << version;
+       output_manager = (zxdg_output_manager_v1 *) wl_registry_bind(registry, id, &zxdg_output_manager_v1_interface, version);
+@@ -324,7 +329,11 @@ namespace wl {
+       this->interface[XDG_OUTPUT] = true;
+     } else if (!std::strcmp(interface, zwlr_screencopy_manager_v1_interface.name)) {
+       BOOST_LOG(info) << "[wayland] Found interface: "sv << interface << '(' << id << ") version "sv << version;
++      // Pyrovision 0150: at most the version this build knows; event-driven capture needs 3
++      // (pyrovision_wlr_capture::damage_since_version)
++      version = std::min<std::uint32_t>(version, zwlr_screencopy_manager_v1_interface.version);
+       screencopy_manager = (zwlr_screencopy_manager_v1 *) wl_registry_bind(registry, id, &zwlr_screencopy_manager_v1_interface, version);
++      screencopy_version = version;
+ 
+       this->interface[WLR_EXPORT_DMABUF] = true;
+     } else if (!std::strcmp(interface, zwp_linux_dmabuf_v1_interface.name)) {
+@@ -349,6 +358,13 @@ namespace wl {
+ 
+   void interface_t::del_interface(wl_registry *registry, uint32_t id) {
+     BOOST_LOG(info) << "[wayland] Delete: "sv << id;
++    // Pyrovision 0150: a capture of this output ends (wlr_t::output_changed); a request out on it
++    // would never be answered
++    for (auto &monitor : monitors) {
++      if (monitor->global_name == id) {
++        monitor->removed = true;
++      }
++    }
+   }
+ 
+   // Initialize GBM
+@@ -705,6 +721,11 @@ namespace wl {
+   }
+ 
+   dmabuf_t::~dmabuf_t() {
++    // Pyrovision 0150: a request kept over a timeout (a still picture) is withdrawn first
++    if (pending_copy) {
++      zwlr_screencopy_frame_v1_destroy(pending_copy);
++      pending_copy = nullptr;
++    }
+     cleanup_gbm();
+ 
+     for (auto &frame : frames) {
+@@ -805,7 +826,13 @@ namespace wl {
+ 
+     if (slot->buffer) {
+       copy_ns = drm_timing_trace::on() ? drm_timing_trace::now_ns() : 0;
+-      zwlr_screencopy_frame_v1_copy(frame, slot->buffer);
++      // Pyrovision 0150: a still picture answers a copy_with_damage only when it changes
++      if (with_damage) {
++        zwlr_screencopy_frame_v1_copy_with_damage(frame, slot->buffer);
++      } else {
++        zwlr_screencopy_frame_v1_copy(frame, slot->buffer);
++      }
++      pending_copy = frame;
+       return;
+     }
+ 
+@@ -863,7 +890,13 @@ namespace wl {
+     // Start the actual copy
+     zwp_linux_buffer_params_v1_destroy(params);
+     self->copy_ns = drm_timing_trace::on() ? drm_timing_trace::now_ns() : 0;
+-    zwlr_screencopy_frame_v1_copy(frame, buffer);
++    // Pyrovision 0150
++    if (self->with_damage) {
++      zwlr_screencopy_frame_v1_copy_with_damage(frame, buffer);
++    } else {
++      zwlr_screencopy_frame_v1_copy(frame, buffer);
++    }
++    self->pending_copy = frame;
+   }
+ 
+   // Buffer params failed callback
+@@ -917,7 +950,10 @@ namespace wl {
+       drm_timing_trace::write([&](auto &trace) {
+         trace << "kind=cap listen_ns=" << listen_ns << " buffer_ns=" << buffer_done_ns << " copy_ns=" << copy_ns
+               << " ready_ns=" << ready_ns << " capture_ns=" << drm_timing_trace::ns(*current_frame->frame_timestamp)
+-              << " ring=" << ring.size() << " new=" << (new_slot ? 1 : 0);
++              << " ring=" << ring.size() << " new=" << (new_slot ? 1 : 0)
++              // Pyrovision 0150: 1 when the request waited for damage (copy_ns to ready_ns
++              // includes the wait for a change)
++              << " damage=" << (with_damage ? 1 : 0);
+       });
+     }
+     if (copying && ring.size() > capture_ring_max()) {
+@@ -933,6 +969,7 @@ namespace wl {
+     }
+ 
+     zwlr_screencopy_frame_v1_destroy(frame);
++    pending_copy = nullptr;
+     status = READY;
+   }
+ 
+@@ -952,9 +989,29 @@ namespace wl {
+     next_frame->destroy();
+ 
+     zwlr_screencopy_frame_v1_destroy(frame);
++    pending_copy = nullptr;
+     status = REINIT;
+   }
+ 
++  bool dmabuf_t::cancel() {
++    if (!pending_copy) {
++      return false;
++    }
++
++    zwlr_screencopy_frame_v1_destroy(pending_copy);
++    pending_copy = nullptr;
++
++    // As after a failed copy: the slot the compositor was to fill returns to the ring when the
++    // next frame lets go of its lease and fd (upstream freed its per-frame buffer here). If the
++    // compositor's copy into it was already on the GPU, a later copy into the same slot is
++    // ordered after it, and no reader gets the slot before that later copy's ready.
++    copying = nullptr;
++    get_next_frame()->destroy();
++
++    status = READY;
++    return true;
++  }
++
+   // Only called if using zwlr_screencopy_frame_v1_copy_with_damage()
+   void dmabuf_t::damage(
+     zwlr_screencopy_frame_v1 *frame,
+diff --git a/src/platform/linux/wayland.h b/src/platform/linux/wayland.h
+index 42766cd..727de79 100644
+--- a/src/platform/linux/wayland.h
++++ b/src/platform/linux/wayland.h
+@@ -73,6 +73,15 @@ namespace wl {
+     void ready(zwlr_screencopy_frame_v1 *frame, std::uint32_t tv_sec_hi, std::uint32_t tv_sec_lo, std::uint32_t tv_nsec);
+     void failed(zwlr_screencopy_frame_v1 *frame);
+ 
++    /**
++     * Pyrovision 0150 (Sunshine #5883): withdraw the request whose copy the compositor has been
++     * asked for and not answered (a copy_with_damage on a still picture). Its capture buffer
++     * returns to the ring. A request whose wl_buffer is still being created can't be withdrawn
++     * (the params callback refers to it).
++     * @return Whether it was withdrawn and another request may be made.
++     */
++    bool cancel();
++
+     frame_t *get_next_frame() {
+       return current_frame == &frames[0] ? &frames[1] : &frames[0];
+     }
+@@ -81,6 +90,9 @@ namespace wl {
+     std::array<frame_t, 2> frames;
+     frame_t *current_frame;
+     zwlr_screencopy_frame_v1_listener listener;
++    /// Pyrovision 0150: the next request asks for the next frame that differs (copy_with_damage)
++    /// rather than for a frame now (copy)
++    bool with_damage {false};
+ 
+   private:
+     /**
+@@ -167,6 +179,8 @@ namespace wl {
+     std::uint32_t ring_height {0};
+     std::uint32_t ring_format {0};
+     std::size_t ring_high_water {0};
++    /// Pyrovision 0150: the request whose copy is asked for and not yet answered
++    zwlr_screencopy_frame_v1 *pending_copy {nullptr};
+     /// Pyrovision timing trace (kind=cap, PYROVISION_TIMING_TRACE): this capture's steps
+     std::int64_t listen_ns {0};
+     std::int64_t buffer_done_ns {0};
+@@ -204,6 +218,11 @@ namespace wl {
+     std::string name;
+     std::string description;
+     platf::touch_port_t viewport;
++    /// Pyrovision 0150: the current mode's refresh in mHz, 0 until the compositor names one
++    std::int32_t refresh_mhz {0};
++    /// Pyrovision 0150: the wl_output global's name, and whether the compositor removed it
++    std::uint32_t global_name {0};
++    bool removed {false};
+     wl_output_listener wl_listener;
+     zxdg_output_v1_listener xdg_listener;
+   };
+@@ -240,6 +259,9 @@ namespace wl {
+ 
+     std::vector<std::unique_ptr<monitor_t>> monitors;
+     zwlr_screencopy_manager_v1 *screencopy_manager {nullptr};
++    /// Pyrovision 0150: the screencopy version bound (event-driven capture needs 3: copy_with_damage
++    /// is 2, and the DMA-BUF capture starts at buffer_done, 3)
++    std::uint32_t screencopy_version {0};
+     zwp_linux_dmabuf_v1 *dmabuf_interface {nullptr};
+     zxdg_output_manager_v1 *output_manager {nullptr};
+     /// Pyrovision 0039: the DMA-BUF modifiers the compositor accepts per fourcc, from the
+diff --git a/src/platform/linux/wlgrab.cpp b/src/platform/linux/wlgrab.cpp
+index fc92f33..567a23b 100644
+--- a/src/platform/linux/wlgrab.cpp
++++ b/src/platform/linux/wlgrab.cpp
+@@ -5,6 +5,7 @@
+ // standard includes
+ #include <atomic>
+ #include <cstdint>
++#include <cstdlib>
+ #include <thread>
+ #include <optional>
+ #include <string>
+@@ -12,9 +13,11 @@
+ 
+ // local includes
+ #include "cuda.h"
++#include "src/config.h"
+ #include "src/logging.h"
+ #include "src/platform/common.h"
+ #include "src/pyrovision_output_mode.h"
++#include "src/pyrovision_wlr_capture.h"
+ #include "src/video.h"
+ #include "vaapi.h"
+ #include "wayland.h"
+@@ -120,6 +123,29 @@ namespace wl {
+         return -1;
+       }
+ 
++      // Pyrovision 0150 (Sunshine #5883): on an output that refreshes at least 1.5 times as fast
++      // as the stream, capture asks with copy_with_damage, so it follows the compositor's frames
++      // instead of sampling them on a clock of its own (pyrovision_wlr_capture.h). The config's
++      // wlr_capture_mode = paced keeps the paced copy everywhere; the test variable wins over it.
++      // The decision holds while the output's refresh does (output_changed).
++      {
++        namespace capture = pyrovision_wlr_capture;
++        const double stream_fps = 1e9 / double(delay.count());
++        const auto test_override = capture::parse_mode_override(std::getenv("PYROVISION_TEST_WLR_CAPTURE"));
++        const auto mode_override = capture::effective_override(test_override, config::video.wlr_capture_paced);
++        event_driven = capture::use_damage_capture(interface.screencopy_version, stream_fps, monitor->refresh_mhz, mode_override);
++        damage_slack = capture::damage_slack(delay, capture::output_period(monitor->refresh_mhz));
++        capture_monitor = monitor;
++        refresh_mhz_at_init = monitor->refresh_mhz;
++        if (test_override != capture::mode_override_e::automatic) {
++          BOOST_LOG(warning) << "TEST ONLY: PYROVISION_TEST_WLR_CAPTURE="sv << (test_override == capture::mode_override_e::paced ? "paced"sv : "damage"sv);
++        }
++        BOOST_LOG(info) << "[wlgrab] Frame capture: "sv << (event_driven ? "event-driven (copy_with_damage)"sv : "paced"sv)
++                        << " (output "sv << monitor->refresh_mhz / 1000.0 << " Hz, stream "sv << stream_fps
++                        << " fps, screencopy version "sv << interface.screencopy_version << ", wlr_capture_mode = "sv
++                        << (config::video.wlr_capture_paced ? "paced"sv : "auto"sv) << ')';
++      }
++
+       this->env_width = ::wl::env_width;
+       this->env_height = ::wl::env_height;
+ 
+@@ -151,20 +177,56 @@ namespace wl {
+       return 0;
+     }
+ 
+-    inline platf::capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) {
++    /**
++     * Wait for the compositor's next frame (the screencopy part of a snapshot). Pyrovision 0150:
++     * a request that outlived the last timeout is still the one waited for, unless the cursor
++     * setting it was made with is out of date or it waits for damage while a consumer wants a
++     * picture now (pyrovision_wlr_capture::next_request). Upstream asked again after every
++     * timeout, so two requests could hold capture buffers at once.
++     */
++    inline platf::capture_e acquire_frame(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) {
++      namespace capture = pyrovision_wlr_capture;
+       auto to = std::chrono::steady_clock::now() + timeout;
+ 
++      if (output_changed()) {
++        return platf::capture_e::reinit;
++      }
++
++      const bool pending = dmabuf.status == dmabuf_t::WAITING;
++      auto request = tracker.decide(pending, pending && dmabuf.with_damage, cursor, event_driven);
++      if (request != capture::request_e::keep && pending && !dmabuf.cancel()) {
++        // Its wl_buffer is still being created; it is replaced on the next call
++        request = capture::request_e::keep;
++      }
++      tracker.made(request, cursor);
++      if (request != capture::request_e::keep) {
++        dmabuf.with_damage = request == capture::request_e::copy_with_damage;
++        dmabuf.listen(interface.screencopy_manager, interface.dmabuf_interface, output, cursor, &interface.dmabuf_modifiers);
++      }
++
+       // Dispatch events until we get a new frame or the timeout expires
+-      dmabuf.listen(interface.screencopy_manager, interface.dmabuf_interface, output, cursor, &interface.dmabuf_modifiers);
+       do {
+         auto remaining_time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(to - std::chrono::steady_clock::now());
+         if (remaining_time_ms.count() < 0 || !display.dispatch(remaining_time_ms)) {
+           return platf::capture_e::timeout;
+         }
++        // Pyrovision 0150: the output went away (a pending request would never be answered) or
++        // changed its refresh while the request waited
++        if (output_changed()) {
++          return platf::capture_e::reinit;
++        }
+       } while (dmabuf.status == dmabuf_t::WAITING);
+ 
+       auto current_frame = dmabuf.current_frame;
+ 
++      if (dmabuf.status == dmabuf_t::READY) {
++        if (event_driven) {
++          const auto frame_time = capture::damage_frame_time(current_frame->frame_timestamp, std::chrono::steady_clock::now(), delay);
++          next_request = capture::next_damage_request(next_request, frame_time, delay, damage_slack);
++        }
++        tracker.delivered();
++      }
++
+       if (
+         dmabuf.status == dmabuf_t::REINIT ||
+         current_frame->sd.width != width ||
+@@ -176,40 +238,46 @@ namespace wl {
+       return platf::capture_e::ok;
+     }
+ 
+-    platf::mem_type_e mem_type;
++    /**
++     * Pyrovision 0150: wait until the next frame may be asked for. Paced capture sleeps to its
++     * own clock, as before. Event-driven capture has no clock: the request is answered by the
++     * next commit that changed the picture, and what is left is a budget that holds an output
++     * changing faster than the stream to the stream's rate (next_damage_request).
++     */
++    void wait_for_next_request(std::chrono::steady_clock::time_point &next_frame) {
++      if (event_driven) {
++        if (const auto until = pyrovision_wlr_capture::wait_before_request(dmabuf.status == dmabuf_t::WAITING, next_request, std::chrono::steady_clock::now(), delay)) {
++          std::this_thread::sleep_until(*until);
++        }
++        return;
++      }
+ 
+-    std::chrono::nanoseconds delay;
++      auto now = std::chrono::steady_clock::now();
+ 
+-    wl::display_t display;
+-    interface_t interface;
+-    dmabuf_t dmabuf;
++      if (next_frame > now) {
++        std::this_thread::sleep_for(next_frame - now);
++        sleep_overshoot_logger.first_point(next_frame);
++        sleep_overshoot_logger.second_point_now_and_log();
++      }
+ 
+-    wl_output *output;
+-  };
++      next_frame += delay;
++      if (next_frame < now) {  // some major slowdown happened; we couldn't keep up
++        next_frame = now + delay;
++      }
++    }
+ 
+-  class wlr_ram_t: public wlr_t {
+-  public:
++    /// Pyrovision 0150: one capture loop for both backends (they were identical copies)
+     platf::capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
+       auto next_frame = std::chrono::steady_clock::now();
++      const auto timeout = pyrovision_wlr_capture::dispatch_timeout(event_driven);
+ 
+       sleep_overshoot_logger.reset();
+ 
+       while (true) {
+-        auto now = std::chrono::steady_clock::now();
+-
+-        if (next_frame > now) {
+-          std::this_thread::sleep_for(next_frame - now);
+-          sleep_overshoot_logger.first_point(next_frame);
+-          sleep_overshoot_logger.second_point_now_and_log();
+-        }
+-
+-        next_frame += delay;
+-        if (next_frame < now) {  // some major slowdown happened; we couldn't keep up
+-          next_frame = now + delay;
+-        }
++        wait_for_next_request(next_frame);
+ 
+         std::shared_ptr<platf::img_t> img_out;
+-        auto status = snapshot(pull_free_image_cb, img_out, 1000ms, *cursor);
++        auto status = snapshot(pull_free_image_cb, img_out, timeout, *cursor);
+         switch (status) {
+           case platf::capture_e::reinit:
+           case platf::capture_e::error:
+@@ -234,8 +302,66 @@ namespace wl {
+       return platf::capture_e::ok;
+     }
+ 
+-    platf::capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) {
+-      auto status = wlr_t::snapshot(pull_free_image_cb, img_out, timeout, cursor);
++    virtual platf::capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) = 0;
++
++    /**
++     * Pyrovision 0150: video.cpp's capture threads hand a joining consumer its first picture
++     * through this on a still desktop (and keep new consumers waiting for a captured frame
++     * otherwise), as for KMS presentation events.
++     */
++    [[nodiscard]] bool is_event_driven_capture() const override {
++      return event_driven;
++    }
++
++    /// Pyrovision 0150: the next request is a plain copy (a request waiting for damage gives way)
++    void request_refresh() override {
++      if (event_driven) {
++        tracker.refresh();
++      }
++    }
++
++    /**
++     * Pyrovision 0150: whether the capture must start again. The captured output's global was
++     * removed: a request out on it is never answered (Hyprland drops it), and the display's init
++     * then refuses the name and backs off. Or its refresh changed at the same size (a mode change
++     * such as 165 to 60 Hz): the mode and the slack were decided for the old one.
++     */
++    bool output_changed() {
++      if (capture_monitor->removed) {
++        BOOST_LOG(info) << "[wlgrab] Output "sv << capture_monitor->name << " was removed; capture starts again"sv;
++        return true;
++      }
++      if (pyrovision_wlr_capture::needs_new_decision(refresh_mhz_at_init, capture_monitor->refresh_mhz)) {
++        BOOST_LOG(info) << "[wlgrab] Output "sv << capture_monitor->name << " changed its refresh ("sv << refresh_mhz_at_init / 1000.0
++                        << " to "sv << capture_monitor->refresh_mhz / 1000.0 << " Hz); capture starts again"sv;
++        return true;
++      }
++      return false;
++    }
++
++    platf::mem_type_e mem_type;
++
++    std::chrono::nanoseconds delay;
++
++    // Pyrovision 0150: event-driven capture (pyrovision_wlr_capture.h)
++    bool event_driven {false};  ///< Frames are asked for with copy_with_damage
++    std::chrono::nanoseconds damage_slack {};  ///< damage_slack(delay, the output's refresh period)
++    std::chrono::steady_clock::time_point next_request {};  ///< Earliest time of the next event-driven request
++    pyrovision_wlr_capture::request_tracker_t tracker;  ///< The first frame, the cursor setting and refreshes
++    const monitor_t *capture_monitor {nullptr};  ///< The captured output (interface.monitors keeps it)
++    std::int32_t refresh_mhz_at_init {0};  ///< Its refresh when the mode was decided
++
++    wl::display_t display;
++    interface_t interface;
++    dmabuf_t dmabuf;
++
++    wl_output *output;
++  };
++
++  class wlr_ram_t: public wlr_t {
++  public:
++    platf::capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) override {
++      auto status = wlr_t::acquire_frame(pull_free_image_cb, img_out, timeout, cursor);
+       if (status != platf::capture_e::ok) {
+         return status;
+       }
+@@ -322,53 +448,8 @@ namespace wl {
+ 
+   class wlr_vram_t: public wlr_t {
+   public:
+-    platf::capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
+-      auto next_frame = std::chrono::steady_clock::now();
+-
+-      sleep_overshoot_logger.reset();
+-
+-      while (true) {
+-        auto now = std::chrono::steady_clock::now();
+-
+-        if (next_frame > now) {
+-          std::this_thread::sleep_for(next_frame - now);
+-          sleep_overshoot_logger.first_point(next_frame);
+-          sleep_overshoot_logger.second_point_now_and_log();
+-        }
+-
+-        next_frame += delay;
+-        if (next_frame < now) {  // some major slowdown happened; we couldn't keep up
+-          next_frame = now + delay;
+-        }
+-
+-        std::shared_ptr<platf::img_t> img_out;
+-        auto status = snapshot(pull_free_image_cb, img_out, 1000ms, *cursor);
+-        switch (status) {
+-          case platf::capture_e::reinit:
+-          case platf::capture_e::error:
+-          case platf::capture_e::interrupted:
+-            return status;
+-          case platf::capture_e::timeout:
+-            if (!push_captured_image_cb(std::move(img_out), false)) {
+-              return platf::capture_e::ok;
+-            }
+-            break;
+-          case platf::capture_e::ok:
+-            if (!push_captured_image_cb(std::move(img_out), true)) {
+-              return platf::capture_e::ok;
+-            }
+-            break;
+-          default:
+-            BOOST_LOG(error) << "[wlgrab] Unrecognized capture status ["sv << std::to_underlying(status) << ']';
+-            return status;
+-        }
+-      }
+-
+-      return platf::capture_e::ok;
+-    }
+-
+-    platf::capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) {
+-      auto status = wlr_t::snapshot(pull_free_image_cb, img_out, timeout, cursor);
++    platf::capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) override {
++      auto status = wlr_t::acquire_frame(pull_free_image_cb, img_out, timeout, cursor);
+       if (status != platf::capture_e::ok) {
+         return status;
+       }
+diff --git a/src/pyrovision_wlr_capture.h b/src/pyrovision_wlr_capture.h
+new file mode 100644
+index 0000000..dc0d675
+--- /dev/null
++++ b/src/pyrovision_wlr_capture.h
+@@ -0,0 +1,269 @@
++/**
++ * @file src/pyrovision_wlr_capture.h
++ * @brief Pyrovision: when wlr screencopy capture asks the compositor for a frame (patch 0150).
++ *
++ * A port of LizardByte/Sunshine PR #5883 ("fix(linux/wlr): capture frames when the compositor
++ * has them", by superuser404notfound, GPL-3.0), adapted. Paced capture sleeps to a clock of the
++ * engine's own and asks with a plain `copy`, which makes the compositor commit at a time the
++ * engine chose; the application's next frame and that request then compete for the same commit,
++ * and the encoder can get one picture twice and never see another (microstutter that no client
++ * statistic shows). On an output that refreshes at least 1.5 times as fast as the stream, capture
++ * asks with `copy_with_damage` instead: the compositor answers when the output has a new picture.
++ *
++ * The rate budget differs from upstream's: a captured frame may charge it up to one stream
++ * interval plus one output refresh before its own time, where upstream allowed a quarter
++ * interval. A compositor commits only on its vblanks, so the next commit of a source at or above
++ * the stream's rate can come up to an interval plus a refresh after a request; with less slack
++ * the budget slipped at every such wait (simulated with upstream's rule: a 60 fps source on a
++ * 165 Hz output lost 25 % of its frames, a 66 fps one was captured at 55 fps, a source changing
++ * every vblank at 55 fps). See damage_slack.
++ */
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <optional>
++#include <string_view>
++
++namespace pyrovision_wlr_capture {
++  using clock = std::chrono::steady_clock;
++
++  /// PYROVISION_TEST_WLR_CAPTURE (test only): force paced capture (upstream's, for a before/after
++  /// comparison in one build) or event-driven capture on any output whose compositor offers it.
++  enum class mode_override_e {
++    automatic,  ///< Unset or anything else: the rule in use_damage_capture
++    paced,  ///< "paced"
++    damage,  ///< "damage"
++  };
++
++  inline mode_override_e parse_mode_override(const char *value) {
++    if (value && !std::strcmp(value, "paced")) {
++      return mode_override_e::paced;
++    }
++    if (value && !std::strcmp(value, "damage")) {
++      return mode_override_e::damage;
++    }
++    return mode_override_e::automatic;
++  }
++
++  /// `wlr_capture_mode` (config): `auto` (default) follows use_damage_capture's rule, `paced`
++  /// never asks for damage (a field fallback to the capture before patch 0150).
++  enum class config_mode_e {
++    automatic,  ///< "auto"
++    paced,  ///< "paced"
++  };
++
++  /// nullopt for anything but "auto" or "paced" (the config then keeps auto, with a warning).
++  inline std::optional<config_mode_e> parse_config_mode(std::string_view value) {
++    if (value == "auto") {
++      return config_mode_e::automatic;
++    }
++    if (value == "paced") {
++      return config_mode_e::paced;
++    }
++    return std::nullopt;
++  }
++
++  /// The test variable wins over the config, whose `paced` wins over the rule.
++  inline mode_override_e effective_override(mode_override_e test_override, bool config_paced) {
++    if (test_override != mode_override_e::automatic) {
++      return test_override;
++    }
++    return config_paced ? mode_override_e::paced : mode_override_e::automatic;
++  }
++
++  /**
++   * copy_with_damage arrived in version 2 of wlr-screencopy-unstable-v1, but this capture only
++   * works from version 3: it copies into a DMA-BUF once the frame's buffer_done event (version 3)
++   * has listed the formats, so on a version 2 compositor no frame is ever captured, paced or not.
++   */
++  constexpr std::uint32_t damage_since_version = 3;
++
++  /**
++   * Whether capture asks for frames with `copy_with_damage` (event-driven) rather than with a
++   * paced `copy`. Needs screencopy version 3 and an output that refreshes at least half again as
++   * fast as the stream. On an output at the stream's own rate the paced copy stays: upstream
++   * measured a wlroots headless output at 60 Hz with a 60 fps stream drop from 60 to 54-57 fps
++   * delivered with copy_with_damage, as the headless backend has no clock of its own and the
++   * commits a paced copy forces are part of what keeps its clients on time.
++   *
++   * @param refresh_mhz The output's current mode in mHz, 0 when the compositor did not say.
++   */
++  inline bool use_damage_capture(std::uint32_t screencopy_version, double stream_fps, std::int32_t refresh_mhz, mode_override_e override = mode_override_e::automatic) {
++    if (screencopy_version < damage_since_version || override == mode_override_e::paced) {
++      return false;
++    }
++    if (override == mode_override_e::damage) {
++      return true;
++    }
++    return stream_fps > 0 && refresh_mhz / 1000.0 >= stream_fps * 1.5;
++  }
++
++  /// The output's refresh period, zero when the refresh is unknown.
++  inline std::chrono::nanoseconds output_period(std::int32_t refresh_mhz) {
++    if (refresh_mhz <= 0) {
++      return std::chrono::nanoseconds::zero();
++    }
++    return std::chrono::nanoseconds(1'000'000'000'000LL / refresh_mhz);
++  }
++
++  /**
++   * How far before its own time a captured frame may charge the budget: one stream interval plus
++   * one output refresh. While a source changes at least as often as the stream, its next commit
++   * after a request comes within one of its intervals plus one vblank, so the budget never slips
++   * behind it and the capture keeps the stream's rate (a source at 1.03 to 1.5 times the stream
++   * rate on a 144-240 Hz output included: with upstream's quarter interval it was captured at 48
++   * to 57 fps for a 60 fps stream). A frame later than that ends a pause and restarts the budget.
++   * The long-run rate stays capped, as each frame moves the budget on by a whole interval
++   * (next_damage_request): captured frames i < j are at least (j - i - 1) intervals less one
++   * output refresh apart, so any n consecutive stream intervals hold at most n + 2 frames, one
++   * more than a capture at exactly the stream's rate can. That extra frame comes where a burst
++   * starts after a pause; how soon after the frame before it is the compositor's (it commits
++   * at most once per vblank), not the budget's.
++   */
++  inline std::chrono::nanoseconds damage_slack(std::chrono::nanoseconds delay, std::chrono::nanoseconds output_period) {
++    return delay + output_period;
++  }
++
++  /**
++   * Move the earliest time of the next event-driven request on by one captured frame. Every
++   * frame costs one stream interval of budget, which holds an output that changes faster than the
++   * stream to the stream's rate. A frame that arrives more than `slack` after the budget ran out
++   * (a pause, a source slower than the stream) restarts it at `slack` before the frame's own
++   * time, so the request for the next frame is out at once.
++   *
++   * @param frame_time When the compositor presented the frame (damage_frame_time).
++   * @param delay The stream's frame interval.
++   * @param slack damage_slack(delay, output refresh period).
++   */
++  inline clock::time_point next_damage_request(clock::time_point next_request, clock::time_point frame_time, std::chrono::nanoseconds delay, std::chrono::nanoseconds slack) {
++    return std::max(next_request, frame_time - slack) + delay;
++  }
++
++  /**
++   * The time a captured frame is charged to the budget at. The compositor's timestamp is the
++   * better one (it doesn't carry the delay of getting the frame to the engine), but the protocol
++   * doesn't name its clock. Hyprland 0.56 stamps the frame with its steady clock, which is ours
++   * (CLOCK_MONOTONIC); a time ahead of `now`, or a whole interval or more behind it, is from
++   * another clock and would leave the budget permanently due or out of reach, so `now` is used.
++   */
++  inline clock::time_point damage_frame_time(std::optional<clock::time_point> compositor_time, clock::time_point now, std::chrono::nanoseconds delay) {
++    if (compositor_time && *compositor_time <= now && *compositor_time > now - delay) {
++      return *compositor_time;
++    }
++    return now;
++  }
++
++  /**
++   * Whether an event-driven capture sleeps until `next_request` before asking. A time further
++   * off than one interval is never waited for: the budget does not get that far ahead with frame
++   * times from damage_frame_time, and the bound keeps a wrong budget from stalling capture.
++   */
++  inline bool should_wait_for_damage_request(clock::time_point next_request, clock::time_point now, std::chrono::nanoseconds delay) {
++    return next_request > now && next_request < now + delay;
++  }
++
++  /**
++   * When an event-driven capture sleeps before its next request: never while a request is out
++   * (one kept over a timeout is waited for again at once), else as should_wait_for_damage_request.
++   * @return The time to sleep until, or nullopt to go on at once.
++   */
++  inline std::optional<clock::time_point> wait_before_request(bool pending, clock::time_point next_request, clock::time_point now, std::chrono::nanoseconds delay) {
++    if (pending || !should_wait_for_damage_request(next_request, now, delay)) {
++      return std::nullopt;
++    }
++    return next_request;
++  }
++
++  /**
++   * Whether the capture must start again to decide its mode: the output's refresh changed since
++   * (a mode change at the same size, such as 165 to 60 Hz), so event-driven capture could be
++   * running at 1x with a slack for another refresh. A refresh of 0 (none reported) changes nothing.
++   */
++  inline bool needs_new_decision(std::int32_t refresh_mhz_at_init, std::int32_t refresh_mhz_now) {
++    return refresh_mhz_now > 0 && refresh_mhz_now != refresh_mhz_at_init;
++  }
++
++  /// What a capture does about its screencopy request before waiting for a frame.
++  enum class request_e {
++    keep,  ///< Keep waiting for the request that is already out
++    copy,  ///< Ask for a frame now
++    copy_with_damage,  ///< Ask for the next frame that differs
++  };
++
++  struct request_state_t {
++    bool pending;  ///< A request is waiting for the compositor
++    bool pending_with_damage;  ///< That request waits for the next change (copy_with_damage)
++    bool requested_cursor;  ///< The cursor setting of the last request, pending or answered
++    bool have_frame;  ///< This capture has delivered a frame
++    bool refresh_wanted;  ///< A consumer asked for a fresh picture (request_refresh) since the last plain copy was asked for
++  };
++
++  /**
++   * Which request a capture waits on next. A request that outlived a timeout is kept: with
++   * copy_with_damage a still picture never answers, and asking again would make a second request
++   * while the first still holds a capture buffer (upstream's paced capture did that after every
++   * 1 s timeout). It is replaced by a plain copy when the cursor setting changed since it was
++   * made (the setting is fixed per request and changing it damages nothing), or when it waits for
++   * damage and a consumer wants a picture now (a client joining a still desktop). With nothing
++   * out, the first frame, the first after a cursor change and a refresh are asked for outright,
++   * so a still picture is captured at once; after that an event-driven capture asks for changes.
++   */
++  inline request_e next_request(const request_state_t &state, bool cursor, bool event_driven) {
++    if (state.pending) {
++      if (state.requested_cursor != cursor || (state.refresh_wanted && state.pending_with_damage)) {
++        return request_e::copy;
++      }
++      return request_e::keep;
++    }
++    const bool up_to_date = state.have_frame && state.requested_cursor == cursor && !state.refresh_wanted;
++    return event_driven && up_to_date ? request_e::copy_with_damage : request_e::copy;
++  }
++
++  /// What a capture remembers between requests, and the bookkeeping around next_request.
++  struct request_tracker_t {
++    bool have_frame {false};  ///< A frame was delivered
++    bool requested_cursor {false};  ///< The cursor setting of the last request made
++    bool refresh_wanted {false};  ///< A consumer asked for a picture now and no plain copy was asked for since
++
++    /// next_request for this capture; `pending_with_damage`: the request out waits for damage
++    request_e decide(bool pending, bool pending_with_damage, bool cursor, bool event_driven) const {
++      return next_request({pending, pending_with_damage, requested_cursor, have_frame, refresh_wanted}, cursor, event_driven);
++    }
++
++    /// A request was made (after decide, and after withdrawing the one out): it carries `cursor`,
++    /// and a plain copy brings the picture up to date for a consumer that asked for one. A
++    /// request that couldn't be withdrawn and was kept changes nothing.
++    void made(request_e request, bool cursor) {
++      if (request == request_e::keep) {
++        return;
++      }
++      requested_cursor = cursor;
++      if (request == request_e::copy) {
++        refresh_wanted = false;
++      }
++    }
++
++    void delivered() {
++      have_frame = true;
++    }
++
++    /// A consumer wants a picture now (request_refresh; event-driven capture only)
++    void refresh() {
++      refresh_wanted = true;
++    }
++  };
++
++  /**
++   * How long one capture call waits for the compositor before it reports a timeout. Paced: 1 s,
++   * as upstream (a paced copy is answered within an output refresh). Event-driven: 50 ms, since a
++   * still desktop answers nothing and the capture loop's caller does its housekeeping (a display
++   * switch, a joining client, the end of the stream) only between calls; the encoders repeat the
++   * last frame on their own (minimum_fps_target, 20 fps by default), so a timeout costs nothing.
++   */
++  inline std::chrono::milliseconds dispatch_timeout(bool event_driven) {
++    return event_driven ? std::chrono::milliseconds(50) : std::chrono::milliseconds(1000);
++  }
++}  // namespace pyrovision_wlr_capture
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index 30dfc63..8059886 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -832,6 +832,8 @@
+     "vram_check_desc": "Before a stream starts, compare the graphics memory free on the GPU (NVIDIA, through NVML) with what the stream needs, and refuse it with a clear \"not enough graphics memory\" message only when it clearly cannot fit, instead of failing inside the driver. A stream that runs out of graphics memory anyway ends with the same message. Disable to always try.",
+     "vram_check_margin": "Graphics Memory Check Margin",
+     "vram_check_margin_desc": "MiB added to the free-memory level below which the graphics memory check refuses a stream (negative values refuse later). 0 uses the calibrated level.",
++    "wlr_capture_mode": "wlr Capture Mode",
++    "wlr_capture_mode_desc": "Auto (default): on an output that refreshes at least 1.5 times as fast as the stream, wlr capture takes each frame when the compositor has a new one, which avoids repeated and missed frames; on a still picture the encoder repeats the last frame at the minimum FPS target. Paced: always ask for a frame on the engine's own clock at the stream's rate, as before. Linux only.",
+     "rtx_hdr_title": "RTX HDR (AI SDR → HDR)",
+     "rtx_hdr_intro": "Default tuning values for app-enabled RTX HDR conversion. During an RTX HDR stream, desktop and non-matching frames use SDR Brightness with neutral contrast and saturation.",
+     "rtx_hdr": "RTX HDR",
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 7efecbe..233fd0d 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -959,6 +959,7 @@ sunshine_register_component(NAME test_component_pyrovision_send_refusal TEST_SOU
+ sunshine_register_component(NAME test_component_pyrovision_stream_timings TEST_SOURCE unit/test_pyrovision_stream_timings.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
++sunshine_register_component(NAME test_component_pyrovision_wlr_capture TEST_SOURCE unit/test_pyrovision_wlr_capture.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_session_end TEST_SOURCE unit/test_pyrovision_session_end.cpp)
+ # A real hook child (sh) and waitid: Linux
+ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+diff --git a/tests/unit/test_pyrovision_wlr_capture.cpp b/tests/unit/test_pyrovision_wlr_capture.cpp
+new file mode 100644
+index 0000000..d478354
+--- /dev/null
++++ b/tests/unit/test_pyrovision_wlr_capture.cpp
+@@ -0,0 +1,654 @@
++/**
++ * @file tests/unit/test_pyrovision_wlr_capture.cpp
++ * @brief Event-driven wlr capture (patch 0150): when a capture asks with copy_with_damage, the
++ *        rate budget, the clock of compositor timestamps, and which request a capture waits on.
++ *        The budget is also run against a model compositor that commits on its vblanks.
++ */
++#include "../tests_common.h"
++
++#include "src/pyrovision_wlr_capture.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <initializer_list>
++#include <optional>
++#include <set>
++#include <vector>
++
++using namespace std::chrono_literals;
++namespace wlr = pyrovision_wlr_capture;
++using clock_t_ = wlr::clock;
++
++TEST(PyrovisionWlrCapture, UsesDamageCaptureOnlyOnAFasterOutput) {
++  // An output at twice the stream's rate, one just at the threshold, the 165 Hz desk monitor
++  EXPECT_TRUE(wlr::use_damage_capture(3, 60.0, 120000));
++  EXPECT_TRUE(wlr::use_damage_capture(3, 60.0, 90000));
++  EXPECT_TRUE(wlr::use_damage_capture(3, 60.0, 165000));
++  // PYRO-1 at 2 x fps for a 120 fps stream
++  EXPECT_TRUE(wlr::use_damage_capture(3, 120.0, 240000));
++
++  // An output at the stream's own rate keeps the paced copy, as does one only slightly faster
++  EXPECT_FALSE(wlr::use_damage_capture(3, 60.0, 60000));
++  EXPECT_FALSE(wlr::use_damage_capture(3, 60.0, 59940));
++  EXPECT_FALSE(wlr::use_damage_capture(3, 60.0, 89999));
++  EXPECT_FALSE(wlr::use_damage_capture(3, 120.0, 120000));
++}
++
++TEST(PyrovisionWlrCapture, KeepsPacedCaptureWithoutProtocolOrRates) {
++  // copy_with_damage arrived in version 2 of the protocol, but the DMA-BUF capture starts at
++  // buffer_done, which is version 3 (Hyprland 0.56 offers 3)
++  EXPECT_FALSE(wlr::use_damage_capture(1, 60.0, 120000));
++  EXPECT_FALSE(wlr::use_damage_capture(2, 60.0, 120000));
++  EXPECT_TRUE(wlr::use_damage_capture(3, 60.0, 120000));
++
++  // A compositor that never reported a mode, and a stream without a rate
++  EXPECT_FALSE(wlr::use_damage_capture(3, 60.0, 0));
++  EXPECT_FALSE(wlr::use_damage_capture(3, 0.0, 120000));
++}
++
++TEST(PyrovisionWlrCapture, TheTestOverrideForcesEitherModeWhereTheProtocolAllows) {
++  EXPECT_EQ(wlr::parse_mode_override(nullptr), wlr::mode_override_e::automatic);
++  EXPECT_EQ(wlr::parse_mode_override(""), wlr::mode_override_e::automatic);
++  EXPECT_EQ(wlr::parse_mode_override("on"), wlr::mode_override_e::automatic);
++  EXPECT_EQ(wlr::parse_mode_override("paced"), wlr::mode_override_e::paced);
++  EXPECT_EQ(wlr::parse_mode_override("damage"), wlr::mode_override_e::damage);
++
++  EXPECT_FALSE(wlr::use_damage_capture(3, 60.0, 165000, wlr::mode_override_e::paced));
++  EXPECT_TRUE(wlr::use_damage_capture(3, 60.0, 60000, wlr::mode_override_e::damage));
++  EXPECT_TRUE(wlr::use_damage_capture(3, 60.0, 0, wlr::mode_override_e::damage));
++  // Never below version 3
++  EXPECT_FALSE(wlr::use_damage_capture(2, 60.0, 165000, wlr::mode_override_e::damage));
++}
++
++TEST(PyrovisionWlrCapture, TheConfigCanKeepCapturePaced) {
++  // wlr_capture_mode = auto | paced
++  EXPECT_EQ(wlr::parse_config_mode("auto"), wlr::config_mode_e::automatic);
++  EXPECT_EQ(wlr::parse_config_mode("paced"), wlr::config_mode_e::paced);
++  EXPECT_EQ(wlr::parse_config_mode(""), std::nullopt);
++  EXPECT_EQ(wlr::parse_config_mode("damage"), std::nullopt);  // the test variable's, not the config's
++  EXPECT_EQ(wlr::parse_config_mode("Paced"), std::nullopt);
++  EXPECT_EQ(wlr::parse_config_mode("paced "), std::nullopt);
++
++  using enum wlr::mode_override_e;
++  // The config's paced over the rule
++  EXPECT_EQ(wlr::effective_override(automatic, false), automatic);
++  EXPECT_EQ(wlr::effective_override(automatic, true), paced);
++  // The test variable over the config
++  EXPECT_EQ(wlr::effective_override(damage, true), damage);
++  EXPECT_EQ(wlr::effective_override(paced, false), paced);
++  EXPECT_FALSE(wlr::use_damage_capture(3, 60.0, 165000, wlr::effective_override(automatic, true)));
++  EXPECT_TRUE(wlr::use_damage_capture(3, 60.0, 165000, wlr::effective_override(automatic, false)));
++}
++
++TEST(PyrovisionWlrCapture, OutputPeriodAndSlack) {
++  EXPECT_EQ(wlr::output_period(0), 0ns);
++  EXPECT_EQ(wlr::output_period(-1), 0ns);
++  EXPECT_EQ(wlr::output_period(120000), 8333333ns);
++  EXPECT_EQ(wlr::output_period(165000), 6060606ns);
++
++  constexpr std::chrono::nanoseconds delay = 16ms;
++  // One stream interval plus one output refresh
++  EXPECT_EQ(wlr::damage_slack(delay, 6ms), 22ms);
++  EXPECT_EQ(wlr::damage_slack(delay, 0ns), 16ms);
++  EXPECT_EQ(wlr::damage_slack(delay, 16ms), 32ms);
++}
++
++TEST(PyrovisionWlrCapture, DamageRequestBudgetFollowsASourceAtTheStreamRate) {
++  constexpr std::chrono::nanoseconds delay = 16ms;
++  constexpr std::chrono::nanoseconds slack = 10ms;
++  const clock_t_::time_point start {1s};
++
++  // Frames one interval apart: the next request is always allowed `slack` before the next frame
++  auto next_request = clock_t_::time_point {};
++  for (int i = 0; i < 100; ++i) {
++    const auto frame_time = start + i * delay;
++    next_request = wlr::next_damage_request(next_request, frame_time, delay, slack);
++    EXPECT_EQ(next_request, frame_time + delay - slack);
++  }
++}
++
++TEST(PyrovisionWlrCapture, DamageRequestBudgetHoldsAFasterSourceToTheStreamRate) {
++  constexpr std::chrono::nanoseconds delay = 16ms;
++  constexpr std::chrono::nanoseconds slack = 10ms;
++  const clock_t_::time_point start {1s};
++
++  // Frames arriving twice as fast as the stream: each one still costs a whole interval
++  auto next_request = wlr::next_damage_request({}, start, delay, slack);
++  const auto first = next_request;
++  for (int i = 1; i <= 10; ++i) {
++    next_request = wlr::next_damage_request(next_request, start + i * (delay / 2), delay, slack);
++  }
++  EXPECT_EQ(next_request, first + 10 * delay);
++}
++
++TEST(PyrovisionWlrCapture, DamageRequestBudgetResetsAfterALateFrame) {
++  constexpr std::chrono::nanoseconds delay = 16ms;
++  constexpr std::chrono::nanoseconds slack = 10ms;
++  const clock_t_::time_point start {1s};
++
++  // A still picture, then a frame a second later: no budget is carried over from the pause
++  auto next_request = wlr::next_damage_request({}, start, delay, slack);
++  const auto late = start + 1s;
++  next_request = wlr::next_damage_request(next_request, late, delay, slack);
++  EXPECT_EQ(next_request, late + delay - slack);
++}
++
++TEST(PyrovisionWlrCapture, WaitsOnlyForADamageRequestWithinOneInterval) {
++  constexpr std::chrono::nanoseconds delay = 16ms;
++  const clock_t_::time_point now {1s};
++
++  EXPECT_TRUE(wlr::should_wait_for_damage_request(now + 4ms, now, delay));
++
++  // Already due
++  EXPECT_FALSE(wlr::should_wait_for_damage_request(now, now, delay));
++  EXPECT_FALSE(wlr::should_wait_for_damage_request(now - 4ms, now, delay));
++  EXPECT_FALSE(wlr::should_wait_for_damage_request({}, now, delay));
++
++  // Further off than one interval: a budget gone wrong, not something to sleep on
++  EXPECT_FALSE(wlr::should_wait_for_damage_request(now + delay, now, delay));
++  EXPECT_FALSE(wlr::should_wait_for_damage_request(now + 1h, now, delay));
++}
++
++TEST(PyrovisionWlrCapture, DamageFrameTimeTrustsOnlyATimestampFromItsOwnClock) {
++  constexpr std::chrono::nanoseconds delay = 16ms;
++  const clock_t_::time_point now {2h};
++
++  // Presented a moment before it was received
++  EXPECT_EQ(wlr::damage_frame_time(now - 1ms, now, delay), now - 1ms);
++  EXPECT_EQ(wlr::damage_frame_time(now, now, delay), now);
++
++  // Ahead of the clock, a whole interval or more behind it, or missing
++  EXPECT_EQ(wlr::damage_frame_time(now + 1ms, now, delay), now);
++  EXPECT_EQ(wlr::damage_frame_time(now + 1h, now, delay), now);
++  EXPECT_EQ(wlr::damage_frame_time(now - delay, now, delay), now);
++  EXPECT_EQ(wlr::damage_frame_time(now - 1h, now, delay), now);
++  EXPECT_EQ(wlr::damage_frame_time(std::nullopt, now, delay), now);
++}
++
++TEST(PyrovisionWlrCapture, DamageRequestBudgetCapsTheRateWhateverClockTheCompositorUses) {
++  constexpr std::chrono::nanoseconds delay = 10ms;
++  constexpr std::chrono::nanoseconds source_interval = delay / 2;
++  const auto slack = wlr::damage_slack(delay, source_interval);
++  const clock_t_::time_point start {2h};
++
++  // A source at twice the stream's rate, captured for one second the way the capture loop does
++  // it: wait for the budget, ask, and take the source's next frame
++  for (const auto clock_offset : std::initializer_list<std::chrono::nanoseconds> {0ns, 3ms, -3ms, 1s, -1s, 1h, -1h}) {
++    auto next_request = clock_t_::time_point {};
++    auto now = start;
++    int frames = 0;
++
++    while (now < start + 1s) {
++      if (wlr::should_wait_for_damage_request(next_request, now, delay)) {
++        now = next_request;
++      }
++
++      const auto since_start = now - start;
++      const auto ticks = (since_start + source_interval - 1ns) / source_interval;
++      now = start + ticks * source_interval;
++
++      const auto frame_time = wlr::damage_frame_time(now + clock_offset, now, delay);
++      next_request = wlr::next_damage_request(next_request, frame_time, delay, slack);
++      ++frames;
++
++      // The source has moved on by the time the next frame is asked for
++      now += 1ns;
++    }
++
++    // One hundred for the second, the frame that opens it, and at most two more at the start
++    // (the slack lets the frame after the one that opens a burst come an output refresh later)
++    EXPECT_GE(frames, 100) << "clock offset " << clock_offset.count() << " ns";
++    EXPECT_LE(frames, 103) << "clock offset " << clock_offset.count() << " ns";
++  }
++}
++
++namespace {
++  /**
++   * A compositor that commits a source's newest frame on the first vblank after it is rendered,
++   * and a capture that asks with copy_with_damage the way wlr_t::capture does: it receives a
++   * frame `latency` after the commit, moves the budget on, sleeps until the budget allows the
++   * next request (within one interval) and asks; a request answers at the first commit after it
++   * reached the compositor, with the commit's time as its timestamp (Hyprland's). That is
++   * pessimistic for Hyprland 0.56.2, where share() adds pendingMirrorFBDamage()
++   * (ScreenshareFrame.cpp:117-121) and the mirror is marked stale while no frame is pending
++   * (Renderer.cpp:2233), so a request made after a change was composited is answered at the next
++   * vblank too. The capture's round trip (latency plus request flight) must stay under one
++   * output refresh for it to take frames on consecutive vblanks: at 180-200 Hz with 3 ms each
++   * way it is the round trip that skips commits (a slack without limit captures no more). Known
++   * limit, not tested here: the slack covers neither the request flight nor frame-time jitter,
++   * so a 240 Hz output streaming at 90 fps with a slow round trip (5-8 ms) and 2 ms of jitter
++   * captures a 99-108 fps source a few percent under the stream's rate (88.8-88.9 fps; review,
++   * 2026-11-09). The round trips below stay under one refresh, except the 6 ms one used where the
++   * refresh period is over 6 ms or the stream is 60 fps or slower (round_trips_for).
++   */
++  struct capture_result_t {
++    double fps;  ///< Captured frames per second
++    double missed;  ///< Share of the source's committed frames never captured
++    std::vector<clock_t_::time_point> times;  ///< When each captured frame was committed
++  };
++
++  /// A source that renders at `fps` from `from_s` to `to_s` seconds (still outside)
++  struct segment_t {
++    double from_s;
++    double to_s;
++    double fps;
++  };
++
++  /// `flight`: request to compositor; `latency`: commit to frame in hand on the capture thread
++  capture_result_t simulate_segments(double output_hz, double stream_fps, const std::vector<segment_t> &segments, std::chrono::nanoseconds slack, double jitter_ms, std::chrono::nanoseconds request_flight = 50us, std::chrono::nanoseconds latency = 300us, double vblank_phase_ms = 0.0) {
++    const double period_ns = 1e9 / output_hz;
++    const double phase_ns = vblank_phase_ms * 1e6;
++    const auto delay = std::chrono::nanoseconds(std::llround(1e9 / stream_fps));
++    constexpr double render_ns = 0.6e6;
++
++    // Deterministic jitter of the source's frame times, uniform in [-jitter, jitter]
++    std::uint64_t lcg = 12345;
++    const auto uniform = [&lcg] {
++      lcg = lcg * 6364136223846793005ULL + 1442695040888963407ULL;
++      return double(lcg >> 11) / double(1ULL << 53);
++    };
++
++    struct commit_t {
++      clock_t_::time_point when;
++      std::int64_t content;
++    };
++
++    std::vector<commit_t> commits;
++    std::int64_t content = 0;
++    for (const auto &segment : segments) {
++      for (std::int64_t i = 0;; ++i) {
++        const double ready_ns = segment.from_s * 1e9 + i * 1e9 / segment.fps + (jitter_ms ? (uniform() * 2 - 1) * jitter_ms * 1e6 : 0.0);
++        if (ready_ns > segment.to_s * 1e9) {
++          break;
++        }
++        const auto vblank = std::ceil((ready_ns + render_ns - phase_ns) / period_ns);
++        const clock_t_::time_point when {std::chrono::nanoseconds(std::llround(vblank * period_ns + phase_ns)) + 1s};
++        if (!commits.empty() && when <= commits.back().when) {
++          commits.back().content = content++;  // a newer frame replaces the one waiting for that vblank
++        } else {
++          commits.push_back({when, content++});
++        }
++      }
++    }
++
++    std::set<std::int64_t> captured;
++    std::vector<clock_t_::time_point> times;
++    clock_t_::time_point next_request {};
++    clock_t_::time_point now {1s};
++    std::size_t k = 0;
++    while (true) {
++      if (wlr::should_wait_for_damage_request(next_request, now, delay)) {
++        now = next_request;
++      }
++      const auto reaches = now + request_flight;
++      while (k < commits.size() && commits[k].when < reaches) {
++        ++k;
++      }
++      if (k == commits.size()) {
++        break;
++      }
++      const auto &commit = commits[k++];
++      captured.insert(commit.content);
++      times.push_back(commit.when);
++      now = commit.when + latency;
++      const auto frame_time = wlr::damage_frame_time(commit.when, now, delay);
++      next_request = wlr::next_damage_request(next_request, frame_time, delay, slack);
++    }
++
++    std::size_t missed = 0;
++    for (const auto &commit : commits) {
++      missed += !captured.count(commit.content);
++    }
++    const double span = std::chrono::duration<double>(times.back() - times.front()).count();
++    return {(times.size() - 1) / span, double(missed) / commits.size(), times};
++  }
++
++  capture_result_t simulate(double output_hz, double stream_fps, double source_fps, std::chrono::nanoseconds slack, double jitter_ms, std::chrono::nanoseconds request_flight = 50us, std::chrono::nanoseconds latency = 300us) {
++    return simulate_segments(output_hz, stream_fps, {{0.0, 20.0, source_fps}}, slack, jitter_ms, request_flight, latency);
++  }
++
++  std::chrono::nanoseconds slack_for(double output_hz, double stream_fps) {
++    const auto delay = std::chrono::nanoseconds(std::llround(1e9 / stream_fps));
++    return wlr::damage_slack(delay, wlr::output_period(std::int32_t(std::lround(output_hz * 1000))));
++  }
++
++  std::chrono::nanoseconds upstream_slack(double stream_fps) {
++    return std::chrono::nanoseconds(std::llround(1e9 / stream_fps)) / 4;
++  }
++
++  std::chrono::nanoseconds interval_of(double stream_fps) {
++    return std::chrono::nanoseconds(std::llround(1e9 / stream_fps));
++  }
++
++  /**
++   * The most frames in a half-open window of n consecutive stream intervals that opens at a
++   * captured frame, less n, over n = 1..max_n (a sliding window). A capture at exactly the stream's
++   * rate scores 0; one whose frames jitter around the rate's grid can score 1; the budget allows 2
++   * (see worst_budget_shortfall).
++   */
++  int max_excess(const std::vector<clock_t_::time_point> &times, std::chrono::nanoseconds delay, int max_n = 60) {
++    int worst = 0;
++    for (int n = 1; n <= max_n; ++n) {
++      std::size_t j = 0;
++      for (std::size_t i = 0; i < times.size(); ++i) {
++        j = std::max(j, i);
++        while (j < times.size() && times[j] < times[i] + n * delay) {
++          ++j;
++        }
++        worst = std::max(worst, int(j - i) - n);
++      }
++    }
++    return worst;
++  }
++
++  /**
++   * The budget's guarantee: a frame charges it at most one interval plus one refresh before its
++   * own time and each frame moves it a whole interval on, so captured frames i < j are at least
++   * (j - i - 1) intervals less one output refresh apart. How much sooner than that any two frames
++   * up to `span` apart came (zero or less when the guarantee holds).
++   */
++  std::chrono::nanoseconds worst_budget_shortfall(const std::vector<clock_t_::time_point> &times, std::chrono::nanoseconds delay, std::chrono::nanoseconds period, std::size_t span = 130) {
++    auto worst = std::chrono::nanoseconds::min();
++    for (std::size_t i = 0; i < times.size(); ++i) {
++      for (std::size_t j = i + 1; j < times.size() && j <= i + span; ++j) {
++        worst = std::max(worst, (std::int64_t(j - i) - 1) * delay - period - (times[j] - times[i]));
++      }
++    }
++    return worst;
++  }
++
++  /// Every output and stream rate event-driven capture runs at (refresh >= 1.5 x the stream)
++  struct rates_t {
++    double output_hz, stream_fps;
++  };
++
++  std::vector<rates_t> event_driven_rates() {
++    std::vector<rates_t> rates;
++    for (const double output_hz : {90.0, 100.0, 120.0, 144.0, 165.0, 180.0, 200.0, 240.0}) {
++      for (const double stream_fps : {60.0, 90.0, 120.0}) {
++        if (wlr::use_damage_capture(3, stream_fps, std::int32_t(output_hz * 1000))) {
++          rates.push_back({output_hz, stream_fps});
++        }
++      }
++    }
++    return rates;
++  }
++
++  struct round_trip_t {
++    std::chrono::nanoseconds flight, latency;
++  };
++
++  /// Request flights and frame latencies: round trips under one output refresh, and 3 ms each way
++  /// (the desk monitor's own setup, 165 Hz at 60 fps, included) where the refresh period is over
++  /// 6 ms or the stream is 60 fps or slower
++  std::vector<round_trip_t> round_trips_for(double output_hz, double stream_fps) {
++    std::vector<round_trip_t> trips {{50us, 300us}, {500us, 1ms}, {1ms, 2ms}};
++    if (1e9 / output_hz > 6e6 || stream_fps <= 60.0) {
++      trips.push_back({3ms, 3ms});
++    }
++    return trips;
++  }
++}  // namespace
++
++TEST(PyrovisionWlrCapture, ASourceAtTheStreamRateLosesNoFrameOnAnyFasterOutput) {
++  // A game or video at the stream's rate on outputs from the 1.5x threshold to 4x, committed on
++  // the compositor's vblanks, steady and with +-2 ms of frame-time jitter
++  for (const double output_hz : {90.0, 120.0, 144.0, 165.0, 180.0, 240.0}) {
++    for (const double jitter_ms : {0.0, 2.0}) {
++      const auto result = simulate(output_hz, 60.0, 60.0, slack_for(output_hz, 60.0), jitter_ms);
++      EXPECT_LT(result.missed, 0.005) << output_hz << " Hz, jitter " << jitter_ms << " ms";
++      EXPECT_NEAR(result.fps, 60.0, 0.5) << output_hz << " Hz, jitter " << jitter_ms << " ms";
++    }
++  }
++  // PYRO-1 at 240 Hz for a 120 fps stream
++  for (const double jitter_ms : {0.0, 2.0}) {
++    const auto result = simulate(240.0, 120.0, 120.0, slack_for(240.0, 120.0), jitter_ms);
++    EXPECT_LT(result.missed, 0.005) << "240 Hz / 120 fps, jitter " << jitter_ms << " ms";
++  }
++}
++
++TEST(PyrovisionWlrCapture, ASlowerSourceLosesNoFrame) {
++  for (const double output_hz : {90.0, 120.0, 144.0, 165.0, 240.0}) {
++    for (const double source_fps : {24.0, 30.0, 48.0}) {
++      const auto result = simulate(output_hz, 60.0, source_fps, slack_for(output_hz, 60.0), 2.0);
++      EXPECT_LT(result.missed, 0.005) << output_hz << " Hz, source " << source_fps << " fps";
++      EXPECT_NEAR(result.fps, source_fps, 0.5) << output_hz << " Hz, source " << source_fps << " fps";
++    }
++  }
++}
++
++TEST(PyrovisionWlrCapture, AFasterSourceIsCapturedAtTheStreamRate) {
++  // A source that changes on every vblank (a game above the stream's rate)
++  for (const double output_hz : {90.0, 120.0, 144.0, 165.0, 240.0}) {
++    const auto result = simulate(output_hz, 60.0, 1000.0, slack_for(output_hz, 60.0), 0.0);
++    EXPECT_NEAR(result.fps, 60.0, 0.5) << output_hz << " Hz";
++  }
++  const auto pyro = simulate(240.0, 120.0, 1000.0, slack_for(240.0, 120.0), 0.0);
++  EXPECT_NEAR(pyro.fps, 120.0, 1.0);
++}
++
++TEST(PyrovisionWlrCapture, ASourceBetweenTheStreamAndTheOutputRateIsCapturedAtTheStreamRate) {
++  // A game uncapped at 1.03 to 1.5 times the stream's rate (the 165 Hz desk monitor streamed at
++  // 60: 62 to 90 fps): each commit comes up to a source interval plus a vblank after the request,
++  // which the slack covers (review, 2026-11-09: with a quarter interval plus a refresh it was
++  // captured at 48 to 58 fps). Every output and stream rate event-driven capture runs at, with
++  // and without jitter, short and long round trips; never more than n + 2 frames in n intervals.
++  for (const auto [output_hz, stream_fps] : event_driven_rates()) {
++    const auto delay = interval_of(stream_fps);
++    const auto period = wlr::output_period(std::int32_t(output_hz * 1000));
++    for (const double ratio : {1.03, 1.1, 1.2, 1.5}) {
++      for (const double jitter_ms : {0.0, 2.0}) {
++        for (const auto [flight, latency] : round_trips_for(output_hz, stream_fps)) {
++          SCOPED_TRACE(testing::Message() << output_hz << " Hz, stream " << stream_fps << ", source " << stream_fps * ratio << " fps, jitter "
++                                          << jitter_ms << " ms, flight " << flight.count() << " ns, latency " << latency.count() << " ns");
++          const auto result = simulate(output_hz, stream_fps, stream_fps * ratio, slack_for(output_hz, stream_fps), jitter_ms, flight, latency);
++          EXPECT_NEAR(result.fps, stream_fps, stream_fps / 100);
++          EXPECT_LE(max_excess(result.times, delay, 30), 2);
++          EXPECT_LE(worst_budget_shortfall(result.times, delay, period), 0ns);
++        }
++      }
++    }
++  }
++}
++
++TEST(PyrovisionWlrCapture, BurstsAfterPausesStayWithinTheBudget) {
++  // Still, then a source changing on every vblank for a second, still, and again; then a fast
++  // source that stops for 25, 40 or 100 ms every half second (a hitch, then a burst). Every output
++  // and stream rate event-driven capture runs at, several round trips and vblank phases. The
++  // budget's guarantee: frames i < j at least (j - i - 1) intervals less one refresh apart, so
++  // a half-open window of n consecutive stream intervals holds at most n + 2 frames (a capture
++  // at exactly the stream's rate: n), and a second of motion keeps the stream's rate. The extra
++  // frames come where a burst starts; how soon after the opening frame is the compositor's (one
++  // commit per vblank), not the budget's.
++  for (const auto [output_hz, stream_fps] : event_driven_rates()) {
++    const auto delay = interval_of(stream_fps);
++    const auto period = wlr::output_period(std::int32_t(output_hz * 1000));
++    for (const auto [flight, latency] : round_trips_for(output_hz, stream_fps)) {
++      for (const double phase_ms : {0.0, 0.37, 1.9, 3.3}) {
++        SCOPED_TRACE(testing::Message() << output_hz << " Hz, stream " << stream_fps << " fps, flight " << flight.count() << " ns, latency "
++                                        << latency.count() << " ns, vblank phase " << phase_ms << " ms");
++        const auto bursts = simulate_segments(output_hz, stream_fps, {{1.0, 2.0, 1000.0}, {3.0, 4.0, 1000.0}, {4.5, 5.5, 1000.0}}, slack_for(output_hz, stream_fps), 0.0, flight, latency, phase_ms);
++        EXPECT_LE(max_excess(bursts.times, delay), 2);
++        EXPECT_LE(worst_budget_shortfall(bursts.times, delay, period), 0ns);
++        for (const double from : {1.0, 3.0, 4.5}) {
++          const clock_t_::time_point start {1s + std::chrono::nanoseconds(std::llround(from * 1e9))};
++          const auto in_burst = std::count_if(bursts.times.begin(), bursts.times.end(), [&](auto t) {
++            return t >= start && t < start + 1s;
++          });
++          EXPECT_GE(in_burst, std::lround(stream_fps) - 1) << "burst at " << from << " s";
++        }
++        for (const double hitch_ms : {25.0, 40.0, 100.0}) {
++          std::vector<segment_t> hitched;
++          for (double t = 0.0; t < 6.0; t += 0.5) {
++            hitched.push_back({t, t + 0.5 - hitch_ms / 1000, 1000.0});
++          }
++          const auto result = simulate_segments(output_hz, stream_fps, hitched, slack_for(output_hz, stream_fps), 0.0, flight, latency, phase_ms);
++          EXPECT_LE(max_excess(result.times, delay, 30), 2) << "hitch " << hitch_ms << " ms";
++          EXPECT_LE(worst_budget_shortfall(result.times, delay, period), 0ns) << "hitch " << hitch_ms << " ms";
++        }
++      }
++    }
++  }
++}
++
++TEST(PyrovisionWlrCapture, UpstreamsQuarterIntervalSlackLostFramesBetweenVblanks) {
++  // Why the slack is one output refresh more than upstream's (Sunshine #5883: a quarter of the
++  // stream interval): a 60 fps source on the 165 Hz desk monitor commits 12.1 or 18.2 ms apart,
++  // and with 4.2 ms of slack the request for a frame 12.1 ms after the last wasn't out yet
++  const auto at_165 = simulate(165.0, 60.0, 60.0, upstream_slack(60.0), 0.0);
++  EXPECT_GT(at_165.missed, 0.20);
++  EXPECT_LT(at_165.fps, 46.0);
++  const auto fast_at_165 = simulate(165.0, 60.0, 1000.0, upstream_slack(60.0), 0.0);
++  EXPECT_LT(fast_at_165.fps, 56.0);
++  // A whole multiple without jitter is where it worked
++  const auto at_120 = simulate(120.0, 60.0, 60.0, upstream_slack(60.0), 0.0);
++  EXPECT_LT(at_120.missed, 0.005);
++  // And 2 ms of jitter at 120 Hz already lost a fifth
++  const auto jittered_120 = simulate(120.0, 60.0, 60.0, upstream_slack(60.0), 2.0);
++  EXPECT_GT(jittered_120.missed, 0.10);
++}
++
++TEST(PyrovisionWlrCapture, AsksForTheFirstFrameOutrightAndThenForChanges) {
++  using enum wlr::request_e;
++  const auto state = [](bool pending, bool pending_with_damage, bool requested_cursor, bool have_frame, bool refresh_wanted) {
++    return wlr::request_state_t {pending, pending_with_damage, requested_cursor, have_frame, refresh_wanted};
++  };
++
++  EXPECT_EQ(wlr::next_request(state(false, false, false, false, false), true, true), copy);
++  EXPECT_EQ(wlr::next_request(state(false, false, true, true, false), true, true), copy_with_damage);
++
++  // Paced capture asks outright every time
++  EXPECT_EQ(wlr::next_request(state(false, false, true, true, false), true, false), copy);
++}
++
++TEST(PyrovisionWlrCapture, KeepsARequestThatOutlivedATimeout) {
++  using enum wlr::request_e;
++  // A still picture: the request for the next change outlives one timeout after another
++  const wlr::request_state_t waiting {true, true, true, true, false};
++  EXPECT_EQ(wlr::next_request(waiting, true, true), keep);
++  EXPECT_EQ(wlr::next_request(waiting, true, true), keep);
++  // A paced copy that didn't answer in time (an output that stopped committing) is kept as well
++  EXPECT_EQ(wlr::next_request({true, false, true, true, false}, true, false), keep);
++}
++
++TEST(PyrovisionWlrCapture, ReplacesAPendingRequestWhenTheCursorIsToggledOnAStillPicture) {
++  using enum wlr::request_e;
++  // The cursor is switched off, which damages nothing: the pending request would answer with the
++  // cursor in the picture, so it gives way to a plain copy
++  EXPECT_EQ(wlr::next_request({true, true, true, true, false}, false, true), copy);
++  // That copy was made with the new setting and is kept in turn, then changes are asked for again
++  EXPECT_EQ(wlr::next_request({true, false, false, true, false}, false, true), keep);
++  EXPECT_EQ(wlr::next_request({false, false, false, true, false}, false, true), copy_with_damage);
++  // And back on
++  EXPECT_EQ(wlr::next_request({true, true, false, true, false}, true, true), copy);
++  // Paced capture replaces a request that did not answer in time the same way
++  EXPECT_EQ(wlr::next_request({true, false, true, true, false}, false, false), copy);
++}
++
++TEST(PyrovisionWlrCapture, AsksOutrightWhenTheCursorIsToggledBetweenRequests) {
++  using enum wlr::request_e;
++  // A frame with the cursor was delivered and nothing is pending; the cursor is switched off
++  EXPECT_EQ(wlr::next_request({false, false, true, true, false}, false, true), copy);
++  // That copy was made without the cursor: changes are asked for again and kept over timeouts
++  EXPECT_EQ(wlr::next_request({false, false, false, true, false}, false, true), copy_with_damage);
++  EXPECT_EQ(wlr::next_request({true, true, false, true, false}, false, true), keep);
++}
++
++TEST(PyrovisionWlrCapture, AsksOutrightAfterARequestThatCouldNotBeWithdrawn) {
++  using enum wlr::request_e;
++  // The cursor is switched off while a request made with it is out, whose buffer is still being
++  // set up so it can't be withdrawn: the caller keeps it and the setting it remembers
++  EXPECT_EQ(wlr::next_request({true, true, true, true, false}, false, true), copy);
++  // The old request is answered with the cursor in the picture: bring the picture up to date
++  EXPECT_EQ(wlr::next_request({false, false, true, true, false}, false, true), copy);
++}
++
++TEST(PyrovisionWlrCapture, AJoiningConsumerGetsAPictureNow) {
++  using enum wlr::request_e;
++  // A client joins a still desktop: the request waiting for damage gives way to a plain copy
++  EXPECT_EQ(wlr::next_request({true, true, true, true, true}, true, true), copy);
++  // A plain copy already out answers soon enough
++  EXPECT_EQ(wlr::next_request({true, false, true, true, true}, true, true), keep);
++  // Nothing out: a plain copy, not a request for the next change
++  EXPECT_EQ(wlr::next_request({false, false, true, true, true}, true, true), copy);
++  // Paced capture asks outright anyway
++  EXPECT_EQ(wlr::next_request({false, false, true, true, true}, true, false), copy);
++}
++
++TEST(PyrovisionWlrCapture, TheTrackerRemembersWhatEachRequestCarried) {
++  using enum wlr::request_e;
++  wlr::request_tracker_t tracker;
++  // The first frame outright, then changes
++  EXPECT_EQ(tracker.decide(false, false, true, true), copy);
++  tracker.made(copy, true);
++  tracker.delivered();
++  EXPECT_EQ(tracker.decide(false, false, true, true), copy_with_damage);
++  tracker.made(copy_with_damage, true);
++
++  // A client joins while that request waits for damage: a plain copy replaces it, and asking for
++  // it satisfies the refresh
++  tracker.refresh();
++  EXPECT_EQ(tracker.decide(true, true, true, true), copy);
++  tracker.made(copy, true);
++  EXPECT_FALSE(tracker.refresh_wanted);
++  tracker.delivered();
++  EXPECT_EQ(tracker.decide(false, false, true, true), copy_with_damage);
++  tracker.made(copy_with_damage, true);
++
++  // The cursor is switched off while that request can't be withdrawn: it is kept, and what the
++  // tracker remembers doesn't change, so the next request after its answer is a plain copy
++  EXPECT_EQ(tracker.decide(true, true, false, true), copy);
++  tracker.made(keep, false);  // cancel() failed: kept
++  EXPECT_TRUE(tracker.requested_cursor);
++  tracker.delivered();
++  EXPECT_EQ(tracker.decide(false, false, false, true), copy);
++  tracker.made(copy, false);
++  EXPECT_FALSE(tracker.requested_cursor);
++}
++
++TEST(PyrovisionWlrCapture, ARefreshWhileAPlainCopyIsOutAsksOnceMore) {
++  using enum wlr::request_e;
++  wlr::request_tracker_t tracker;
++  tracker.made(copy, true);
++  tracker.delivered();
++  tracker.made(copy, true);  // a plain copy out (a cursor change, say)
++  tracker.refresh();
++  // It answers soon enough, so it is kept; the refresh is still owed, and the next request is a
++  // plain copy too (one copy more than needed, on a client joining at that moment)
++  EXPECT_EQ(tracker.decide(true, false, true, true), keep);
++  tracker.made(keep, true);
++  EXPECT_TRUE(tracker.refresh_wanted);
++  tracker.delivered();
++  EXPECT_EQ(tracker.decide(false, false, true, true), copy);
++  tracker.made(copy, true);
++  EXPECT_EQ(tracker.decide(false, false, true, true), copy_with_damage);
++}
++
++TEST(PyrovisionWlrCapture, NoSleepWhileARequestIsOut) {
++  constexpr std::chrono::nanoseconds delay = 16ms;
++  const clock_t_::time_point now {1s};
++  // A request kept over a timeout is waited for again at once, whatever the budget says
++  EXPECT_EQ(wlr::wait_before_request(true, now + 4ms, now, delay), std::nullopt);
++  EXPECT_EQ(wlr::wait_before_request(false, now + 4ms, now, delay), now + 4ms);
++  EXPECT_EQ(wlr::wait_before_request(false, now - 4ms, now, delay), std::nullopt);
++  EXPECT_EQ(wlr::wait_before_request(false, now + 1h, now, delay), std::nullopt);
++}
++
++TEST(PyrovisionWlrCapture, ARefreshChangeAtTheSameSizeDecidesAgain) {
++  // 165 Hz to 60 Hz (or back): the capture starts again and decides at the new refresh
++  EXPECT_TRUE(wlr::needs_new_decision(165000, 60000));
++  EXPECT_TRUE(wlr::needs_new_decision(60000, 165000));
++  EXPECT_TRUE(wlr::needs_new_decision(0, 60000));  // a refresh the init didn't have yet
++  // The same mode sent again, or none
++  EXPECT_FALSE(wlr::needs_new_decision(165000, 165000));
++  EXPECT_FALSE(wlr::needs_new_decision(165000, 0));
++}
++
++TEST(PyrovisionWlrCapture, AStillDesktopKeepsTheCaptureLoopResponsive) {
++  // Event-driven capture returns to its caller (display switches, joining clients, the stream's
++  // end) at least every 50 ms on a still desktop; a paced copy answers within a refresh
++  EXPECT_EQ(wlr::dispatch_timeout(true), 50ms);
++  EXPECT_EQ(wlr::dispatch_timeout(false), 1000ms);
++}
+-- 
+2.56.0
+

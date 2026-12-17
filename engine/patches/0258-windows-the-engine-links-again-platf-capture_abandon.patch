@@ -1,0 +1,123 @@
+From 501fc00e574ab4aea2c0a864d3a153419dd2aee8 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:41:11 +0000
+Subject: [PATCH] windows: the engine links again: platf::capture_abandoned is
+ a pointer
+
+Patch 0238 made platf::capture_abandoned an inline thread_local
+std::function. MinGW's GCC emits the TLS init function of such a
+dynamically initialised inline thread_local in every object that includes
+platform/common.h and does not fold them, so the Windows engine's link
+failed with 57 "multiple definition of `TLS init function for
+platf::capture_abandoned'" (first seen 2026-12-13 in the first Windows
+build since 0238).
+
+The thread-local is now a constant-initialised pointer, nullptr by
+default, so no TLS init function exists. captureThread keeps the check in
+its own frame and points the thread-local at it; the fail_guard declared
+after it clears the pointer before the check goes. portalgrab.cpp calls
+through the pointer and still copies the check on the waiting thread.
+test_pyrovision_capture_abandoned.py follows the new text.
+---
+ src/platform/common.h                           | 9 +++++++--
+ src/platform/linux/portalgrab.cpp               | 4 ++--
+ src/video.cpp                                   | 4 +++-
+ tests/unit/test_pyrovision_capture_abandoned.py | 8 ++++----
+ 4 files changed, 16 insertions(+), 9 deletions(-)
+
+diff --git a/src/platform/common.h b/src/platform/common.h
+index c7be2bb..f6b099d 100644
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -832,9 +832,14 @@ namespace platf {
+    * its capture any more (every stream it served has ended). A platform wait with no end of its
+    * own (the XDG portal's requests, which GNOME's and KDE's share dialogs answer only when
+    * someone clicks) polls it, so a stream that ends during the wait can join the thread before
+-   * its 10 s join deadline traps. Empty on every other thread.
++   * its 10 s join deadline traps. nullptr on every other thread.
++   * Pyrovision 0258: a pointer to the capture thread's own check, constant-initialised: MinGW's
++   * GCC puts the TLS init function of a dynamically initialised inline thread_local (the
++   * std::function itself) in every object that includes this header, and the Windows engine's
++   * link then fails with "multiple definition of `TLS init function for
++   * platf::capture_abandoned'".
+    */
+-  inline thread_local std::function<bool()> capture_abandoned;
++  inline thread_local const std::function<bool()> *capture_abandoned = nullptr;
+ 
+   /**
+    * @brief Name the current thread for use with development tools.
+diff --git a/src/platform/linux/portalgrab.cpp b/src/platform/linux/portalgrab.cpp
+index 25e5ce8..ae32899 100644
+--- a/src/platform/linux/portalgrab.cpp
++++ b/src/platform/linux/portalgrab.cpp
+@@ -275,7 +275,7 @@ namespace portal {
+     // Pyrovision 0238: the capture thread that asks lost its last stream, so it wants nothing more
+     // from the portal (empty on every other thread)
+     static bool capture_abandoned() {
+-      return platf::capture_abandoned && platf::capture_abandoned();
++      return platf::capture_abandoned && (*platf::capture_abandoned)();
+     }
+ 
+     // allow_start_timeout: Start and SelectSources may go unanswered for DBUS_RESPONSE_TIMEOUT_SECONDS
+@@ -970,7 +970,7 @@ namespace portal {
+       // e.g. a TV that gave up waiting for the picture); the session joined that thread, so until
+       // then its 10 s join deadline raised SIGTRAP and the engine dumped core, ending every other
+       // stream. The check is thread-local: copied here, on the waiting thread.
+-      const std::function<bool()> abandoned = platf::capture_abandoned;
++      const std::function<bool()> abandoned = platf::capture_abandoned ? *platf::capture_abandoned : std::function<bool()> {};
+       response_wait_stop_t stop {response->loop, mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr, response_wait_stop_token, abandoned ? &abandoned : nullptr};
+       // Pyrovision 0232: checked every 100 ms, and the wait is not entered once the engine is
+       // stopping: a stop while main waited here (platf::init, the encoder probe) left it blocked
+diff --git a/src/video.cpp b/src/video.cpp
+index c37480e..3857285 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -3459,9 +3459,11 @@ namespace video {
+ 
+     // Pyrovision 0238: end_capture_async() stops the queue before it joins this thread, so a
+     // portal request this thread waits on (refresh_displays(), the display) ends with it
+-    platf::capture_abandoned = [capture_ctx_queue]() {
++    // Pyrovision 0258: the check lives in this frame; the thread-local holds its address
++    const std::function<bool()> capture_abandoned_check = [capture_ctx_queue]() {
+       return !capture_ctx_queue->running();
+     };
++    platf::capture_abandoned = &capture_abandoned_check;
+     auto clear_capture_abandoned = util::fail_guard([]() {
+       platf::capture_abandoned = nullptr;
+     });
+diff --git a/tests/unit/test_pyrovision_capture_abandoned.py b/tests/unit/test_pyrovision_capture_abandoned.py
+index db8b2a9..d12280c 100644
+--- a/tests/unit/test_pyrovision_capture_abandoned.py
++++ b/tests/unit/test_pyrovision_capture_abandoned.py
+@@ -40,16 +40,16 @@ def check(condition, message):
+ 
+ 
+ common = read("src/platform/common.h")
+-check("inline thread_local std::function<bool()> capture_abandoned;" in common,
++check("inline thread_local const std::function<bool()> *capture_abandoned = nullptr;" in common,
+       "platform/common.h: platf::capture_abandoned, a thread-local check")
+ 
+ video = read("src/video.cpp")
+ capture = body(video, "  void captureThread(\n", "  void captureThreadSync() {")
+-check("platf::capture_abandoned = [capture_ctx_queue]() {\n      return !capture_ctx_queue->running();\n    };" in capture,
++check("const std::function<bool()> capture_abandoned_check = [capture_ctx_queue]() {\n      return !capture_ctx_queue->running();\n    };\n    platf::capture_abandoned = &capture_abandoned_check;" in capture,
+       "video.cpp: captureThread sets capture_abandoned to the stopped capture queue")
+ check("platf::capture_abandoned = nullptr;" in capture,
+       "video.cpp: captureThread clears capture_abandoned when it returns")
+-set_at = capture.find("platf::capture_abandoned = [capture_ctx_queue]")
++set_at = capture.find("platf::capture_abandoned = &capture_abandoned_check;")
+ first_wait = capture.find("refresh_displays(encoder")
+ check(0 <= set_at < first_wait, "video.cpp: capture_abandoned is set before the first refresh_displays()")
+ end = body(video, "  void end_capture_async(capture_thread_async_ctx_t &capture_thread_ctx) {", "\n  }\n")
+@@ -66,7 +66,7 @@ check("response_wait_engine_stopping(ctx)" in stop_requested and "(*ctx->abandon
+ check("if (response_wait_stop_requested(ctx)) {" in body(portal, "static gboolean response_wait_check_stop_cb(gpointer user_data) {", "return G_SOURCE_CONTINUE;"),
+       "portalgrab.cpp: the poll quits the wait when it is no longer wanted")
+ wait = body(portal, "static GVariant *dbus_response_wait(struct dbus_response_t *response, guint timeout_seconds) {", "return response->response;")
+-copy_at = wait.find("const std::function<bool()> abandoned = platf::capture_abandoned;")
++copy_at = wait.find("const std::function<bool()> abandoned = platf::capture_abandoned ? *platf::capture_abandoned : std::function<bool()> {};")
+ pass_at = wait.find("response_wait_stop_token, abandoned ? &abandoned : nullptr};")
+ skip_at = wait.find("if (!response_wait_stop_requested(&stop)) {")
+ run_at = wait.find("g_main_loop_run(response->loop);")
+-- 
+2.56.1
+

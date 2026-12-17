@@ -1,0 +1,133 @@
+From a562a321ac89888a85a4433940817e34fb6fd7ce Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:32:24 +0000
+Subject: [PATCH 201/203] video: the Linux encoder probe cache keys the GPU,
+ not "platform-default"
+
+The probe cache's Linux adapter identity was the constant "platform-default",
+so codecs probed on one GPU (AV1 on the card) were trusted on another (an iGPU
+without AV1 encode) after the render device or the streamed output moved, and
+an AV1 session could fail at its start. The identity is now the PCI address
+and vendor:device ids of the GPU the encoder opens (resolve_render_device())
+and of the GPU that scans out the streamed output, which a KMS capture encodes
+on (render_device.h probe_adapter_identity): "render pci=0000:03:00.0
+id=1002:7550|scanout pci=0000:03:00.0 id=1002:7550". Node numbers are left
+out, so a boot that swaps renderD128 and renderD129 keeps the key. A node
+sysfs doesn't know keys by its path; no node keys "none".
+
+Test: test_render_device ProbeCacheKeyChangesWithTheGpu (fake two-GPU sysfs).
+
+---
+ src/platform/linux/render_device.h            | 27 +++++++++++++++++++
+ src/video.cpp                                 | 12 +++++++++
+ .../platform/linux/test_render_device.cpp     | 26 ++++++++++++++++++
+ 3 files changed, 65 insertions(+)
+
+diff --git a/src/platform/linux/render_device.h b/src/platform/linux/render_device.h
+index 658ef8d..3eb62fd 100644
+--- a/src/platform/linux/render_device.h
++++ b/src/platform/linux/render_device.h
+@@ -372,4 +372,31 @@ namespace platf::drm_topology {
+       return std::nullopt;
+     }
+   };
++
++  /// Pyrovision 0201: one GPU for the encoder probe cache's key: "pci=0000:03:00.0 id=1002:7550"
++  /// (stable across boots, unlike node numbers), "node=<path>" when sysfs doesn't know it (a
++  /// Vulkan device name in adapter_name, a container), "none" without a node.
++  inline std::string gpu_identity(const std::string &node, const roots_t &roots = {}) {
++    if (node.empty()) {
++      return "none";
++    }
++    const auto device = device_of_node(node, roots);
++    auto pci = device.empty() ? std::string {} : pci_slot(device);
++    if (pci.empty()) {
++      pci = by_path_pci(node);
++    }
++    const auto ids = device.empty() ? std::string {} : pci_ids(device);
++    if (pci.empty() && ids.empty()) {
++      return "node=" + node;
++    }
++    return "pci=" + pci + " id=" + ids;
++  }
++
++  /// Pyrovision 0201: the Linux adapter identity of the encoder probe cache: the GPU the encoder
++  /// opens (@p render_node, resolve_render_device()) and the GPU that scans out the streamed
++  /// output (a KMS capture encodes on that card, not on the render device).
++  inline std::string probe_adapter_identity(const std::string &render_node, std::string_view output_name, const roots_t &roots = {}) {
++    const auto scanout = output_render_device(output_name, physical_gpus(roots));
++    return "render " + gpu_identity(render_node, roots) + "|scanout " + gpu_identity(scanout.path, roots);
++  }
+ }  // namespace platf::drm_topology
+diff --git a/src/video.cpp b/src/video.cpp
+index 3aa8c3c..b8a9084 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -69,6 +69,7 @@ extern "C" {
+ #endif
+ #ifdef __linux__
+   #include "platform/linux/display_backend.h"
++  #include "platform/linux/render_device.h"
+ #endif
+ #if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
+   #include "platform/linux/pyrovision_vaapi_rate.h"
+@@ -707,11 +708,22 @@ namespace video {
+           !active_output.empty() && display_device::output_is_active(active_output) ?
+             active_output :
+             std::string {},
++  #ifdef __linux__
++        // Pyrovision 0201: the GPU the encoder opens and the streamed output's GPU (what KMS
++        // encodes on), by PCI address and ids, instead of one constant: codecs probed on one
++        // GPU (AV1 on the card) are not trusted on another (an iGPU without AV1)
++        .adapter_identity = probe_adapter_identity_t {
++          .identity = platf::drm_topology::probe_adapter_identity(platf::resolve_render_device(), config::get_active_output_name()),
++          .source = "linux-render-device",
++          .resolved = true,
++        },
++  #else
+         .adapter_identity = probe_adapter_identity_t {
+           .identity = "platform-default",
+           .source = "platform-default",
+           .resolved = true,
+         },
++  #endif
+       };
+ #endif
+     }
+diff --git a/tests/unit/platform/linux/test_render_device.cpp b/tests/unit/platform/linux/test_render_device.cpp
+index 467911e..0a7ef39 100644
+--- a/tests/unit/platform/linux/test_render_device.cpp
++++ b/tests/unit/platform/linux/test_render_device.cpp
+@@ -238,3 +238,29 @@ TEST_F(RenderDevice, TheChoiceIsKeptUntilChosenAgainOrAdapterNameChanges) {
+   EXPECT_FALSE(kept.current->warning.empty());
+   EXPECT_FALSE(kept.kept(""));
+ }
++
++// Pyrovision 0201: the encoder probe cache's Linux adapter identity follows the GPU
++TEST_F(RenderDevice, ProbeCacheKeyChangesWithTheGpu) {
++  two_gpus("connected", "disconnected", false);
++  const auto card = platf::drm_topology::probe_adapter_identity(node("renderD128"), "DP-1", roots());
++  EXPECT_EQ(card, "render pci=0000:03:00.0 id=1002:7550|scanout pci=0000:03:00.0 id=1002:7550");
++  // The encoder on the iGPU: another key, though the output is the same
++  const auto igpu = platf::drm_topology::probe_adapter_identity(node("renderD129"), "DP-1", roots());
++  EXPECT_NE(igpu, card);
++  EXPECT_EQ(igpu, "render pci=0000:7c:00.0 id=1002:13c0|scanout pci=0000:03:00.0 id=1002:7550");
++  // The streamed output on the iGPU (KMS encodes there): another key, though the render node is the same
++  EXPECT_NE(platf::drm_topology::probe_adapter_identity(node("renderD128"), "HDMI-A-1", roots()), card);
++  // A by-path pin names its PCI address even where the link does not resolve (an address no real
++  // machine has, so the host's own /dev/dri/by-path cannot answer: the dev PC's card is at 03:00.0)
++  EXPECT_EQ(platf::drm_topology::gpu_identity("/dev/dri/by-path/pci-0000:ff:1f.7-render", roots()), "pci=0000:ff:1f.7 id=");
++  EXPECT_EQ(platf::drm_topology::gpu_identity(node("renderD128"), roots()), "pci=0000:03:00.0 id=1002:7550");
++  // The node numbers swap at the next boot: the key still follows the GPU
++  std::filesystem::remove_all(root);
++  SetUp();
++  gpu("card1", "disconnected", "renderD128", "HDMI-A-1", "0000:7c:00.0", "0x13c0", false, 1, 128);
++  gpu("card2", "connected", "renderD129", "DP-1", "0000:03:00.0", "0x7550", true, 2, 129);
++  EXPECT_EQ(platf::drm_topology::probe_adapter_identity(node("renderD129"), "DP-1", roots()), card);
++  // Unknown to sysfs, or no node at all
++  EXPECT_EQ(platf::drm_topology::gpu_identity("AMD Radeon", roots()), "node=AMD Radeon");
++  EXPECT_EQ(platf::drm_topology::gpu_identity("", roots()), "none");
++}
+-- 
+2.56.0
+

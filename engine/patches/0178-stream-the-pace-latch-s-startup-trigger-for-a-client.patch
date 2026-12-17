@@ -1,0 +1,1088 @@
+From 159f8d20a5324a9526058d4c8164fd63ca20db71 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 21:01:37 +0000
+Subject: [PATCH 178/178] stream: the pace latch's startup trigger for a client
+ without FEC reports
+
+Pyrovision (N6, patch 0178; README row 0178). A client without FEC reports
+whose library (moonlight-common-c) gets no whole frame re-asks for a keyframe
+once every 120 dropped frames, about 2 s apart at 60 fps, so the repeated-
+request trigger (two requests under 500 ms apart, after Rubylight's
+keyframe_loss.rs) first acts 10-14 s in, and the client may end the stream at
+its own 10 s without a frame first (loopback run-068).
+
+The latch now also latches, for such a client only, at the second request on
+the library's cadence: each 114-140 frames sent after the stream's first
+keyframe (the first request) or after the request before it, with a keyframe
+sent in between, outside the host-change and startup windows, within 10 s of
+the first keyframe: 240 frames, 4.0 s at 60 fps. Any other request ends the
+start for good, and so do more than 140 frames without one: an off-cadence
+request has another cause (a frame lost on a link that delivers, a decoder
+reset, a renderer recreated, a decoder queue). Clients with reports and
+Rubylight's own rules are unchanged; startup_trigger(false) is release 44,
+for the sim's comparison.
+
+Tests: the burst latch's startup cases (60, 30 and 120 fps, reports, the
+option, a lost first keyframe, the cadence's bounds, the 10 s bound, an
+unanswered request, the decoder's re-ask, the host's window, every pair of
+requests in the first 600 frames, isolated requests, static content at 20
+fps, a re-init ask after the host's keyframe, no sustain); the sim's client
+without reports that follows the library, arm N, the no-new-latch arms and
+isolated requests on a clean link against release 44, and the exposure the
+cadence leaves; a wiring check that the trigger is only reached for a client
+without reports, on the cadence, through the wired signals.
+
+Written after Rubylight's keyframe_loss.rs (https://github.com/RamazanKara/Rubylight,
+RamazanKara, GPL-3.0-only); the startup trigger is Pyrovision's.
+
+---
+ src/pyrovision_burst_latch.h                  |  83 +++-
+ tests/unit/test_pyrovision_burst_latch.cpp    | 288 ++++++++++++
+ ...est_pyrovision_link_rate_signals_wiring.py |  16 +
+ tests/unit/test_pyrovision_link_rate_sim.cpp  | 431 +++++++++++++++++-
+ 4 files changed, 814 insertions(+), 4 deletions(-)
+
+diff --git a/src/pyrovision_burst_latch.h b/src/pyrovision_burst_latch.h
+index dba08c9..69dd5a9 100644
+--- a/src/pyrovision_burst_latch.h
++++ b/src/pyrovision_burst_latch.h
+@@ -28,6 +28,20 @@
+  *   reported unrecoverable within loss_window (a frame the socket refused counts too, and a report
+  *   on a refused frame is not counted again); a keyframe the socket refused; a repeated request
+  *   after a keyframe went out, from a client without FEC reports.
++ * - **Startup trigger (Pyrovision, 0178; not Rubylight's)**: a client without FEC reports whose
++ *   requests at the start follow only the client library's drop limit latches at the second. The
++ *   library (moonlight-common-c) asks once every 120 frames it drops while no frame comes whole
++ *   (VideoDepacketizer.c's CONSECUTIVE_DROP_LIMIT; 2 s at 60 fps, more on a slower sender), so the
++ *   500 ms repeat misses a link too slow for any keyframe until the client ends the stream at its
++ *   own 10 s without a whole frame (VideoStream.c's FIRST_FRAME_TIMEOUT_SEC). A request counts when
++ *   it comes startup_cadence_min to startup_cadence_max frames sent after the stream's first
++ *   keyframe (the first) or after the request before it (each later one), with a keyframe sent in
++ *   between, outside the windows, within startup_span of the first keyframe. Any other request
++ *   ends the start for good, and so do startup_cadence_max frames sent without one: a request off
++ *   the cadence has another cause (a frame lost on a link that delivers, a decoder reset, a
++ *   decoder queue, a renderer recreated), and a client that went quiet got its frames. Two
++ *   requests on the cadence by chance (the first about 2 s after the first keyframe, the second
++ *   about 2 s after it) look the same from here and latch: row 0178 states it.
+  * - **States (the owner's rule, 2026-11-10, in place of Rubylight's kinds)**: the first trigger
+  *   latches **provisional** (every frame paced) whatever the trigger and whenever it comes; more
+  *   loss meanwhile only restarts the clock. After provisional_lift and lift_frames clean it is
+@@ -38,7 +52,8 @@
+  * Written after Rubylight's rust/core/src/keyframe_loss.rs (https://github.com/RamazanKara/Rubylight,
+  * by RamazanKara, the original author of Rubylight, formerly Butterpollo; GPL-3.0-only): its
+  * triggers, windows and constants. Modified by Pyrovision, November 2026: the owner's states in
+- * place of its startup/send/sustained kinds, no loss memory across sessions, and the guard. Pure:
++ * place of its startup/send/sustained kinds, no loss memory across sessions, the guard, and the
++ * startup trigger for clients without reports (0178), which keyframe_loss.rs doesn't have. Pure:
+  * no clock or I/O, the caller passes everything. Not thread-safe: the owner holds a lock.
+  */
+ #pragma once
+@@ -84,6 +99,22 @@ namespace pyrovision_burst_latch {
+   /// Frames the socket refused, remembered so the client's report on one isn't counted again
+   inline constexpr std::size_t refused_kept = 16;
+ 
++  // --- Pyrovision (0178): the startup trigger for a client without FEC reports ---
++
++  /// This many requests at the start, each on the library's cadence, latch...
++  inline constexpr std::uint32_t startup_requests = 2;
++  /// ...each this many frames sent or more after the stream's first keyframe (its own frame
++  /// included) or after the request before it: the library's CONSECUTIVE_DROP_LIMIT (120), less a
++  /// request that waited less in the queue than the one before...
++  inline constexpr std::uint32_t startup_cadence_min = 114;
++  /// ...and at most this many (120 and the frames sent while the request's frame and the request
++  /// itself travel: 20 frames, 333 ms at 60 fps). More frames without a request end the start: the
++  /// library would have asked, so it has its frames...
++  inline constexpr std::uint32_t startup_cadence_max = 140;
++  /// ...within this long of the stream's first keyframe (the client library ends a stream that
++  /// shows no whole frame in 10 s: past it, a client still there has its frames)
++  inline constexpr duration startup_span = 10s;
++
+   // --- The guard ---
+ 
+   /// A large frame's window is at least this long...
+@@ -198,6 +229,7 @@ namespace pyrovision_burst_latch {
+     keyframe_refused,  ///< the host's socket refused a keyframe
+     frames_refused,  ///< three frames lost, the last of them refused by the host's socket
+     repeated_request,  ///< a client without reports asked again after a keyframe went out
++    startup_requests,  ///< 0178: a client without reports asked again at the start, startup_requests times
+   };
+ 
+   inline std::string_view trigger_name(const trigger_e t) {
+@@ -207,6 +239,7 @@ namespace pyrovision_burst_latch {
+       case trigger_e::keyframe_refused: return "a keyframe was lost on send";
+       case trigger_e::frames_refused: return "three frames were lost within two seconds, on send";
+       case trigger_e::repeated_request: return "the client asked again for a keyframe that was sent";
++      case trigger_e::startup_requests: return "the client asked again at the start for keyframes that were sent";
+     }
+     return "";
+   }
+@@ -255,6 +288,14 @@ namespace pyrovision_burst_latch {
+       lift_frames_from_loss_ = yes;
+     }
+ 
++    /**
++     * 0178: the startup trigger for a client without reports (the default). False leaves it out
++     * (release 44), for the sim's comparison
++     */
++    void startup_trigger(const bool yes) {
++      startup_trigger_ = yes;
++    }
++
+     /// The last request can't be answered with a keyframe (an intra-only codec): the next
+     /// keyframe is not its answer (keyframe_loss.rs's unanswerable)
+     void unanswerable() {
+@@ -282,12 +323,21 @@ namespace pyrovision_burst_latch {
+     void sent(const std::uint32_t frame, const bool keyframe, const keyframe_e why, const time_point now) {
+       ++frames_;
+       last_sent_ = frame;
++      // 0178: frames sent since the client last asked (from the stream's first keyframe on, its
++      // own frame included; more than the cadence allows ends the start at the next request)
++      if (first_keyframe_sent_ || keyframe) {
++        startup_frames_ = std::min<std::uint32_t>(startup_frames_ + 1, startup_cadence_max + 1);
++        startup_keyframe_ = startup_keyframe_ || keyframe;
++      }
+       if (!keyframe) {
+         since_keyframe_ = std::min<std::uint32_t>(since_keyframe_ + 1, UINT32_MAX - 1);
+         return;
+       }
+       const bool first = !first_keyframe_sent_;
+       first_keyframe_sent_ = true;
++      if (first) {
++        first_keyframe_at_ = now;
++      }
+       const bool requested = std::exchange(request_pending_, false);
+       if (why == keyframe_e::host) {
+         host_change_ = window_t {frame, now + host_change_window};
+@@ -367,6 +417,9 @@ namespace pyrovision_burst_latch {
+       const bool overflow = keyframe_since_request_ && since_keyframe_ >= decode_queue && soon;
+       keyframe_since_request_ = false;
+       request_pending_ = true;
++      // 0178: on the library's cadence, or the start is over. A decoder queue's request (overflow)
++      // comes within 500 ms of the one before, so never on it
++      const bool on_cadence = startup_on_cadence(now, host_change_ && now < host_change_->until);
+       if (host_change_ && now < host_change_->until) {
+         // The request reacts to the host's change: the next pair, after the window, can show a loss
+         last_request_.reset();
+@@ -381,6 +434,14 @@ namespace pyrovision_burst_latch {
+           r.change = trigger(trigger_e::repeated_request, *keyframe, now);
+         }
+       }
++      // 0178: at the start, a client without reports whose every request came on the library's
++      // cadence has no whole frame. In the provisional state it only restarts the clean time. A
++      // request on the cadence (114 frames or more after the last) is never 0171's repeat above
++      if (enabled_ && !reports_ && startup_trigger_ && on_cadence && ++startup_asks_ >= startup_requests) {
++        if (const auto keyframe = newest_keyframe()) {
++          r.change = trigger(trigger_e::startup_requests, *keyframe, now);
++        }
++      }
+       return r;
+     }
+ 
+@@ -409,6 +470,20 @@ namespace pyrovision_burst_latch {
+       return std::uint32_t(a - b) < (1u << 31);
+     }
+ 
++    /// 0178: whether a request made @p now is on the library's cadence (see startup_cadence_min);
++    /// one that isn't ends the start
++    bool startup_on_cadence(const time_point now, const bool in_window) {
++      const bool after_keyframe = std::exchange(startup_keyframe_, false);
++      const auto frames = std::exchange(startup_frames_, 0u);
++      if (startup_over_ || !first_keyframe_at_) {
++        return false;
++      }
++      const bool on = after_keyframe && !in_window && frames >= startup_cadence_min && frames <= startup_cadence_max &&
++                      now - *first_keyframe_at_ < startup_span;
++      startup_over_ = !on;
++      return on;
++    }
++
+     /// The provisional latch's clean time starts again (and, counting lift frames from the last
+     /// loss, its frames)
+     void restart_clean(const time_point now) {
+@@ -520,6 +595,12 @@ namespace pyrovision_burst_latch {
+ 
+     bool enabled_ = false;
+     bool reports_ = false;
++    bool startup_trigger_ = true;  ///< 0178's default
++    std::optional<time_point> first_keyframe_at_;  ///< 0178: the stream's first keyframe
++    std::uint32_t startup_frames_ = 0;  ///< 0178: frames sent since the last request (at most startup_cadence_max + 1)
++    bool startup_keyframe_ = false;  ///< 0178: a keyframe went out since the last request
++    bool startup_over_ = false;  ///< 0178: a request came off the cadence
++    std::uint32_t startup_asks_ = 0;  ///< 0178: requests on the cadence
+     bool lift_frames_from_loss_ = true;  ///< D-3 (0175's default)
+     state_e state_ = state_e::none;
+     std::uint64_t frames_ = 0;
+diff --git a/tests/unit/test_pyrovision_burst_latch.cpp b/tests/unit/test_pyrovision_burst_latch.cpp
+index 0562f09..4e1b7b5 100644
+--- a/tests/unit/test_pyrovision_burst_latch.cpp
++++ b/tests/unit/test_pyrovision_burst_latch.cpp
+@@ -882,3 +882,291 @@ TEST(PyrovisionBurstGuard, AnOccasionalSceneCutIsGuarded) {
+   EXPECT_EQ(cuts_guarded, 4);
+   EXPECT_EQ(g.yielded(), 0u);
+ }
++
++// --- 0178: the startup trigger for a client without reports (Pyrovision's, not keyframe_loss.rs's) ---
++
++namespace {
++  /// A sender at any frame rate, and a client library that asks for a keyframe every 120 frames it
++  /// drops while none comes whole (moonlight-common-c's CONSECUTIVE_DROP_LIMIT): the host answers
++  /// each request with a keyframe at its next frame
++  struct startup_rig_t {
++    bl::latch_t latch;
++    bl::duration frame_period;
++    bl::time_point base = bl::time_point {} + std::chrono::hours(1);
++    std::uint32_t frame = 0;
++    bl::time_point now = base;
++    bool answer = false;
++    std::optional<bl::change_t> change;  ///< the first change a request made
++    std::optional<bl::time_point> changed_at;
++
++    explicit startup_rig_t(const bool reports = false, const bl::duration p = period):
++        latch {true, reports},
++        frame_period {p} {}
++
++    /// Sends one frame (a keyframe at the stream's start and after a request)
++    void send(const bool keyframe = false, const bl::keyframe_e why = bl::keyframe_e::client) {
++      ++frame;
++      now = base + frame_period * frame;
++      const bool key = keyframe || frame == 1 || std::exchange(answer, false);
++      latch.sent(frame, key, why, now);
++    }
++
++    void run(const int n) {
++      for (int i = 0; i < n; ++i) {
++        send();
++      }
++    }
++
++    bl::request_t ask() {
++      const auto r = latch.requested(now);
++      if (r.change && !change) {
++        change = r.change;
++        changed_at = now;
++      }
++      answer = true;
++      return r;
++    }
++
++    double seconds() const {
++      return changed_at ? std::chrono::duration<double>(*changed_at - base).count() : -1;
++    }
++  };
++
++  /// The library on a link that delivers no frame whole: a request every 120 frames, @p asks times
++  void no_frame_comes_whole(startup_rig_t &r, const int asks) {
++    for (int i = 0; i < asks; ++i) {
++      r.run(120);
++      r.ask();
++    }
++  }
++}  // namespace
++
++TEST(PyrovisionBurstLatch, Row0178AClientWithoutReportsLatchesAtItsSecondRequestAtTheStart) {
++  // The target: the second request after a keyframe, 240 frames in: 4.0 s at 60 fps, 8.0 s at 30,
++  // 2.0 s at 120 (the library counts frames, so the trigger does)
++  for (const auto &[p, at] : std::vector<std::pair<bl::duration, double>> {
++         {std::chrono::microseconds(16667), 4.0}, {std::chrono::microseconds(33333), 8.0}, {std::chrono::microseconds(8333), 2.0}}) {
++    startup_rig_t r {false, p};
++    no_frame_comes_whole(r, 1);
++    EXPECT_FALSE(r.change) << "one request is one lost keyframe or frame";
++    no_frame_comes_whole(r, 1);
++    ASSERT_TRUE(r.change);
++    EXPECT_EQ(r.change->to, bl::state_e::provisional);
++    EXPECT_EQ(*r.change->trigger, bl::trigger_e::startup_requests);
++    EXPECT_NEAR(r.seconds(), at, 0.05);
++  }
++}
++
++TEST(PyrovisionBurstLatch, Row0178AClientWithReportsIsUnchanged) {
++  startup_rig_t r {true};
++  no_frame_comes_whole(r, 4);
++  EXPECT_FALSE(r.change);
++  EXPECT_EQ(r.latch.state(), bl::state_e::none);
++}
++
++TEST(PyrovisionBurstLatch, Row0178TheStartupTriggerIsAnOptionAndOffIsRelease44) {
++  startup_rig_t r;
++  r.latch.startup_trigger(false);
++  no_frame_comes_whole(r, 4);
++  EXPECT_FALSE(r.change);
++}
++
++TEST(PyrovisionBurstLatch, Row0178ALostFirstKeyframeOnACleanLinkDoesntLatch) {
++  // The next P-frame comes whole and the library asks at once (inside the startup window); the
++  // answer arrives and the client goes quiet; a later single loss is one request again
++  startup_rig_t r;
++  r.run(2);
++  EXPECT_FALSE(r.ask().network) << "inside the startup window";
++  r.run(300);
++  r.ask();
++  r.run(200);
++  r.ask();
++  r.run(200);
++  EXPECT_FALSE(r.change);
++}
++
++TEST(PyrovisionBurstLatch, Row0178AQuietClientEndsTheStart) {
++  // More than 140 frames sent without a request: the library would have asked by 120 (and the
++  // request's travel), so it had its frames
++  startup_rig_t r;
++  r.run(141);
++  r.ask();
++  r.run(120);
++  r.ask();
++  EXPECT_FALSE(r.change);
++  // 140 is still the cadence
++  startup_rig_t s;
++  s.run(140);
++  s.ask();
++  s.run(120);
++  s.ask();
++  EXPECT_TRUE(s.change);
++  // ...and so is 114, not 113
++  startup_rig_t t;
++  t.run(114);
++  t.ask();
++  t.run(114);
++  t.ask();
++  EXPECT_TRUE(t.change);
++  startup_rig_t u;
++  u.run(120);
++  u.ask();
++  u.run(113);
++  u.ask();
++  EXPECT_FALSE(u.change);
++}
++
++TEST(PyrovisionBurstLatch, Row0178TheStartIsOverTenSecondsAfterTheFirstKeyframe) {
++  // At 25 fps the library's two requests come 9.6 s in; a request 10 s after the first keyframe
++  // (frame 1) latches nothing
++  startup_rig_t r {false, std::chrono::milliseconds(40)};
++  r.run(120);
++  r.ask();
++  r.run(131);  // frame 251: 10.0 s after the first keyframe
++  r.ask();
++  EXPECT_FALSE(r.change);
++  startup_rig_t s {false, std::chrono::milliseconds(40)};
++  s.run(120);
++  s.ask();
++  s.run(130);  // 9.96 s
++  s.ask();
++  EXPECT_TRUE(s.change) << "the same within 10 s";
++}
++
++TEST(PyrovisionBurstLatch, Row0178ARequestWithoutAKeyframeSinceTheLastEndsTheStart) {
++  startup_rig_t r;
++  r.run(120);
++  r.ask();
++  r.answer = false;  // not answered
++  r.run(120);
++  EXPECT_FALSE(r.latch.requested(r.now).change);
++  r.run(120);
++  r.ask();
++  r.run(120);
++  r.ask();
++  EXPECT_FALSE(r.change);
++  EXPECT_EQ(r.latch.state(), bl::state_e::none);
++}
++
++TEST(PyrovisionBurstLatch, Row0178TheDecodersReAskEndsTheStart) {
++  // QN's pattern early: the decoder asks, then again 15 frames after the answer (within 500 ms):
++  // off the cadence, so the start is over, and no later pair on the cadence latches
++  startup_rig_t r;
++  r.run(120);
++  r.ask();  // on the cadence by chance
++  r.run(16);  // the answer, then 15 frames
++  const auto re = r.ask();
++  EXPECT_FALSE(re.network);
++  EXPECT_FALSE(re.change);
++  r.run(120);
++  r.ask();
++  r.run(120);
++  r.ask();
++  EXPECT_FALSE(r.change);
++}
++
++TEST(PyrovisionBurstLatch, Row0178RequestsInTheHostsWindowEndTheStart) {
++  // A request the host's own keyframe explains (its 1 s window) counts nothing, even on the cadence,
++  // and ends the start
++  startup_rig_t r;
++  r.run(120);
++  r.ask();
++  r.run(100);
++  r.send(true, bl::keyframe_e::host);
++  r.run(19);  // 120 frames since the request, 333 ms after the host's keyframe
++  EXPECT_FALSE(r.ask().network);
++  r.run(120);
++  r.ask();
++  EXPECT_FALSE(r.change);
++}
++
++TEST(PyrovisionBurstLatch, Row0178IsolatedRequestsLatchOnlyOnTheCadence) {
++  // Review H1: two requests at any two moments of a clean start. Only a first request 114-140 frames
++  // after the first keyframe and a second 114-140 frames after it latch (row 0178's stated
++  // exposure: the library's own cadence by chance); release 44's 500 ms repeat is the rest
++  for (int first = 1; first <= 300; ++first) {
++    for (int gap = 1; gap <= 300; ++gap) {
++      startup_rig_t r;
++      r.run(first);
++      r.ask();
++      r.run(gap);
++      r.ask();
++      const bool cadence = first >= 114 && first <= 140 && gap >= 114 && gap <= 140;
++      const bool repeat = gap <= 15 && first > 30;  // 0171: under 15 frames after the answer, past the startup window
++      ASSERT_EQ(bool(r.change), cadence || repeat) << first << " then " << gap;
++      if (r.change) {
++        EXPECT_EQ(*r.change->trigger, cadence ? bl::trigger_e::startup_requests : bl::trigger_e::repeated_request);
++      }
++    }
++  }
++}
++
++TEST(PyrovisionBurstLatch, Row0178ReviewersIsolatedRequestsDontLatch) {
++  // Review H1's arms at 60 fps: two requests 0.8, 1.5 and 2.5 s apart, wherever the first falls,
++  // and one every 1.5 s for 10 s
++  for (const int gap : {48, 90, 150}) {
++    for (int first = 31; first <= 300; ++first) {
++      startup_rig_t r;
++      r.run(first);
++      r.ask();
++      r.run(gap);
++      r.ask();
++      EXPECT_FALSE(r.change) << gap << " frames apart, the first at " << first;
++    }
++  }
++  startup_rig_t every;
++  for (int i = 0; i < 7; ++i) {
++    every.run(90);
++    every.ask();
++  }
++  EXPECT_FALSE(every.change);
++}
++
++TEST(PyrovisionBurstLatch, Row0178StaticContentAt20Fps) {
++  // Review M1: on static content the sender goes at its minimum_fps_target (20 fps, 50 ms). Two
++  // requests 5 s apart (100 frames) are off the cadence and latch nothing...
++  startup_rig_t r {false, std::chrono::milliseconds(50)};
++  r.run(20);
++  r.ask();
++  r.run(100);
++  r.ask();
++  EXPECT_FALSE(r.change);
++  // ...and the true positive can't fire: the library's 120 drops take 6 s, so its second request
++  // comes 12 s in, past the start (and past the client's own 10 s): row 0178's limit
++  startup_rig_t s {false, std::chrono::milliseconds(50)};
++  no_frame_comes_whole(s, 2);
++  EXPECT_FALSE(s.change);
++}
++
++TEST(PyrovisionBurstLatch, Row0178AReInitAskAfterTheHostsKeyframeDoesntLatch) {
++  // Review L5: stream.cpp passes every keyframe as the client's, so the host's own keyframe while a
++  // request is pending is taken as its answer. A re-init ask 600 ms after it is off the cadence
++  startup_rig_t r;
++  r.run(120);
++  r.ask();
++  r.run(36);
++  r.ask();
++  r.run(120);
++  r.ask();
++  EXPECT_FALSE(r.change);
++}
++
++TEST(PyrovisionBurstLatch, Row0178AfterTheLatchTheStartupTriggerOnlyDelaysTheLift) {
++  // More requests at the start restart the provisional latch's clean time; the start is over
++  // long before any lift, so the trigger never sustains
++  startup_rig_t r;
++  no_frame_comes_whole(r, 3);
++  ASSERT_TRUE(r.change);
++  EXPECT_EQ(r.latch.state(), bl::state_e::provisional);
++  r.run(9 * 60);
++  EXPECT_EQ(r.latch.state(), bl::state_e::provisional) << "the third request restarted the clock";
++  for (int i = 0; i < 6 * 60; ++i) {
++    r.send();
++    r.latch.tick(r.now);
++  }
++  EXPECT_EQ(r.latch.state(), bl::state_e::lifted);
++  r.ask();
++  r.run(120);
++  r.ask();
++  EXPECT_EQ(r.latch.state(), bl::state_e::lifted) << "past the start: two late requests are no startup trigger";
++}
+diff --git a/tests/unit/test_pyrovision_link_rate_signals_wiring.py b/tests/unit/test_pyrovision_link_rate_signals_wiring.py
+index ed88895..ebdca07 100644
+--- a/tests/unit/test_pyrovision_link_rate_signals_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_signals_wiring.py
+@@ -889,6 +889,22 @@ check('{"applied_bitrate_kbps", info.applied_bitrate_kbps},' in confighttp and
+       "info.applied_bitrate_kbps = session->pyro_bitrate_kbps.load(std::memory_order_relaxed);" in stream,
+       "/api/session: applied_bitrate_kbps, the bitrate in effect, for every session (reporting only; encoder_bitrate_kbps stays the ask)")
+ 
++# --- 0178: the latch's startup trigger, a client without reports only (README row 0178) ---
++# It lives in latch_t::requested, behind the latch's enabled_ and !reports_; the latch is built only by
++# signals_t::start with the stream's fec_reports, and signals_t is reached only through the wired
++# helpers above, so our TV's sessions never meet it
++latch_h = read("src/pyrovision_burst_latch.h")
++latch_requested = body(latch_h, "    request_t requested(const time_point now) {", "\n    }\n")
++check(latch_h.count("trigger_e::startup_requests") == 2 and latch_requested.count("trigger(trigger_e::startup_requests") == 1 and
++      "if (enabled_ && !reports_ && startup_trigger_ && on_cadence && ++startup_asks_ >= startup_requests) {" in latch_requested,
++      "pyrovision_burst_latch.h: the startup trigger only in requested(), for an enabled latch of a client without reports, on the library's cadence")
++built = [p.relative_to(ROOT).as_posix() for p in src_files if re.search(r"\bLatch\(|(?<!\w)latch_t\s*[({]|latch_t\s+\w+\s*[({]", p.read_text(encoding="utf-8", errors="replace"))
++         and p.name != "pyrovision_burst_latch.h"]
++check(built == ["src/pyrovision_link_rate_signals.h"] and signals.count("latch_ = Latch(latch_on, stream.fec_reports);") == 1,
++      f"0178: the latch is built only by signals_t::start, with the stream's fec_reports ({built})")
++check(not [p.name for p in src_files if p.name != "pyrovision_burst_latch.h" and "startup_trigger(" in p.read_text(encoding="utf-8", errors="replace")],
++      "0178: nothing in src/ turns the startup trigger off (the option is the sim's comparison)")
++
+ cmake = read("tests/CMakeLists.txt")
+ check("test_component_pyrovision_link_rate_signals" in cmake and "regression_link_rate_signals_wiring" in cmake and
+       "test_component_pyrovision_latch_pace" in cmake and "test_component_pyrovision_link_rate_actuator" in cmake,
+diff --git a/tests/unit/test_pyrovision_link_rate_sim.cpp b/tests/unit/test_pyrovision_link_rate_sim.cpp
+index 3694d64..4348dcd 100644
+--- a/tests/unit/test_pyrovision_link_rate_sim.cpp
++++ b/tests/unit/test_pyrovision_link_rate_sim.cpp
+@@ -29,6 +29,16 @@
+  *    blocks with loss (rebuilt with packets missing, given up, or lost whole) at its next 100 ms
+  *    ping tick, at most 8 a tick; on a reordering path a block rebuilt whole is reported with up to
+  *    its parity of data packets still on the way (Rubylight's 2026-10-24 Wi-Fi arm).
++ *  - 0178's client without FEC reports (library_client, its arms only): the library's own requests
++ *    (moonlight-common-c without RFI, as VA-API HEVC): only whole frames reach its depacketizer; a
++ *    lost frame, and a whole frame after a gap, each count one dropped frame, and every 120th asks
++ *    for a keyframe (CONSECUTIVE_DROP_LIMIT); while it waits for a keyframe, the first whole
++ *    P-frame after a gap asks too; a keyframe arriving whole ends the wait; no whole frame within
++ *    10 s of its first video packet ends the stream (FIRST_FRAME_TIMEOUT_SEC, -101). pvclient's
++ *    PVCLIENT_DECODE_QUEUE (ask every few seconds, again 15 frames after the answer) and
++ *    PVCLIENT_LOSS_EVERY (one request every 15 s) are modelled for the false-latch arms, and so
++ *    are review H1's isolated requests (at set times or at random ones in the first 10 s) and
++ *    static content (send_every: only every third frame sent, 20 fps).
+  *  - The wiring (design note §3.1, §5): per frame the guard (guard_t::sent, with 0152's
+  *    large_frames_t, one classifier), the latch (sent, tick) and N6 (on_sent with the guard flag,
+  *    on_ping at each ENet acknowledgement, tick with defer); per report on_status, then
+@@ -260,6 +270,34 @@ namespace {
+     /// where such a tick doesn't fence, for the numbers
+     bool kept_test_fences_with_a_cut = true;
+     double startup_s = 2;
++    /// 0178: the client sends FEC reports (else none: the latch's repeat and startup triggers apply)
++    bool reports = true;
++    /// 0178: the client's requests follow the library (the header), in place of a request with
++    /// every frame that arrives while it waits
++    bool library_client = false;
++    /// 0178: the latch's startup trigger (false: release 44)
++    bool startup_trigger = true;
++    /// 0178, library client: its decoder asks every decode_ask_every_s (0: never) and again
++    /// decode_queue_frames after the keyframe that answered (pvclient's PVCLIENT_DECODE_QUEUE)
++    double decode_ask_every_s = 0;
++    int decode_queue_frames = 15;
++    /// 0178, library client: one request every loss_every_s (pvclient's PVCLIENT_LOSS_EVERY)
++    double loss_every_s = 0;
++    /// 0178, library client: the stream's first keyframe is lost (one lost keyframe on a clean link)
++    bool lose_first_keyframe = false;
++    /// 0178 (review H1), library client: one request at the first whole frame from each of these
++    /// times, s (a frame lost on a clean link: IDR-wait asks once; Moonlight-qt's reset asking twice;
++    /// a renderer recreated)
++    std::vector<double> ask_at_s;
++    /// 0178, library client: this many more such requests, each at a random time in
++    /// [0.5, random_asks_until_s) s (drawn per seed from their own generator)
++    int random_asks = 0;
++    double random_asks_until_s = 10;
++    /// 0178 (review M1): only every send_every-th frame is sent (3: static content, the sender's
++    /// minimum_fps_target of 20 fps)
++    int send_every = 1;
++    /// 0178: the P-frames' spread (the lognormal's sigma; 0.35 by default, a steadier encoder below)
++    double pframe_sigma = 0.35;
+   };
+ 
+   struct report_t {
+@@ -324,6 +362,16 @@ namespace {
+     std::vector<int> n6_full;  ///< N6 at full, per second
+     double fec_sum = 0;
+     std::vector<std::string> log;
++    // 0178 (library client): its first whole frame, the stream's end at its 10 s without one, its requests
++    double first_frame_at = -1;
++    double ended_at = -1;
++    std::uint64_t client_asks = 0;
++    /// 0178: the first latch and its trigger
++    double first_latch_at = -1;
++    std::optional<bl::trigger_e> first_trigger;
++    /// 0178: frames sent between the client's requests in its first 10 s (the first from the
++    /// stream's start), as they arrive at the PC
++    std::vector<double> ask_gaps;
+   };
+ 
+   struct world_t;
+@@ -363,6 +411,7 @@ namespace {
+     bool request_held = false;
+     std::uint32_t client_requests = 0;
+     std::uint64_t frames_total = 0;
++    std::uint64_t ask_frames = 0;  ///< frames_total at the client's last request (0178's ask_gaps)
+     std::uint64_t payload_total = 0;
+     // Client
+     bool broken = false;
+@@ -403,10 +452,23 @@ namespace {
+     // The lifted pace's drain window (lifted_paces_drain)
+     double drain_until = -1;
+     int drain_pace = 0;
++    // 0178: the library client
++    bool lib_waiting = true;  ///< waits for a keyframe (from the start)
++    bool lib_next_success = false;  ///< a gap: the next whole P-frame asks
++    bool lib_lost = false;  ///< a frame lost since the last whole one (the depacketizer's gap)
++    int lib_drops = 0;
++    double lib_first_data = -1;
++    bool lib_ended = false;
++    int lib_dq_phase = 0;
++    int lib_dq_since = 0;
++    double lib_dq_next = -1;
++    double lib_loss_next = -1;
++    std::vector<double> lib_ask_at;  ///< ask_at_s and the random asks, sorted; taken from the front
+ 
+     session_t(const session_cfg_t &c, const std::uint32_t seed):
+         cfg(c),
+         rng(seed * 7 + 1),
++        pframe(-c.pframe_sigma * c.pframe_sigma / 2, c.pframe_sigma),
+         target_kbps(c.ask_kbps),
+         pipeline {c.ask_kbps, c.ask_kbps},
+         applied_kbps(c.ask_kbps) {
+@@ -417,14 +479,24 @@ namespace {
+       s.packets.frame_header_bytes = 8;
+       s.packets.min_parity = 2;
+       s.packets.ipv6 = false;
+-      s.fec_reports = true;
++      s.fec_reports = c.reports;
+       s.rate_control = c.cqp_kbps > 0 ? lr::rate_control_e::constant_qp : lr::rate_control_e::bitrate;
+       n6 = lr::controller_t(c.link_rate, s, 20, period);
+       if (c.tuner) {
+         n6.client_takeover();
+       }
+-      latch = bl::latch_t(c.pacing != pacing_e::off, true);
++      latch = bl::latch_t(c.pacing != pacing_e::off, c.reports);
++      latch.startup_trigger(c.startup_trigger);
+       latch.count_lift_frames_from_loss(c.lift_from_loss);
++      lib_ask_at = c.ask_at_s;
++      if (c.random_asks > 0) {
++        std::mt19937 asks(seed * 13 + 5);
++        std::uniform_real_distribution<double> when(0.5, c.random_asks_until_s);
++        for (int i = 0; i < c.random_asks; ++i) {
++          lib_ask_at.push_back(when(asks));
++        }
++      }
++      std::sort(lib_ask_at.begin(), lib_ask_at.end(), std::greater<>());
+       afec::settings_t fs;
+       fs.mode = afec::mode_e::adaptive;
+       fs.configured = 20;
+@@ -563,6 +635,10 @@ namespace {
+   void latch_changed(session_t &s, const bl::change_t &c, const double t) {
+     const auto now = at(t);
+     s.st.latch_log.emplace_back(t, c.to);
++    if (s.st.first_latch_at < 0) {
++      s.st.first_latch_at = t;
++      s.st.first_trigger = c.trigger;
++    }
+     if (c.to == bl::state_e::provisional) {
+       ++s.st.provisional;
+       if (s.cfg.exempt_startup_watch && t < s.cfg.startup_s) {
+@@ -651,6 +727,10 @@ namespace {
+       const double rt = s.requests.top();
+       s.requests.pop();
+       const auto now = at(rt);
++      if (rt < 10) {
++        s.st.ask_gaps.push_back(double(s.frames_total - s.ask_frames));
++        s.ask_frames = s.frames_total;
++      }
+       const auto req = s.latch.requested(now);
+       s.n6.on_keyframe_request(req.network, now, s.guard.request_guarded(now));
+       s.clean_link.bad(now);
+@@ -704,7 +784,107 @@ namespace {
+     s.target_kbps = int(std::lround(s.cfg.ask_kbps * s.tuner_rate));
+   }
+ 
++  /// 0178: the library client asks (arriving at the PC half a round trip later)
++  void lib_ask(world_t &w, session_t &s, const double t) {
++    s.requests.push(t + w.base() / 2);
++    ++s.st.client_asks;
++  }
++
++  /// 0178: the library client drops a frame (dropFrameState): every 120th asks
++  void lib_drop(world_t &w, session_t &s, const double t) {
++    s.lib_waiting = true;
++    if (++s.lib_drops >= 120) {
++      s.lib_drops = 0;
++      lib_ask(w, s, t);
++    }
++  }
++
++  /// 0178: the library client's view of one frame (the header): @p first_arrival and
++  /// @p last_arrival of its packets (-1: none came)
++  void lib_frame(world_t &w, session_t &s, const bool key, const bool frame_lost, const double first_arrival, const double last_arrival, const double ready) {
++    if (first_arrival >= 0 && s.lib_first_data < 0) {
++      s.lib_first_data = first_arrival;
++    }
++    const double t = last_arrival >= 0 ? last_arrival : ready + w.base() / 2;
++    if (frame_lost) {
++      // The FEC queue gives the frame up (a frame lost whole is noticed with the next packet, once)
++      if (last_arrival >= 0 || !s.lib_lost) {
++        lib_drop(w, s, t);
++      }
++      s.lib_lost = true;
++    } else {
++      if (std::exchange(s.lib_lost, false)) {
++        // The depacketizer sees the gap before this whole frame
++        s.lib_next_success = true;
++        lib_drop(w, s, t);
++      }
++      if (key) {
++        s.lib_waiting = false;
++        s.lib_next_success = false;
++        s.lib_drops = 0;
++      } else if (s.lib_waiting) {
++        if (std::exchange(s.lib_next_success, false)) {
++          lib_ask(w, s, t);
++        }
++        lib_drop(w, s, t);
++      } else {
++        s.lib_drops = 0;
++      }
++      if (!s.lib_waiting && s.st.first_frame_at < 0) {
++        s.st.first_frame_at = t;
++      }
++      // The decoder (pvclient's PVCLIENT_DECODE_QUEUE), on frames it decodes
++      if (!s.lib_waiting && s.cfg.decode_ask_every_s > 0) {
++        if (s.lib_dq_phase == 0) {
++          if (s.lib_dq_next < 0) {
++            s.lib_dq_next = t + s.cfg.decode_ask_every_s;
++          } else if (t >= s.lib_dq_next) {
++            s.lib_dq_phase = 1;
++            s.lib_waiting = true;
++            lib_ask(w, s, t);
++          }
++        } else if (s.lib_dq_phase == 2 && ++s.lib_dq_since >= s.cfg.decode_queue_frames) {
++          s.lib_dq_phase = 3;
++          s.lib_waiting = true;
++          s.lib_dq_next = t + s.cfg.decode_ask_every_s;
++          lib_ask(w, s, t);
++        }
++      }
++      if (key && (s.lib_dq_phase == 1 || s.lib_dq_phase == 3)) {
++        s.lib_dq_phase = s.lib_dq_phase == 1 ? 2 : 0;
++        s.lib_dq_since = 0;
++      }
++      // pvclient's PVCLIENT_LOSS_EVERY: a frame just received reported lost (an IDR request)
++      if (s.cfg.loss_every_s > 0 && !s.lib_waiting) {
++        if (s.lib_loss_next < 0) {
++          s.lib_loss_next = t + s.cfg.loss_every_s;
++        } else if (t >= s.lib_loss_next) {
++          s.lib_loss_next = t + s.cfg.loss_every_s;
++          lib_ask(w, s, t);
++        }
++      }
++      // Review H1's isolated requests: one at the first whole frame from each time
++      if (!s.lib_ask_at.empty() && t >= s.lib_ask_at.back()) {
++        while (!s.lib_ask_at.empty() && t >= s.lib_ask_at.back()) {
++          s.lib_ask_at.pop_back();
++        }
++        lib_ask(w, s, t);
++      }
++    }
++    if (s.lib_waiting || frame_lost) {
++      ++s.st.not_shown;
++    }
++    // No whole frame 10 s after the first video packet: the client ends the stream (-101)
++    if (s.st.first_frame_at < 0 && s.lib_first_data >= 0 && t - s.lib_first_data >= 10) {
++      s.lib_ended = true;
++      s.st.ended_at = t;
++    }
++  }
++
+   void send_frame(world_t &w, session_t &s, const int k) {
++    if (s.lib_ended) {
++      return;
++    }
+     const double ready = s.cfg.offset_s + double(k) * period_s;
+     const double start = std::max(ready, s.sender_free);
+     const auto now = at(start);
+@@ -1011,6 +1191,7 @@ namespace {
+ 
+     bool frame_lost = false;
+     double last_arrival = -1;
++    double first_arrival = -1;
+     std::size_t sent = 0;
+     for (std::size_t bi = 0; bi < layout.count; ++bi) {
+       const auto d = layout.blocks[bi].data;
+@@ -1037,6 +1218,7 @@ namespace {
+           (i < d ? lost_data : lost_parity) += 1;
+         } else {
+           block_last = std::max(block_last, *arrival);
++          first_arrival = first_arrival < 0 ? *arrival : std::min(first_arrival, *arrival);
+         }
+       }
+       s.fec.sent(now, int(d), int(p));
+@@ -1056,7 +1238,7 @@ namespace {
+         report_parity = std::uint16_t(p);
+         report = report_data < d;
+       }
+-      if (report) {
++      if (report && s.cfg.reports) {
+         const double reached = block_last >= 0 ? block_last : start + w.base() / 2;
+         const double tick = std::ceil(reached * 10) / 10;
+         const auto slot = std::size_t(std::llround(tick * 10)) % s.slot_reports.size();
+@@ -1081,6 +1263,17 @@ namespace {
+     }
+ 
+     // The client
++    if (s.cfg.library_client) {
++      if (k == 0 && s.cfg.lose_first_keyframe) {
++        frame_lost = true;
++      }
++      if (frame_lost) {
++        ++s.st.frames_lost;
++        ++s.second_lost;
++      }
++      lib_frame(w, s, key, frame_lost, first_arrival, last_arrival, ready);
++      return;
++    }
+     if (frame_lost) {
+       ++s.st.frames_lost;
+       ++s.second_lost;
+@@ -1132,6 +1325,9 @@ namespace {
+       }
+       auto &s = ss[pick];
+       const int k = next[pick]++;
++      if (s.cfg.send_every > 1 && k % s.cfg.send_every != 0) {
++        continue;  // static content: nothing sent in this slot
++      }
+       send_frame(w, s, k);
+       if (k % fps == 0) {
+         s.st.kbps.push_back(s.applied_kbps);
+@@ -2114,3 +2310,232 @@ TEST(PyrovisionLinkRateSim, Row0176MeasuresTheDeliveryD5AndD4) {
+   paired_0176("kept-test fence, 100 -> 20 Mbit/s at 30 s, latched", drop, {"a kept test fences (the rule)", at_once}, {"not with a new cut (variant)", no_kept},
+               false);
+ }
++
++namespace {
++  /// 0178's arms: per seed of one variant, its latch, first cut and first whole frame
++  struct startup_t {
++    std::uint32_t runs = 0;
++    std::uint32_t latched = 0;  ///< any latch in the run
++    std::uint32_t by_startup = 0;  ///< the first latch was the startup trigger
++    std::uint32_t latched_by_6 = 0;  ///< latched within 6 s
++    std::uint32_t cut = 0;  ///< any N6 cut
++    std::uint32_t survived = 0;  ///< a whole frame before the client's 10 s (the stream lives)
++    std::uint32_t sustained = 0;
++    std::vector<double> latch_at, cut_at, frame_at, ask_gaps;
++    double lost_per_min = 0;
++    double asks = 0;
++  };
++
++  std::uint32_t seeds_0178() {
++    const char *env = std::getenv("PV_SIM_0178_SEEDS");
++    return env ? std::uint32_t(std::max(1, std::atoi(env))) : full_matrix() ? 64 : 32;
++  }
++
++  startup_t startup_arm(const link_cfg_t &link, const session_cfg_t &cfg, const double secs) {
++    startup_t a;
++    for (const auto &r : runs(link, {cfg}, secs, seeds_0178())) {
++      const auto &st = r.sessions[0];
++      ++a.runs;
++      if (st.first_latch_at >= 0) {
++        ++a.latched;
++        a.latch_at.push_back(st.first_latch_at);
++        a.by_startup += st.first_trigger == bl::trigger_e::startup_requests ? 1 : 0;
++        a.latched_by_6 += st.first_latch_at <= 6 ? 1 : 0;
++      }
++      if (!st.cut_times.empty()) {
++        ++a.cut;
++        a.cut_at.push_back(st.cut_times[0]);
++      }
++      if (st.first_frame_at >= 0) {
++        ++a.survived;
++        a.frame_at.push_back(st.first_frame_at);
++      }
++      a.sustained += st.sustained ? 1 : 0;
++      const double lived = st.ended_at >= 0 ? st.ended_at : secs;
++      a.lost_per_min += double(st.frames_lost) / std::max(1.0, lived) * 60;
++      a.asks += double(st.client_asks);
++      a.ask_gaps.insert(a.ask_gaps.end(), st.ask_gaps.begin(), st.ask_gaps.end());
++    }
++    a.lost_per_min /= std::max(1u, a.runs);
++    a.asks /= std::max(1u, a.runs);
++    return a;
++  }
++
++  std::string spread(const std::vector<double> &v) {
++    if (v.empty()) {
++      return "-";
++    }
++    char b[96];
++    std::snprintf(b, sizeof(b), "%.2f / %.2f / %.2f", quantile(v, 0), quantile(v, 0.5), quantile(v, 1));
++    return b;
++  }
++
++  void print_startup(const std::string &name, const startup_t &a) {
++    std::printf("  %-22s latched %2u/%u (startup trigger %2u, by 6 s %2u) at %s s; cut %2u at %s s; a whole frame before 10 s %2u/%u at %s s; "
++                "sustained %u; lost/m %.1f; client asks %.1f; frames between asks in 10 s %s\n",
++                name.c_str(), a.latched, a.runs, a.by_startup, a.latched_by_6, spread(a.latch_at).c_str(), a.cut, spread(a.cut_at).c_str(), a.survived,
++                a.runs, spread(a.frame_at).c_str(), a.sustained, a.lost_per_min, a.asks, spread(a.ask_gaps).c_str());
++  }
++
++  /// 0178 against release 44 (the startup trigger off) on one arm
++  std::pair<startup_t, startup_t> startup_pair(const std::string &title, const link_cfg_t &link, const session_cfg_t &cfg, const double secs) {
++    session_cfg_t r44 = cfg;
++    r44.startup_trigger = false;
++    std::printf("\n0178: %s (%u seeds x %.0f s; min / median / max)\n", title.c_str(), seeds_0178(), secs);
++    const auto a = startup_arm(link, cfg, secs);
++    const auto b = startup_arm(link, r44, secs);
++    print_startup("0178", a);
++    print_startup("release 44", b);
++    return {a, b};
++  }
++
++  /// A client without FEC reports whose requests follow the library
++  session_cfg_t no_reports(session_cfg_t c = {}) {
++    c.reports = false;
++    c.library_client = true;
++    return c;
++  }
++}  // namespace
++
++TEST(PyrovisionLinkRateSim, Row0178AClientWithoutReportsOnALinkTooSlowFromTheStart) {
++  // Loopback arm N (run-068): 80 Mbps asked behind 40 Mbit/s with a 256 KiB queue, no FEC reports.
++  // Release 44 latches only when the library's requests bunch under 500 ms; 0178 at its second
++  // request on the library's cadence (about 240 frames: 4 s at 60 fps), and only while every
++  // request came on it
++  auto c = no_reports();
++  c.ask_kbps = 80'000;
++  const auto [n, base] = startup_pair("arm N: no reports, 80 Mbps behind 40 Mbit/s, 256 KiB", hop(40, 256 * kib), c, 30);
++  EXPECT_GE(n.latched, base.latched);
++  EXPECT_GE(n.survived, base.survived);
++  // run-068's own trace: requests exactly 120 frames apart, so no P-frame came whole; a steadier
++  // encoder (P-frames within about 5 % of the average) shows it: release 44 never latches
++  c.pframe_sigma = 0.05;
++  const auto [steady, steady_base] = startup_pair("arm N with steady P-frames (run-068: the library's 2 s cadence only)", hop(40, 256 * kib), c, 30);
++  EXPECT_EQ(steady_base.latched, 0u) << "release 44 reproduces run-068";
++  EXPECT_EQ(steady_base.survived, 0u);
++  EXPECT_EQ(steady.by_startup, steady.runs);
++  EXPECT_LE(quantile(steady.latch_at, 1), 4.1) << "the second request after a keyframe: 240 frames";
++  EXPECT_GT(steady.survived, steady_base.survived);
++  // The limit row 0178 states (coordinator decision 2026-11-12, latch only): the first cut waits for
++  // the watch's next request, 2 s later, so not every stream gets a frame (18 of 32 with 32 seeds)
++  EXPECT_GE(steady.survived * 2, steady.runs) << "at least half";
++  EXPECT_NEAR(quantile(steady.cut_at, 0.5), 6.1, 0.2) << "the first cut at the request after the latch";
++}
++
++TEST(PyrovisionLinkRateSim, Row0178NoNewLatchForAClientWithoutReports) {
++  // The loopback's no-false-latch arms, for a client without reports: A (no bottleneck), QN (the
++  // decoder's re-ask, 15 frames after the answer, every 10 s; and every 2.5 s), G (1 in 200
++  // packets lost), H1L (H1 with a request every 15 s), and one lost first keyframe on a clean link.
++  // 0178 latches no run release 44 doesn't
++  const auto deep = hop(1000, 4096 * kib);
++  auto g = deep;
++  g.random_loss = 1.0 / 200;
++  auto qn = no_reports();
++  qn.decode_ask_every_s = 10;
++  auto qn_fast = no_reports();
++  qn_fast.decode_ask_every_s = 2.5;
++  auto h1l = no_reports();
++  h1l.loss_every_s = 15;
++  auto lost_key = no_reports();
++  lost_key.lose_first_keyframe = true;
++  struct arm_t {
++    std::string title;
++    link_cfg_t link;
++    session_cfg_t cfg;
++    bool none;  ///< no latch at all in either variant
++  };
++  const std::vector<arm_t> arms {
++    {"A: no reports, no bottleneck, 40 Mbps", deep, no_reports(), true},
++    {"QN: the decoder's re-ask every 10 s, no bottleneck", deep, qn, true},
++    {"QN every 2.5 s, no bottleneck", deep, qn_fast, true},
++    {"G: 1 in 200 packets lost, no bottleneck", g, no_reports(), true},
++    {"a lost first keyframe on a clean link", deep, lost_key, true},
++    {"H1L: 100 Mbit/s, 256 KiB, 40 Mbps, a request every 15 s", hop(100, 256 * kib), h1l, false},
++  };
++  for (const auto &arm : arms) {
++    const auto [n, base] = startup_pair(arm.title, arm.link, arm.cfg, 60);
++    EXPECT_EQ(n.by_startup, 0u) << arm.title;
++    EXPECT_EQ(n.latched, base.latched) << arm.title;
++    EXPECT_EQ(n.cut, base.cut) << arm.title;
++    if (arm.none) {
++      EXPECT_EQ(n.latched, 0u) << arm.title;
++      EXPECT_EQ(n.cut, 0u) << arm.title;
++    }
++  }
++}
++
++TEST(PyrovisionLinkRateSim, Row0178AStreamThatBecomesTooSlowIsRelease44s) {
++  // The limitation 0178 leaves: the library's 2 s cadence on a link that becomes too slow
++  // mid-stream (100 -> 20 Mbit/s at 20 s, 256 KiB, 40 Mbps, no reports) meets only release 44's
++  // rules: the startup trigger is over (the client was quiet), so both variants are the same
++  auto c = no_reports();
++  auto drop = hop(100, 256 * kib);
++  drop.steps = {{20, 20}};
++  const auto [n, base] = startup_pair("no reports, 100 -> 20 Mbit/s at 20 s (reported, not gated)", drop, c, 60);
++  EXPECT_EQ(n.by_startup, 0u);
++  EXPECT_EQ(n.latched, base.latched);
++  EXPECT_EQ(n.latch_at, base.latch_at);
++}
++
++TEST(PyrovisionLinkRateSim, Row0178IsolatedRequestsOnACleanLinkDontLatch) {
++  // Review H1 and M1: a client without reports on a clean 1000 Mbit/s link with a deep queue that
++  // asks a few times at the start for reasons of its own (a frame lost in IDR-wait asks once at the
++  // next whole frame; Moonlight-qt's decoder reset asks twice; a recreated renderer asks once).
++  // Permanent "no new latch" arms: no latch and no cut, as release 44
++  const auto deep = hop(1000, 4096 * kib);
++  const auto two = [](const double gap) {
++    auto c = no_reports();
++    c.ask_at_s = {gap, 2 * gap};
++    return c;
++  };
++  auto every = no_reports();
++  every.loss_every_s = 1.5;
++  auto still = two(5);  // two requests 5 s apart at 20 fps (review M1's probe)
++  still.ask_at_s = {1, 6};
++  still.send_every = 3;
++  auto still_every = no_reports();
++  still_every.loss_every_s = 1.5;
++  still_every.send_every = 3;
++  const std::vector<std::pair<std::string, session_cfg_t>> arms {
++    {"two requests 0.8 s apart, clean link", two(0.8)},
++    {"two requests 1.5 s apart, clean link", two(1.5)},
++    {"two requests 2.5 s apart, clean link", two(2.5)},
++    {"one request every 1.5 s, clean link", every},
++    {"static content (20 fps): two requests 5 s apart, clean link", still},
++    {"static content (20 fps): one request every 1.5 s, clean link", still_every},
++  };
++  for (const auto &[title, cfg] : arms) {
++    const auto [n, base] = startup_pair(title, deep, cfg, 60);
++    EXPECT_EQ(base.latched, 0u) << title;
++    EXPECT_EQ(n.by_startup, 0u) << title;
++    EXPECT_EQ(n.latched, 0u) << title;
++    EXPECT_EQ(n.cut, 0u) << title;
++  }
++}
++
++TEST(PyrovisionLinkRateSim, Row0178WhatTheCadenceCanAndCantTell) {
++  // Reported, not gated except the stated exposure: what the cadence leaves, and the true positive
++  // with deeper queues. Static content's limit is a unit test (Row0178StaticContentAt20Fps): this
++  // sim's encoder makes its frames at 60 fps
++  const auto deep = hop(1000, 4096 * kib);
++  // Two requests that land on the library's cadence by chance (the first 2 s after the start, the
++  // second 2 s later) look like run-068 from the PC: they latch, and nothing is cut
++  auto cell = no_reports();
++  cell.ask_at_s = {2.0, 4.0};
++  const auto [on, on_base] = startup_pair("two requests on the cadence (2 s and 4 s), clean link", deep, cell, 60);
++  EXPECT_EQ(on.by_startup, on.runs) << "the exposure row 0178 states";
++  EXPECT_EQ(on.cut, 0u);
++  // Requests at random times in the first 10 s (a frame lost now and then on a link that fits)
++  for (const int n : {2, 3, 5}) {
++    auto random = no_reports();
++    random.random_asks = n;
++    startup_pair(std::to_string(n) + " requests at random times in the first 10 s, clean link", deep, random, 60);
++  }
++  // The true positive with deeper queues (the request's own wait moves the first gap)
++  auto steady = no_reports();
++  steady.ask_kbps = 80'000;
++  steady.pframe_sigma = 0.05;
++  for (const int k : {512, 1024}) {
++    startup_pair("arm N with steady P-frames, " + std::to_string(k) + " KiB", hop(40, std::uint64_t(k) * kib), steady, 30);
++  }
++}
+-- 
+2.56.0
+

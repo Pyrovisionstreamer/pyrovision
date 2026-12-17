@@ -1,0 +1,168 @@
+From a4c41503a8af1ec0281c4dc5dc12463fafe27875 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 17:14:18 +0000
+Subject: [PATCH 1/3] rtsp, video: a client's ANNOUNCE bitrate stays within the
+ engine's ceiling
+
+Pyrovision. A runtime /bitrate change has always been clamped to 500000
+kbps, so that bitrate_kbps * 1000 fits the FFmpeg encoders' 32-bit
+rate-control fields. The bitrate a client asked for in its RTSP ANNOUNCE
+was held only to the operator's max_bitrate: 0113 accepted
+maximumBitrateKbps and configuredBitrateKbps up to INT32_MAX, and without a
+max_bitrate the value reached the encoder setup as asked.
+
+- stream_params_policy::max_bitrate_kbps (500000) is the ceiling, and
+  check_announce takes the two bitrate attributes up to it (0 or 1 at the
+  bottom, as before). An ANNOUNCE asking for more is answered 400 and the
+  attribute logged, like every other value out of range. Moonlight's own
+  settings stop at 500 Mbps, and so does the Pyrovision TV's ask from the
+  TV change that comes with this patch: PyroModes.ENGINE_MAX_KBPS now caps
+  1080p's maximum too (220 Mbps scaled to 144 or 165 fps was 528 or 605),
+  and the tuner's start, the recovery's resume and the session's final
+  ask (a reconnect's override, a fixed setting) are clamped to it. A TV
+  build from before that change, at 1080p with 144 or 165 fps, can ask for
+  more and is refused.
+- pyrovision_avcodec_rate::fields_for holds its input to the same ceiling
+  before the * 1000, so a value that grew after the ANNOUNCE (the upstream
+  warp-mode multiplication) can't wrap the int either.
+
+cmd_announce and nvhttp's setBitrate are unchanged (N6's wiring test pins
+both): /bitrate keeps its own 500000, which the constant's comment names.
+
+Tests: test_component_stream_params_policy (the bitrate rows refused above
+500000, 500000 accepted), test_component_pyrovision_avcodec_rate
+(FieldsAreHeldToTheEngineCeiling).
+
+---
+ src/pyrovision_avcodec_rate.cpp             | 14 +++++++++++---
+ src/stream_params_policy.h                  | 13 +++++++++++--
+ tests/unit/test_pyrovision_avcodec_rate.cpp | 12 ++++++++++++
+ tests/unit/test_stream_params_policy.cpp    | 11 +++++++++--
+ 4 files changed, 43 insertions(+), 7 deletions(-)
+
+diff --git a/src/pyrovision_avcodec_rate.cpp b/src/pyrovision_avcodec_rate.cpp
+index 4466747..4d52547 100644
+--- a/src/pyrovision_avcodec_rate.cpp
++++ b/src/pyrovision_avcodec_rate.cpp
+@@ -7,13 +7,21 @@
+ #include "pyrovision_fec_cap.h"
+ #include "pyrovision_link_pacing.h"
+ #include "pyrovision_wifi_pacing.h"
++#include "stream_params_policy.h"
++
++// standard includes
++#include <algorithm>
+ 
+ namespace pyrovision_avcodec_rate {
+   fields_t fields_for(int bitrate_kbps, const shape_t &shape) {
+     fields_t fields;
+-    // int arithmetic, as the encoder setup has always done it (the /bitrate API caps the
+-    // value at 500000 kbps, so bitrate_kbps * 1000 fits)
+-    const int bitrate = bitrate_kbps * 1000;
++    // int arithmetic, as the encoder setup has always done it, from a value held to the
++    // engine's ceiling first (stream_params_policy::max_bitrate_kbps, 500000, so * 1000 fits):
++    // the ANNOUNCE and /bitrate are held to it already, but the warp-mode multiplication in
++    // cmd_announce is not
++    const int bitrate = static_cast<int>(
++      std::min<std::int64_t>(bitrate_kbps, stream_params_policy::max_bitrate_kbps) * 1000
++    );
+     fields.rc_max_rate = bitrate;
+     fields.bit_rate = bitrate;
+ 
+diff --git a/src/stream_params_policy.h b/src/stream_params_policy.h
+index e11f2e0..b28e34c 100644
+--- a/src/stream_params_policy.h
++++ b/src/stream_params_policy.h
+@@ -65,6 +65,15 @@ namespace stream_params_policy {
+   /// The link bounds rtsp.cpp already applied to pyrowaveLinkMbps and pyrowavePaceMbps (0: not
+   /// announced, for every codec)
+   inline constexpr std::int64_t max_link_mbps = 400000;
++  /// The engine's bitrate ceiling in kbps (500 Mbps): the most a client's ANNOUNCE may ask for
++  /// (maximumBitrateKbps, configuredBitrateKbps), the value a runtime `/bitrate` change is clamped to
++  /// (nvhttp.cpp's absolute_max_bitrate_kbps) and the most the FFmpeg encoders' rate fields are set
++  /// from (pyrovision_avcodec_rate.cpp). Those fields are bits per second in a 32-bit int, so
++  /// max_bitrate_kbps * 1000 must fit. The TV's PyroWave planner stops there too
++  /// (PyroModes.ENGINE_MAX_KBPS).
++  inline constexpr std::int64_t max_bitrate_kbps = 500000;
++  static_assert(max_bitrate_kbps * 1000 <= int_max);
++
+   /// The longest number taken: a 32-bit value's ("-2147483648")
+   inline constexpr std::size_t max_integer_length = 11;
+ 
+@@ -86,7 +95,7 @@ namespace stream_params_policy {
+     {"x-nv-video[0].clientViewportWd", min_viewport, max_viewport},
+     {"x-nv-video[0].clientViewportHt", min_viewport, max_viewport},
+     {"x-nv-video[0].clientRefreshRateX100", 0, max_refresh_rate_x100},
+-    {"x-nv-vqos[0].bw.maximumBitrateKbps", 1, int_max},
++    {"x-nv-vqos[0].bw.maximumBitrateKbps", 1, max_bitrate_kbps},
+     {"x-nv-video[0].videoEncoderSlicesPerFrame", 0, max_slices},
+     {"x-nv-video[0].maxNumReferenceFrames", 0, max_reference_frames},
+     {"x-nv-video[0].encoderCscMode", any_32_min, any_32_max},
+@@ -94,7 +103,7 @@ namespace stream_params_policy {
+     {"x-nv-video[0].dynamicRangeMode", 0, 1},
+     {"x-ss-video[0].chromaSamplingType", 0, 1},
+     {"x-ss-video[0].intraRefresh", 0, 1},
+-    {"x-ml-video.configuredBitrateKbps", 0, int_max},
++    {"x-ml-video.configuredBitrateKbps", 0, max_bitrate_kbps},
+     {"x-ss-video[0].pyrowaveFeatures", any_32_min, any_32_max},
+     {"x-ss-video[0].pyrowaveLinkMbps", 0, max_link_mbps},
+     {"x-ss-video[0].pyrowavePaceMbps", 0, max_link_mbps},
+diff --git a/tests/unit/test_pyrovision_avcodec_rate.cpp b/tests/unit/test_pyrovision_avcodec_rate.cpp
+index c97d1da..ae9ec08 100644
+--- a/tests/unit/test_pyrovision_avcodec_rate.cpp
++++ b/tests/unit/test_pyrovision_avcodec_rate.cpp
+@@ -141,3 +141,15 @@ TEST(PyrovisionAvcodecRate, SeamlessCodecsFollowTheEncoder) {
+     EXPECT_EQ(rate::seamless_runtime_bitrate_codecs(name, true), (list {"pyrowave"})) << name;
+   }
+ }
++
++TEST(PyrovisionAvcodecRate, FieldsAreHeldToTheEngineCeiling) {
++  // Above 500000 kbps (a warp-mode multiple), the fields are the ceiling's, never a wrapped int
++  const rate::shape_t shape {.framerate = 60};
++  for (const int kbps : {500001, 1000000, 2147483}) {
++    const auto f = rate::fields_for(kbps, shape);
++    EXPECT_EQ(f.bit_rate, 500'000'000) << kbps;
++    EXPECT_EQ(f.rc_max_rate, 500'000'000) << kbps;
++    EXPECT_EQ(f.rc_min_rate, 500'000'000) << kbps;
++    EXPECT_EQ(f.rc_buffer_size, 500'000'000 / 60) << kbps;
++  }
++}
+diff --git a/tests/unit/test_stream_params_policy.cpp b/tests/unit/test_stream_params_policy.cpp
+index 22ee840..3e8cc26 100644
+--- a/tests/unit/test_stream_params_policy.cpp
++++ b/tests/unit/test_stream_params_policy.cpp
+@@ -108,7 +108,7 @@ TEST(StreamParamsPolicy, RealClientsAreTaken) {
+     {"PyroWave 1440p", {{"x-nv-vqos[0].bitStreamFormat", "3"}, {"x-nv-video[0].clientViewportWd", "2560"}, {"x-nv-video[0].clientViewportHt", "1440"}, {"x-ss-video[0].pyrowaveFeatures", "1"}, {"x-ss-video[0].pyrowaveLinkMbps", "1000"}, {"x-ss-video[0].pyrowavePaceMbps", "950"}}},
+     {"PyroWave 4:4:4 at an odd size", {{"x-nv-vqos[0].bitStreamFormat", "3"}, {"x-ss-video[0].chromaSamplingType", "1"}, {"x-nv-video[0].clientViewportWd", "1281"}}},
+     {"flags as signed numbers", {{"x-nv-general.featureFlags", "-1"}, {"x-ml-general.featureFlags", "-2147483648"}, {"x-ss-general.encryptionEnabled", "4294967295"}}},
+-    {"no refresh rate, 2 Gbps", {{"x-nv-video[0].clientRefreshRateX100", "0"}, {"x-nv-vqos[0].bw.maximumBitrateKbps", "2000000"}, {"x-ml-video.configuredBitrateKbps", "0"}}},
++    {"no refresh rate, 500 Mbps", {{"x-nv-video[0].clientRefreshRateX100", "0"}, {"x-nv-vqos[0].bw.maximumBitrateKbps", "500000"}, {"x-ml-video.configuredBitrateKbps", "0"}}},
+     {"a PyroWave link of 0, not announced", {{"x-ss-video[0].pyrowaveLinkMbps", "0"}, {"x-ss-video[0].pyrowavePaceMbps", "0"}}},
+     {"a link our pacing ignores", {{"x-ss-video[0].pyrovisionLinkMbps", "fast"}}},
+   };
+@@ -162,6 +162,11 @@ TEST(StreamParamsPolicy, ValuesOutsideTheRangesAreRefused) {
+     {"x-nv-video[0].clientRefreshRateX100", "400001"},
+     {"x-nv-vqos[0].bw.maximumBitrateKbps", "0"},
+     {"x-nv-vqos[0].bw.maximumBitrateKbps", "2147483648"},
++    {"x-nv-vqos[0].bw.maximumBitrateKbps", "2147483647"},  // above the bitrate ceiling (500000)
++    {"x-nv-vqos[0].bw.maximumBitrateKbps", "2000000"},
++    {"x-nv-vqos[0].bw.maximumBitrateKbps", "500001"},
++    {"x-ml-video.configuredBitrateKbps", "500001"},
++    {"x-ml-video.configuredBitrateKbps", "2147483647"},
+     {"x-ml-video.configuredBitrateKbps", "-1"},
+     {"x-nv-video[0].videoEncoderSlicesPerFrame", "256"},
+     {"x-nv-video[0].maxNumReferenceFrames", "17"},
+@@ -197,7 +202,9 @@ TEST(StreamParamsPolicy, BoundsAreInclusive) {
+   EXPECT_EQ(check_with("x-nv-audio.surround.numChannels", "8"), std::nullopt);
+   EXPECT_EQ(check_with("x-nv-aqos.packetDuration", "20"), std::nullopt);
+   EXPECT_EQ(check_with("x-nv-video[0].clientRefreshRateX100", "400000"), std::nullopt);
+-  EXPECT_EQ(check_with("x-nv-vqos[0].bw.maximumBitrateKbps", "2147483647"), std::nullopt);
++  EXPECT_EQ(stream_params_policy::max_bitrate_kbps, 500000);
++  EXPECT_EQ(check_with("x-nv-vqos[0].bw.maximumBitrateKbps", "500000"), std::nullopt);
++  EXPECT_EQ(check_with("x-ml-video.configuredBitrateKbps", "500000"), std::nullopt);
+   EXPECT_EQ(check_with("x-nv-video[0].maxNumReferenceFrames", "16"), std::nullopt);
+   EXPECT_EQ(check_with("x-nv-video[0].videoEncoderSlicesPerFrame", "255"), std::nullopt);
+   EXPECT_EQ(check_with("x-ss-video[0].pyrowaveLinkMbps", "400000"), std::nullopt);
+-- 
+2.56.0
+

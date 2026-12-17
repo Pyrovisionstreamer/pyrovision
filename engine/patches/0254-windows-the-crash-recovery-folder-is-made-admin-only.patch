@@ -1,0 +1,843 @@
+From 5e5b845a33831f6a314afe7409e4052aaf5a2c1b Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 18:02:08 +0000
+Subject: [PATCH 254/255] windows: the crash-recovery folder is made admin-only
+ and foreign files are left alone
+
+When ProgramData\Pyrovision was missing, the engine made it by path with
+the inherited ProgramData list (nvprefs CreateDirectoryW with no
+security attributes; the NVIDIA Control Panel overrides through
+std::filesystem::create_directories), so its crash-recovery files were
+not in an admin-only folder until the setup reset it, a file a user put
+there first was read and applied as SYSTEM, and the overrides file was
+deleted by path as SYSTEM at every session's end.
+
+- ProgramData\Pyrovision is made through pyrovision_data_dir(): created
+  with SYSTEM and Administrators only (the descriptor
+  protected_data_dir() already uses for ProgramData\Pyrovision\Engine),
+  then opened without following a link; it must be a real folder SYSTEM
+  or Administrators own, or nothing is written. Its list is not reset
+  (the setup sets it). protected_data_dir() and pyrovision_data_dir()
+  share protected_folder().
+- The NVIDIA settings undo file is opened without following a link and
+  used only when it is a plain file SYSTEM or Administrators own; another
+  is left as it is (not restored, not deleted) and logged. Its contents
+  stay writable by Users (upstream's relax_permissions; backlog).
+- The NVIDIA Control Panel and RTSS overrides files are made through
+  pyrovision_data_dir() (no create_directories), and read and deleted only when
+  pyrovision_data_dir() accepts the folder, through one handle opened
+  without following a link that found a plain file with one name SYSTEM
+  or Administrators own (ReadFile on it, then FileDispositionInfo on
+  it; never a reopen or a delete by path). A stream's end deletes it
+  only when the stream wrote it. The RTSS file's temporary copy is made
+  with CREATE_NEW and FILE_FLAG_OPEN_REPARSE_POINT (a name taken first is
+  left alone and nothing is written) and removed only by handle.
+- pyrovision-app.ps1 no longer moves nvprefs_undo.json and the other
+  same-named files out of ProgramData\Sunshine: Sunshine, Apollo or
+  Vibepollo installed beside us keep theirs there, and nothing tells
+  them from a 0.1.x engine's. It names any it finds and leaves them.
+
+Windows facts (Microsoft Learn): CreateDirectoryW with no security
+attributes inherits the parent's ACLs
+(https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createdirectoryw);
+SDDL SY and BA
+(https://learn.microsoft.com/en-us/windows/win32/secauthz/sid-strings),
+A/OI/CI and FA (FILE_GENERIC_ALL)
+(https://learn.microsoft.com/en-us/windows/win32/secauthz/ace-strings),
+D:P protected
+(https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-string-format);
+GetSecurityInfo needs READ_CONTROL
+(https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-getsecurityinfo),
+which FILE_GENERIC_READ carries
+(https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights,
+https://learn.microsoft.com/en-us/windows/win32/secauthz/standard-access-rights);
+FILE_FLAG_OPEN_REPARSE_POINT, CREATE_NEW and ERROR_FILE_EXISTS
+(https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew);
+FileAttributeTagInfo
+(https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex);
+FILE_STANDARD_INFO NumberOfLinks
+(https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_standard_info);
+a synchronous ReadFile's end of file
+(https://learn.microsoft.com/en-us/windows/win32/fileio/testing-for-the-end-of-a-file);
+FileDispositionInfo needs DELETE access
+(https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle,
+https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_disposition_info).
+
+Covered by regression_recovery_folder_wiring (source checks). Not built
+or run on Windows yet.
+---
+ src/platform/windows/frame_limiter_nvcp.cpp   |  44 +++--
+ .../windows/nvprefs/nvprefs_interface.cpp     |   6 +-
+ src/platform/windows/nvprefs/undo_file.cpp    |  14 +-
+ src/platform/windows/protected_data_dir.h     | 175 ++++++++++++++----
+ src/platform/windows/rtss_integration.cpp     |  76 +++++---
+ .../windows/misc/migration/pyrovision-app.ps1 |  51 +----
+ tests/CMakeLists.txt                          |   3 +
+ tests/unit/test_nvprefs_cleanup.py            |   9 +
+ .../test_pyrovision_recovery_folder_wiring.py | 113 +++++++++++
+ tests/unit/test_windows_installer_policy.py   |  18 +-
+ 10 files changed, 377 insertions(+), 132 deletions(-)
+ create mode 100644 tests/unit/test_pyrovision_recovery_folder_wiring.py
+
+diff --git a/src/platform/windows/frame_limiter_nvcp.cpp b/src/platform/windows/frame_limiter_nvcp.cpp
+index f8761e8..cbda0bc 100644
+--- a/src/platform/windows/frame_limiter_nvcp.cpp
++++ b/src/platform/windows/frame_limiter_nvcp.cpp
+@@ -9,6 +9,7 @@
+ 
+   #include "nvapi_driver_settings.h"
+   #include "src/logging.h"
++  #include "src/platform/windows/protected_data_dir.h"
+ 
+   #include <algorithm>
+   #include <cstdint>
+@@ -549,14 +550,11 @@ namespace platf::frame_limiter_nvcp {
+       }
+ 
+       const auto &file_path = *file_path_opt;
+-      std::error_code ec;
+-      if (auto dir = file_path.parent_path(); !dir.empty()) {
+-        if (!std::filesystem::exists(dir, ec)) {
+-          if (!std::filesystem::create_directories(dir, ec) && ec) {
+-            BOOST_LOG(warning) << "NVIDIA Control Panel overrides: failed to create recovery directory: " << ec.message();
+-            return false;
+-          }
+-        }
++      // Pyrovision: ProgramData\Pyrovision made with SYSTEM and Administrators only when missing,
++      // and only a real folder they own (pyrovision_data_dir), not the inherited ProgramData list
++      if (!pyrovision::pyrovision_data_dir()) {
++        BOOST_LOG(warning) << "NVIDIA Control Panel overrides: failed to create recovery directory, or it isn't a folder SYSTEM or Administrators own";
++        return false;
+       }
+ 
+       nlohmann::json j;
+@@ -621,12 +619,19 @@ namespace platf::frame_limiter_nvcp {
+       if (!std::filesystem::exists(*file_path_opt, ec) || ec) {
+         return std::nullopt;
+       }
+-
+-      std::ifstream in(*file_path_opt, std::ios::binary);
+-      if (!in.is_open()) {
+-        BOOST_LOG(warning) << "NVIDIA Control Panel overrides: unable to open recovery file for read";
++      // Pyrovision: only in the real ProgramData\Pyrovision folder SYSTEM or Administrators own, and
++      // read through the handle that passed the checks: a recovery file anyone else made, a link or
++      // a second name of another file is left as it is and never applied
++      if (!pyrovision::pyrovision_data_dir()) {
++        BOOST_LOG(warning) << "NVIDIA Control Panel overrides: the recovery folder isn't a folder SYSTEM or Administrators own; the recovery file is not used";
+         return std::nullopt;
+       }
++      const auto text = pyrovision::read_owned_file(file_path_opt->wstring(), 1 << 20);
++      if (!text) {
++        BOOST_LOG(warning) << "NVIDIA Control Panel overrides: the recovery file isn't a plain file with one name owned by SYSTEM or Administrators, or can't be read; it is left as it is and not used";
++        return std::nullopt;
++      }
++      std::istringstream in(*text);
+ 
+       nlohmann::json j;
+       try {
+@@ -713,10 +718,14 @@ namespace platf::frame_limiter_nvcp {
+       if (!file_path_opt) {
+         return;
+       }
++      // Pyrovision: never by path as SYSTEM: only in the real ProgramData\Pyrovision folder SYSTEM or
++      // Administrators own, and only a plain file with one name they own, through its checked handle
+       std::error_code ec;
+-      std::filesystem::remove(*file_path_opt, ec);
+-      if (ec) {
+-        BOOST_LOG(warning) << "NVIDIA Control Panel overrides: failed to delete recovery file: " << ec.message();
++      if (!std::filesystem::exists(*file_path_opt, ec) || ec) {
++        return;
++      }
++      if (!pyrovision::pyrovision_data_dir() || !pyrovision::delete_owned_file(file_path_opt->wstring())) {
++        BOOST_LOG(warning) << "NVIDIA Control Panel overrides: the recovery file isn't one SYSTEM or Administrators own in their folder, or couldn't be deleted; it is left as it is";
+       }
+     }
+ 
+@@ -1429,7 +1438,10 @@ namespace platf::frame_limiter_nvcp {
+     cleanup();
+ 
+     if (restore_with_fresh_session(info)) {
+-      delete_overrides_file();
++      // Pyrovision: only the file this session wrote (a stale one is maybe_restore's)
++      if (g_recovery_file_owned) {
++        delete_overrides_file();
++      }
+     } else {
+       BOOST_LOG(warning) << "Failed to restore NVIDIA Control Panel overrides";
+     }
+diff --git a/src/platform/windows/nvprefs/nvprefs_interface.cpp b/src/platform/windows/nvprefs/nvprefs_interface.cpp
+index 865e922..d771f90 100644
+--- a/src/platform/windows/nvprefs/nvprefs_interface.cpp
++++ b/src/platform/windows/nvprefs/nvprefs_interface.cpp
+@@ -10,6 +10,7 @@
+ #include "driver_settings.h"
+ #include "nvprefs_interface.h"
+ #include "undo_file.h"
++#include "src/platform/windows/protected_data_dir.h"
+ 
+ namespace {
+ 
+@@ -185,8 +186,9 @@ namespace nvprefs {
+     auto make_undo_and_commit = [&]() -> bool {
+       // Create and lock undo file if it hasn't been done yet
+       if (!pimpl->undo_file) {
+-        // Prepare Sunshine folder in ProgramData if it doesn't exist
+-        if (!CreateDirectoryW(pimpl->undo_folder_path.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
++        // Prepare ProgramData\Pyrovision if it doesn't exist (Pyrovision: with SYSTEM and
++        // Administrators only, and only a real folder they own, not the inherited ProgramData list)
++        if (!pyrovision::pyrovision_data_dir()) {
+           error_message("Couldn't create undo folder");
+           return false;
+         }
+diff --git a/src/platform/windows/nvprefs/undo_file.cpp b/src/platform/windows/nvprefs/undo_file.cpp
+index 477af03..e70a3d2 100644
+--- a/src/platform/windows/nvprefs/undo_file.cpp
++++ b/src/platform/windows/nvprefs/undo_file.cpp
+@@ -4,6 +4,7 @@
+  */
+ // local includes
+ #include "undo_file.h"
++#include "src/platform/windows/protected_data_dir.h"
+ 
+ namespace {
+ 
+@@ -51,8 +52,19 @@ namespace nvprefs {
+ 
+   std::optional<undo_file_t> undo_file_t::open_existing_file(std::filesystem::path file_path, bool &access_denied) {
+     undo_file_t file;
+-    file.file_handle.reset(CreateFileW(file_path.c_str(), GENERIC_READ | DELETE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
++    // Pyrovision: opened without following a link, and used only when it is a plain file SYSTEM or
++    // Administrators own; anyone else's (a user can create files in a ProgramData\Pyrovision an
++    // older engine made with the inherited list) is left as it is and never restored or deleted
++    file.file_handle.reset(CreateFileW(file_path.c_str(), GENERIC_READ | DELETE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+     if (file.file_handle) {
++      FILE_ATTRIBUTE_TAG_INFO tag {};
++      if (!GetFileInformationByHandleEx(file.file_handle.get(), FileAttributeTagInfo, &tag, sizeof(tag)) ||
++          (tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
++          !pyrovision::detail::owned_by_system_or_administrators(file.file_handle.get())) {
++        error_message("The undo file isn't a plain file owned by SYSTEM or Administrators; it is left as it is and not used");
++        access_denied = true;
++        return std::nullopt;
++      }
+       access_denied = false;
+       return file;
+     } else {
+diff --git a/src/platform/windows/protected_data_dir.h b/src/platform/windows/protected_data_dir.h
+index d5befc2..c5864b4 100644
+--- a/src/platform/windows/protected_data_dir.h
++++ b/src/platform/windows/protected_data_dir.h
+@@ -27,6 +27,56 @@ namespace pyrovision {
+       LocalFree(descriptor);
+       return ours;
+     }
++
++    /**
++     * @brief %ProgramData% and the folders below it, each created with SYSTEM and Administrators
++     * only (protected) when missing, then opened without following a link: each must be a real
++     * folder owned by SYSTEM or Administrators (a user can create folders in ProgramData first).
++     * The last one gets the protected list again when reset_last_list is set. nullopt when any of
++     * that fails.
++     */
++    inline std::optional<std::wstring> protected_folder(const wchar_t *const *parts, int count, bool reset_last_list) {
++      wchar_t base[MAX_PATH];
++      const DWORD length = GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH);
++      if (length == 0 || length >= MAX_PATH) {
++        return std::nullopt;
++      }
++      PSECURITY_DESCRIPTOR descriptor = nullptr;
++      if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr)) {
++        return std::nullopt;
++      }
++      std::wstring path = base;
++      bool ok = true;
++      for (int i = 0; i < count && ok; ++i) {
++        path += L'\\';
++        path += parts[i];
++        SECURITY_ATTRIBUTES attributes {sizeof(attributes), descriptor, FALSE};
++        if (!CreateDirectoryW(path.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) {
++          ok = false;
++          break;
++        }
++        HANDLE handle = CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++        if (handle == INVALID_HANDLE_VALUE) {
++          ok = false;
++          break;
++        }
++        FILE_ATTRIBUTE_TAG_INFO tag {};
++        ok = GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag)) && (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && owned_by_system_or_administrators(handle);
++        if (ok && reset_last_list && i == count - 1) {
++          BOOL present = FALSE;
++          BOOL defaulted = FALSE;
++          PACL dacl = nullptr;
++          ok = GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted) && present &&
++               SetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS;
++        }
++        CloseHandle(handle);
++      }
++      LocalFree(descriptor);
++      if (!ok) {
++        return std::nullopt;
++      }
++      return path;
++    }
+   }  // namespace detail
+ 
+   /**
+@@ -37,46 +87,99 @@ namespace pyrovision {
+    * then writes nothing.
+    */
+   inline std::optional<std::wstring> protected_data_dir() {
+-    wchar_t base[MAX_PATH];
+-    const DWORD length = GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH);
+-    if (length == 0 || length >= MAX_PATH) {
+-      return std::nullopt;
+-    }
+-    PSECURITY_DESCRIPTOR descriptor = nullptr;
+-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr)) {
+-      return std::nullopt;
+-    }
+-    std::wstring path = base;
+-    bool ok = true;
+     const wchar_t *parts[] = {L"Pyrovision", L"Engine"};
+-    for (int i = 0; i < 2 && ok; ++i) {
+-      path += L'\\';
+-      path += parts[i];
+-      SECURITY_ATTRIBUTES attributes {sizeof(attributes), descriptor, FALSE};
+-      if (!CreateDirectoryW(path.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) {
+-        ok = false;
+-        break;
+-      }
+-      HANDLE handle = CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+-      if (handle == INVALID_HANDLE_VALUE) {
+-        ok = false;
+-        break;
+-      }
+-      FILE_ATTRIBUTE_TAG_INFO tag {};
+-      ok = GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag)) && (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && detail::owned_by_system_or_administrators(handle);
+-      if (ok && i == 1) {
+-        BOOL present = FALSE;
+-        BOOL defaulted = FALSE;
+-        PACL dacl = nullptr;
+-        ok = GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted) && present &&
+-             SetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS;
+-      }
+-      CloseHandle(handle);
++    return detail::protected_folder(parts, 2, true);
++  }
++
++  /**
++   * @brief %ProgramData%\Pyrovision, the folder of the engine's crash-recovery files (NVIDIA
++   * settings undo, NVIDIA Control Panel overrides), made when missing with SYSTEM and
++   * Administrators only, then opened without following a link: it must be a real folder owned by
++   * SYSTEM or Administrators. Its list is left as it is (the setup sets it). nullopt when any of
++   * that fails: the caller then writes nothing there.
++   */
++  inline std::optional<std::wstring> pyrovision_data_dir() {
++    const wchar_t *parts[] = {L"Pyrovision"};
++    return detail::protected_folder(parts, 1, false);
++  }
++
++  /**
++   * @brief Opens the file at path, without following a link, for reading and deleting
++   * (GENERIC_READ | DELETE, shared for reading only), and keeps the handle only when it is a plain
++   * file (not a folder or reparse point) with one name that SYSTEM or Administrators own: a
++   * crash-recovery file anyone else made, or a hard link to another file, is never acted on.
++   * INVALID_HANDLE_VALUE otherwise. Whatever is then done is done through this handle.
++   * https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_standard_info (NumberOfLinks)
++   */
++  inline HANDLE open_owned_file(const std::wstring &path) {
++    HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++    if (handle == INVALID_HANDLE_VALUE) {
++      return handle;
+     }
+-    LocalFree(descriptor);
++    FILE_ATTRIBUTE_TAG_INFO tag {};
++    FILE_STANDARD_INFO standard {};
++    const bool ours = GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag)) && !(tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
++                      GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard)) && standard.NumberOfLinks == 1 &&
++                      detail::owned_by_system_or_administrators(handle);
++    if (!ours) {
++      CloseHandle(handle);
++      return INVALID_HANDLE_VALUE;
++    }
++    return handle;
++  }
++
++  /**
++   * @brief The content of the file at path, read through the handle open_owned_file checked (no
++   * second open by path); nullopt when it isn't such a file, can't be read, or holds more than
++   * max_bytes. A synchronous ReadFile that returns TRUE with no bytes is the end of the file:
++   * https://learn.microsoft.com/en-us/windows/win32/fileio/testing-for-the-end-of-a-file
++   */
++  inline std::optional<std::string> read_owned_file(const std::wstring &path, std::size_t max_bytes) {
++    HANDLE handle = open_owned_file(path);
++    if (handle == INVALID_HANDLE_VALUE) {
++      return std::nullopt;
++    }
++    std::string text;
++    char buffer[4096];
++    bool ok = true;
++    for (;;) {
++      DWORD read = 0;
++      if (!ReadFile(handle, buffer, sizeof(buffer), &read, nullptr)) {
++        ok = false;
++        break;
++      }
++      if (read == 0) {
++        break;
++      }
++      text.append(buffer, read);
++      if (text.size() > max_bytes) {
++        ok = false;
++        break;
++      }
++    }
++    CloseHandle(handle);
+     if (!ok) {
+       return std::nullopt;
+     }
+-    return path;
++    return text;
++  }
++
++  /**
++   * @brief Deletes the file at path through the handle open_owned_file checked (never by path:
++   * a link or a file someone else owns is left as it is). FILE_DISPOSITION_INFO with DeleteFile
++   * TRUE on a handle opened with DELETE access:
++   * https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle
++   * https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_disposition_info
++   */
++  inline bool delete_owned_file(const std::wstring &path) {
++    HANDLE handle = open_owned_file(path);
++    if (handle == INVALID_HANDLE_VALUE) {
++      return false;
++    }
++    FILE_DISPOSITION_INFO disposition {};
++    disposition.DeleteFile = TRUE;
++    const bool deleted = SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition));
++    CloseHandle(handle);
++    return deleted;
+   }
+ }  // namespace pyrovision
+diff --git a/src/platform/windows/rtss_integration.cpp b/src/platform/windows/rtss_integration.cpp
+index 1c5f8f5..ea2e262 100644
+--- a/src/platform/windows/rtss_integration.cpp
++++ b/src/platform/windows/rtss_integration.cpp
+@@ -19,6 +19,7 @@
+   #include <mutex>
+   #include <nlohmann/json.hpp>
+   #include <optional>
++  #include <sstream>
+   #include <string>
+   #include <string_view>
+   #include <system_error>
+@@ -37,6 +38,7 @@
+   #include "src/config.h"
+   #include "src/logging.h"
+   #include "src/platform/windows/misc.h"
++  #include "src/platform/windows/protected_data_dir.h"
+   #include "src/platform/windows/rtss_integration.h"
+ 
+ using namespace std::literals;
+@@ -365,14 +367,11 @@ namespace platf {
+       }
+ 
+       const auto &file_path = *file_path_opt;
+-      std::error_code ec;
+-      if (auto dir = file_path.parent_path(); !dir.empty()) {
+-        if (!fs::exists(dir, ec)) {
+-          if (!fs::create_directories(dir, ec) && ec) {
+-            BOOST_LOG(warning) << "RTSS overrides: failed to create recovery directory: " << ec.message();
+-            return false;
+-          }
+-        }
++      // Pyrovision: ProgramData\Pyrovision made with SYSTEM and Administrators only when missing,
++      // and only a real folder they own (pyrovision_data_dir), not the inherited ProgramData list
++      if (!pyrovision::pyrovision_data_dir()) {
++        BOOST_LOG(warning) << "RTSS overrides: failed to create recovery directory, or it isn't a folder SYSTEM or Administrators own";
++        return false;
+       }
+ 
+       nlohmann::json j;
+@@ -400,24 +399,36 @@ namespace platf {
+         // and write would make the pre-stream limit unrecoverable.
+         const fs::path temporary_path = file_path.wstring() + L".sunshine." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+         {
+-          std::ofstream out(temporary_path, std::ios::binary | std::ios::trunc);
+-          if (!out.is_open()) {
+-            BOOST_LOG(warning) << "RTSS overrides: failed to open recovery file for write";
++          // Pyrovision: the temporary name is made new (CREATE_NEW: fails with ERROR_FILE_EXISTS when
++          // the name exists) and never through a link (FILE_FLAG_OPEN_REPARSE_POINT), so a file or
++          // link someone put there first is neither written through nor renamed into place:
++          // https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew
++          HANDLE out = CreateFileW(temporary_path.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++          if (out == INVALID_HANDLE_VALUE) {
++            const auto error = GetLastError();
++            if (error == ERROR_FILE_EXISTS) {
++              BOOST_LOG(warning) << "RTSS overrides: the recovery file's temporary name is already taken; it is left as it is and no recovery file is written";
++            } else {
++              BOOST_LOG(warning) << "RTSS overrides: failed to open recovery file for write (winerr=" << error << ").";
++            }
+             return false;
+           }
+-          out << j.dump();
+-          out.flush();
+-          if (!out.good()) {
++          const auto text = j.dump();
++          DWORD written = 0;
++          if (!WriteFile(out, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) || written != text.size()) {
+             BOOST_LOG(warning) << "RTSS overrides: failed to write recovery file";
+-            std::error_code remove_ec;
+-            fs::remove(temporary_path, remove_ec);
++            // through the handle that made it (DELETE access), never by path
++            FILE_DISPOSITION_INFO disposition {};
++            disposition.DeleteFile = TRUE;
++            SetFileInformationByHandle(out, FileDispositionInfo, &disposition, sizeof(disposition));
++            CloseHandle(out);
+             return false;
+           }
++          CloseHandle(out);
+         }
+         if (!MoveFileExW(temporary_path.c_str(), file_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+           const auto error = GetLastError();
+-          std::error_code remove_ec;
+-          fs::remove(temporary_path, remove_ec);
++          pyrovision::delete_owned_file(temporary_path.wstring());
+           BOOST_LOG(warning) << "RTSS overrides: failed to atomically replace recovery file (winerr=" << error << ").";
+           return false;
+         }
+@@ -440,11 +451,19 @@ namespace platf {
+         return std::nullopt;
+       }
+ 
+-      std::ifstream in(*file_path_opt, std::ios::binary);
+-      if (!in.is_open()) {
+-        BOOST_LOG(warning) << "RTSS overrides: unable to open recovery file for read";
++      // Pyrovision: only in the real ProgramData\Pyrovision folder SYSTEM or Administrators own, and
++      // read through the handle that passed the checks: a recovery file anyone else made, a link or
++      // a second name of another file is left as it is and never applied
++      if (!pyrovision::pyrovision_data_dir()) {
++        BOOST_LOG(warning) << "RTSS overrides: the recovery folder isn't a folder SYSTEM or Administrators own; the recovery file is not used";
+         return std::nullopt;
+       }
++      const auto text = pyrovision::read_owned_file(file_path_opt->wstring(), 1 << 20);
++      if (!text) {
++        BOOST_LOG(warning) << "RTSS overrides: the recovery file isn't a plain file with one name owned by SYSTEM or Administrators, or can't be read; it is not used";
++        return std::nullopt;
++      }
++      std::istringstream in(*text);
+ 
+       nlohmann::json j;
+       try {
+@@ -521,10 +540,14 @@ namespace platf {
+       if (!file_path_opt) {
+         return false;
+       }
++      // Pyrovision: never by path as SYSTEM: only in the real ProgramData\Pyrovision folder SYSTEM or
++      // Administrators own, and only a plain file with one name they own, through its checked handle
+       std::error_code ec;
+-      fs::remove(*file_path_opt, ec);
+-      if (ec) {
+-        BOOST_LOG(warning) << "RTSS overrides: failed to delete recovery file: " << ec.message();
++      if (!fs::exists(*file_path_opt, ec) && !ec) {
++        return true;
++      }
++      if (ec || !pyrovision::pyrovision_data_dir() || !pyrovision::delete_owned_file(file_path_opt->wstring())) {
++        BOOST_LOG(warning) << "RTSS overrides: the recovery file isn't one SYSTEM or Administrators own in their folder, or couldn't be deleted; it is left as it is";
+         return false;
+       }
+       return true;
+@@ -1972,7 +1995,10 @@ namespace platf {
+     }
+ 
+     if (restore_success) {
+-      delete_overrides_file();
++      // Pyrovision: only the file this session wrote (a stale one is maybe_restore's)
++      if (g_recovery_file_owned) {
++        delete_overrides_file();
++      }
+     } else {
+       BOOST_LOG(warning) << "RTSS overrides: failed to restore one or more settings";
+     }
+diff --git a/src_assets/windows/misc/migration/pyrovision-app.ps1 b/src_assets/windows/misc/migration/pyrovision-app.ps1
+index aa28952..817bed6 100644
+--- a/src_assets/windows/misc/migration/pyrovision-app.ps1
++++ b/src_assets/windows/misc/migration/pyrovision-app.ps1
+@@ -6,8 +6,7 @@ Pyrovision: the app's part of the one install (what the separate Host's NSIS hoo
+                      uninstalled (its own uninstaller, /S /UPDATE, run in place: its Start menu
+                      and Apps entries and rules go, its users' settings and Start at login stay),
+                      and Start at login that started it starts pyrovision.exe instead: the logon
+-                     task and every signed-in user's Run value. Also ProgramData\Sunshine's
+-                     crash-recovery files of ours move to ProgramData\Pyrovision, and what
++                     task and every signed-in user's Run value. Also what
+                      the separate Host leaves once its program is gone is removed: its
+                      all-users shortcuts and the firewall rules for its program (Windows
+                      makes block rules when its prompt goes unanswered), its NSIS keys.
+@@ -191,16 +190,14 @@ if ($Action -eq 'Install') {
+             if ($p -and $p.SubKeyCount -eq 0 -and $p.ValueCount -eq 0) { Remove-Item -LiteralPath $parentKey -Force -ErrorAction SilentlyContinue }
+         }
+     }
+-    # 4. Crash-recovery files of ours from ProgramData\Sunshine (the engine reads ProgramData\Pyrovision
+-    #    since 0.2.0). Only our file names; another host's files there stay. By handle (SafeFs, as
+-    #    factory-reset-appdata.ps1 does; track W2): any user can make folders, files and links in
+-    #    ProgramData, so both folders are opened from ProgramData without following a link and
+-    #    entered only when SYSTEM or Administrators own them, and a file moves only when it is a
+-    #    plain file with one name that they own, renamed through its own handle, never over one
+-    #    that is there already.
++    # 4. Crash-recovery files in ProgramData\Sunshine stay where they are. The engine reads its own in
++    #    ProgramData\Pyrovision since 0.2.0; the same names in ProgramData\Sunshine may be another
++    #    host's (Sunshine, Apollo or Vibepollo installed beside us, which restores them at its own
++    #    start), and nothing tells them from a 0.1.x engine's, so none is moved: only said. By handle
++    #    (SafeFs, as factory-reset-appdata.ps1 does; track W2): the folder is opened from ProgramData
++    #    without following a link and listed only when SYSTEM or Administrators own it.
+     $programData = [Environment]::GetFolderPath('CommonApplicationData')
+     $oldData = Join-Path $programData 'Sunshine'
+-    $newData = Join-Path $programData 'Pyrovision'
+     $recoveryNames = @('nvprefs_undo.json', 'nvcp_overrides.json', 'rtss_overrides.json',
+                        'display_golden_restore.json', 'display_golden_restore_status.json',
+                        'display_session_current.json', 'display_session_previous.json')
+@@ -209,46 +206,16 @@ if ($Action -eq 'Install') {
+         [void][System.Reflection.Assembly]::LoadFile((Join-Path $PSScriptRoot 'pyrovision-safe-fs.dll'))
+     }
+     $fromDir = $null
+-    $toDir = $null
+     try {
+         $fromDir = [Pyrovision.SafeFs]::OpenBelow($programData, $oldData)
+-        $present = @()
+         if ($null -ne $fromDir) {
+-            $present = @([Pyrovision.SafeFs]::List($fromDir) | Where-Object { $recoveryNames -contains $_ })
+-        }
+-        if ($present.Count -gt 0) {
+-            $toDir = [Pyrovision.SafeFs]::OpenBelow($programData, $newData)
+-            if ($null -eq $toDir) {
+-                # As the setup makes it (SYSTEM and Administrators only), then opened by handle like
+-                # any other: a folder or link someone else put there meanwhile is refused
+-                $list = New-Object System.Security.AccessControl.DirectorySecurity
+-                $list.SetAccessRuleProtection($true, $false)
+-                foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
+-                    $list.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+-                        (New-Object System.Security.Principal.SecurityIdentifier($sid)), 'FullControl',
+-                        'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+-                }
+-                [void][System.IO.Directory]::CreateDirectory($newData, $list)
+-                $toDir = [Pyrovision.SafeFs]::OpenBelow($programData, $newData)
+-                if ($null -eq $toDir) { throw "$newData isn't there" }
+-            }
+-            foreach ($name in $present) {
+-                try {
+-                    $result = [Pyrovision.SafeFs]::MoveFileIn($fromDir, $name, $toDir)
+-                    if ($result -eq 'moved') {
+-                        Write-Step "moved $(Join-Path $oldData $name) to $newData"
+-                    } elseif ($null -ne $result) {
+-                        Write-Step "$(Join-Path $oldData $name) stays: $result"
+-                    }
+-                } catch {
+-                    Write-Step "$(Join-Path $oldData $name) stays: $($_.Exception.Message)"
+-                }
++            foreach ($name in @([Pyrovision.SafeFs]::List($fromDir) | Where-Object { $recoveryNames -contains $_ })) {
++                Write-Step "$(Join-Path $oldData $name) stays (it may be another host's)"
+             }
+         }
+     } catch {
+         Write-Step "the crash-recovery files in $oldData stay: $($_.Exception.Message)"
+     } finally {
+-        if ($null -ne $toDir) { $toDir.Dispose() }
+         if ($null -ne $fromDir) { $fromDir.Dispose() }
+     }
+     # ProgramData\Sunshine itself when empty, by handle: only a real folder SYSTEM or Administrators own
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index f2d956b..fdb254a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1490,6 +1490,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision (0074): a device's fixed mode reaches the encoder, never for PyroWave
+     add_test(NAME regression_stream_size_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_stream_size_wiring.py")
++    # Pyrovision: the Windows crash-recovery folder and files stay SYSTEM's and Administrators'
++    add_test(NAME regression_recovery_folder_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_recovery_folder_wiring.py")
+     # Pyrovision: the client's FEC report (0x5502) is counted and shown in /api/stats
+     add_test(NAME regression_fec_status_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_fec_status_wiring.py")
+diff --git a/tests/unit/test_nvprefs_cleanup.py b/tests/unit/test_nvprefs_cleanup.py
+index dee45e3..433b7e1 100644
+--- a/tests/unit/test_nvprefs_cleanup.py
++++ b/tests/unit/test_nvprefs_cleanup.py
+@@ -67,6 +67,15 @@ unsigned long GetEnvironmentVariableW(const wchar_t *, wchar_t *buffer, unsigned
+ }
+ template<class Char> bool CreateDirectoryW(const Char *name, void *) { return fs::create_directory(fs::path(name)); }
+ int GetLastError() { return ERROR_ALREADY_EXISTS; }
++// 0254: the folder is made through protected_data_dir.h's helper (SYSTEM and Administrators only on Windows)
++namespace pyrovision {
++  std::optional<std::wstring> pyrovision_data_dir() {
++    std::error_code ec;
++    fs::create_directory(program_data / "Pyrovision", ec);
++    if (ec) { return std::nullopt; }
++    return (program_data / "Pyrovision").wstring();
++  }
++}
+ namespace nvprefs {
+ void info_message(const std::string &) {
+   point("info_log");
+diff --git a/tests/unit/test_pyrovision_recovery_folder_wiring.py b/tests/unit/test_pyrovision_recovery_folder_wiring.py
+new file mode 100644
+index 0000000..59adfec
+--- /dev/null
++++ b/tests/unit/test_pyrovision_recovery_folder_wiring.py
+@@ -0,0 +1,113 @@
++#!/usr/bin/env python3
++"""Pyrovision: the Windows engine's crash-recovery files stay SYSTEM's and Administrators'.
++
++Source checks (the Windows sources are not built on Linux):
++- ProgramData\\Pyrovision is made through pyrovision_data_dir() (SYSTEM and Administrators only,
++  and only a real folder they own), never with the inherited ProgramData list: no
++  CreateDirectoryW(..., nullptr) in nvprefs and no create_directories in the NVIDIA Control Panel
++  overrides.
++- A recovery file is used only when it is a plain file SYSTEM or Administrators own: the NVIDIA
++  settings undo file is opened without following a link and its owner checked, and the overrides
++  file is checked before it is read.
++- pyrovision-app.ps1 moves no crash-recovery file out of ProgramData\\Sunshine (another host's
++  may be there under the same names).
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def check(ok, what):
++    if not ok:
++        failures.append(what)
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++helper = read("src/platform/windows/protected_data_dir.h")
++check('L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"' in helper, "the protected descriptor is SYSTEM and Administrators only")
++made = body(helper, "inline std::optional<std::wstring> pyrovision_data_dir()", "\n  }")
++check('{L"Pyrovision"}' in made and "protected_folder(parts, 1, false)" in made,
++      "pyrovision_data_dir makes ProgramData\\Pyrovision protected and leaves its list as the setup sets it")
++engine = body(helper, "inline std::optional<std::wstring> protected_data_dir()", "\n  }")
++check('{L"Pyrovision", L"Engine"}' in engine and "protected_folder(parts, 2, true)" in engine,
++      "protected_data_dir still resets ProgramData\\Pyrovision\\Engine's list")
++owned = body(helper, "inline HANDLE open_owned_file(", "\n  }\n")
++check("FILE_FLAG_OPEN_REPARSE_POINT" in owned and "FILE_ATTRIBUTE_REPARSE_POINT" in owned and
++      "standard.NumberOfLinks == 1" in owned and "owned_by_system_or_administrators(handle)" in owned,
++      "the file check opens without following a link and checks the owner and the link count")
++read_owned = body(helper, "inline std::optional<std::string> read_owned_file(", "\n  }\n")
++check("open_owned_file(path)" in read_owned and "ReadFile(handle," in read_owned and "CreateFileW" not in read_owned,
++      "an owned file is read through the handle that passed the checks")
++delete_owned = body(helper, "inline bool delete_owned_file(", "\n  }\n")
++check("open_owned_file(path)" in delete_owned and "SetFileInformationByHandle(handle, FileDispositionInfo," in delete_owned,
++      "an owned file is deleted through the handle that passed the checks")
++
++nvprefs = read("src/platform/windows/nvprefs/nvprefs_interface.cpp")
++check("CreateDirectoryW(" not in nvprefs, "nvprefs creates no folder with the inherited list")
++check("pyrovision::pyrovision_data_dir()" in nvprefs, "nvprefs makes its folder through pyrovision_data_dir")
++
++undo = read("src/platform/windows/nvprefs/undo_file.cpp")
++opened = body(undo, "undo_file_t::open_existing_file", "undo_file_t::create_new_file")
++check("FILE_FLAG_OPEN_REPARSE_POINT" in opened, "the undo file is opened without following a link")
++check("owned_by_system_or_administrators(file.file_handle.get())" in opened and "return std::nullopt;" in opened,
++      "an undo file SYSTEM or Administrators don't own is not used")
++
++nvcp = read("src/platform/windows/frame_limiter_nvcp.cpp")
++check("create_directories(" not in nvcp, "the overrides make no folder with the inherited list")
++write = body(nvcp, "bool write_overrides_file(", "std::ofstream out(")
++check("pyrovision::pyrovision_data_dir()" in write and "return false;" in write,
++      "the overrides file is written only in a folder pyrovision_data_dir made or checked")
++read_file = body(nvcp, "std::optional<restore_info_t> read_overrides_file()", "nlohmann::json j;")
++check("pyrovision::pyrovision_data_dir()" in read_file and "pyrovision::read_owned_file(" in read_file
++      and "std::ifstream" not in read_file,
++      "the overrides file is read only in a folder pyrovision_data_dir checked, through the checked handle")
++delete_file = body(nvcp, "void delete_overrides_file()", "void maybe_restore_from_overrides_file()")
++check("pyrovision::pyrovision_data_dir()" in delete_file and "pyrovision::delete_owned_file(" in delete_file
++      and "remove(" not in delete_file,
++      "the overrides file is deleted only in a folder pyrovision_data_dir checked, through the checked handle")
++stop = body(nvcp, "void streaming_stop()", "g_recovery_file_owned = false;")
++check("if (g_recovery_file_owned) {\n        delete_overrides_file();" in stop,
++      "a session's stop deletes only the overrides file it wrote")
++
++rtss = read("src/platform/windows/rtss_integration.cpp")
++rtss_write = body(rtss, "bool write_overrides_file(const recovery_snapshot_t &snapshot)", "nlohmann::json j;")
++check("pyrovision::pyrovision_data_dir()" in rtss_write and "return false;" in rtss_write and "create_directories(" not in rtss_write,
++      "the RTSS overrides file is written only in a folder pyrovision_data_dir made or checked")
++rtss_temp = body(rtss, "const fs::path temporary_path =", "return true;\n    }")
++check("CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT" in rtss_temp and "ERROR_FILE_EXISTS" in rtss_temp
++      and "std::ofstream" not in rtss_temp and "fs::remove(" not in rtss_temp,
++      "the RTSS overrides' temporary file is made new, never through a link, and removed only by handle")
++rtss_read = body(rtss, "std::optional<recovery_snapshot_t> read_overrides_file()", "nlohmann::json j;")
++check("pyrovision::pyrovision_data_dir()" in rtss_read and "pyrovision::read_owned_file(" in rtss_read
++      and "std::ifstream" not in rtss_read,
++      "the RTSS overrides file is read only in a folder pyrovision_data_dir checked, through the checked handle")
++rtss_delete = body(rtss, "bool delete_overrides_file()", "enum class recovery_result_t")
++check("pyrovision::pyrovision_data_dir()" in rtss_delete and "pyrovision::delete_owned_file(" in rtss_delete
++      and "remove(" not in rtss_delete,
++      "the RTSS overrides file is deleted only in a folder pyrovision_data_dir checked, through the checked handle")
++check(rtss.count("delete_overrides_file();") == 2
++      and "if (g_recovery_file_owned) {\n        delete_overrides_file();\n        g_recovery_file_owned = false;" in rtss
++      and "if (restore_success) {\n      // Pyrovision: only the file this session wrote (a stale one is maybe_restore's)\n      if (g_recovery_file_owned) {\n        delete_overrides_file();" in rtss,
++      "a stream's end deletes only the RTSS overrides file it wrote")
++
++app = read("src_assets/windows/misc/migration/pyrovision-app.ps1")
++check("MoveFileIn" not in app, "pyrovision-app.ps1 moves no crash-recovery file out of ProgramData\\Sunshine")
++
++if failures:
++    for f in failures:
++        print("FAIL:", f)
++    sys.exit(1)
++print("OK: recovery folder and files")
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index 3f08e31..d35e7e2 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -2100,7 +2100,8 @@ def engine_file_versions():
+ @section
+ def programdata_by_handle_in_scripts():
+     """Track W2: no PowerShell script the MSI carries changes anything below ProgramData by path;
+-    pyrovision-app.ps1 moves the crash-recovery files by handle (SafeFs.MoveFileIn)."""
++    pyrovision-app.ps1 lists ProgramData\\Sunshine's crash-recovery files by handle and moves none
++    (0254: they may be another host's)."""
+     scripts = []
+     for top in ("src_assets/windows", "packaging/windows"):
+         scripts += [p for p in (ROOT / top).rglob("*.ps1")
+@@ -2150,19 +2151,16 @@ def programdata_by_handle_in_scripts():
+     app = read("src_assets", "windows", "misc", "migration", "pyrovision-app.ps1")
+     step = app[app.index("# 4. Crash-recovery files"):app.index("if ($Action -eq 'Uninstall')")]
+     check("[Pyrovision.SafeFs]::OpenBelow($programData, $oldData)" in step
+-          and "[Pyrovision.SafeFs]::MoveFileIn($fromDir, $name, $toDir)" in step
++          and "[Pyrovision.SafeFs]::List($fromDir)" in step
+           and "[Pyrovision.SafeFs]::RemoveIfEmpty($topDir, 'Sunshine')" in step
+           and "Join-Path $PSScriptRoot 'pyrovision-safe-fs.dll'" in step
+           and "pyrovision-safe-fs.dll" not in app[:app.index("if ($Action -eq 'Install')")],
+-          "pyrovision-app.ps1 moves the crash-recovery files by handle, loading SafeFs only in -Action Install")
+-    # Review of track W, L1: the folder moved into is opened as the one moved from, from ProgramData
+-    # (OpenBelow: an owner check on every part), never by OpenFolder (no owner check)
+-    to_dir = re.findall(r"\$toDir = ([^\n]+)", step)
+-    check(step.count("[Pyrovision.SafeFs]::OpenBelow($programData, $newData)") == 2
+-          and to_dir == ["$null", "[Pyrovision.SafeFs]::OpenBelow($programData, $newData)",
+-                         "[Pyrovision.SafeFs]::OpenBelow($programData, $newData)"]
++          "pyrovision-app.ps1 lists the crash-recovery files by handle, loading SafeFs only in -Action Install")
++    # 0254 (review of track W, L4): ProgramData\Sunshine's same-named files may be another host's, so
++    # none is moved or made a folder for; OpenFolder (no owner check) is used only on ProgramData
++    check("MoveFileIn" not in step and "$newData" not in step and "$toDir" not in step
+           and re.findall(r"OpenFolder\(([^)]*)\)", step) == ["$programData"],
+-          f"$newData is opened with SafeFs.OpenBelow from ProgramData, before and after it is made ({to_dir})")
++          "pyrovision-app.ps1 moves no crash-recovery file out of ProgramData\\Sunshine")
+     safe = read("packaging", "windows", "safe-fs", "PyrovisionSafeFs.cs")
+     move = re.search(r"public static string MoveFileIn\(.*?\n    \}\n", safe, re.S)
+     move = move.group(0) if move else ""
+-- 
+2.56.1
+

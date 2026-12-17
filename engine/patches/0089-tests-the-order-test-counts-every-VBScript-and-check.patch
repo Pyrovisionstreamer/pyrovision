@@ -1,0 +1,116 @@
+From 931b7af9778d3622905f58130121fb7b86f1d16e Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 23:11:58 +0000
+Subject: [PATCH] tests: the order test counts every VBScript and checks
+ QtExecCmdLine
+
+The install-order check counted QuietExec actions and deferred, rollback
+and commit ones, but not immediate VBScript actions, which run code too,
+and it never looked at QtExecCmdLine, the command line an immediate
+CAQuietExec runs.
+
+- Every VBScript action is a runner. Those that sort before InstallFiles
+  on an install are an explicit list (FindOtherStreamHost,
+  DecideDriverClaim, PvCheckEngineStateMove, RemoveConflictingProducts),
+  as are the two allowed in the UI sequence (FindOtherStreamHost,
+  RepairCompletePrompt).
+- QtExecCmdLine: only SetStopSvcQuietImmediate and
+  SetKillProcsQuietImmediate set it, each right before its runner and with
+  its condition; the immediate QuietExec actions are exactly those two
+  runners. Each command is Windows' PowerShell by full path, -NoProfile,
+  -Command and never -File; no property but the system folder and
+  INSTALL_ROOT, and INSTALL_ROOT only as a quoted string to compare with.
+- remove_conflicting_products.vbs runs one command (PowerShell from
+  System64Folder, inline) and changes no file; both scripts come from the
+  package's Binary table.
+---
+ tests/unit/test_windows_installer_policy.py | 65 ++++++++++++++++++++-
+ 1 file changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index 525717c..d3bec48 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -1012,6 +1012,23 @@ ALLOWED_BEFORE_INSTALL_FILES = {
+     "StopSvcQuiet": "the service stops (deferred, after InstallInitialize)",
+     "StopSvcQuietImmediate": "the service stops before InstallValidate (UI levels below full)",
+     "KillProcsQuietImmediate": "our processes end before InstallValidate (UI levels below full)",
++    # Immediate VBScript (remove_conflicting_products.vbs, from the Binary table, not the install
++    # folder); each reads the registry or the old install's config\ and writes nothing
++    "FindOtherStreamHost": "VBScript: another installed host, from the Uninstall keys (launch condition)",
++    "DecideDriverClaim": "VBScript: may this install claim drivers already present (registry, related products)",
++    "PvCheckEngineStateMove": "VBScript: the state move's read-only check (PowerShell by full path, the old config\\)",
++    "RemoveConflictingProducts": "VBScript: refuses while a conflicting product is installed (Uninstall keys)",
++}
++# The only immediate actions in the UI sequence that run code (VBScript), before or after the files
++ALLOWED_IN_UI_SEQUENCE = {
++    "FindOtherStreamHost": "names another installed host for the launch condition",
++    "RepairCompletePrompt": "the repair's done message, after ExecuteAction",
++}
++# The only setters of QtExecCmdLine, the command an immediate CAQuietExec runs: each is the action
++# right before the one that runs it, with the same condition
++ALLOWED_QTEXEC_SETTERS = {
++    "SetStopSvcQuietImmediate": "StopSvcQuietImmediate",
++    "SetKillProcsQuietImmediate": "KillProcsQuietImmediate",
+ }
+ 
+ 
+@@ -1047,9 +1064,53 @@ def install_order():
+     # commit action, by its <CustomAction> element
+     root = ET.fromstring(custom)
+     executes = {n.get("Id"): (n.get("Execute") or "immediate") for n in root.iter(WIX + "CustomAction")}
+-    runners = sorted(a for a in shapes if shapes[a] == "exec" or executes.get(a) in ("deferred", "rollback", "commit"))
++    # ... and every VBScript, immediate or not: it runs code as much as a QuietExec does
++    runners = sorted(a for a in shapes
++                     if shapes[a] in ("exec", "script") or executes.get(a) in ("deferred", "rollback", "commit"))
++    scripts = sorted(a for a in runners if shapes[a] == "script")
++    check(len(scripts) >= 6, f"the order check saw the VBScript actions ({scripts})")
+     for action in runners:
+-        check(action not in ui_order, f"{action} runs something and is in the UI sequence")
++        check(action not in ui_order or action in ALLOWED_IN_UI_SEQUENCE,
++              f"{action} runs something and is in the UI sequence (allowed there: {sorted(ALLOWED_IN_UI_SEQUENCE)})")
++    for action in ALLOWED_IN_UI_SEQUENCE:
++        check(shapes.get(action) == "script" and executes.get(action) == "immediate",
++              f"{action} (allowed in the UI sequence) is an immediate VBScript")
++    # QtExecCmdLine: the command line of every immediate QuietExec. Only the allowed setters set
++    # it, each right before its runner with the same condition; Windows' PowerShell by full path,
++    # without profile, inline (no script file); the only property in it besides the system
++    # folder is INSTALL_ROOT, as a quoted string to compare with (MSI fixes it to Program Files)
++    setters = sorted(a for a, v in values.get("QtExecCmdLine", []))
++    check(setters == sorted(ALLOWED_QTEXEC_SETTERS),
++          f"only {sorted(ALLOWED_QTEXEC_SETTERS)} set QtExecCmdLine: {setters}")
++    immediate_exec = sorted(a for a in shapes if shapes[a] == "exec" and executes.get(a) == "immediate")
++    check(immediate_exec == sorted(ALLOWED_QTEXEC_SETTERS.values()),
++          f"the immediate QuietExec actions are exactly {sorted(ALLOWED_QTEXEC_SETTERS.values())}: {immediate_exec}")
++    for setter, value in values.get("QtExecCmdLine", []):
++        runner = ALLOWED_QTEXEC_SETTERS.get(setter)
++        at = pos.get(setter)
++        check(runner is not None and at is not None and at + 1 < len(order) and order[at + 1] == runner
++              and conditions.get(setter) == conditions.get(runner),
++              f"{setter} sets QtExecCmdLine right before {runner}, with its condition")
++        check(re.match(r'^"\[System(?:64)?Folder\]WindowsPowerShell\\v1\.0\\powershell\.exe" ', value) is not None,
++              f"{setter}: Windows' PowerShell by full path")
++        check(re.search(r"(?i)\s-NoProfile\s", value) is not None and re.search(r"(?i)\s-(?:File|f)\s", value) is None
++              and re.search(r"(?i)\s-Command\s", value) is not None,
++              f"{setter}: PowerShell without profile, an inline command, no script file")
++        props = set(re.findall(r"\[([A-Za-z_][A-Za-z0-9_]*)\]", value))
++        check(props <= {"SystemFolder", "System64Folder", "INSTALL_ROOT"},
++              f"{setter}: no property but the system folder and INSTALL_ROOT in the command: {sorted(props)}")
++        check(value.count("[INSTALL_ROOT]") == value.count("('[INSTALL_ROOT]')"),
++              f"{setter}: INSTALL_ROOT only as a quoted string, never a path that runs or is read")
++    # The VBScript's own commands: only PowerShell from System64Folder, inline, without profile
++    vbs = read("packaging", "windows", "wix", "remove_conflicting_products.vbs")
++    runs = re.findall(r"(?i)\b(?:shell|wsh|oShell)\.(?:Run|Exec)\s*\(", vbs)
++    check(len(runs) == 1 and 'ps = Session.Property("System64Folder") & "WindowsPowerShell\\v1.0\\powershell.exe"' in vbs
++          and '""" & ps & """ -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command """' in vbs,
++          f"remove_conflicting_products.vbs runs one command, PowerShell by full path, inline ({len(runs)} found)")
++    check(re.search(r"(?i)\b(?:DeleteFile|DeleteFolder|MoveFile|MoveFolder|CopyFile|CopyFolder|CreateTextFile|OpenTextFile)\b", vbs) is None,
++          "remove_conflicting_products.vbs changes no file")
++    for name in ("RepairCompleteVbs", "RemoveConflictingProductsVbs"):
++        check(f'<Binary Id="{name}" SourceFile="$(sys.SOURCEFILEDIR)' in custom, f"{name} is the package's own script (Binary table)")
+     early, late = set(), 0
+     for action in runners:
+         if action not in pos or pure_remove(conditions.get(action, "")):
+-- 
+2.56.0
+

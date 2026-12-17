@@ -1,0 +1,394 @@
+From d1c083558f5d656e2b78b875112f1525f12c50be Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 06 Dec 2026 18:14:14 +0000
+Subject: [PATCH] logging: the per-run log is flushed at a session's end and at
+ shutdown
+
+A per-run log lost its last lines at a session's end: the service's own log
+had a "session ended" line the per-run log of the same run lacked, and that
+run stopped there with no shutdown sequence. The file backend flushes after
+each record, but the records still in the asynchronous sink's queue are lost
+when the process ends without deinit().
+
+logging::log_flush_for(limit) flushes on its own thread and waits for the
+limit at most, so a backend that cannot write holds its caller 1 s at most;
+while an earlier flush still runs it starts none (a stuck backend costs one
+thread). It is started without waiting after a session's end ("Session ended"
+and the session history's end: join() may hold the stream lifecycle lock), and
+waited for (1 s) once main sees the stop request and in the shutdown deadline
+before it forces the exit (std::_Exit for the supervised machine host, 15 s +
+1 s, inside systemd's 20 s; debug_trap otherwise).
+---
+ src/logging.cpp                               |  38 +++++++
+ src/logging.h                                 |  12 +++
+ src/main.cpp                                  |   7 ++
+ src/stream.cpp                                |   4 +
+ tests/CMakeLists.txt                          |   3 +
+ tests/unit/test_log_sessions.cpp              | 100 ++++++++++++++++++
+ .../unit/test_pyrovision_log_flush_wiring.py  |  59 +++++++++++
+ tests/unit/test_shutdown_deadline_wake.py     |   8 ++
+ 8 files changed, 231 insertions(+)
+ create mode 100755 tests/unit/test_pyrovision_log_flush_wiring.py
+
+diff --git a/src/logging.cpp b/src/logging.cpp
+index 78e3839..27c4975 100644
+--- a/src/logging.cpp
++++ b/src/logging.cpp
+@@ -3,12 +3,14 @@
+  * @brief Definitions for logging related functions.
+  */
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cstdint>
+ #include <ctime>
+ #include <deque>
+ #include <filesystem>
+ #include <fstream>
++#include <future>
+ #include <iomanip>
+ #include <iostream>
+ #include <map>
+@@ -18,6 +20,7 @@
+ #include <string>
+ #include <string_view>
+ #include <system_error>
++#include <thread>
+ #include <utility>
+ #include <vector>
+ 
+@@ -731,6 +734,41 @@ namespace logging {
+     }
+   }
+ 
++  bool log_flush_for(std::chrono::milliseconds limit) {
++    // Pyrovision (0246): the file backend flushes after each record, but the records still in the
++    // asynchronous sink's queue are lost when the process ends without deinit (a forced exit, a
++    // stop from outside). The flush runs on its own thread so a backend that cannot write (a
++    // console nobody reads) holds this caller for the limit at most. One flush at a time: while
++    // one still runs (a backend stuck past an earlier limit) no thread is added, so a stuck backend
++    // costs one thread, not one per session end. That thread keeps a reference to the sink; if the
++    // backend never comes back and deinit() drops the last other one, the sink is destroyed on that
++    // thread, at the process's end. Accepted: deinit()'s own flush is stuck on such a backend too.
++    static std::atomic_bool in_flight {false};
++    auto current = sink;
++    if (!current) {
++      return true;
++    }
++    if (in_flight.exchange(true)) {
++      return false;
++    }
++    auto done = std::make_shared<std::promise<void>>();
++    auto flushed = done->get_future();
++    try {
++      std::thread([current, done]() {
++        try {
++          current->flush();
++        } catch (...) {
++        }
++        in_flight = false;
++        done->set_value();
++      }).detach();
++    } catch (const std::system_error &) {
++      in_flight = false;
++      return false;
++    }
++    return flushed.wait_for(limit) == std::future_status::ready;
++  }
++
+   std::filesystem::path current_log_file() {
+     return detail::current_log_file;
+   }
+diff --git a/src/logging.h b/src/logging.h
+index 883b657..9ec2b1c 100644
+--- a/src/logging.h
++++ b/src/logging.h
+@@ -8,6 +8,7 @@
+ #include <boost/log/common.hpp>
+ #include <boost/log/expressions.hpp>
+ #include <boost/log/sinks.hpp>
++#include <chrono>
+ #include <filesystem>
+ #include <optional>
+ #include <vector>
+@@ -116,6 +117,17 @@ namespace logging {
+    */
+   void log_flush();
+ 
++  /**
++   * @brief Flush the log, waiting for the limit at most (Pyrovision 0246).
++   * @details For the points after which the process may end without deinit(): a session's end
++   *          and the shutdown deadline. The flush goes on in the background past the limit; a
++   *          limit of 0 starts it without waiting. While an earlier flush still runs, none is
++   *          started and the call returns false at once.
++   * @param limit The longest the caller waits.
++   * @return True if the log was flushed within the limit.
++   */
++  bool log_flush_for(std::chrono::milliseconds limit);
++
+   /**
+    * @brief Print help to stdout.
+    * @param name The name of the program.
+diff --git a/src/main.cpp b/src/main.cpp
+index 22be345..199c01a 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -221,9 +221,13 @@ namespace {
+       if (supervised_machine_host_) {
+         // The deadline must be unconditional: even an asynchronous log sink
+         // can be blocked by the shutdown path that this watchdog protects.
++        // Pyrovision (0246): so the log gets one bounded flush, not a wait
++        logging::log_flush_for(1s);
+         std::_Exit(lifetime::desired_exit_code);
+       }
+       BOOST_LOG(fatal) << deadline.count() << " seconds passed, yet Pyrovision Engine is still running: forcing shutdown"sv;
++      // Pyrovision (0246): the forced stop skips deinit's flush
++      logging::log_flush_for(1s);
+       lifetime::debug_trap();
+     }
+ 
+@@ -1162,6 +1166,9 @@ int main(int argc, char *argv[]) {
+   // The signal handler only wakes main; start the owned watchdog here so it
+   // never constructs threads or queues work from signal context.
+   shutdown_deadline.arm();
++  // Pyrovision (0246): the lines up to the stop reach the per-run log before the teardown,
++  // which a stop from outside can cut short
++  logging::log_flush_for(1s);
+ 
+ #ifdef WIN32
+   // Join the hidden shutdown-notification window while the deadline watchdog
+diff --git a/src/stream.cpp b/src/stream.cpp
+index b49a63b..0a82f60 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -5636,6 +5636,10 @@ namespace stream {
+ 
+       // Record session end in persistent history (fires exactly once, after join)
+       session_history::end_session(session.history_uuid);
++      // Pyrovision (0246): a stream's end is where a run may stop without a shutdown sequence
++      // (the per-run log lost its last lines there); put the session's lines on disk now. Started,
++      // not waited for: join() may still hold the stream lifecycle lock (its own or its caller's)
++      logging::log_flush_for(0ms);
+ 
+       if (last_rtsp_session && finalized_shared_runtime) {
+         // Keep the cleanup tail externally observable while dropping the
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 00233b1..9cb3b04 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1549,6 +1549,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision (0238): a capture thread's portal wait ends when its stream ends
+     add_test(NAME regression_capture_abandoned
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_capture_abandoned.py")
++    # Pyrovision (0246): the per-run log is flushed at a session's end and at shutdown
++    add_test(NAME regression_log_flush_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_log_flush_wiring.py")
+     # Pyrovision (0211): the Windows virtual gamepad's failing feedback poll, logged once a run and backed off
+     add_test(NAME regression_feedback_poll_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_feedback_poll_wiring.py")
+diff --git a/tests/unit/test_log_sessions.cpp b/tests/unit/test_log_sessions.cpp
+index 65c4819..3880659 100644
+--- a/tests/unit/test_log_sessions.cpp
++++ b/tests/unit/test_log_sessions.cpp
+@@ -5,7 +5,12 @@
+ #include "../tests_common.h"
+ 
+ #include <chrono>
++#include <condition_variable>
+ #include <fstream>
++#include <iterator>
++#include <mutex>
++#include <streambuf>
++#include <thread>
+ #include <src/log_export.h>
+ #include <src/logging.h>
+ 
+@@ -55,6 +60,101 @@ TEST_F(LogSessionsTest, RotatesAtTwoMiBAndKeepsFourRollovers) {
+   }
+ }
+ 
++// Pyrovision (0246): a bounded flush waits for the queued lines and for the limit at most
++namespace {
++  /** A log stream that holds the sink's feeding thread until it is opened. */
++  class gate_buffer: public std::streambuf {
++  public:
++    std::string received() {
++      std::lock_guard lock(mutex_);
++      return received_;
++    }
++
++    void open() {
++      {
++        std::lock_guard lock(mutex_);
++        open_ = true;
++      }
++      cv_.notify_all();
++    }
++
++  protected:
++    int overflow(int ch) override {
++      wait();
++      if (ch != traits_type::eof()) {
++        std::lock_guard lock(mutex_);
++        received_ += traits_type::to_char_type(ch);
++      }
++      return traits_type::not_eof(ch);
++    }
++
++    std::streamsize xsputn(const char *s, std::streamsize count) override {
++      wait();
++      std::lock_guard lock(mutex_);
++      received_.append(s, static_cast<std::size_t>(count));
++      return count;
++    }
++
++  private:
++    void wait() {
++      std::unique_lock lock(mutex_);
++      cv_.wait(lock, [this] {
++        return open_;
++      });
++    }
++
++    std::mutex mutex_;
++    std::condition_variable cv_;
++    bool open_ = false;
++    std::string received_;
++  };
++
++  std::string read_all(const fs::path &path) {
++    std::ifstream input(path, std::ios::binary);
++    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
++  }
++}  // namespace
++
++extern boost::shared_ptr<text_sink> sink;
++
++TEST_F(LogSessionsTest, BoundedFlushWaitsForTheQueueAndTheLimitAtMost) {
++  auto guard = logging::init(2, root / "vibeshine.log");
++  gate_buffer gate;
++  auto gate_stream = boost::make_shared<std::ostream>(&gate);
++  sink->locked_backend()->add_stream(gate_stream);
++
++  // The feeding thread is held in the gate stream (the file, added first, may have the line
++  // already): the flush gives up at its limit; a second call while that flush still runs starts none
++  BOOST_LOG(info) << "the per-run log's last line";
++  auto started = std::chrono::steady_clock::now();
++  EXPECT_FALSE(logging::log_flush_for(std::chrono::milliseconds(100)));
++  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::milliseconds(900));
++  EXPECT_FALSE(logging::log_flush_for(std::chrono::milliseconds(0)));
++  EXPECT_EQ(gate.received().find("the per-run log's last line"), std::string::npos);
++
++  // Opened 200 ms later: the flush returns true only once the line went through every stream
++  std::thread opener([&gate] {
++    std::this_thread::sleep_for(std::chrono::milliseconds(200));
++    gate.open();
++  });
++  // (the first flush, still held, makes the calls return false until the gate opens)
++  bool flushed = false;
++  started = std::chrono::steady_clock::now();
++  while (!flushed && std::chrono::steady_clock::now() - started < std::chrono::seconds(10)) {
++    flushed = logging::log_flush_for(std::chrono::seconds(5));
++    if (!flushed) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(10));
++    }
++  }
++  const auto waited = std::chrono::steady_clock::now() - started;
++  opener.join();
++  EXPECT_TRUE(flushed);
++  EXPECT_GE(waited, std::chrono::milliseconds(150));
++  EXPECT_NE(gate.received().find("the per-run log's last line"), std::string::npos);
++  EXPECT_NE(read_all(logging::current_log_file()).find("the per-run log's last line"), std::string::npos);
++  sink->locked_backend()->remove_stream(gate_stream);
++}
++
+ TEST(LogExportTest, ZipPreservesMultipleFilesAndSanitizesConsistently) {
+   log_export::export_log_sanitizer_t sanitizer;
+   std::vector<log_export::ZipDataEntry> entries;
+diff --git a/tests/unit/test_pyrovision_log_flush_wiring.py b/tests/unit/test_pyrovision_log_flush_wiring.py
+new file mode 100755
+index 0000000..38fabb6
+--- /dev/null
++++ b/tests/unit/test_pyrovision_log_flush_wiring.py
+@@ -0,0 +1,59 @@
++#!/usr/bin/env python3
++"""Pyrovision (0246): the per-run log is flushed at a session's end and at shutdown.
++
++The file backend flushes after each record, but the asynchronous sink's queue is lost when the
++process ends without deinit(): a run that stopped at a session's end lost its last lines. Source
++checks (the end of a stream needs a client; test_log_sessions.cpp runs log_flush_for itself):
++- logging::log_flush_for(limit) exists and flushes on its own thread, waiting for the limit only.
++- stream.cpp's session join flushes after "Session ended" and the session history's end.
++- main flushes once the stop is requested, and the shutdown deadline flushes before it forces
++  the exit (std::_Exit, debug_trap).
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++logging_h = read("src/logging.h")
++logging_cpp = read("src/logging.cpp")
++check("bool log_flush_for(std::chrono::milliseconds limit);" in logging_h,
++      "logging.h: log_flush_for is declared")
++flush_for = logging_cpp[logging_cpp.find("bool log_flush_for("):]
++check(").detach();" in flush_for and "flushed.wait_for(limit)" in flush_for,
++      "logging.cpp: log_flush_for flushes on its own thread and waits for the limit only")
++
++stream = read("src/stream.cpp")
++ended = stream.find('BOOST_LOG(info) << "Session ended"sv;')
++history = stream.find("session_history::end_session(session.history_uuid);", ended)
++flush = stream.find("logging::log_flush_for(", history)
++check(0 <= ended < history < flush and flush - history < 400,
++      "stream.cpp: the session's end flushes the log after the history's end")
++
++main = read("src/main.cpp")
++view = main.find("  shutdown_event->view();")
++check(view >= 0 and 0 <= main.find("logging::log_flush_for(", view) < main.find("httpThread.join();", view),
++      "main.cpp: the stop request flushes the log before the teardown")
++exit_at = main.find("std::_Exit(lifetime::desired_exit_code);")
++check(0 <= main.rfind("logging::log_flush_for(", 0, exit_at) and exit_at - main.rfind("logging::log_flush_for(", 0, exit_at) < 120,
++      "main.cpp: the shutdown deadline flushes before std::_Exit")
++trap = main.find("lifetime::debug_trap();")
++check(0 <= main.rfind("logging::log_flush_for(", 0, trap) and trap - main.rfind("logging::log_flush_for(", 0, trap) < 120,
++      "main.cpp: the shutdown deadline flushes before debug_trap")
++
++for failure in failures:
++    print("FAIL:", failure)
++if failures:
++    sys.exit(1)
++print("ok: the per-run log is flushed at a session's end and at shutdown (0246)")
+diff --git a/tests/unit/test_shutdown_deadline_wake.py b/tests/unit/test_shutdown_deadline_wake.py
+index 9d87fe6..4f779b3 100644
+--- a/tests/unit/test_shutdown_deadline_wake.py
++++ b/tests/unit/test_shutdown_deadline_wake.py
+@@ -90,6 +90,14 @@ namespace lifetime {
+   int desired_exit_code = 0;
+   void debug_trap() { ++fired; }
+ }
++// Pyrovision (0246): the deadline flushes the log before it forces the exit; the stub takes the
++// whole limit (a stuck log), so the deadline still fires in time with the flush's wait
++namespace logging {
++  bool log_flush_for(std::chrono::milliseconds limit) {
++    std::this_thread::sleep_for(limit);
++    return false;
++  }
++}
+ namespace {
+ PRODUCTION_DEADLINE
+ PRODUCTION_SIGNAL_HELPER
+-- 
+2.56.0
+

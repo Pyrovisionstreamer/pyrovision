@@ -1,0 +1,228 @@
+From f47f08fe79248254bb5f2fa03a0331737e9a1e06 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 01 Dec 2026 23:00:00 +0000
+Subject: [PATCH] engine: a port it cannot bind stops it with exit code 69, not
+ 0
+
+When the engine could not bind one of its ports, upstream logged a
+fatal line and raised the shutdown event only, so main() returned
+lifetime::desired_exit_code, still 0. The packaged user unit
+(pyrovision-engine.service, Restart=on-failure) then left the engine
+stopped without notice, and the Host read the unit as stopped by
+someone, not as failed. Seen when another program held a port: "Fatal:
+Couldn't bind RTSP server to port [49410], Address already in use", status
+0 (scripts/ci/engine-first-restart-test.sh on CI, 2026-12-01).
+
+Every bind of the engine's own ports now goes through
+lifetime::exit_port_unavailable(): one fatal line, "Couldn't bind <server>
+to port [<port>]: <error>. Another program may be using this port.
+Pyrovision Engine stops with exit code 69.", then exit_sunshine(69, async),
+which keeps the first non-zero code and raises the same shutdown event.
+A bind that fails once a stop is under way (the shutdown event already
+raised, as for a SIGTERM during start-up) only returns, so that stop
+keeps its code: nvhttp and confighttp did so already, RTSP now does too.
+69 is sysexits' EX_UNAVAILABLE ("status=69/UNAVAILABLE" in systemctl);
+it is not 75 (the state move's busy code), ERROR_SHUTDOWN_IN_PROGRESS or
+the Windows relaunch code.
+
+The bind sites, all of them in the source:
+- RTSP (rtsp_stream::start, base+21);
+- nvhttp's HTTPS and HTTP servers (nvhttp::start, base-5 and base);
+  upstream's line named the HTTPS port twice, it now names the server
+  that failed;
+- the configuration server (confighttp::start, base+1, 127.0.0.1);
+- the stream's control, video and audio ports (start_broadcast, base+10,
+  +9, +11). These bind when the first session starts, not at start-up;
+  no other session runs then (the broadcast starts only for the first),
+  so the exit stops no stream. Before, that session failed and the engine
+  ran on, failing every session the same way.
+
+Windows: the same code path; the service (tools/sunshinesvc.cpp) starts
+the engine again after any exit of its own but ERROR_SHUTDOWN_IN_PROGRESS,
+so nothing changes there but the log line and the code it reads.
+---
+ src/confighttp.cpp    |  5 +++--
+ src/entry_handler.cpp |  9 +++++++++
+ src/entry_handler.h   | 21 +++++++++++++++++++++
+ src/nvhttp.cpp        |  6 ++++--
+ src/rtsp.cpp          |  9 +++++++--
+ src/stream.cpp        |  9 ++++++---
+ 6 files changed, 50 insertions(+), 9 deletions(-)
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 9f57051..4960d79 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -47,6 +47,7 @@
+ #endif
+ // local includes
+ #include "config.h"
++#include "entry_handler.h"
+ #include "update.h"
+ #include "confighttp.h"
+ #include "pyrovision_client_record.h"
+@@ -1764,8 +1765,8 @@ namespace confighttp {
+         if (shutdown_event->peek()) {
+           return;
+         }
+-        BOOST_LOG(fatal) << "Couldn't start Configuration HTTPS server on port ["sv << port_https << "]: "sv << err.what();
+-        shutdown_event->raise(true);
++        // Pyrovision: a non-zero exit, so the engine's service starts it again
++        lifetime::exit_port_unavailable("Configuration HTTPS server"sv, port_https, err.code().message());
+         return;
+       }
+     };
+diff --git a/src/entry_handler.cpp b/src/entry_handler.cpp
+index ee2dfc2..b6eaf25 100644
+--- a/src/entry_handler.cpp
++++ b/src/entry_handler.cpp
+@@ -89,6 +89,15 @@ namespace lifetime {
+     abort();
+   }
+ 
++  // Pyrovision: after debug_trap(): tests/unit/test_process_undo_shutdown.py compiles the text
++  // from exit_sunshine() to debug_trap() on its own
++  void exit_port_unavailable(std::string_view server, std::uint16_t port, std::string_view error) {
++    BOOST_LOG(fatal) << "Couldn't bind "sv << server << " to port ["sv << port << "]: "sv << error
++                     << ". Another program may be using this port. Pyrovision Engine stops with exit code "sv
++                     << port_unavailable_exit_code << '.';
++    exit_sunshine(port_unavailable_exit_code, true);
++  }
++
+   char **get_argv() {
+     return argv;
+   }
+diff --git a/src/entry_handler.h b/src/entry_handler.h
+index 344b1cd..129c6e6 100644
+--- a/src/entry_handler.h
++++ b/src/entry_handler.h
+@@ -6,6 +6,7 @@
+ 
+ // standard includes
+ #include <atomic>
++#include <cstdint>
+ #include <string_view>
+ 
+ // local includes
+@@ -61,6 +62,26 @@ namespace lifetime {
+    */
+   void exit_sunshine(int exit_code, bool async);
+ 
++  /**
++   * @brief Pyrovision: the engine's exit code when it could not bind one of its ports. 69 is
++   *        sysexits' EX_UNAVAILABLE (systemd shows "status=69/UNAVAILABLE"): not 0, so a service
++   *        with Restart=on-failure starts the engine again and shows it as failed; not 75
++   *        (pyrovision_state_move::exit_code_busy), and on Windows neither ERROR_SHUTDOWN_IN_PROGRESS
++   *        nor pyrovision_service_relaunch::restart_exit_code.
++   */
++  inline constexpr int port_unavailable_exit_code = 69;
++
++  /**
++   * @brief Pyrovision: logs one fatal line naming the server, the port and the error, and that
++   *        another program may be using the port, then stops the engine (asynchronously) with
++   *        port_unavailable_exit_code. Upstream raised the shutdown event only, so the engine
++   *        exited with status 0 and a service with Restart=on-failure left it stopped.
++   * @param server The server that could not bind, as the log names it (e.g. "RTSP server").
++   * @param port The port it could not bind.
++   * @param error The error the bind or listen gave.
++   */
++  void exit_port_unavailable(std::string_view server, std::uint16_t port, std::string_view error);
++
+   /**
+    * @brief Breaks into the debugger or terminates Sunshine if no debugger is attached.
+    */
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index a2302e0..a7de199 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -47,6 +47,7 @@
+ #include "config.h"
+ #include "display_device.h"
+ #include "display_helper_integration.h"
++#include "entry_handler.h"
+ #include "file_handler.h"
+ #include "globals.h"
+ #include "hdr_request_policy.h"
+@@ -7300,8 +7301,9 @@ namespace nvhttp {
+           return;
+         }
+ 
+-        BOOST_LOG(fatal) << "Couldn't start http server on ports ["sv << port_https << ", "sv << port_https << "]: "sv << err.what();
+-        shutdown_event->raise(true);
++        // Pyrovision: the port of the server that failed (upstream logged the HTTPS port twice),
++        // and a non-zero exit, so the engine's service starts it again
++        lifetime::exit_port_unavailable(http_server->config.port == port_https ? "HTTPS server"sv : "HTTP server"sv, http_server->config.port, err.code().message());
+         return;
+       }
+     };
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index 3d5ba53..0fce458 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -35,6 +35,7 @@ extern "C" {
+ 
+ // local includes
+ #include "config.h"
++#include "entry_handler.h"
+ #include "globals.h"
+ #include "input.h"
+ #include "logging.h"
+@@ -2963,8 +2964,12 @@ namespace rtsp_stream {
+ 
+     boost::system::error_code ec;
+     if (server.bind(net::af_from_enum_string(config::sunshine.address_family), net::map_port(rtsp_stream::RTSP_SETUP_PORT), ec)) {
+-      BOOST_LOG(fatal) << "Couldn't bind RTSP server to port ["sv << net::map_port(rtsp_stream::RTSP_SETUP_PORT) << "], " << ec.message();
+-      shutdown_event->raise(true);
++      // Pyrovision: a stop already under way keeps its exit code, as in nvhttp and confighttp
++      if (shutdown_event->peek()) {
++        return;
++      }
++      // Pyrovision: a non-zero exit, so the engine's service starts it again
++      lifetime::exit_port_unavailable("RTSP server"sv, net::map_port(rtsp_stream::RTSP_SETUP_PORT), ec.message());
+ 
+       return;
+     }
+diff --git a/src/stream.cpp b/src/stream.cpp
+index e967b2c..b49a63b 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -44,6 +44,7 @@ extern "C" {
+ #include "deferred_stream_start_policy.h"
+ #include "display_device.h"
+ #include "display_helper_integration.h"
++#include "entry_handler.h"
+ #include "globals.h"
+ #include "host_stats.h"
+ #include "haptics_gain.h"
+@@ -4784,7 +4785,9 @@ namespace stream {
+     auto protocol = net::udp_protocol_for_address(bind_addr);
+ 
+     if (ctx.control_server.bind(address_family, control_port)) {
+-      BOOST_LOG(error) << "Couldn't bind Control server to port ["sv << control_port << "], likely another process already bound to the port"sv;
++      // Pyrovision: a non-zero exit, so the engine's service starts it again (no other stream
++      // runs: the broadcast starts only for the first session)
++      lifetime::exit_port_unavailable("Control server"sv, control_port, "the control stream's host could not be created"sv);
+ 
+       return -1;
+     }
+@@ -4805,7 +4808,7 @@ namespace stream {
+ 
+     ctx.video_sock.bind(udp::endpoint(bind_addr, video_port), ec);
+     if (ec) {
+-      BOOST_LOG(fatal) << "Couldn't bind Video server to port ["sv << video_port << "]: "sv << ec.message();
++      lifetime::exit_port_unavailable("Video server"sv, video_port, ec.message());  // Pyrovision
+ 
+       return -1;
+     }
+@@ -4830,7 +4833,7 @@ namespace stream {
+ 
+     ctx.audio_sock.bind(udp::endpoint(bind_addr, audio_port), ec);
+     if (ec) {
+-      BOOST_LOG(fatal) << "Couldn't bind Audio server to port ["sv << audio_port << "]: "sv << ec.message();
++      lifetime::exit_port_unavailable("Audio server"sv, audio_port, ec.message());  // Pyrovision
+ 
+       return -1;
+     }
+-- 
+2.56.0
+

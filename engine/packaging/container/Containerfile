@@ -1,0 +1,133 @@
+# Pyrovision Engine in a container: a prototype for a PC that runs its games in steam-headless
+# (an X server, an NVIDIA GPU) and streams them with Sunshine today. docs/design/engine-container.md
+# is the plan: what works, what's missing and how to run it.
+#
+# STATUS: built and streamed once, on the home CI server (sitting A, 2026-11-23; engine-container.md
+# §5.5); never run on a tester's PC. Later changes (xrandr, the mounted Host's restarts) are not yet
+# built: build it before you trust it.
+#
+# Built from a Pyrovision Arch package, and the engine only: install-engine.sh extracts the
+# engine's files, so the Pyrovision Host a private-repo package carries never reaches
+# the image. Build it where the package is; don't publish the image (the doc says why):
+#   podman build -f engine/packaging/container/Containerfile \
+#     --build-context package=<folder with one pyrovision-*.pkg.tar.zst> \
+#     -t pyrovision-engine:local engine/packaging/container
+# (docker buildx build takes the same arguments.) Without --target the build gives that engine-only
+# image. `--target test-x` gives a home test image on top of it: an X server (Xvfb), a moving test
+# pattern and a PulseAudio server, the stand-in for steam-headless's desktop (pyrovision-test-x;
+# engine-container.md §5.4). Never give that one to a tester and never publish it.
+#
+# The engine needs glibc 2.44 (the r55 package), so the image is Arch, like the package. Pinned
+# to what CI builds the package on (ci/engine-image, localhost/pyrovision-engine-ci:2026.11.12):
+# the same base image, and pacman reads the Arch Linux Archive of that same day, so every -Syu
+# here gets the packages of that day and not today's. Change both together with the CI image.
+ARG BASE=docker.io/library/archlinux:base-devel-20261108.0.623074
+ARG ARCH_ARCHIVE=2026/11/12
+FROM ${BASE} AS engine
+ARG ARCH_ARCHIVE
+SHELL ["/bin/bash", "-c"]
+
+# steam-headless runs its desktop as uid 99, gid 100 (PUID, PGID); the engine must be able to
+# open that X server's socket and write to /config. Pass the other container's values if they differ.
+ARG PUID=99
+ARG PGID=100
+
+# The package comes in as a bind mount from the `package` build context, never as a layer: a
+# private-repo package holds the Host, and a COPY would keep it in the image's history.
+# jq: the entrypoint's `pin` reads the engine's control file. xorg-xrandr: `run` reads the X
+# screen's size with it for a mounted Host (PYROVISION_SCREEN). Every pacman download runs once more if
+# it fails (`retry`, in each stage's RUN): archive.archlinux.org can be slow enough for pacman's
+# download timeout (sitting A, 2026-11-23, needed a second build).
+RUN --mount=type=bind,from=package,target=/package \
+    --mount=type=bind,source=install-engine.sh,target=/install-engine.sh \
+    set -eu; \
+    retry() { "$@" || { echo "failed, once more (archive.archlinux.org can be slow): $1 $2" >&2; "$@"; }; }; \
+    echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist; \
+    retry pacman -Syy --noconfirm --needed archlinux-keyring; \
+    retry pacman -Syyuu --noconfirm --needed jq xorg-xrandr; \
+    pkgs=(/package/pyrovision-*.pkg.tar.zst); \
+    if [ "${#pkgs[@]}" -ne 1 ] || [ ! -f "${pkgs[0]}" ]; then \
+      echo "the package context must hold exactly one pyrovision-*.pkg.tar.zst" >&2; exit 1; \
+    fi; \
+    bash /install-engine.sh "${pkgs[0]}"; \
+    pacman -Scc --noconfirm; \
+    getent group "${PGID}" >/dev/null || groupadd -g "${PGID}" pyrovision; \
+    useradd -u "${PUID}" -g "${PGID}" -m -d /home/pyrovision pyrovision; \
+    install -d -o "${PUID}" -g "${PGID}" /config /run/pv-test; \
+    install -d -m 1777 /tmp/.X11-unix
+
+COPY engine.conf /usr/share/pyrovision/container/engine.conf
+COPY --chmod=755 pyrovision-container /usr/bin/pyrovision-container
+
+# Nothing of the NVIDIA driver is in the image: the host's driver libraries (CUDA and NVENC, and
+# the Vulkan driver PyroWave uses) come in at `docker run`. The sitting does it by CDI
+# (--device nvidia.com/gpu=all): the CDI spec nvidia-ctk wrote on the host lists the device nodes
+# and the libraries, and the NVIDIA_* variables play no part. They are for hosts that give the GPU
+# with the NVIDIA runtime instead (--runtime nvidia, as steam-headless does), which reads them.
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=all \
+    CONFIGURATION_DIRECTORY=/config \
+    DISPLAY=:55
+
+# The engine's settings, pairings, certificate and logs. An empty named volume takes the owner and
+# mode of the image's folder, so /run/pv-test (uid 99's) and /tmp/.X11-unix (1777) exist here too:
+# whichever container mounts the shared volumes first, uid 99 can make its sockets in them.
+VOLUME /config
+USER ${PUID}:${PGID}
+WORKDIR /home/pyrovision
+# GameStream's ports (base 47989): TCP 47984, 47989 and 48010, UDP 47998 to 48010. The API (47990)
+# answers on loopback only. A mounted Host (pyrovision-container) adds its link, TCP 47970, and
+# mDNS (UDP 5353); it is not part of the image, so not listed here. Run with --network host, as
+# steam-headless does.
+EXPOSE 47984/tcp 47989/tcp 48010/tcp 47998-48010/udp
+ENTRYPOINT ["/usr/bin/pyrovision-container"]
+CMD ["run"]
+
+# Home tests only: pvclient (engine/scripts/loopback/pvclient.c), the headless client that
+# pyrovision-test-stream drives, built against the TV's moonlight-common-c (the PyroWave client).
+# Two more build contexts, both folders of the repository, needed only by --target test-x:
+#   --build-context loopback=engine/scripts
+#   --build-context mcc=tv/app/src/main/jni/moonlight-core/moonlight-common-c
+FROM ${BASE} AS pvclient
+ARG ARCH_ARCHIVE
+RUN --mount=type=bind,from=loopback,target=/src/scripts,rw \
+    --mount=type=bind,from=mcc,target=/src/mcc,rw \
+    set -eu; \
+    retry() { "$@" || { echo "failed, once more (archive.archlinux.org can be slow): $1 $2" >&2; "$@"; }; }; \
+    echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist; \
+    retry pacman -Syy --noconfirm --needed archlinux-keyring; \
+    retry pacman -Syyuu --noconfirm --needed gcc cmake ninja pkgconf openssl; \
+    cmake -S /src/scripts/loopback -B /build -G Ninja -Wno-dev -DCMAKE_BUILD_TYPE=Release \
+      -DPVCLIENT_MCC=/src/mcc; \
+    cmake --build /build; \
+    install -D -m 755 /build/pvclient /out/pvclient
+
+# Home tests only (engine-container.md §5.4): Xvfb, xauth, ffmpeg's ffplay for the pattern and the
+# tone, PulseAudio, vulkaninfo; and the stream test without a TV (pyrovision-test-stream: pvclient,
+# test-loopback.sh with pv_launch.py, which need python, openssl and curl). ffmpeg's package brings
+# software encoders' libraries along; the engine doesn't use them (it encodes with NVENC), and
+# this image never leaves the test PC.
+# Its pacman reads the engine stage's mirrorlist: the Archive of ARCH_ARCHIVE
+FROM engine AS test-x
+ARG PUID=99
+ARG PGID=100
+USER root
+RUN set -eu; \
+    retry() { "$@" || { echo "failed, once more (archive.archlinux.org can be slow): $1 $2" >&2; "$@"; }; }; \
+    retry pacman -Syu --noconfirm --needed xorg-server-xvfb xorg-xauth ffmpeg pulseaudio vulkan-tools \
+      python openssl curl; \
+    pacman -Scc --noconfirm
+COPY --chmod=755 pyrovision-test-x /usr/bin/pyrovision-test-x
+COPY --chmod=755 pyrovision-test-stream /usr/bin/pyrovision-test-stream
+# test-loopback.sh finds pvclient in work/loopback/build-pyro beside its own folder and writes
+# the client's identity and log in work/loopback, which uid 99 owns
+COPY --from=pvclient /out/pvclient /opt/pv-loopback/work/loopback/build-pyro/pvclient
+COPY --from=loopback --chmod=755 test-loopback.sh /opt/pv-loopback/scripts/test-loopback.sh
+COPY --from=loopback loopback/pv_launch.py /opt/pv-loopback/scripts/loopback/pv_launch.py
+RUN chown "${PUID}:${PGID}" /opt/pv-loopback/work/loopback
+USER ${PUID}:${PGID}
+ENTRYPOINT ["/usr/bin/pyrovision-test-x"]
+CMD []
+
+# The last stage is what a build without --target gives: the engine-only image
+FROM engine

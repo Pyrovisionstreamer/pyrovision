@@ -1,0 +1,49 @@
+From c40da4394af10ffea9af843e1489809eb1c44406 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 14:29:00 +0000
+Subject: [PATCH 66/68] pairing: a device paired again with its code takes the
+ new name
+
+A PIN pairing of a certificate the engine already had kept the whole old
+record, its name included, and dropped the name the pairing gave (the
+device's own, or what the person typed on Devices). So a device the Host
+had renamed came back under that old name instead of its own after it was
+paired again. The record still keeps its uuid, commands and display
+choices, and a disabled one gets its default rights back as before; only
+the name now follows the pairing, as POST /api/pyrovision/clients already
+does (0013). Both changes are saved together and undone together.
+---
+ src/nvhttp.cpp | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 15d7ddd..a41db80 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -2481,12 +2481,19 @@ namespace nvhttp {
+       if (existing != client_root.named_devices.end()) {
+         // A verified re-pair restores a disabled client's default access while
+         // retaining its stable UUID, commands and display preferences.
++        const auto previous = **existing;
+         if ((*existing)->perm == PERM::_no) {
+           (*existing)->perm = PERM::_default;
+-          if (!transient && !save_state_snapshot_locked(client_root)) {
+-            (*existing)->perm = PERM::_no;
+-            return false;
+-          }
++        }
++        // Pyrovision: and takes the name it was paired with now, as register_client does: an
++        // older one (a rename from before the device was unpaired) mustn't come back
++        if (!named_cert_p->name.empty()) {
++          (*existing)->name = named_cert_p->name;
++        }
++        if (((*existing)->perm != previous.perm || (*existing)->name != previous.name) &&
++            !transient && !save_state_snapshot_locked(client_root)) {
++          **existing = previous;
++          return false;
+         }
+         *named_cert_p = **existing;
+         return true;
+-- 
+2.56.0
+

@@ -1,0 +1,164 @@
+From 1b05b36828b220e0b2d28014254c7cc56239caf7 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 17:18:14 +0000
+Subject: [PATCH] windows: the display helper is pinged as soon as its pipe
+ exists
+
+Pyrovision (patch 0188; README row 0188).
+
+After launching the display helper (on most Windows stream starts: the v2
+helper exits after each confirmed restore), ensure_helper_started waited
+6 x 50 ms on the process handle and then slept 200 ms before the first ping,
+500 ms in every case, in front of a ping loop that already retries every
+100 ms. The waits catch an early exit (code 3, a singleton conflict, is
+retried once) and give the helper time to create its control pipe.
+
+Now the same loop polls every 10 ms and ends as soon as the helper's control
+pipe \\.\pipe\sunshine_display_helper exists (WaitNamedPipeW with 1 ms: it
+neither opens the pipe nor takes its one instance, and returns at once when
+there is no such pipe; both helpers create it after their singleton check),
+logging "Display helper control pipe ready after N ms.", or after 500 ms as
+before. An early exit is still seen on the process handle, now within 10 ms,
+with the same code-3 retry. If the pipe was already there before the launch
+(another instance's), only the 500 ms ends the wait, as before. A handle that
+can't be waited on ends the loop instead of spinning. The ping loop and its
+deadline are unchanged, so the last moment a start can fail is no later than
+before.
+
+Not started at once without the pipe check: a connect to a missing pipe
+blocks about 1 s (500 ms anonymous, 500 ms named, ipc/pipes.cpp) and sees
+neither cancellation nor the helper's exit, so an early exit would be seen up
+to 1 s late.
+
+Not compiled here: the VM builds it.
+
+---
+ .../windows/display_helper_integration.cpp    | 79 ++++++++++++++-----
+ 1 file changed, 61 insertions(+), 18 deletions(-)
+
+diff --git a/src/platform/windows/display_helper_integration.cpp b/src/platform/windows/display_helper_integration.cpp
+index 56eb619..e72ae2e 100644
+--- a/src/platform/windows/display_helper_integration.cpp
++++ b/src/platform/windows/display_helper_integration.cpp
+@@ -262,6 +262,10 @@ namespace {
+   constexpr std::chrono::seconds kTopologyWaitTimeout {6};
+   constexpr std::chrono::milliseconds kHelperIpcReadyTimeout {5000};
+   constexpr std::chrono::milliseconds kHelperIpcReadyPoll {100};
++  // Pyrovision: after the helper's launch, its control pipe is looked for every 10 ms, for at
++  // most the 500 ms upstream waited there in every case (6 x 50 ms, then 200 ms)
++  constexpr std::chrono::milliseconds kHelperStartPipeWait {500};
++  constexpr std::chrono::milliseconds kHelperStartPipePoll {10};
+ 
+   // Stream-start requirement: stop very recent helper restore activity quickly.
+   // Once the helper has had time to begin an actual restore, do not kill/overwrite
+@@ -769,6 +773,18 @@ namespace {
+     }
+   }
+ 
++  // Pyrovision: whether a display helper's control pipe exists. WaitNamedPipeW neither opens
++  // the pipe nor takes its one instance (a CreateFileW probe would take the helper's first
++  // connection), and it returns at once when no pipe of that name exists. 1 ms, not 0: 0 means
++  // the server's default wait (50 ms). Any answer but "not found" (a busy pipe times out)
++  // means it exists.
++  bool helper_control_pipe_exists() {
++    if (WaitNamedPipeW(LR"(\\.\pipe\sunshine_display_helper)", 1)) {
++      return true;
++    }
++    return GetLastError() != ERROR_FILE_NOT_FOUND;
++  }
++
+   bool kill_all_helper_processes(
+     const std::function<bool()> &cancellation_predicate = {},
+     const std::chrono::steady_clock::time_point operation_deadline =
+@@ -1777,6 +1793,8 @@ namespace {
+         operation_deadline_expired(operation_deadline)) {
+       return false;
+     }
++    // Pyrovision: a pipe that is there before the launch is another instance's
++    const bool helper_pipe_preexisting = helper_control_pipe_exists();
+     bool started = helper_proc().start(helper.wstring(), helper_args, allow_system_fallback);
+     if (!started && force_restart) {
+       // If we were asked to hard-restart, tolerate a brief overlap window where the old
+@@ -1809,22 +1827,54 @@ namespace {
+ 
+     // Give the helper process time to initialize and create its named pipe server
+     // Check if it exits early (e.g., singleton mutex conflict from incomplete cleanup)
+-    for (int check = 0; check < 6; ++check) {
++    // Pyrovision: no fixed 500 ms before the first ping. The wait ends as soon as the helper's
++    // control pipe appears (the helper creates it after its singleton check), or after 500 ms
++    // as before; with a pipe there before the launch, only the 500 ms ends it.
++    const auto helper_pipe_wait_start = std::chrono::steady_clock::now();
++    const auto helper_pipe_wait_end = helper_pipe_wait_start + kHelperStartPipeWait;
++    while (true) {
+       if (cancellation_requested(cancellation_predicate) ||
+           operation_deadline_expired(operation_deadline)) {
+         return false;
+       }
+-      const auto process_wait = operation_wait_slice(
+-        std::chrono::milliseconds(50),
+-        operation_deadline
+-      );
+-      if (process_wait <= std::chrono::milliseconds::zero()) {
+-        return false;
++      DWORD wait = WAIT_TIMEOUT;
++      if (!helper_pipe_preexisting && helper_control_pipe_exists()) {
++        // The pipe may still be another instance's (one the cleanup missed, recreating its
++        // server): only a helper of ours that is still running ends the wait here. One that
++        // has exited goes to the exit handling below (the code-3 retry), as before.
++        wait = WaitForSingleObject(h, 0);
++        if (wait != WAIT_OBJECT_0) {
++          BOOST_LOG(info) << "Display helper control pipe ready after "
++                          << std::chrono::duration_cast<std::chrono::milliseconds>(
++                               std::chrono::steady_clock::now() - helper_pipe_wait_start)
++                               .count()
++                          << " ms.";
++          break;
++        }
++      } else {
++        const auto pipe_wait_left = std::chrono::ceil<std::chrono::milliseconds>(
++          helper_pipe_wait_end - std::chrono::steady_clock::now());
++        if (pipe_wait_left <= std::chrono::milliseconds::zero()) {
++          BOOST_LOG(debug) << "Display helper control pipe not seen within " << kHelperStartPipeWait.count()
++                           << " ms" << (helper_pipe_preexisting ? " (another instance's pipe was there)" : "")
++                           << "; pinging.";
++          break;
++        }
++        const auto process_wait = operation_wait_slice(
++          std::min(kHelperStartPipePoll, pipe_wait_left),
++          operation_deadline
++        );
++        if (process_wait <= std::chrono::milliseconds::zero()) {
++          return false;
++        }
++        wait = WaitForSingleObject(
++          h,
++          static_cast<DWORD>(process_wait.count())
++        );
++        if (wait == WAIT_FAILED) {
++          break;  // Pyrovision: no spinning on a handle that can't be waited on; the pings decide
++        }
+       }
+-      DWORD wait = WaitForSingleObject(
+-        h,
+-        static_cast<DWORD>(process_wait.count())
+-      );
+       if (wait == WAIT_OBJECT_0) {
+         DWORD exit_code = 0;
+         GetExitCodeProcess(h, &exit_code);
+@@ -1864,13 +1914,6 @@ namespace {
+       }
+     }
+ 
+-    // Final initialization delay for pipe server creation
+-    if (!sleep_with_cancellation(
+-          std::chrono::milliseconds(200),
+-          cancellation_predicate,
+-          operation_deadline)) {
+-      return false;
+-    }
+     const bool ipc_ready = wait_for_helper_ipc_ready_locked(
+       cancellation_predicate,
+       operation_deadline,
+-- 
+2.56.0
+

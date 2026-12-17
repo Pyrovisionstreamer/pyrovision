@@ -1,0 +1,505 @@
+From 0fea1d9b1d8c418e753e723716f5654c01dc93e1 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 22 Oct 2026 21:31:42 +0000
+Subject: [PATCH 20/21] api: per-session client uuid and host latency
+
+With two clients on one stream (docs/design/multi-device.md), /api/stats
+mixed both sessions' frames into one latency window, and that mixed
+figure reached each TV's latency badge and Auto bitrate budget through the
+Pyrovision Host. /api/session had no client uuid either, so the Host
+could not tell which session belongs to which paired device, nor end one.
+
+Each session now keeps its own 5 s host latency window next to the one
+over every session, recorded where the video broadcast thread stamps the
+frame header. The window logic moves out of stream.cpp into
+src/pyrovision_latency_window.{h,cpp} with a unit test
+(test_component_pyrovision_latency_window).
+
+/api/session sessions[] gain client_uuid (the paired client's uuid: the
+session's device_uuid, the one GET /bitrate and /api/clients/disconnect
+use, not the per-stream history uuid), frames and host_latency_ms
+({min, avg, max} or null) for that session alone. /api/stats keeps its
+top-level figures, which cover every session together, and gains
+sessions[] with client_uuid, client_name, frames, frames_sent and
+host_latency_ms per session. Existing fields keep their meaning, so older
+API clients read the same values.
+
+---
+ cmake/compile_definitions/common.cmake        |  2 +
+ src/confighttp_pyrovision.cpp                 | 35 +++++++--
+ src/pyrovision_latency_window.cpp             | 51 +++++++++++++
+ src/pyrovision_latency_window.h               | 52 +++++++++++++
+ src/stream.cpp                                | 73 ++++++++-----------
+ src/stream.h                                  | 20 ++---
+ tests/CMakeLists.txt                          |  2 +
+ tests/unit/test_pyrovision_latency_window.cpp | 71 ++++++++++++++++++
+ 8 files changed, 245 insertions(+), 61 deletions(-)
+ create mode 100644 src/pyrovision_latency_window.cpp
+ create mode 100644 src/pyrovision_latency_window.h
+ create mode 100644 tests/unit/test_pyrovision_latency_window.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index cad4d2f..ee1f295 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -125,6 +125,8 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_pairing.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_avcodec_rate.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_avcodec_rate.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_latency_window.cpp"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_latency_window.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index 2ff0786..ddd735d 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -46,6 +46,18 @@ namespace confighttp {
+      * @brief The codec name the Pyrovision Host expects (lowercase, no punctuation).
+      * @param video_format The stream's video format: 0 H.264, 1 HEVC, 2 AV1, 3 PyroWave.
+      */
++    double round2(double ms) {
++      return std::round(ms * 100.) / 100.;
++    }
++
++    /// `{min, avg, max}` in ms, or null when no frame in the window carried a capture time.
++    nlohmann::json latency_json(const stream::latency_stats_t &stats) {
++      if (stats.timed_frames == 0) {
++        return nullptr;
++      }
++      return {{"min", round2(stats.min_ms)}, {"avg", round2(stats.avg_ms)}, {"max", round2(stats.max_ms)}};
++    }
++
+     std::string_view codec_api_name(int video_format) {
+       switch (video_format) {
+         case 0:
+@@ -175,6 +187,9 @@ namespace confighttp {
+         {"codec", codec_api_name(info.video_format)},
+         {"hdr", info.hdr},
+         {"yuv444", info.yuv444},
++        {"client_uuid", info.client_uuid},
++        {"frames", info.host_latency.frames},
++        {"host_latency_ms", latency_json(info.host_latency)},
+       });
+     }
+     send_response(response, output_tree);
+@@ -184,7 +199,9 @@ namespace confighttp {
+    * @brief Report recent host processing latency (capture to send) and frame counts.
+    * @details `frames` counts every frame sent in the window, including the repeats of a static
+    *          picture that the capture backend sends at its minimum rate; `host_latency_ms` covers
+-   *          the frames that carry a capture time and is null when there are none.
++   *          the frames that carry a capture time and is null when there are none. The top-level
++   *          figures cover every session's frames together; `sessions` gives each session's own
++   *          (keyed by `client_uuid`), which is what a device's latency budget must use.
+    * @param response The HTTP response object.
+    * @param request The HTTP request object.
+    *
+@@ -196,15 +213,23 @@ namespace confighttp {
+     }
+ 
+     const auto stats = stream::latency_stats();
+-    const auto round2 = [](double ms) {
+-      return std::round(ms * 100.) / 100.;
+-    };
+     nlohmann::json output_tree;
+     output_tree["status"] = true;
+     output_tree["window_ms"] = stats.window_ms;
+     output_tree["frames"] = stats.frames;
+     output_tree["frames_sent"] = stats.frames_sent;
+-    output_tree["host_latency_ms"] = stats.timed_frames == 0 ? nlohmann::json(nullptr) : nlohmann::json {{"min", round2(stats.min_ms)}, {"avg", round2(stats.avg_ms)}, {"max", round2(stats.max_ms)}};
++    output_tree["host_latency_ms"] = latency_json(stats);
++    // Each session's own frames: the figures above mix every client's
++    output_tree["sessions"] = nlohmann::json::array();
++    for (const auto &info : stream::get_all_session_info()) {
++      output_tree["sessions"].push_back({
++        {"client_uuid", info.client_uuid},
++        {"client_name", info.device_name},
++        {"frames", info.host_latency.frames},
++        {"frames_sent", info.host_latency.frames_sent},
++        {"host_latency_ms", latency_json(info.host_latency)},
++      });
++    }
+     output_tree["encoder"] = video::active_encoder_name();
+     send_response(response, output_tree);
+   }
+diff --git a/src/pyrovision_latency_window.cpp b/src/pyrovision_latency_window.cpp
+new file mode 100644
+index 0000000..576109b
+--- /dev/null
++++ b/src/pyrovision_latency_window.cpp
+@@ -0,0 +1,51 @@
++/**
++ * @file src/pyrovision_latency_window.cpp
++ * @brief Pyrovision Engine: host processing latency over the last few seconds of frames sent.
++ */
++#include "pyrovision_latency_window.h"
++
++// standard includes
++#include <algorithm>
++#include <limits>
++
++namespace pyrovision_latency {
++  void window_t::drop_old(steady::time_point now) {
++    while (!samples_.empty() && now - samples_.front().first > length_) {
++      samples_.pop_front();
++    }
++  }
++
++  void window_t::record(steady::time_point now, std::optional<std::uint16_t> latency_us10) {
++    ++total_;
++    samples_.emplace_back(now, latency_us10);
++    drop_old(now);
++  }
++
++  stats_t window_t::stats(steady::time_point now) {
++    drop_old(now);
++
++    stats_t stats {};
++    stats.window_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(length_).count());
++    stats.frames = samples_.size();
++    stats.frames_sent = total_;
++
++    std::uint16_t lo = std::numeric_limits<std::uint16_t>::max();
++    std::uint16_t hi = 0;
++    double sum = 0;
++    for (const auto &[time, latency] : samples_) {
++      if (!latency) {
++        continue;
++      }
++      lo = std::min(lo, *latency);
++      hi = std::max(hi, *latency);
++      sum += *latency;
++      ++stats.timed_frames;
++    }
++    if (stats.timed_frames > 0) {
++      stats.min_ms = lo / 10.;
++      stats.max_ms = hi / 10.;
++      stats.avg_ms = sum / stats.timed_frames / 10.;
++    }
++    return stats;
++  }
++}  // namespace pyrovision_latency
+diff --git a/src/pyrovision_latency_window.h b/src/pyrovision_latency_window.h
+new file mode 100644
+index 0000000..f6a7ef7
+--- /dev/null
++++ b/src/pyrovision_latency_window.h
+@@ -0,0 +1,52 @@
++/**
++ * @file src/pyrovision_latency_window.h
++ * @brief Pyrovision Engine: host processing latency over the last few seconds of frames sent.
++ * @details One window per stream session (each device sees its own latency, docs/design/
++ *          multi-device.md B4) and one over every session (the totals of GET /api/stats). A
++ *          frame is recorded when the video broadcast thread sends it, with the capture-to-send
++ *          latency its header carries (1/10 ms), or none for a repeat of a static picture,
++ *          which has no capture time. Not thread-safe: the owner holds a lock.
++ */
++#pragma once
++
++// standard includes
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <optional>
++#include <utility>
++
++namespace pyrovision_latency {
++  using steady = std::chrono::steady_clock;
++
++  /// The figures over one window.
++  struct stats_t {
++    int window_ms = 0;  ///< Length of the window the figures cover.
++    std::size_t frames = 0;  ///< Frames sent within the window, repeats of a static picture included.
++    std::size_t timed_frames = 0;  ///< Of those, the frames that carry a capture time; the figures below cover them.
++    double min_ms = 0;  ///< Lowest capture-to-send latency within the window.
++    double avg_ms = 0;  ///< Mean capture-to-send latency within the window.
++    double max_ms = 0;  ///< Highest capture-to-send latency within the window.
++    std::uint64_t frames_sent = 0;  ///< Frames recorded since the window was made.
++  };
++
++  class window_t {
++  public:
++    explicit window_t(steady::duration length = std::chrono::seconds {5}):
++        length_ {length} {}
++
++    /// A frame was sent at @p now; @p latency_us10 is its header latency, or none for a repeat.
++    void record(steady::time_point now, std::optional<std::uint16_t> latency_us10);
++
++    /// The figures for the frames sent in the window that ends at @p now.
++    stats_t stats(steady::time_point now);
++
++  private:
++    void drop_old(steady::time_point now);
++
++    steady::duration length_;
++    std::deque<std::pair<steady::time_point, std::optional<std::uint16_t>>> samples_;
++    std::uint64_t total_ = 0;
++  };
++}  // namespace pyrovision_latency
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 9e6157a..1c22d0c 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -12,7 +12,6 @@
+ #include <condition_variable>
+ #include <cstdint>
+ #include <cstring>
+-#include <deque>
+ #include <fstream>
+ #include <future>
+ #include <limits>
+@@ -712,6 +711,11 @@ namespace stream {
+       std::chrono::steady_clock::time_point start_time {std::chrono::steady_clock::now()};
+     } stats;
+ 
++    // Host latency of this session's own frames (GET /api/session, /api/stats): with several
++    // clients each one's figure is its own, not the mix of everyone's.
++    std::mutex pyro_latency_mutex;
++    pyrovision_latency::window_t pyro_latency;
++
+ #if defined(_WIN32) || defined(__linux__)
+     struct {
+       bool active = false;
+@@ -914,6 +918,14 @@ namespace stream {
+       if (session->video.peer.port() != 0) {
+         info.client_address = session->video.peer.address().to_string();
+       }
++      {
++        std::lock_guard lg {session->metadata_mutex};
++        info.client_uuid = session->device_uuid;
++      }
++      {
++        std::lock_guard lg {session->pyro_latency_mutex};
++        info.host_latency = session->pyro_latency.stats(now);
++      }
+       info.width = session->config.monitor.width;
+       info.height = session->config.monitor.height;
+       info.fps = session->stream_fps;
+@@ -2085,55 +2097,28 @@ namespace stream {
+   }
+ 
+   namespace {
+-    constexpr auto latency_window = 5s;
+-
+     std::mutex latency_mutex;
+-    // (send time, latency in 1/10 ms); no latency for a repeat of a static picture, which has no capture time
+-    std::deque<std::pair<std::chrono::steady_clock::time_point, std::optional<std::uint16_t>>> latency_samples;
+-    std::uint64_t frames_sent_total = 0;
++    // Every session's frames together: the totals of GET /api/stats
++    pyrovision_latency::window_t all_sessions_latency;
+ 
+-    void drop_old_latency_samples(std::chrono::steady_clock::time_point now) {
+-      while (!latency_samples.empty() && now - latency_samples.front().first > latency_window) {
+-        latency_samples.pop_front();
+-      }
+-    }
+-
+-    void record_frame_sent(std::optional<std::uint16_t> latency) {
++    /**
++     * @brief Record a frame sent to @p session, in its own window and in the total one.
++     * @param latency Header latency in 1/10 ms; none for a repeat of a static picture, which has no capture time.
++     */
++    void record_frame_sent(session_t &session, std::optional<std::uint16_t> latency) {
+       const auto now = std::chrono::steady_clock::now();
+-      std::lock_guard lock {latency_mutex};
+-      ++frames_sent_total;
+-      latency_samples.emplace_back(now, latency);
+-      drop_old_latency_samples(now);
++      {
++        std::lock_guard lock {latency_mutex};
++        all_sessions_latency.record(now, latency);
++      }
++      std::lock_guard lock {session.pyro_latency_mutex};
++      session.pyro_latency.record(now, latency);
+     }
+   }  // namespace
+ 
+   latency_stats_t latency_stats() {
+     std::lock_guard lock {latency_mutex};
+-    drop_old_latency_samples(std::chrono::steady_clock::now());
+-
+-    latency_stats_t stats {};
+-    stats.window_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(latency_window).count());
+-    stats.frames = latency_samples.size();
+-    stats.frames_sent = frames_sent_total;
+-
+-    std::uint16_t lo = std::numeric_limits<std::uint16_t>::max();
+-    std::uint16_t hi = 0;
+-    double sum = 0;
+-    for (const auto &[time, latency] : latency_samples) {
+-      if (!latency) {
+-        continue;
+-      }
+-      lo = std::min(lo, *latency);
+-      hi = std::max(hi, *latency);
+-      sum += *latency;
+-      ++stats.timed_frames;
+-    }
+-    if (stats.timed_frames > 0) {
+-      stats.min_ms = lo / 10.;
+-      stats.max_ms = hi / 10.;
+-      stats.avg_ms = sum / stats.timed_frames / 10.;
+-    }
+-    return stats;
++    return all_sessions_latency.stats(std::chrono::steady_clock::now());
+   }
+ 
+   void videoBroadcastThread(udp::socket &sock) {
+@@ -2300,11 +2285,11 @@ namespace stream {
+         uint16_t latency = duration_to_latency(header_timestamp - *host_processing_timestamp);
+         frame_header.frame_processing_latency = latency;
+         frame_processing_latency_logger.collect_and_log(latency / 10.);
+-        record_frame_sent(latency);
++        record_frame_sent(*session, latency);
+         session->stats.last_encode_latency_us10.store(latency, std::memory_order_relaxed);
+       } else {
+         frame_header.frame_processing_latency = 0;
+-        record_frame_sent(std::nullopt);
++        record_frame_sent(*session, std::nullopt);
+         session->stats.last_encode_latency_us10.store(0, std::memory_order_relaxed);
+       }
+ 
+diff --git a/src/stream.h b/src/stream.h
+index f28d72a..de0ab6d 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -25,6 +25,7 @@
+ #include "video.h"
+ #include "stream_protocol.h"
+ #include "remote_session.h"
++#include "pyrovision_latency_window.h"
+ 
+ namespace rtsp_stream {
+   struct launch_session_t;
+@@ -142,10 +143,17 @@ namespace stream {
+ 
+   void cancel_paused_display_cleanup();
+ 
++  /**
++   * @brief Host processing latency over a recent window of video frames (5 s).
++   */
++  using latency_stats_t = pyrovision_latency::stats_t;
++
+   struct session_info_t {
+     std::string uuid;
+     std::string device_name;
+     std::string client_address;  // Address of the client's video channel, or empty before it connects
++    std::string client_uuid;  // The paired client's uuid (/bitrate, /api/clients/disconnect), not the per-stream history uuid
++    latency_stats_t host_latency;  // This session's own frames over the last 5 s
+     int width;
+     int height;
+     int fps;
+@@ -173,18 +181,6 @@ namespace stream {
+ 
+   std::vector<session_info_t> get_all_session_info();
+ 
+-  /**
+-   * @brief Host processing latency over a recent window of video frames.
+-   */
+-  struct latency_stats_t {
+-    int window_ms;  ///< Length of the window the figures cover.
+-    std::size_t frames;  ///< Frames sent within the window, repeats of a static picture included.
+-    std::size_t timed_frames;  ///< Of those, the frames that carry a capture time; the figures below cover them.
+-    double min_ms;  ///< Lowest capture-to-send latency within the window.
+-    double avg_ms;  ///< Mean capture-to-send latency within the window.
+-    double max_ms;  ///< Highest capture-to-send latency within the window.
+-    std::uint64_t frames_sent;  ///< Frames sent since the engine started.
+-  };
+ 
+   /**
+    * @brief Report recent host processing latency, the figure Moonlight shows as host latency.
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index ec7c230..f25b46a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -922,6 +922,8 @@ sunshine_register_component(NAME test_component_pyrovision_pairing TEST_SOURCE u
+     LINK_LIBRARIES nlohmann_json::nlohmann_json OpenSSL::Crypto)
+ sunshine_register_component(NAME test_component_pyrovision_avcodec_rate TEST_SOURCE unit/test_pyrovision_avcodec_rate.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_avcodec_rate.cpp")
++sunshine_register_component(NAME test_component_pyrovision_latency_window TEST_SOURCE unit/test_pyrovision_latency_window.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_latency_window.cpp")
+ sunshine_register_component(NAME test_component_tls_client_identity TEST_SOURCE unit/test_tls_client_identity.cpp
+     PRODUCT_SOURCES
+         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/tls_client_identity.cpp"
+diff --git a/tests/unit/test_pyrovision_latency_window.cpp b/tests/unit/test_pyrovision_latency_window.cpp
+new file mode 100644
+index 0000000..cfdfbc8
+--- /dev/null
++++ b/tests/unit/test_pyrovision_latency_window.cpp
+@@ -0,0 +1,71 @@
++/**
++ * @file tests/unit/test_pyrovision_latency_window.cpp
++ * @brief Host latency windows: per session and over every session.
++ */
++#include <gtest/gtest.h>
++#include <src/pyrovision_latency_window.h>
++
++namespace {
++  using namespace std::chrono_literals;
++  using pyrovision_latency::steady;
++  using pyrovision_latency::window_t;
++}  // namespace
++
++TEST(PyrovisionLatencyWindow, EmptyWindowHasNoFigures) {
++  window_t w;
++  const auto s = w.stats(steady::now());
++  EXPECT_EQ(s.window_ms, 5000);
++  EXPECT_EQ(s.frames, 0u);
++  EXPECT_EQ(s.timed_frames, 0u);
++  EXPECT_EQ(s.frames_sent, 0u);
++}
++
++TEST(PyrovisionLatencyWindow, MinAvgMaxOverTimedFrames) {
++  window_t w;
++  const auto t0 = steady::now();
++  w.record(t0, 20);  // 2.0 ms
++  w.record(t0 + 16ms, std::nullopt);  // a repeat: counted, not timed
++  w.record(t0 + 33ms, 40);
++  w.record(t0 + 50ms, 30);
++  const auto s = w.stats(t0 + 60ms);
++  EXPECT_EQ(s.frames, 4u);
++  EXPECT_EQ(s.timed_frames, 3u);
++  EXPECT_DOUBLE_EQ(s.min_ms, 2.0);
++  EXPECT_DOUBLE_EQ(s.max_ms, 4.0);
++  EXPECT_DOUBLE_EQ(s.avg_ms, 3.0);
++  EXPECT_EQ(s.frames_sent, 4u);
++}
++
++TEST(PyrovisionLatencyWindow, OldFramesLeaveTheWindowButStayCounted) {
++  window_t w {1s};
++  const auto t0 = steady::now();
++  w.record(t0, 100);
++  w.record(t0 + 900ms, 20);
++  auto s = w.stats(t0 + 1500ms);
++  EXPECT_EQ(s.frames, 1u);
++  EXPECT_DOUBLE_EQ(s.avg_ms, 2.0);
++  EXPECT_EQ(s.frames_sent, 2u);
++  s = w.stats(t0 + 3s);
++  EXPECT_EQ(s.frames, 0u);
++  EXPECT_EQ(s.timed_frames, 0u);
++  EXPECT_EQ(s.frames_sent, 2u);
++}
++
++TEST(PyrovisionLatencyWindow, SessionsDoNotMix) {
++  // Two sessions sharing the send thread, as with an HEVC TV and a PyroWave phone: each
++  // window holds only its own frames, the total window both.
++  window_t tv, phone, all;
++  const auto t0 = steady::now();
++  for (int i = 0; i < 60; ++i) {
++    const auto t = t0 + i * 16ms;
++    tv.record(t, 70);  // 7.0 ms behind the paced PyroWave frames
++    all.record(t, 70);
++    phone.record(t + 1ms, 30);
++    all.record(t + 1ms, 30);
++  }
++  const auto now = t0 + 1s;
++  EXPECT_DOUBLE_EQ(tv.stats(now).avg_ms, 7.0);
++  EXPECT_DOUBLE_EQ(phone.stats(now).avg_ms, 3.0);
++  EXPECT_DOUBLE_EQ(all.stats(now).avg_ms, 5.0);
++  EXPECT_EQ(all.stats(now).frames, 120u);
++}
+-- 
+2.56.0
+

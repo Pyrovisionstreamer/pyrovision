@@ -1,0 +1,649 @@
+From b120bf24d00a29f976068f0ab023ecf93db8ca31 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 04 Nov 2026 15:56:46 +0000
+Subject: [PATCH 55/55] packaging: the installer's log lines, refusals that
+ fit, the host check on REMOVE=
+
+The VM's live findings on 0052.
+
+- LogMessage called Session.Log, which the Session object doesn't have; On
+  Error Resume Next hid it, so no DecideDriverClaim, DriverOwnership or
+  ReadOwnershipRecords line reached the log. It sends an INSTALLMESSAGE_INFO
+  record now, and clears Err so a logging failure can't trip a caller's check.
+- Both launch condition messages were cut off in the bare MSI's message box
+  (255-character column, ICE03): shortened, the setup EXE's refusal with them.
+- A fresh /i REMOVE=<feature> got the "couldn't check" refusal because
+  FindOtherStreamHost was gated on NOT REMOVE: it runs on NOT Installed now.
+  The uninstall's condition is unchanged.
+- sudovda/install.ps1 didn't parse in Windows PowerShell ("$storeName:" in a
+  string, added by 0052), so UninstallSudovda always failed and the record was
+  dropped anyway. Fixed; a source check over every script finds the class on
+  any OS, and on Windows a ctest runs the real parser.
+- A record is dropped only when its driver or certificate is really gone.
+- The first-upgrade claim takes drivers only: the VM's r19 to r20 upgrade recorded
+  a certificate trusted before any Pyrovision install. A certificate is ours only
+  when the snapshot saw it arrive.
+- Every new device, by PIN or registered by the Host, first or not, stores
+  PERM::_default (owner's decision: launch and all input, no clipboard, files or
+  server commands). Stored rights stay.
+---
+ .../bootstrapper/VibeshineInstaller.cs        |   7 +-
+ .../windows/wix/patch_custom_actions.wxs      |  15 +-
+ .../wix/remove_conflicting_products.vbs       |   8 +-
+ src/confighttp_pyrovision.cpp                 |   4 +-
+ src/nvhttp.cpp                                |  17 +-
+ src/pyrovision_pairing.cpp                    |  15 +-
+ src/pyrovision_pairing.h                      |  21 ++-
+ .../windows/drivers/sudovda/install.ps1       |   2 +-
+ .../misc/migration/driver-ownership.ps1       |  28 ++-
+ tests/CMakeLists.txt                          |   6 +
+ tests/unit/test_client_facing_text.py         |   6 +
+ tests/unit/test_powershell_scripts_parse.ps1  |  27 +++
+ tests/unit/test_pyrovision_pairing.cpp        |  19 +-
+ tests/unit/test_windows_installer_policy.py   | 177 +++++++++++++++++-
+ 14 files changed, 278 insertions(+), 74 deletions(-)
+ create mode 100644 tests/unit/test_powershell_scripts_parse.ps1
+
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index ea460f0..b164276 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -2639,11 +2639,8 @@ namespace VibepolloInstaller {
+ 
+     // The same text as the MSI's launch condition (patch_custom_actions.wxs, PvOtherStreamHost).
+     internal static string BuildOtherStreamHostMessage(string otherHost) {
+-      return otherHost + " is installed on this PC, so Pyrovision Engine can't be installed. "
+-        + "Both are game streaming hosts: they use the same network ports and virtual display drivers, "
+-        + "so only one of them can run at a time. Pyrovision Engine never changes or removes another host.\n\n"
+-        + "To install Pyrovision Engine, uninstall " + otherHost + " first (Settings > Apps > Installed apps, "
+-        + otherHost + ", Uninstall), then run this installer again.";
++      return otherHost + " is installed. Pyrovision Engine can't run beside it: they use the same ports and drivers. "
++        + "Uninstall it in Settings > Apps > Installed apps, then run this installer again.";
+     }
+ 
+     internal static InstallerResult BuildOtherStreamHostInstalledResult(string otherHost) {
+diff --git a/packaging/windows/wix/patch_custom_actions.wxs b/packaging/windows/wix/patch_custom_actions.wxs
+index 136bb94..d5c0152 100644
+--- a/packaging/windows/wix/patch_custom_actions.wxs
++++ b/packaging/windows/wix/patch_custom_actions.wxs
+@@ -51,7 +51,9 @@
+     <!-- Pyrovision: the friendly refusal. FindOtherStreamHost (remove_conflicting_products.vbs)
+          sets PvOtherHostFound (and the name in PvOtherStreamHost) before the launch
+          conditions; RemoveConflictingProducts still blocks if this check couldn't run. The text
+-         is the setup EXE's BuildOtherStreamHostMessage. Nothing bypasses it (not even
++         is the setup EXE's BuildOtherStreamHostMessage, and stays well under the Description
++         column's 255 characters with the name filled in: a longer one is cut off in the
++         message box. Nothing bypasses it (not even
+          SKIP_REMOVE_CONFLICTING_PRODUCTS, nor a REMOVE= on a first install), and our own products (our UpgradeCode, the
+          WIX_UPGRADE_DETECTED being upgraded) never count. At the uninstall the same check keeps
+          the drivers when another host is installed. -->
+@@ -65,8 +67,8 @@
+     <!-- An earlier install of ours that already tracks driver ownership (r20+): never a claim
+          (DriverSelections\OwnershipTracking, read by ReadOwnershipRecords). -->
+     <Property Id="PvEarlierTracksOwnership" Value="0"/>
+-    <Condition Message="[PvOtherStreamHost] is installed on this PC, so Pyrovision Engine can't be installed. Both are game streaming hosts: they use the same network ports and virtual display drivers, so only one of them can run at a time. Pyrovision Engine never changes or removes another host.&#13;&#10;&#13;&#10;To install Pyrovision Engine, uninstall [PvOtherStreamHost] first (Settings &gt; Apps &gt; Installed apps, [PvOtherStreamHost], Uninstall), then run this installer again.">Installed OR PvOtherHostFound = "0"</Condition>
+-    <Condition Message="Pyrovision Engine could not check whether another game streaming host is installed on this PC (the installer's check script did not run; VBScript may be missing from Windows). Nothing was changed. In Settings &gt; System &gt; Optional features, add VBScript, then run this installer again.">Installed OR PvHostCheckRan = "1"</Condition>
++    <Condition Message="[PvOtherStreamHost] is installed. Pyrovision Engine can't run beside it: they use the same ports and drivers. Uninstall it in Settings &gt; Apps &gt; Installed apps, then run this installer again.">Installed OR PvOtherHostFound = "0"</Condition>
++    <Condition Message="Pyrovision Engine couldn't check for another game streaming host. Nothing was changed. In Settings &gt; System &gt; Optional features, add VBScript, then run this installer again.">Installed OR PvHostCheckRan = "1"</Condition>
+     <Property Id="VIGEMBUS_PRESENT">
+       <RegistrySearch Id="Search_ViGEmBus_Service64" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\ViGEmBus" Name="DisplayName" Type="raw" Win64="yes"/>
+       <RegistrySearch Id="Search_ViGEmBus_Service32" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\ViGEmBus" Name="DisplayName" Type="raw"/>
+@@ -93,7 +95,7 @@
+       <Custom Action="DefaultDriverSelectionsRepairMode" After="ExtendDriverSelectionsRepair">Installed AND NOT REMOVE AND REINSTALLMODE=""</Custom>
+       <!-- Pyrovision: name another installed host for the launch condition (quiet installs too),
+            and at the uninstall for the driver conditions; then log which drivers stay and why. -->
+-      <Custom Action="FindOtherStreamHost" Before="LaunchConditions">(NOT Installed AND NOT REMOVE) OR (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
++      <Custom Action="FindOtherStreamHost" Before="LaunchConditions">NOT Installed OR (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
+       <Custom Action="LogDriverOwnership" After="FindOtherStreamHost">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+       <!-- Pyrovision: whether this install may claim the drivers already present (our earlier
+            install from before the ownership records is being upgraded). Before InstallInitialize,
+@@ -177,7 +179,8 @@
+            installed). Its exact-INF Driver Store cleanup follows REMOVEVIRTUALGAMEPADDRIVER. -->
+       <Custom Action="SetRemoveVirtualGamepadRoot" After="UninstallVirtualDisplayDriver">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND PvOwnsVhfGamepad = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1"</Custom>
+       <Custom Action="RemoveVirtualGamepadRoot" After="SetRemoveVirtualGamepadRoot">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND PvOwnsVhfGamepad = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1"</Custom>
+-      <!-- Pyrovision: forget only the records of what was removed above (same conditions); a
++      <!-- Pyrovision: forget only the records of what was removed above (same conditions, and
++           the script looks first: what is still there, a failed removal, keeps its record); a
+            kept driver keeps its record, so a later uninstall can still remove ours. -->
+       <Custom Action="SetReleaseSunshineVddOwnership" After="RemoveVirtualGamepadRoot">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVEVIRTUALDISPLAYDRIVER = "1" AND PvOwnsSunshineVdd = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1"</Custom>
+       <Custom Action="ReleaseSunshineVddOwnership" After="SetReleaseSunshineVddOwnership">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVEVIRTUALDISPLAYDRIVER = "1" AND PvOwnsSunshineVdd = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1"</Custom>
+@@ -199,7 +202,7 @@
+     <InstallUISequence>
+       <!-- Pyrovision: no legacy Sunshine uninstall flow. Pyrovision Engine never offers to
+            uninstall a user's Sunshine; the launch condition refuses, naming the host. -->
+-      <Custom Action="FindOtherStreamHost" Before="LaunchConditions">NOT Installed AND NOT REMOVE</Custom>
++      <Custom Action="FindOtherStreamHost" Before="LaunchConditions">NOT Installed</Custom>
+ 
+       <Custom Action="RepairCompletePrompt" After="ExecuteAction">REINSTALL AND NOT REMOVE AND NOT UPGRADINGPRODUCTCODE AND UILevel &gt; 2</Custom>
+     </InstallUISequence>
+diff --git a/packaging/windows/wix/remove_conflicting_products.vbs b/packaging/windows/wix/remove_conflicting_products.vbs
+index a810508..38940c6 100644
+--- a/packaging/windows/wix/remove_conflicting_products.vbs
++++ b/packaging/windows/wix/remove_conflicting_products.vbs
+@@ -412,7 +412,13 @@ Private Function ReadStringValue(reg, hive, path, valueName)
+     ReadStringValue = CStr(value)
+ End Function
+ 
++' The Session object has no Log method: a log line is an info record (INSTALLMESSAGE_INFO).
++' Logging decides nothing: its failure is swallowed, and Err is left clear for the caller's checks.
+ Private Sub LogMessage(message)
+     On Error Resume Next
+-    Session.Log message
++    Dim record
++    Set record = Session.Installer.CreateRecord(0)
++    record.StringData(0) = message
++    Session.Message &H04000000, record
++    Err.Clear
+ End Sub
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index ddd735d..664abba 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -331,8 +331,8 @@ namespace confighttp {
+    * The body is `{"name": "Living room Fire TV", "cert": "<PEM>"}`: one PEM certificate (at
+    * most 16 KiB) and a name (1-128 bytes, not "self"). A certificate that is already
+    * registered keeps its record and permissions; only the name changes (`created: false`).
+-   * New clients get the permissions PIN pairing gives (everything for the first client of the
+-   * engine, list and view for later ones). Answers the client's `uuid` (for
++   * New clients get the permissions PIN pairing gives (launch and all input, the first client
++   * too). Answers the client's `uuid` (for
+    * /api/clients/unpair), `name`, `perm` and `created`; 400 for a bad name or certificate,
+    * 503 when the pairing state can't be changed (not loaded yet, full, save failed).
+    *
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 71586b5..c0cdde6 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -2529,7 +2529,7 @@ namespace nvhttp {
+           auto &record = **existing;
+           previous = record;
+           record.name = name;
+-          record.perm = pyrovision_pairing::registered_perm(false, previous->perm);
++          record.perm = pyrovision_pairing::registered_perm(previous->perm);
+           if (!transient && !save_state_snapshot_locked(client_root)) {
+             record = *previous;
+             return register_client_e::unavailable;
+@@ -2541,7 +2541,7 @@ namespace nvhttp {
+           named_cert_p->name = name;
+           named_cert_p->cert = cert_pem;
+           named_cert_p->uuid = uuid_util::uuid_t::generate().string();
+-          named_cert_p->perm = pyrovision_pairing::registered_perm(client_root.named_devices.empty(), std::nullopt);
++          named_cert_p->perm = pyrovision_pairing::new_client_perm();
+           // The same defaults as a PIN pairing (clientpairingsecret)
+           named_cert_p->enable_legacy_ordering = true;
+           named_cert_p->allow_client_commands = true;
+@@ -3424,17 +3424,8 @@ namespace nvhttp {
+         }
+         named_cert_p->cert = std::move(client.cert);
+         named_cert_p->uuid = uuid_util::uuid_t::generate().string();
+-        // If the device is the first one paired with the server, assign full permission.
+-        bool first_client = false;
+-        {
+-          std::lock_guard<std::mutex> lock(client_mutex);
+-          first_client = client_root.named_devices.empty();
+-        }
+-        if (first_client) {
+-          named_cert_p->perm = PERM::_all;
+-        } else {
+-          named_cert_p->perm = PERM::_default;
+-        }
++        // Pyrovision: the first client too (upstream gave it everything).
++        named_cert_p->perm = pyrovision_pairing::new_client_perm();
+ 
+         named_cert_p->enable_legacy_ordering = true;
+         named_cert_p->allow_client_commands = true;
+diff --git a/src/pyrovision_pairing.cpp b/src/pyrovision_pairing.cpp
+index 3e1cead..8b282b2 100644
+--- a/src/pyrovision_pairing.cpp
++++ b/src/pyrovision_pairing.cpp
+@@ -71,16 +71,9 @@ namespace pyrovision_pairing {
+     return out;
+   }
+ 
+-  crypto::PERM registered_perm(const bool first_client, const std::optional<crypto::PERM> existing) {
+-    // The user approved this TV in the Pyrovision Host, so it must be able to stream: list,
+-    // view and launch apps and send input, the same set PIN pairing gives (`PERM::_default`,
+-    // 0053). Clipboard, file transfer and server commands stay for the first client (`_all`,
+-    // as upstream) or the web UI to grant.
+-    // An existing record keeps what it has and gains the streaming set; nothing is lowered.
+-    constexpr auto streaming = crypto::PERM::_default;
+-    if (existing) {
+-      return static_cast<crypto::PERM>(static_cast<uint32_t>(*existing) | static_cast<uint32_t>(streaming));
+-    }
+-    return first_client ? crypto::PERM::_all : streaming;
++  crypto::PERM registered_perm(const crypto::PERM existing) {
++    // The user approved this TV in the Pyrovision Host, so it must be able to stream: an existing
++    // record keeps what it has and gains the streaming set. Nothing is lowered.
++    return static_cast<crypto::PERM>(static_cast<uint32_t>(existing) | static_cast<uint32_t>(new_client_perm()));
+   }
+ }  // namespace pyrovision_pairing
+diff --git a/src/pyrovision_pairing.h b/src/pyrovision_pairing.h
+index 20b4e2f..da7a2b5 100644
+--- a/src/pyrovision_pairing.h
++++ b/src/pyrovision_pairing.h
+@@ -40,13 +40,18 @@ namespace pyrovision_pairing {
+   std::optional<std::string> client_name(std::string_view name);
+ 
+   /**
+-   * @brief Permissions for a client the Host registers.
+-   * @param first_client Whether the engine has no paired client yet.
+-   * @param existing The permissions of the record when the certificate is already
+-   *        registered.
+-   * @return For a new client the same as PIN pairing (first client everything, later ones
+-   *         the default); an existing record keeps its permissions, except that a disabled
+-   *         one gets the default back (as a PIN re-pair does). Never lower than before.
++   * @brief Permissions for a new client, however it pairs (a PIN or the Host) and first or not
++   *        (owner decision): launch and all input, no clipboard, files or server commands.
+    */
+-  crypto::PERM registered_perm(bool first_client, std::optional<crypto::PERM> existing);
++  constexpr crypto::PERM new_client_perm() {
++    return crypto::PERM::_default;
++  }
++
++  /**
++   * @brief Permissions for a certificate the Host registers again.
++   * @param existing The permissions of its record.
++   * @return What it has plus the streaming set (a disabled one gets the default back, as a PIN
++   *         re-pair does). Never lower than before.
++   */
++  crypto::PERM registered_perm(crypto::PERM existing);
+ }  // namespace pyrovision_pairing
+diff --git a/src_assets/windows/drivers/sudovda/install.ps1 b/src_assets/windows/drivers/sudovda/install.ps1
+index 6eb6895..2996432 100644
+--- a/src_assets/windows/drivers/sudovda/install.ps1
++++ b/src_assets/windows/drivers/sudovda/install.ps1
+@@ -858,7 +858,7 @@ function Remove-SudoVdaTrustIfUnused {
+                 Write-Host "[SudoVDA] Certificate removed from LocalMachine\$storeName."
+             }
+         } catch {
+-            Write-Warning "[SudoVDA] Could not remove the certificate from LocalMachine\$storeName: $($_.Exception.Message)"
++            Write-Warning "[SudoVDA] Could not remove the certificate from LocalMachine\${storeName}: $($_.Exception.Message)"
+         }
+     }
+ }
+diff --git a/src_assets/windows/misc/migration/driver-ownership.ps1 b/src_assets/windows/misc/migration/driver-ownership.ps1
+index c458ba7..3d7c98a 100644
+--- a/src_assets/windows/misc/migration/driver-ownership.ps1
++++ b/src_assets/windows/misc/migration/driver-ownership.ps1
+@@ -10,9 +10,12 @@
+ #   -Action Record     after them: what is present now and wasn't before is ours
+ #                      (Test-OursAfterInstall). -ClaimPresent 1 (the MSI's PvClaimPresent,
+ #                      decided by remove_conflicting_products.vbs: our own earlier install, from
+-#                      before these records existed, is being upgraded) claims everything present.
+-#   -Action Release -Names a,b   at an uninstall, for what it removed: forget those records
+-#                      (a kept driver keeps its record), and the whole key once none is left
++#                      before these records existed, is being upgraded) claims the drivers present,
++#                      never a certificate: one trusted before the snapshot may be the user's own,
++#                      so it is ours only when the snapshot saw it arrive.
++#   -Action Release -Names a,b   at an uninstall, after the removal was tried: forget the records of
++#                      what is really gone (a removal that failed keeps its record, and so does
++#                      everything when the check itself fails), and the whole key once none is left
+ #
+ # Best-effort: it never fails the install or the uninstall (always exits 0).
+ param(
+@@ -38,8 +41,8 @@ $transient = @('PresentBefore', 'ClaimPresent')
+ 
+ # The decision, one expression (the policy test evaluates it over every input).
+ function Test-OursAfterInstall {
+-    param([bool]$AlreadyOurs, [bool]$SnapshotTaken, [bool]$PresentBefore, [bool]$ClaimPresent)
+-    return ($AlreadyOurs -or ($SnapshotTaken -and -not $PresentBefore) -or $ClaimPresent)
++    param([bool]$AlreadyOurs, [bool]$SnapshotTaken, [bool]$PresentBefore, [bool]$ClaimPresent, [bool]$IsCertificate)
++    return ($AlreadyOurs -or ($SnapshotTaken -and -not $PresentBefore) -or ($ClaimPresent -and -not $IsCertificate))
+ }
+ 
+ function Open-BaseKey {
+@@ -103,7 +106,8 @@ try {
+                     $present = @(Get-PresentNames)
+                     foreach ($name in $present) {
+                         $ours = Test-OursAfterInstall -AlreadyOurs (([string]$key.GetValue($name, '')) -eq '1') `
+-                            -SnapshotTaken ($null -ne $snapshot) -PresentBefore ($before -contains $name) -ClaimPresent $claim
++                            -SnapshotTaken ($null -ne $snapshot) -PresentBefore ($before -contains $name) -ClaimPresent $claim `
++                            -IsCertificate $certificates.Contains($name)
+                         if ($ours) {
+                             $key.SetValue($name, '1', [Microsoft.Win32.RegistryValueKind]::String)
+                             Write-Output "[DriverOwnership] ${name}: put on this PC by Pyrovision Engine."
+@@ -125,9 +129,15 @@ try {
+                 $key = $base.OpenSubKey($keyPath, $true)
+                 if ($null -eq $key) { break }
+                 try {
+-                    foreach ($name in @($Names | ForEach-Object { $_ -split ',' } | Where-Object { $_ })) {
+-                        $key.DeleteValue($name.Trim(), $false)
+-                        Write-Output "[DriverOwnership] $($name.Trim()): removed, record dropped."
++                    # A failed look ends here (the catch below): every record stays.
++                    $present = @(Get-PresentNames)
++                    foreach ($name in @($Names | ForEach-Object { $_ -split ',' } | Where-Object { $_ } | ForEach-Object { $_.Trim() })) {
++                        if ($present -contains $name) {
++                            Write-Output "[DriverOwnership] ${name}: still on this PC, record kept."
++                        } else {
++                            $key.DeleteValue($name, $false)
++                            Write-Output "[DriverOwnership] ${name}: removed, record dropped."
++                        }
+                     }
+                     $left = @($key.GetValueNames() | Where-Object { $drivers.Contains($_) -or $certificates.Contains($_) })
+                 } finally {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index eee01d4..b31c32d 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1415,6 +1415,12 @@ if(Python3_Interpreter_FOUND)
+     add_test(NAME regression_windows_installer_policy
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_windows_installer_policy.py")
+     # Pyrovision (0053): what the engine tells clients and users, and quiet permission denials.
++    if(WIN32)
++        # Pyrovision (0055): every script parses in Windows PowerShell (one that doesn't fails whole).
++        add_test(NAME regression_powershell_scripts_parse
++            COMMAND powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass
++                -File "${CMAKE_CURRENT_LIST_DIR}/unit/test_powershell_scripts_parse.ps1" "${SUNSHINE_TEST_REPOSITORY_ROOT}")
++    endif()
+     add_test(NAME regression_client_facing_text
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_client_facing_text.py")
+     # Pyrovision (0054): Windows per_client defaults, NVENC wait, audio warning (code not built here).
+diff --git a/tests/unit/test_client_facing_text.py b/tests/unit/test_client_facing_text.py
+index abb30c7..b98699d 100644
+--- a/tests/unit/test_client_facing_text.py
++++ b/tests/unit/test_client_facing_text.py
+@@ -43,6 +43,12 @@ for rel, banned in CHECKED.items():
+             failures.append(f"{rel}: {literal!r}")
+ 
+ nvhttp = read("src/nvhttp.cpp")
++# 0055: every new client gets the same rights, however it pairs, the first one too.
++if len(re.findall(
++    r"named_cert_p->uuid = uuid_util::uuid_t::generate\(\)\.string\(\);\s*(?://[^\n]*\s*)*named_cert_p->perm = pyrovision_pairing::new_client_perm\(\);",
++    nvhttp,
++)) != 2:
++    failures.append("nvhttp.cpp: PIN pairing and the Host's registration both take pyrovision_pairing::new_client_perm(), with no first-client rule")
+ check = re.search(r"inline std::string permission_denied_status_message\(.*?\n    \}\n", nvhttp, re.S)
+ if not check or "Pyrovision Engine web UI" not in check.group(0):
+     failures.append("the client's permission message must name the Pyrovision Engine web UI")
+diff --git a/tests/unit/test_powershell_scripts_parse.ps1 b/tests/unit/test_powershell_scripts_parse.ps1
+new file mode 100644
+index 0000000..52ebb31
+--- /dev/null
++++ b/tests/unit/test_powershell_scripts_parse.ps1
+@@ -0,0 +1,27 @@
++# Pyrovision (0055): every PowerShell script in the tree parses. One error fails the whole script:
++# sudovda/install.ps1 once didn't, and the uninstall that runs it never removed the driver.
++param([Parameter(Mandatory = $true)][string]$Root)
++
++$failed = 0
++$count = 0
++foreach ($top in 'src_assets', 'packaging', 'scripts') {
++    $folder = Join-Path $Root $top
++    if (-not (Test-Path -LiteralPath $folder)) { continue }
++    foreach ($file in Get-ChildItem -LiteralPath $folder -Recurse -File -Filter '*.ps1') {
++        if ($file.FullName -match '[\\/]node_modules[\\/]') { continue }
++        $count++
++        $errors = $null
++        $tokens = $null
++        [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
++        foreach ($problem in $errors) {
++            $failed++
++            Write-Output "$($file.FullName):$($problem.Extent.StartLineNumber): $($problem.Message)"
++        }
++    }
++}
++if ($count -lt 10) {
++    Write-Output "Only $count scripts found under $Root"
++    exit 1
++}
++Write-Output "$count scripts, $failed parse errors"
++exit $(if ($failed -gt 0) { 1 } else { 0 })
+diff --git a/tests/unit/test_pyrovision_pairing.cpp b/tests/unit/test_pyrovision_pairing.cpp
+index 25ce3e0..9335e10 100644
+--- a/tests/unit/test_pyrovision_pairing.cpp
++++ b/tests/unit/test_pyrovision_pairing.cpp
+@@ -77,9 +77,11 @@ namespace {
+   }
+ }  // namespace
+ 
+-TEST(PyrovisionPairingPerm, HostApprovedClientsCanStream) {
+-  EXPECT_EQ(pp::registered_perm(true, std::nullopt), PERM::_all);
+-  EXPECT_EQ(pp::registered_perm(false, std::nullopt), streaming_perm());
++TEST(PyrovisionPairingPerm, EveryNewClientCanStreamAndNoMore) {
++  // Owner's decision: a PIN or the Host, first or not, there is one answer
++  EXPECT_EQ(pp::new_client_perm(), PERM::_default);
++  EXPECT_EQ(pp::new_client_perm(), streaming_perm());
++  EXPECT_NE(pp::new_client_perm(), PERM::_all);
+ }
+ 
+ // 0053 (owner decision 2026-11-03): a PIN-paired client gets launch and all input, the same
+@@ -97,11 +99,10 @@ TEST(PyrovisionPairingPerm, PinPairingDefaultIsLaunchAndAllInput) {
+ }
+ 
+ TEST(PyrovisionPairingPerm, ExistingRecordsAreNeverLowered) {
+-  EXPECT_EQ(pp::registered_perm(false, PERM::_all), PERM::_all);
+-  EXPECT_EQ(pp::registered_perm(true, PERM::_all), PERM::_all);
+-  const auto custom = static_cast<PERM>(static_cast<uint32_t>(PERM::view) | static_cast<uint32_t>(PERM::launch) | static_cast<uint32_t>(PERM::input_controller));
+-  EXPECT_EQ(pp::registered_perm(false, custom), with_streaming(custom));
++  EXPECT_EQ(pp::registered_perm(PERM::_all), PERM::_all);
++  const auto custom = static_cast<PERM>(static_cast<uint32_t>(PERM::view) | static_cast<uint32_t>(PERM::launch) | static_cast<uint32_t>(PERM::clipboard_read));
++  EXPECT_EQ(pp::registered_perm(custom), with_streaming(custom));
+   // A disabled or list+view-only record gains what streaming needs
+-  EXPECT_EQ(pp::registered_perm(false, PERM::_no), streaming_perm());
+-  EXPECT_EQ(pp::registered_perm(false, PERM::_default), streaming_perm());
++  EXPECT_EQ(pp::registered_perm(PERM::_no), streaming_perm());
++  EXPECT_EQ(pp::registered_perm(PERM::_default), streaming_perm());
+ }
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index e48324c..677f765 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -91,6 +91,135 @@ def msi_defaults():
+           "no legacy Sunshine take-over properties")
+ 
+ 
++def msi_parts_conditions():
++    root = ET.fromstring(read("packaging", "windows", "wix", "patch_custom_actions.wxs"))
++    return [c for c in root.iter() if c.tag.rsplit("}", 1)[-1] == "Condition" and c.get("Message")]
++
++
++def powershell_scope_errors(text):
++    """`$name:` inside double-quoted strings, where name isn't a PowerShell scope or drive.
++
++    Windows PowerShell reads it as a scoped variable, and the script doesn't parse ("Variable
++    reference is not valid") or the variable reads empty: it needs ${name}.
++    """
++    allowed = {"env", "script", "global", "local", "private", "using", "function", "variable", "alias", "workflow"}
++    # PowerShell reads the typographic quotes as quotes too
++    double_quotes, single_quotes = '"\u201c\u201d\u201e', "'\u2018\u2019\u201a\u201b"
++    # A # starts a comment at the start of a token: not inside a bare word like a#b
++    in_word = re.compile(r"[A-Za-z0-9_$./\\:=+*%@-]")
++    found = []
++
++    def code(i, stop=None):
++        depth = 0
++        while i < len(text):
++            c = text[i]
++            if c == "#" and (i == 0 or not in_word.match(text[i - 1])):
++                i = text.find("\n", i)
++                i = len(text) if i < 0 else i
++            elif text.startswith("<#", i):
++                i = text.find("#>", i)
++                i = len(text) if i < 0 else i + 1
++            elif text.startswith('@"', i) and text[i + 2:i + 4].strip(" \t") in ("\n", "\r\n", "\r"):
++                i = double(i + 2, here=True)
++                continue
++            elif text.startswith("@'", i) and text[i + 2:i + 4].strip(" \t") in ("\n", "\r\n", "\r"):
++                end = text.find("\n'@", i)
++                i = len(text) if end < 0 else end + 2
++            elif c == "`":
++                i += 1
++            elif c in single_quotes:
++                i += 1
++                while i < len(text):
++                    if text[i] in single_quotes:
++                        if text[i + 1:i + 2] and text[i + 1] in single_quotes:
++                            i += 1
++                        else:
++                            break
++                    i += 1
++            elif c in double_quotes:
++                i = double(i)
++                continue
++            elif stop and c == "(":
++                depth += 1
++            elif stop and c == ")":
++                if depth == 0:
++                    return i + 1
++                depth -= 1
++            i += 1
++        return i
++
++    def double(i, here=False):
++        i += 1
++        while i < len(text):
++            c = text[i]
++            if here and text.startswith('\n"@', i):
++                return i + 3
++            if not here and c in double_quotes:
++                if text[i + 1:i + 2] and text[i + 1] in double_quotes:
++                    i += 2
++                    continue
++                return i + 1
++            if c == "`":
++                i += 2
++                continue
++            if text.startswith("$(", i):
++                i = code(i + 2, stop=True)
++                continue
++            if c == "$":
++                match = re.match(r"\$([A-Za-z_][A-Za-z0-9_]*):(.?)", text[i:], re.S)
++                # A scope needs a name after it: "$env: x" doesn't parse either
++                if match and (match.group(1).lower() not in allowed or not re.match(r"[A-Za-z0-9_{?]", match.group(2))):
++                    found.append(text.count("\n", 0, i) + 1)
++            i += 1
++        return i
++
++    code(0)
++    return found
++
++
++@section
++def powershell_variables_before_a_colon():
++    # sudovda/install.ps1 didn't parse for one "...\\$storeName: ...", so the driver was never removed.
++    scripts = []
++    for top in ("src_assets", "packaging", "scripts"):
++        scripts += [p for p in (ROOT / top).rglob("*.ps1") if "node_modules" not in p.parts] if (ROOT / top).exists() else []
++    check(len(scripts) >= 5, f"the PowerShell scripts are found: {len(scripts)}")
++    for script in scripts:
++        for line in powershell_scope_errors(script.read_text(encoding="utf-8-sig")):
++            check(False, f"{script.relative_to(ROOT)}:{line}: a variable before a colon in a string needs ${{name}}")
++    for good in ('"$env:TEMP"', '"${name}: x"', '"$($a): x"', "'$name: x'", '"`$name: x"', "# \"$name: x\"\n", '$script:a = 1'):
++        check(powershell_scope_errors(good) == [], f"not a finding: {good}")
++    for good in ('{# don"t\n}', '(# don"t\n)', '"a"# don"t\n', "$a = 'x'# don't\n"):
++        check(powershell_scope_errors(good) == [], f"a comment doesn't start a string: {good!r}")
++    for bad in ('{# don"t\n"$name: x"\n}', '"a"# don"t\n"$name: x"', '"$env: x"', '"$script: x"', '\u201c$name: x\u201d',
++                '\u201cfirst\u201d "$name: x"', '"$name: x"', '"\\$name: $($x)"', '"$(Get-Foo "$name: x")"', '@"\n$name: x\n"@\n'):
++        check(powershell_scope_errors(bad) != [], f"a finding: {bad}")
++
++
++@section
++def vbscript_logging():
++    # The Session object has no Log method; On Error Resume Next hid that, so no line ever reached
++    # the log. A log line is an info record, and logging can't change a decision.
++    wix = ROOT / "packaging" / "windows" / "wix"
++    for script in sorted(wix.glob("*.vbs")):
++        check("Session.Log" not in script.read_text(encoding="utf-8"), f"{script.name}: the Session object has no Log method")
++    vbs = read("packaging", "windows", "wix", "remove_conflicting_products.vbs")
++    log = re.search(r"Private Sub LogMessage\(message\)(.*?)\nEnd Sub", vbs, re.S)
++    check(log is not None, "LogMessage exists")
++    if log:
++        body = [line.strip() for line in log.group(1).strip().splitlines()]
++        check(body[0] == "On Error Resume Next", "a failed log line can't stop a check")
++        check("Set record = Session.Installer.CreateRecord(0)" in body and "record.StringData(0) = message" in body
++              and "Session.Message &H04000000, record" in body, "the line goes out as an INSTALLMESSAGE_INFO record")
++        check(body[-1] == "Err.Clear", "Err is clear afterwards, for the caller's checks")
++        check(not any("Session.Property" in line for line in body), "logging sets no property")
++    # A caller that has logged an error must not read Err afterwards: LogMessage has cleared it
++    lines = vbs.splitlines()
++    for i, line in enumerate(lines):
++        if line.strip().startswith("LogMessage ") and i + 1 < len(lines):
++            check("Err.Number" not in lines[i + 1], f"Err is read right after a log line: {lines[i + 1].strip()}")
++
++
+ @section
+ def msi_refusal():
+     _, execute, ui, refusal = msi_parts()
+@@ -104,8 +233,23 @@ def msi_refusal():
+         check(finder is not None and finder.get("Before") == "LaunchConditions",
+               f"FindOtherStreamHost runs before LaunchConditions in the {label} sequence")
+     check('Installed OR PvHostCheckRan = "1"' in launch_conditions(), "an install whose host check didn't complete is refused")
+-    check(condition(execute, "FindOtherStreamHost") == f"(NOT Installed AND NOT REMOVE) OR ({UNINSTALL})",
+-          "FindOtherStreamHost also runs at a full uninstall (driver conditions)")
++    check(condition(execute, "FindOtherStreamHost") == f"NOT Installed OR ({UNINSTALL})",
++          "FindOtherStreamHost runs on any first install (a REMOVE= too, or it gets the wrong refusal) and at a full uninstall (driver conditions)")
++    check(condition(ui, "FindOtherStreamHost") == "NOT Installed",
++          "FindOtherStreamHost runs on any first install in the UI sequence")
++    # The Description column holds 255 characters and a longer text is cut off in the message
++    # box. A host name of 40 characters still has to fit, well under the limit.
++    messages = [c.get("Message") or "" for c in msi_parts_conditions() if "Pyrovision Engine" in (c.get("Message") or "")]
++    check(len(messages) == 2, f"two refusals name the product: {len(messages)}")
++    for message in messages:
++        filled = message.replace("[PvOtherStreamHost]", "H" * 40)
++        check(len(filled) <= 230, f"a refusal must stay well under 255 characters ({len(filled)}): {message!r}")
++    found = [m for m in messages if "[PvOtherStreamHost]" in m]
++    check(len(found) == 1 and "can't run beside it" in found[0] and "Settings > Apps > Installed apps" in found[0],
++          "the refusal names the host, says they can't run together and how to remove it")
++    unchecked = [m for m in messages if "[PvOtherStreamHost]" not in m]
++    check(len(unchecked) == 1 and "Settings > System > Optional features" in unchecked[0] and "add VBScript" in unchecked[0],
++          "the failed check says to add VBScript in Optional features")
+ 
+ 
+ @section
+@@ -299,10 +443,10 @@ def ownership_decisions():
+     script = read("src_assets", "windows", "misc", "migration", "driver-ownership.ps1")
+     vbs = read("packaging", "windows", "wix", "remove_conflicting_products.vbs")
+     ps = re.search(r"function Test-OursAfterInstall \{\s*param\(\[bool\]\$AlreadyOurs, \[bool\]\$SnapshotTaken, "
+-                   r"\[bool\]\$PresentBefore, \[bool\]\$ClaimPresent\)\s*return (\(.*?\))\n\}", script, re.S)
++                   r"\[bool\]\$PresentBefore, \[bool\]\$ClaimPresent, \[bool\]\$IsCertificate\)\s*return (\(.*?\))\n\}", script, re.S)
+     vb = re.search(r"Private Function ClaimDecision\(recorded, ownInstalled, earlierTracks, exeClaim\)\s*If (.*?) Then\s*"
+                    r'ClaimDecision = "1"\s*Else\s*ClaimDecision = "0"', vbs, re.S)
+-    check(ps is not None, "Test-OursAfterInstall is one expression of its four inputs")
++    check(ps is not None, "Test-OursAfterInstall is one expression of its five inputs")
+     check(vb is not None, "ClaimDecision is one expression of its four inputs")
+     if not (ps and vb):
+         return
+@@ -319,13 +463,20 @@ def ownership_decisions():
+         for snapshot in bools:
+             for before in bools:
+                 for c in bools:
+-                    expected = already or (snapshot and not before) or c
+-                    got = eval(ours, {}, {"AlreadyOurs": already, "SnapshotTaken": snapshot, "PresentBefore": before, "ClaimPresent": c})
+-                    check(got == expected, f"ours(already={already}, snapshot={snapshot}, before={before}, claim={c}) = {got}, want {expected}")
++                    for cert in bools:
++                        expected = already or (snapshot and not before) or (c and not cert)
++                        got = eval(ours, {}, {"AlreadyOurs": already, "SnapshotTaken": snapshot, "PresentBefore": before, "ClaimPresent": c,
++                                              "IsCertificate": cert})
++                        check(got == expected, f"ours(already={already}, snapshot={snapshot}, before={before}, claim={c}, cert={cert}) = {got}, want {expected}")
+     # The scenarios, end to end: what an install records for a driver present now.
+-    def record(recorded, own, exe, already, snapshot, before, tracks=False):
++    def record(recorded, own, exe, already, snapshot, before, tracks=False, cert=False):
+         c = eval(claim, {}, {"recorded": recorded, "ownInstalled": own, "earlierTracks": tracks, "exeClaim": exe})
+-        return eval(ours, {}, {"AlreadyOurs": already, "SnapshotTaken": snapshot, "PresentBefore": before, "ClaimPresent": c})
++        return eval(ours, {}, {"AlreadyOurs": already, "SnapshotTaken": snapshot, "PresentBefore": before, "ClaimPresent": c,
++                               "IsCertificate": cert})
++    check(not record(False, True, False, False, True, True, cert=True), "the first upgrade (bare MSI) never claims a certificate trusted before it")
++    check(not record(False, False, True, False, True, True, cert=True), "the first upgrade through the setup EXE never claims one either (the VM's CN=sudovda@su.mk)")
++    check(record(False, True, False, False, True, False, cert=True), "a certificate the snapshot saw arrive is ours")
++    check("-IsCertificate $certificates.Contains($name)" in script, "Record says which records are certificates")
+     check(not record(False, False, False, False, True, True), "a fresh install never claims a driver that was already there")
+     check(record(False, False, False, False, True, False), "a fresh install owns the driver it put there")
+     check(not record(False, False, False, False, False, False), "without a snapshot a fresh install claims nothing")
+@@ -350,6 +501,14 @@ def ownership_decisions():
+     check(rec is not None and re.search(r"\} finally \{\s*foreach \(\$name in \$transient\) \{ \$key\.DeleteValue\(\$name, \$false\) \}", rec.group(1)) is not None,
+           "Record drops PresentBefore and ClaimPresent in a finally")
+     check("$transient = @('PresentBefore', 'ClaimPresent')" in script, "the transient values")
++    release = re.search(r"'Release' \{(.*?)\n        \}\n    \}", script, re.S)
++    check(release is not None, "the Release action exists")
++    if release:
++        body = release.group(1)
++        check(-1 < body.find("Get-PresentNames") < body.find("DeleteValue($name, $false)"),
++              "Release looks at what is on the PC before it drops a record (a failed look drops nothing)")
++        check(re.search(r"if \(\$present -contains \$name\) \{.{0,120}?record kept.{0,60}?\} else \{\s*\$key\.DeleteValue\(\$name, \$false\)", body, re.S) is not None,
++              "a record is dropped only when its driver or certificate is gone")
+ 
+ 
+ def cs_string_literals(text):
+-- 
+2.56.0
+

@@ -1,0 +1,135 @@
+From d0388bf2e879dac6912e8e1e98e0f84ef5814b01 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 01:43:16 +0000
+Subject: [PATCH] packaging: a legacy split-encode line with no value is
+ renamed without a stray space; commented-out lines in the test
+
+Third review of 0100. The rename wrote '= ' + the converted value even when
+nothing came before '#': nvenc_force_split_encode =# c became
+nvenc_split_encode = # c, which the engine reads as the value " " (where it
+read the empty value before). With nothing but spaces before '#', no value and
+no space are written, and Convert-LegacySplitEncodeValue (a mandatory
+parameter) is never given an empty string.
+
+test_installer_config_repeats.py: fixtures for a commented-out line of a key
+above a live one (they kill a key prefix that lets '#' through), for a legacy
+line with only a comment and with spaces and a comment; the engine's defaults
+(virtual display driver on, split encode auto) stand for an unset or empty
+value, as bool_f and generic_f leave them.
+---
+ .../misc/migration/installer-migrations.ps1   |  8 +++--
+ tests/unit/test_installer_config_repeats.py   | 30 +++++++++++++++----
+ 2 files changed, 30 insertions(+), 8 deletions(-)
+
+diff --git a/src_assets/windows/misc/migration/installer-migrations.ps1 b/src_assets/windows/misc/migration/installer-migrations.ps1
+index d1e5947..47d5d7e 100644
+--- a/src_assets/windows/misc/migration/installer-migrations.ps1
++++ b/src_assets/windows/misc/migration/installer-migrations.ps1
+@@ -281,8 +281,12 @@ function Update-SplitFrameEncodingInConfig {
+             $hash = $rest.IndexOf('#')
+             $comment = if ($hash -ge 0) { $rest.Substring($hash) } else { '' }
+             $raw = if ($hash -ge 0) { $rest.Substring(0, $hash) } else { $rest }
+-            $convertedValue = Convert-LegacySplitEncodeValue $raw.TrimStart(' ', "`t")
+-            return $match.Groups[1].Value + 'nvenc_split_encode' + $match.Groups[2].Value + ' ' + $convertedValue + $comment
++            # Nothing before '#' (or only spaces): no value to convert, and no space written either (the
++            # engine would read " " as the value). Convert-LegacySplitEncodeValue's mandatory parameter
++            # isn't given an empty string.
++            $trimmed = $raw.Trim(' ', "`t")
++            $convertedValue = if ($trimmed.Length -gt 0) { ' ' + (Convert-LegacySplitEncodeValue $trimmed) } else { '' }
++            return $match.Groups[1].Value + 'nvenc_split_encode' + $match.Groups[2].Value + $convertedValue + $comment
+         }
+     )
+ 
+diff --git a/tests/unit/test_installer_config_repeats.py b/tests/unit/test_installer_config_repeats.py
+index 02a4de6..f1b28be 100644
+--- a/tests/unit/test_installer_config_repeats.py
++++ b/tests/unit/test_installer_config_repeats.py
+@@ -22,6 +22,8 @@ ROOT = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else pathlib.Pat
+ COMPILER = sys.argv[2] if len(sys.argv) > 2 else None
+ SCRIPT = (ROOT / "src_assets" / "windows" / "misc" / "migration" / "installer-migrations.ps1").read_text(encoding="utf-8")
+ failures = []
++CONFIG_SOURCE = (ROOT / "src" / "config.cpp").read_text(encoding="utf-8")
++NVENC_CONFIG = (ROOT / "src" / "nvenc" / "nvenc_config.h").read_text(encoding="utf-8")
+ 
+ 
+ def check(condition, message):
+@@ -29,6 +31,9 @@ def check(condition, message):
+         failures.append(message)
+ 
+ 
++check("split_encode_mode split_encode_mode = nvenc::split_encode_mode::auto_mode;" in NVENC_CONFIG, "split encode's default is auto")
++
++
+ def function_body(name):
+     found = re.search(r"^function " + name + r"\b.*?^\}", SCRIPT, re.M | re.S)
+     if not found:
+@@ -111,9 +116,10 @@ check("[System.Text.RegularExpressions.Regex]::IsMatch($original, $script:SplitE
+       and re.search(r"\[System\.Text\.RegularExpressions\.Regex\]::Replace\(\s*\$original,\s*\$script:SplitEncodeLegacyRename,\s*\{.*?\}\s*\)",
+                     SPLIT_BODY, re.S) is not None,
+       "the split migration's calls are the three-argument static ones (case-sensitive, every match)")
+-check("return $match.Groups[1].Value + 'nvenc_split_encode' + $match.Groups[2].Value + ' ' + $convertedValue + $comment" in SPLIT_BODY
+-      and "$convertedValue = Convert-LegacySplitEncodeValue $raw.TrimStart(' ', \"`t\")" in SPLIT_BODY,
+-      "the rename writes <prefix>nvenc_split_encode<spaces>= <converted value><comment>")
++check("return $match.Groups[1].Value + 'nvenc_split_encode' + $match.Groups[2].Value + $convertedValue + $comment" in SPLIT_BODY
++      and "$trimmed = $raw.Trim(' ', \"`t\")" in SPLIT_BODY
++      and "$convertedValue = if ($trimmed.Length -gt 0) { ' ' + (Convert-LegacySplitEncodeValue $trimmed) } else { '' }" in SPLIT_BODY,
++      "the rename writes <prefix>nvenc_split_encode<spaces>=[ <converted value>]<comment>, no space without a value")
+ for body, what in ((SETTER_BODY, "setter"), (SPLIT_BODY, "rename")):
+     check("$rest.IndexOf('#')" in body and "';'" not in body and "[#;]" not in body,
+           f"the {what} takes only '#' as a comment, as the engine does")
+@@ -206,7 +212,10 @@ def engine_reads(text):
+     found = engine_vars(text)
+     driver = found.get("dd_use_sunshine_virtual_display_driver", "")
+     split = found.get("nvenc_split_encode", "")
+-    return {"driver": to_bool(driver) if driver else "default", "split": split_mode(split) if split else "default"}
++    # The defaults (config.cpp default_video: use_sunshine_virtual_display_driver true; nvenc_config.h:
++    # split_encode_mode auto_mode)
++    check("true,  // use_sunshine_virtual_display_driver" in CONFIG_SOURCE, "the driver's default is on")
++    return {"driver": to_bool(driver) if driver else True, "split": split_mode(split) if split else "auto"}
+ 
+ 
+ # ------------------------------------------------------------------ the engine, compiled
+@@ -300,7 +309,8 @@ def split_migration(text):
+     def rename(m):
+         rest = m.group(3)
+         raw = rest[:rest.index("#")] if "#" in rest else rest
+-        return m.group(1) + "nvenc_split_encode" + m.group(2) + " " + convert_legacy(raw.lstrip(" \t")) + comment_of(rest)
++        trimmed = raw.strip(" \t")
++        return m.group(1) + "nvenc_split_encode" + m.group(2) + (" " + convert_legacy(trimmed) if trimmed else "") + comment_of(rest)
+     return re.sub(RENAME, rename, text)
+ 
+ 
+@@ -340,6 +350,10 @@ cases = {
+     "modern with only a space": "nvenc_split_encode = \nnvenc_force_split_encode = enabled\n",
+     "a ';' in front is the key": "; nvenc_split_encode = disabled\nnvenc_force_split_encode = enabled\nnvenc_split_encode = enabled\n",
+     "a ';' modern line below the legacy one": "nvenc_force_split_encode = enabled\n; nvenc_split_encode = disabled\n",
++    "a commented-out line is no line": f"# {DD} = false\n{DD} = true\n",
++    "a commented-out modern line is no line": "# nvenc_split_encode = disabled\nnvenc_force_split_encode = enabled\n",
++    "a legacy line with only a comment": "nvenc_force_split_encode =# c\n",
++    "a legacy line with spaces and a comment": "nvenc_force_split_encode =   # c\nnvenc_force_split_encode = disabled\n",
+     "a ';' value is no comment": f"{DD} = true;false\n{DD} = false\n",
+     "four driver lines, first differs": f"{DD} = true\r\n" + f"{DD} = false\r\n" * 3,
+     "a valueless line first": f"{DD} =\n{DD} = false\n{DD} = true\n",
+@@ -366,7 +380,8 @@ for label, text in cases.items():
+         if legacy_only:
+             # The legacy value in its new spelling (Convert-LegacySplitEncodeValue), as meant
+             legacy_value = engine_vars(text).get("nvenc_split_encode", "")
+-            expected["split"] = split_mode(convert_legacy(legacy_value)) if legacy_value else "default"
++            converted = convert_legacy(legacy_value) if legacy_value.strip(" \t") else ""
++            expected["split"] = split_mode(converted) if converted else "auto"
+         check(after == expected, f"{label}, driver {driver}: the engine reads {after} after, expected {expected}\n{after_text!r}")
+         for name in MANAGED:
+             # Counted as the engine parses each line, not by the script's own pattern
+@@ -381,6 +396,9 @@ for label, text in cases.items():
+ k1 = upgrade(cases["VM K1"], "enabled")
+ check(read_both(k1) == {"driver": True, "split": "disabled"}, f"VM K1: enabled, split disabled: {k1!r}")
+ check(read_both(upgrade(cases["legacy above modern"]))["split"] == "disabled", "force=enabled above split=disabled stays disabled")
++after = upgrade(cases["a legacy line with only a comment"])
++check(after == "nvenc_split_encode =# c\n" and engine_vars(after)["nvenc_split_encode"] == "",
++      f"a legacy line with no value is renamed with no space added (the engine would read ' '): {after!r}")
+ # The setter: one line, the first one, case-sensitive, never across lines; the value right before a comment
+ text = f"{DD} = false\r\n{DD} = false\r\n"
+ after = upgrade(text, "enabled")
+-- 
+2.56.0
+

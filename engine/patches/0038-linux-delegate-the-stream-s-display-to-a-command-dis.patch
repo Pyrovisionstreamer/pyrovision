@@ -1,0 +1,2298 @@
+From 57fcbe70701a20443ae1f69ff6dd7cfb2a215aed Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 21:01:29 +0000
+Subject: [PATCH 38/38] linux: delegate the stream's display to a command
+ (display_prepare_cmd)
+
+Pyrovision (docs/design/virtual-display-default.md section 2.3). The owner wants every
+device to get a screen at its own size and refresh by default. On Linux/Hyprland the
+Pyrovision Host makes that screen (its headless PYRO-1 output), but only the engine sees
+every client's mode=WxHxFPS, and it sees it before capture starts.
+
+display_prepare_cmd / display_release_cmd select a third Linux display backend next to
+KScreen and Gamescope (display_backend.cpp, command_backend_t); its rules live in
+src/pyrovision_display_command.{h,cpp} (display_owner_t) so they can be tested. The desktop
+backend still runs first and unchanged (upstream's KScreen display wins if configured).
+
+Prepare. For the first session of a stream only, the launch (/launch, /resume) runs
+display_prepare_cmd synchronously, before capture: not through a shell (split like
+session_connect_cmd), posix_spawn with stdin /dev/null, no inherited descriptors and a
+process group of its own, killed as a whole after 6 s. Its environment has
+PYROVISION_DISPLAY_WIDTH, _HEIGHT (the client's mode), _REFRESH_MHZ (the stream's rate, or a
+per-client display_mode's refresh), _HDR, _VRR (0/1), _SCALE_FACTOR (percent), _CLIENT_UUID
+and _CLIENT_NAME. Exit 0 with an output name on the first non-empty line of stdout captures
+that output (the runtime output override nvhttp already sets from a backend's answer). Any
+failure (non-zero exit, logged with its stderr; no name; timeout; not installed) streams the
+configured output_name as before and never answers 503: a broken Host must not stop
+streaming. It is not asked when a client joins (any RTSP stream streaming, starting or
+pending also counts, whatever the caller's own no_active_sessions says), for a WebRTC start
+(its no_active_sessions counts only WebRTC capture; webrtc_display_scope_t marks its calls),
+or when the client sent virtualDisplay=0, has a per-client or per-app virtual_display_mode =
+disabled, or names an output. In those last cases an earlier stream's display still held is
+released at once. A failed prepare also releases the earlier stream's display, and an
+answer naming another output than the one held releases the old one. The session's
+virtual_display stays false, as for Gamescope, so none of upstream's KScreen machinery runs.
+
+Release. display_release_cmd (PYROVISION_DISPLAY_OUTPUT, _CLIENT_UUID, _CLIENT_NAME) runs in
+the background once per prepared display: after dd_config_revert_delay when the last
+session ends (from stream.cpp's Linux cleanup too, before upstream's pause handling, which
+otherwise never reverts while the app keeps running; a resume prepares again), at once when
+a launch is aborted before its session is raised, and at engine shutdown (also the
+supervised one), which waits up to 7 s for it. A new stream within the delay cancels it, and
+a prepare waits for a release still in flight. Two guards keep a revert from taking a
+display a stream needs:
+- From prepare until nvhttp raises the session (or aborts) the display is "in flight": a
+  launch that replaces the running app terminates the old one after preparing, and
+  proc::terminate's revert / schedule_revert would otherwise give the new display away
+  (cancel_paused_display_cleanup is Windows-only). nvhttp reports the end through
+  prepared_launch_ended(raised) (a fail guard next to upstream's teardown guard, which is
+  unchanged). Bounded to 60 s in case a handler never reports.
+- When a release comes due while any stream is streaming, starting, pending or stopping
+  (either transport, as nvhttp's has_stream_session_activity), it waits and tries again
+  every second; a new stream cancels it like the scheduled revert.
+
+A prepared display that vanished: video.cpp's refresh_displays fell back to the configured
+output, then the first one, when a runtime override wasn't in the output list, so a PYRO-1
+the Host had removed silently streamed the desk's monitor. On Linux, when the missing
+override is display_prepare_cmd's answer (is_prepared_output), that is now no display, so
+the loop retries at its backoff (test instance: a prepare naming PYRO-9 streams nothing,
+where it streamed DP-1). Other overrides, POST /api/display's monitor switch (the Host's
+source menu) and per-app outputs, keep upstream's fallback, so a chosen monitor switched off
+doesn't freeze the stream; a missing configured output_name falls back as upstream too.
+wlr capture also refuses a name that matches no output instead of taking the first
+(pyrovision_output_mode::select_output: a name, else an index written as plain digits and in
+range; upstream's fallback read any name as a number, util::from_view checks no digits),
+like 0011's 0x0 refusal, logged sparsely with the outputs it has.
+
+Tests. test_component_pyrovision_display_command (Linux): the environment built from a
+launch session (a stand-in with launch_session_t's field names), virtual_display_disabled,
+the skip rules (joins, RTSP activity, WebRTC, virtualDisplay=0, explicit outputs), stdout
+parsing, real commands (exit 0 with a name, non-zero with its reason, no name, timeout with
+the group killed, an exit seen while a background child holds stdout, not found, Unix
+splitting, a signal, output capped, stdin empty), the release bookkeeping (scheduled,
+cancelled, superseded, waited for), and display_owner_t with stand-in commands: first
+session and joins, the app-replacement order (a revert and a scheduled revert between
+prepare and raise release nothing, nor while the new stream is busy; its end does), an
+aborted launch, busy retries, a monitor-wanting first session releasing the old display, a
+failed prepare releasing it, a new name releasing the old one, WebRTC, shutdown during a
+launch, the in-flight limit. test_component_pyrovision_output_mode adds names, indexes and
+unknown names.
+
+---
+ cmake/compile_definitions/linux.cmake         |   2 +
+ docs/configuration.md                         |  59 ++
+ src/config.cpp                                |   2 +
+ src/config.h                                  |   2 +
+ src/main.cpp                                  |   7 +
+ src/nvhttp.cpp                                |  28 +
+ src/platform/linux/display_backend.cpp        | 177 +++++
+ src/platform/linux/display_backend.h          |  29 +
+ src/platform/linux/wlgrab.cpp                 |  44 +-
+ src/pyrovision_display_command.cpp            | 635 ++++++++++++++++++
+ src/pyrovision_display_command.h              | 261 +++++++
+ src/pyrovision_output_mode.h                  |  42 +-
+ src/stream.cpp                                |   4 +
+ src/video.cpp                                 |  17 +
+ src/webrtc_stream.cpp                         |   9 +-
+ .../assets/web/public/assets/locale/en.json   |   4 +
+ tests/CMakeLists.txt                          |   4 +
+ .../unit/test_pyrovision_display_command.cpp  | 542 +++++++++++++++
+ tests/unit/test_pyrovision_output_mode.cpp    |  38 ++
+ 19 files changed, 1884 insertions(+), 22 deletions(-)
+ create mode 100644 src/pyrovision_display_command.cpp
+ create mode 100644 src/pyrovision_display_command.h
+ create mode 100644 tests/unit/test_pyrovision_display_command.cpp
+
+diff --git a/cmake/compile_definitions/linux.cmake b/cmake/compile_definitions/linux.cmake
+index 5841da6..2b88e8e 100644
+--- a/cmake/compile_definitions/linux.cmake
++++ b/cmake/compile_definitions/linux.cmake
+@@ -391,6 +391,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+             "${CMAKE_SOURCE_DIR}/src/platform/linux/frame_limiter.cpp"
+             "${CMAKE_SOURCE_DIR}/src/platform/linux/private_display.h"
+             "${CMAKE_SOURCE_DIR}/src/platform/linux/display_backend.cpp"
++            "${CMAKE_SOURCE_DIR}/src/pyrovision_display_command.cpp"
++            "${CMAKE_SOURCE_DIR}/src/pyrovision_display_command.h"
+             "${CMAKE_SOURCE_DIR}/src/platform/linux/private_display_mode_client.h"
+             "${CMAKE_SOURCE_DIR}/src/platform/linux/private_display_mode_client.cpp"
+             "${CMAKE_SOURCE_DIR}/src/platform/linux/private_display_restore_policy.h"
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 7e54674..08f58fa 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -294,6 +294,65 @@ editing the `conf` file in a text editor. Use the examples as reference.
+     </tr>
+ </table>
+ 
++### display_prepare_cmd
++
++<table>
++    <tr>
++        <td>Description</td>
++        <td colspan="2">
++            Linux only. A command asked for the stream's display when the first client starts a stream
++            (a client joining a running stream shares its capture), before capture starts. It runs
++            synchronously, is not run through a shell, and gets 6 seconds; on exit code 0 it prints the
++            name of the output to capture on the first line of stdout. Any failure (a non-zero exit, no
++            name, the timeout, a command that can't start) streams the configured `output_name` instead,
++            as without this command. It is not asked when the client sent `virtualDisplay=0`, when the
++            client's or app's `virtual_display_mode` is `disabled`, or when the client or app names an
++            output. The environment has `PYROVISION_DISPLAY_WIDTH`, `PYROVISION_DISPLAY_HEIGHT` (the
++            client's mode), `PYROVISION_DISPLAY_REFRESH_MHZ` (the stream's rate in millihertz),
++            `PYROVISION_DISPLAY_HDR` and `PYROVISION_DISPLAY_VRR` (`0` or `1`),
++            `PYROVISION_DISPLAY_SCALE_FACTOR` (the client's `scaleFactor`, percent),
++            `PYROVISION_DISPLAY_CLIENT_UUID` and `PYROVISION_DISPLAY_CLIENT_NAME`.
++        </td>
++    </tr>
++    <tr>
++        <td>Default</td>
++        <td colspan="2">@code{}
++            @endcode</td>
++    </tr>
++    <tr>
++        <td>Example</td>
++        <td colspan="2">@code{}
++            display_prepare_cmd = /usr/bin/pyrovision-host display prepare
++            @endcode</td>
++    </tr>
++</table>
++
++### display_release_cmd
++
++<table>
++    <tr>
++        <td>Description</td>
++        <td colspan="2">
++            Linux only. A command run in the background when the last client leaves (after
++            `dd_config_revert_delay`; a new stream within that delay keeps the display), and when the
++            engine stops, once for each display the prepare command named. Its exit code is ignored, and
++            it gets 6 seconds. The environment has `PYROVISION_DISPLAY_OUTPUT` (the name the prepare
++            command printed), `PYROVISION_DISPLAY_CLIENT_UUID` and `PYROVISION_DISPLAY_CLIENT_NAME`.
++        </td>
++    </tr>
++    <tr>
++        <td>Default</td>
++        <td colspan="2">@code{}
++            @endcode</td>
++    </tr>
++    <tr>
++        <td>Example</td>
++        <td colspan="2">@code{}
++            display_release_cmd = /usr/bin/pyrovision-host display release
++            @endcode</td>
++    </tr>
++</table>
++
+ ### cancel_ends_shared_stream
+ 
+ <table>
+diff --git a/src/config.cpp b/src/config.cpp
+index 07e6ff4..900767e 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -2135,6 +2135,8 @@ namespace config {
+     bool_f(vars, "session_history_enabled", config::sunshine.session_history_enabled);
+     string_f(vars, "session_connect_cmd", config::sunshine.session_connect_cmd);
+     string_f(vars, "session_disconnect_cmd", config::sunshine.session_disconnect_cmd);
++    string_f(vars, "display_prepare_cmd", config::sunshine.display_prepare_cmd);
++    string_f(vars, "display_release_cmd", config::sunshine.display_release_cmd);
+     bool_f(vars, "cancel_ends_shared_stream", config::sunshine.cancel_ends_shared_stream);
+ 
+     string_f(vars, "audio_sink", audio.sink);
+diff --git a/src/config.h b/src/config.h
+index 5f6a724..07c9ddd 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -527,6 +527,8 @@ namespace config {
+     int realtime_stats_poll_interval_ms {2000};  ///< Host stats sampler interval in milliseconds
+     std::string session_connect_cmd;  ///< Command run when the first streaming client connects.
+     std::string session_disconnect_cmd;  ///< Command run when the last streaming client disconnects.
++    std::string display_prepare_cmd;  ///< Linux: asked for the stream's display before capture (Pyrovision Host).
++    std::string display_release_cmd;  ///< Linux: gives that display back when the last session ends.
+     bool cancel_ends_shared_stream {false};  ///< A client's Quit ends every client's stream and the app even while others stream (stock GameStream).
+   };
+ 
+diff --git a/src/main.cpp b/src/main.cpp
+index e892921..5d1acb8 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -742,11 +742,18 @@ int main(int argc, char *argv[]) {
+   (void) platf::linux_display::backend().initialize();
+   auto linux_private_display_guard = util::fail_guard([supervised_machine_host]() {
+     if (supervised_machine_host) {
++      // Pyrovision: display_prepare_cmd's display is the Pyrovision Host's, not part of the
++      // topology the supervised host preserves: give it back here too (the Host would also
++      // restore it from its state file once no stream runs)
++      platf::linux_display::release_display_at_shutdown();
+       platf::linux_private_display::request_process_shutdown_preserve();
+       platf::linux_private_display::shutdown_restore_worker(false);
+       return;
+     }
+     (void) platf::linux_display::backend().revert();
++    // Pyrovision: release display_prepare_cmd's display regardless of in-flight launches,
++    // and wait for display_release_cmd (7 s at most) before the process ends
++    platf::linux_display::release_display_at_shutdown();
+     platf::linux_private_display::shutdown_restore_worker(true);
+   });
+ #endif
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 821b3fb..abb9f88 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -5239,6 +5239,14 @@ namespace nvhttp {
+           return;
+         }
+       }
++      // Pyrovision (patch 0038): a display display_prepare_cmd made for this launch is
++      // protected from reverts (a launch that replaces the running app terminates it) until
++      // the session is raised; an abort before that gives it back
++      auto display_command_guard = util::fail_guard([&]() {
++        if (prepared.owns_output) {
++          platf::linux_display::prepared_launch_ended(false);
++        }
++      });
+       auto virtual_display_teardown_guard = util::fail_guard([&]() {
+         stream::session::cleanup_reservation_t cleanup_reservation;
+         if (!has_stream_session_activity() && launch_session->virtual_display) {
+@@ -5514,6 +5522,12 @@ namespace nvhttp {
+ #if defined(_WIN32) || defined(__linux__)
+       virtual_display_teardown_guard.disable();
+ #endif
++#ifdef __linux__
++      if (prepared.owns_output) {
++        platf::linux_display::prepared_launch_ended(true);
++      }
++      display_command_guard.disable();
++#endif
+ #if defined(_WIN32) || defined(__linux__)
+       normal_vdd_identity_guard.disable();
+ #endif
+@@ -5950,6 +5964,14 @@ namespace nvhttp {
+         return;
+       }
+     }
++    // Pyrovision (patch 0038): a display display_prepare_cmd made for this launch is
++    // protected from reverts (a launch that replaces the running app terminates it) until
++    // the session is raised; an abort before that gives it back
++    auto display_command_guard = util::fail_guard([&]() {
++      if (prepared.owns_output) {
++        platf::linux_display::prepared_launch_ended(false);
++      }
++    });
+     auto virtual_display_teardown_guard = util::fail_guard([&]() {
+       stream::session::cleanup_reservation_t cleanup_reservation;
+       if (!has_stream_session_activity() && launch_session->virtual_display) {
+@@ -6186,6 +6208,12 @@ namespace nvhttp {
+ #if defined(_WIN32) || defined(__linux__)
+     virtual_display_teardown_guard.disable();
+ #endif
++#ifdef __linux__
++    if (prepared.owns_output) {
++      platf::linux_display::prepared_launch_ended(true);
++    }
++    display_command_guard.disable();
++#endif
+ #if defined(_WIN32) || defined(__linux__)
+     normal_vdd_identity_guard.disable();
+ #endif
+diff --git a/src/platform/linux/display_backend.cpp b/src/platform/linux/display_backend.cpp
+index ce71773..603f2dc 100644
+--- a/src/platform/linux/display_backend.cpp
++++ b/src/platform/linux/display_backend.cpp
+@@ -4,10 +4,22 @@
+  */
+ #include "display_backend.h"
+ #include "private_display.h"
++#include "src/config.h"
++#include "src/logging.h"
++#include "src/pyrovision_display_command.h"
++#include "src/rtsp.h"
++#include "src/stream.h"
++#include "src/webrtc_stream.h"
+ 
++#include <algorithm>
+ #include <display_device/json.h>
++#include <mutex>
++#include <optional>
++#include <unistd.h>
+ #include <utility>
+ 
++extern char **environ;
++
+ #ifdef SUNSHINE_BUILD_GAMESCOPE
+   #include "gamescopegrab.h"
+ #endif
+@@ -42,8 +54,167 @@ namespace platf::linux_display {
+       }
+       void cancel_scheduled_revert() const override { linux_private_display::cancel_scheduled_revert(); }
+     };
++
++    /// Set while WebRTC's start calls prepare_session on this thread (webrtc_display_scope_t).
++    thread_local bool webrtc_prepare = false;
++
++    /**
++     * Whether any stream is streaming, starting, pending or stopping, either transport: the
++     * same sources as nvhttp's has_stream_session_activity.
++     */
++    bool stream_busy() {
++      return rtsp_stream::has_pending_launch_or_startup() ||
++             rtsp_stream::session_count_no_cleanup() > 0 ||
++             stream::session::running_sessions.load(std::memory_order_acquire) != 0 ||
++             stream::session::teardown_sessions.load(std::memory_order_acquire) != 0 ||
++             webrtc_stream::has_active_or_pending_sessions() ||
++             webrtc_stream::has_capture_active() ||
++             webrtc_stream::has_teardown_in_progress();
++    }
++
++    /// An RTSP stream exists (streaming, starting or pending): a new start joins its capture.
++    bool rtsp_active() {
++      return rtsp_stream::has_pending_launch_or_startup() ||
++             rtsp_stream::session_count_no_cleanup() > 0 ||
++             stream::session::running_sessions.load(std::memory_order_acquire) != 0;
++    }
++
++    pyrovision_display_command::display_owner_t &display_owner() {
++      namespace pdc = pyrovision_display_command;
++      static pdc::display_owner_t owner {pdc::hooks_t {
++        .prepare = [](const pdc::variables_t &variables) {
++          return pdc::run(config::sunshine.display_prepare_cmd, pdc::environment(environ, variables), pdc::prepare_timeout);
++        },
++        .release = [](const pdc::variables_t &variables) {
++          const auto cmd = config::sunshine.display_release_cmd;
++          if (cmd.empty()) {
++            BOOST_LOG(info) << "Display release: no display_release_cmd; nothing to run.";
++            return;
++          }
++          const auto result = pdc::run(cmd, pdc::environment(environ, variables), pdc::release_timeout);
++          if (result.outcome != pdc::result_t::outcome_e::exited || result.exit_code != 0) {
++            BOOST_LOG(warning) << "Display release command failed: "
++                               << (result.outcome == pdc::result_t::outcome_e::exited ? "exit code " + std::to_string(result.exit_code) : result.error)
++                               << (result.err.empty() ? "" : ": " + result.err);
++          }
++        },
++        .busy = stream_busy,
++        .info = [](const std::string &text) {
++          BOOST_LOG(info) << text;
++        },
++        .warning = [](const std::string &text) {
++          BOOST_LOG(warning) << text;
++        },
++      }};
++      return owner;
++    }
++
++    /**
++     * Pyrovision (patch 0038, docs/design/virtual-display-default.md 2.3): display_prepare_cmd
++     * makes the stream's display. The first session of a stream runs the command synchronously,
++     * before capture, and captures the output it names; any failure streams the configured
++     * output, as without the command. display_release_cmd gives the display back when the
++     * stream is over. The rules are pyrovision_display_command::display_owner_t's; everything
++     * else is the desktop backend's, which runs first and unchanged. The session's
++     * virtual_display stays false, as for Gamescope: none of upstream's KScreen machinery
++     * applies to an output another program made.
++     */
++    class command_backend_t final : public backend_t {
++    public:
++      explicit command_backend_t(const backend_t &desktop):
++          desktop_ {desktop} {}
++
++      prepared_display_t prepare_session(rtsp_stream::launch_session_t &session, bool no_active_sessions, bool allow_display_changes) const override {
++        namespace pdc = pyrovision_display_command;
++        auto prepared = desktop_.prepare_session(session, no_active_sessions, allow_display_changes);
++        if (!prepared.error.empty() || prepared.owns_output || !prepared.output_name.empty()) {
++          return prepared;  // upstream's own private display (KDE) is configured: its answer stands
++        }
++        pdc::launch_t launch;
++        launch.no_active_sessions = no_active_sessions;
++        launch.webrtc = webrtc_prepare;
++        // WebRTC's no_active_sessions counts only WebRTC capture: an RTSP stream means joining
++        launch.rtsp_active = !launch.webrtc && rtsp_active();
++        launch.disabled = pdc::virtual_display_disabled(
++          session.virtual_display_mode_override == config::video_t::virtual_display_mode_e::disabled,
++          session.client_virtual_display_override
++        );
++        launch.explicit_output = session.output_name_override && !session.output_name_override->empty();
++        const auto refresh_millihz = session.client_display_refresh_millihz > 0 ?
++                                       session.client_display_refresh_millihz :
++                                       framegen::normalize_refresh_millihz(session.fps);
++        launch.request = pdc::request_from(session, refresh_millihz, rtsp_stream::effective_hdr_requested(session));
++        if (auto output = display_owner().prepare(launch)) {
++          return {true, std::move(*output), {}};
++        }
++        return prepared;
++      }
++
++      capabilities_t capabilities() const override { return desktop_.capabilities(); }
++
++      std::optional<display_device::EnumeratedDeviceList> enumerate_devices(display_device::DeviceEnumerationDetail detail) const override {
++        return desktop_.enumerate_devices(detail);
++      }
++
++      std::string capture_target(const std::string &requested_output) const override {
++        return desktop_.capture_target(requested_output);
++      }
++
++      bool initialize() const override { return desktop_.initialize(); }
++      bool apply_session(rtsp_stream::launch_session_t &session) const override { return desktop_.apply_session(session); }
++
++      bool revert() const override {
++        if (!webrtc_prepare) {
++          display_owner().release("immediate restore");
++        }
++        return desktop_.revert();
++      }
++
++      bool reset_persistence() const override { return desktop_.reset_persistence(); }
++
++      void schedule_revert(std::chrono::milliseconds delay, std::string reason) const override {
++        // A stream that ends with its app still running (Pyrovision's Desktop never ends)
++        // counts as paused, and upstream keeps a private display for a resume for
++        // dd_paused_virtual_display_timeout_secs. Ours goes after the revert delay at most:
++        // a resume prepares a display again.
++        display_owner().schedule_release(std::min(delay, config::video.dd.config_revert_delay), reason);
++        desktop_.schedule_revert(delay, std::move(reason));
++      }
++
++      void cancel_scheduled_revert() const override {
++        display_owner().cancel_scheduled();
++        desktop_.cancel_scheduled_revert();
++      }
++
++    private:
++      const backend_t &desktop_;
++    };
+   }  // namespace
+ 
++  webrtc_display_scope_t::webrtc_display_scope_t() {
++    webrtc_prepare = true;
++  }
++
++  webrtc_display_scope_t::~webrtc_display_scope_t() {
++    webrtc_prepare = false;
++  }
++
++  void prepared_launch_ended(const bool raised) {
++    display_owner().launch_ended(raised);
++  }
++
++  void release_display_at_shutdown() {
++    display_owner().release_at_shutdown(std::chrono::seconds(7));
++  }
++
++  void schedule_display_release(const std::chrono::milliseconds delay) {
++    display_owner().schedule_release(delay, "stream end");
++  }
++
++  bool is_prepared_output(const std::string &name) {
++    return display_owner().is_owned_output(name);
++  }
++
+ #ifdef SUNSHINE_BUILD_GAMESCOPE
+   const backend_t &gamescope_backend();
+ #endif
+@@ -55,6 +226,12 @@ namespace platf::linux_display {
+     }
+ #endif
+     static const desktop_backend_t desktop;
++    // Pyrovision: the command backend also while it still owns a display, so a config change
++    // mid-stream can't skip the release
++    static const command_backend_t command {desktop};
++    if (!config::sunshine.display_prepare_cmd.empty() || display_owner().owns()) {
++      return command;
++    }
+     return desktop;
+   }
+ 
+diff --git a/src/platform/linux/display_backend.h b/src/platform/linux/display_backend.h
+index 7fa6cfc..773c3f6 100644
+--- a/src/platform/linux/display_backend.h
++++ b/src/platform/linux/display_backend.h
+@@ -52,4 +52,33 @@ namespace platf::linux_display {
+ 
+   /** Selected from the verified capture backend; fixed for the host session. */
+   const backend_t &backend();
++
++  // Pyrovision (patch 0038): display_prepare_cmd's display (docs/design/virtual-display-default.md 2.3)
++
++  /**
++   * The launch or resume whose prepare_session asked for a display ended: raised (its RTSP
++   * session is pending; nothing to do but stop protecting the display from reverts) or
++   * aborted before that (the display is released).
++   */
++  void prepared_launch_ended(bool raised);
++
++  /// Engine shutdown: releases the display (if any) and waits for display_release_cmd, 7 s at most.
++  void release_display_at_shutdown();
++
++  /**
++   * The last session ended. Runs display_release_cmd for the display display_prepare_cmd
++   * named, if any, after delay, unless a new stream comes first.
++   */
++  void schedule_display_release(std::chrono::milliseconds delay);
++
++  /// Whether name is the output display_prepare_cmd named for the stream (video.cpp's refusal).
++  bool is_prepared_output(const std::string &name);
++
++  /// While alive, prepare_session and revert on this thread are WebRTC's: no command display.
++  struct webrtc_display_scope_t {
++    webrtc_display_scope_t();
++    ~webrtc_display_scope_t();
++    webrtc_display_scope_t(const webrtc_display_scope_t &) = delete;
++    webrtc_display_scope_t &operator=(const webrtc_display_scope_t &) = delete;
++  };
+ }  // namespace platf::linux_display
+diff --git a/src/platform/linux/wlgrab.cpp b/src/platform/linux/wlgrab.cpp
+index a7965fd..85352d9 100644
+--- a/src/platform/linux/wlgrab.cpp
++++ b/src/platform/linux/wlgrab.cpp
+@@ -7,6 +7,8 @@
+ #include <cstdint>
+ #include <thread>
+ #include <optional>
++#include <string>
++#include <vector>
+ 
+ // local includes
+ #include "cuda.h"
+@@ -72,27 +74,29 @@ namespace wl {
+       }
+       display.roundtrip();
+ 
+-      auto monitor = interface.monitors[0].get();
+-
+-      if (!display_name.empty()) {
+-        // Match by xdg_output name first (stable across hotplug, e.g.
+-        // "eDP-1", "HEADLESS-2"). Fall back to numeric index for
+-        // backward compatibility with existing configs.
+-        bool matched = false;
+-        for (auto &m : interface.monitors) {
+-          if (m->name == display_name) {
+-            monitor = m.get();
+-            matched = true;
+-            break;
+-          }
+-        }
+-        if (!matched) {
+-          auto streamedMonitor = util::from_view(display_name);
+-          if (streamedMonitor >= 0 && streamedMonitor < interface.monitors.size()) {
+-            monitor = interface.monitors[streamedMonitor].get();
+-          }
+-        }
++      // Match by xdg_output name first (stable across hotplug, e.g. "eDP-1", "HEADLESS-2"),
++      // then by numeric index for backward compatibility with existing configs. Pyrovision: a
++      // name that matches nothing is refused instead of streaming the first output
++      // (pyrovision_output_mode::select_output).
++      std::vector<std::string> output_names;
++      for (auto &m : interface.monitors) {
++        output_names.push_back(m->name);
+       }
++      const auto selected = pyrovision_output_mode::select_output(output_names, display_name);
++      if (!selected) {
++        static std::atomic<std::uint64_t> unknown_name_refusals {0};
++        const auto n = ++unknown_name_refusals;
++        if (pyrovision_output_mode::log_refusal(n)) {
++          std::string known;
++          for (const auto &name : output_names) {
++            known += (known.empty() ? "" : ", ") + name;
++          }
++          BOOST_LOG(error) << "[wlgrab] No output named ["sv << display_name << "] (outputs: "sv << known
++                           << "); not streaming another one instead ("sv << n << " refusals so far)"sv;
++        }
++        return -1;
++      }
++      auto monitor = interface.monitors[*selected].get();
+ 
+       output = monitor->output;
+ 
+diff --git a/src/pyrovision_display_command.cpp b/src/pyrovision_display_command.cpp
+new file mode 100644
+index 0000000..26a2742
+--- /dev/null
++++ b/src/pyrovision_display_command.cpp
+@@ -0,0 +1,635 @@
++/**
++ * @file src/pyrovision_display_command.cpp
++ * @brief Pyrovision: the virtual display command backend's rules and its command runner (patch 0038).
++ */
++#include "pyrovision_display_command.h"
++
++#include <boost/program_options/parsers.hpp>
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <csignal>
++#include <cstring>
++#include <fcntl.h>
++#include <poll.h>
++#include <spawn.h>
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <thread>
++#include <unistd.h>
++
++namespace pyrovision_display_command {
++  namespace {
++    constexpr std::size_t max_output_name_bytes = 128;
++
++    /// Closes a descriptor once, when it goes out of scope.
++    struct fd_t {
++      int fd = -1;
++
++      ~fd_t() {
++        reset();
++      }
++
++      void reset() {
++        if (fd >= 0) {
++          ::close(fd);
++        }
++        fd = -1;
++      }
++    };
++
++    struct spawn_cleanup_t {
++      posix_spawn_file_actions_t *actions = nullptr;
++      posix_spawnattr_t *attr = nullptr;
++
++      ~spawn_cleanup_t() {
++        if (actions) {
++          posix_spawn_file_actions_destroy(actions);
++        }
++        if (attr) {
++          posix_spawnattr_destroy(attr);
++        }
++      }
++    };
++
++    std::string trim(std::string_view text) {
++      const auto space = [](const char c) {
++        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
++      };
++      while (!text.empty() && space(text.front())) {
++        text.remove_prefix(1);
++      }
++      while (!text.empty() && space(text.back())) {
++        text.remove_suffix(1);
++      }
++      return std::string {text};
++    }
++
++    /// Reads at most this much per call, so a fast writer can't keep a call from its deadline.
++    constexpr std::size_t max_drain_reads = 64;  // 64 KiB
++
++    /// Reads what fd has without blocking, up to max_drain_reads reads; false once it reached EOF or failed.
++    bool drain(const int fd, std::string &into) {
++      std::array<char, 1024> buffer {};
++      for (std::size_t reads = 0; reads < max_drain_reads;) {
++        const auto n = ::read(fd, buffer.data(), buffer.size());
++        ++reads;
++        if (n > 0) {
++          const auto room = max_output_bytes - std::min(max_output_bytes, into.size());
++          into.append(buffer.data(), std::min(room, static_cast<std::size_t>(n)));
++          continue;
++        }
++        if (n == 0) {
++          return false;
++        }
++        if (errno == EINTR) {
++          continue;
++        }
++        return errno == EAGAIN || errno == EWOULDBLOCK;
++      }
++      return true;  // more to read: the caller polls again
++    }
++
++    bool open_pipe(fd_t &read_end, fd_t &write_end) {
++      int fds[2];
++      if (::pipe2(fds, O_CLOEXEC) != 0) {
++        return false;
++      }
++      read_end.fd = fds[0];
++      write_end.fd = fds[1];
++      // Only our end: the child's must block, or a full pipe would fail its writes
++      const auto flags = ::fcntl(read_end.fd, F_GETFL);
++      return flags >= 0 && ::fcntl(read_end.fd, F_SETFL, flags | O_NONBLOCK) == 0;
++    }
++
++    pid_t wait_child(const pid_t pid, int &status, const int options) {
++      for (;;) {
++        const auto r = ::waitpid(pid, &status, options);
++        if (r == -1 && errno == EINTR) {
++          continue;
++        }
++        return r;
++      }
++    }
++  }  // namespace
++
++  variables_t prepare_variables(const request_t &request) {
++    return {
++      {"PYROVISION_DISPLAY_WIDTH", std::to_string(request.width)},
++      {"PYROVISION_DISPLAY_HEIGHT", std::to_string(request.height)},
++      {"PYROVISION_DISPLAY_REFRESH_MHZ", std::to_string(request.refresh_millihz)},
++      {"PYROVISION_DISPLAY_HDR", request.hdr ? "1" : "0"},
++      {"PYROVISION_DISPLAY_VRR", request.vrr ? "1" : "0"},
++      {"PYROVISION_DISPLAY_SCALE_FACTOR", std::to_string(request.scale_factor)},
++      {"PYROVISION_DISPLAY_CLIENT_UUID", request.client_uuid},
++      {"PYROVISION_DISPLAY_CLIENT_NAME", request.client_name},
++    };
++  }
++
++  variables_t release_variables(const std::string &output_name, const std::string &client_uuid, const std::string &client_name) {
++    return {
++      {"PYROVISION_DISPLAY_OUTPUT", output_name},
++      {"PYROVISION_DISPLAY_CLIENT_UUID", client_uuid},
++      {"PYROVISION_DISPLAY_CLIENT_NAME", client_name},
++    };
++  }
++
++  std::vector<std::string> environment(const char *const *base, const variables_t &variables) {
++    std::vector<std::string> env;
++    for (auto entry = base; entry && *entry; ++entry) {
++      const std::string_view text {*entry};
++      const auto name = text.substr(0, text.find('='));
++      const bool replaced = std::any_of(variables.begin(), variables.end(), [&](const auto &variable) {
++        return variable.first == name;
++      });
++      if (!replaced) {
++        env.emplace_back(text);
++      }
++    }
++    for (const auto &[name, value] : variables) {
++      env.push_back(name + '=' + value);
++    }
++    return env;
++  }
++
++  skip_e skip_reason(const launch_t &launch) {
++    if (launch.webrtc) {
++      return skip_e::webrtc;
++    }
++    if (!launch.no_active_sessions || launch.rtsp_active) {
++      return skip_e::joining;
++    }
++    if (launch.disabled) {
++      return skip_e::opted_out;
++    }
++    if (launch.explicit_output) {
++      return skip_e::explicit_output;
++    }
++    return skip_e::none;
++  }
++
++  const char *describe(const skip_e reason) {
++    switch (reason) {
++      case skip_e::none:
++        return "asking for a display";
++      case skip_e::joining:
++        return "another session is streaming; joining its capture";
++      case skip_e::opted_out:
++        return "the client or app turned the virtual display off";
++      case skip_e::explicit_output:
++        return "the client or app names the output to stream";
++      case skip_e::webrtc:
++        return "a WebRTC stream captures on its own";
++    }
++    return "unknown";
++  }
++
++  std::optional<std::string> output_name(const std::string_view stdout_text) {
++    std::string_view rest = stdout_text;
++    while (!rest.empty()) {
++      const auto end = rest.find('\n');
++      const auto line = trim(rest.substr(0, end));
++      rest = end == std::string_view::npos ? std::string_view {} : rest.substr(end + 1);
++      if (line.empty()) {
++        continue;
++      }
++      if (line.size() > max_output_name_bytes) {
++        return std::nullopt;
++      }
++      const bool plain = std::all_of(line.begin(), line.end(), [](const char c) {
++        const auto u = static_cast<unsigned char>(c);
++        return u > 0x20 && u != 0x7f;
++      });
++      return plain ? std::optional<std::string> {line} : std::nullopt;
++    }
++    return std::nullopt;
++  }
++
++  result_t run(const std::string &cmd, const std::vector<std::string> &env, const std::chrono::milliseconds timeout) {
++    using clock = std::chrono::steady_clock;
++    const auto start = clock::now();
++    result_t result;
++    const auto finish = [&]() -> result_t & {
++      result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - start);
++      return result;
++    };
++
++    std::vector<std::string> args;
++    try {
++      args = boost::program_options::split_unix(cmd);
++    } catch (...) {
++      args.clear();
++    }
++    if (args.empty() || args.front().empty()) {
++      result.error = "empty command";
++      return finish();
++    }
++
++    fd_t out_read, out_write, err_read, err_write;
++    if (!open_pipe(out_read, out_write) || !open_pipe(err_read, err_write)) {
++      result.error = std::string {"pipe: "} + std::strerror(errno);
++      return finish();
++    }
++
++    posix_spawn_file_actions_t actions;
++    posix_spawnattr_t attr;
++    spawn_cleanup_t cleanup;
++    if (posix_spawn_file_actions_init(&actions) != 0) {
++      result.error = "posix_spawn_file_actions_init failed";
++      return finish();
++    }
++    cleanup.actions = &actions;
++    if (posix_spawnattr_init(&attr) != 0) {
++      result.error = "posix_spawnattr_init failed";
++      return finish();
++    }
++    cleanup.attr = &attr;
++
++    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
++    posix_spawn_file_actions_adddup2(&actions, out_write.fd, STDOUT_FILENO);
++    posix_spawn_file_actions_adddup2(&actions, err_write.fd, STDERR_FILENO);
++#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
++    // The engine's sockets and files are not the command's business (and an inherited
++    // listening socket would outlive an engine restart in a stray child)
++    posix_spawn_file_actions_addclosefrom_np(&actions, STDERR_FILENO + 1);
++#endif
++    sigset_t no_signals, all_signals;
++    sigemptyset(&no_signals);
++    sigfillset(&all_signals);
++    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
++    posix_spawnattr_setpgroup(&attr, 0);  // a group of its own, killed as a whole at the deadline
++    posix_spawnattr_setsigmask(&attr, &no_signals);
++    posix_spawnattr_setsigdefault(&attr, &all_signals);
++
++    std::vector<char *> argv;
++    for (auto &arg : args) {
++      argv.push_back(arg.data());
++    }
++    argv.push_back(nullptr);
++    std::vector<std::string> env_copy = env;
++    std::vector<char *> envp;
++    for (auto &entry : env_copy) {
++      envp.push_back(entry.data());
++    }
++    envp.push_back(nullptr);
++
++    pid_t pid = -1;
++    // A bare name is looked up on the engine's PATH, as run_command does for the session hooks
++    const bool bare = args.front().find('/') == std::string::npos;
++    const int spawned = bare ? posix_spawnp(&pid, argv[0], &actions, &attr, argv.data(), envp.data()) :
++                               posix_spawn(&pid, argv[0], &actions, &attr, argv.data(), envp.data());
++    out_write.reset();
++    err_write.reset();
++    if (spawned != 0) {
++      result.error = args.front() + ": " + std::strerror(spawned);
++      return finish();
++    }
++
++    bool out_open = true;
++    bool err_open = true;
++    int status = 0;
++    bool exited = false;
++    const auto deadline = start + timeout;
++    while (!exited) {
++      const auto now = clock::now();
++      if (now >= deadline) {
++        ::kill(-pid, SIGKILL);
++        ::kill(pid, SIGKILL);  // in case it left its group
++        wait_child(pid, status, 0);
++        if (out_open) {
++          drain(out_read.fd, result.out);
++        }
++        if (err_open) {
++          drain(err_read.fd, result.err);
++        }
++        result.outcome = result_t::outcome_e::timed_out;
++        result.error = "timed out after " + std::to_string(timeout.count()) + " ms";
++        return finish();
++      }
++      // Short slices: the child may have exited while a process it started still holds
++      // the pipes open, so the exit is checked on its own, not only through EOF
++      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
++      const int slice = static_cast<int>(std::clamp<long long>(remaining, 1, 20));
++      std::array<pollfd, 2> fds {{
++        {out_open ? out_read.fd : -1, POLLIN, 0},
++        {err_open ? err_read.fd : -1, POLLIN, 0},
++      }};
++      const auto ready = ::poll(fds.data(), fds.size(), slice);
++      if (ready > 0) {
++        if (out_open && fds[0].revents) {
++          out_open = drain(out_read.fd, result.out);
++        }
++        if (err_open && fds[1].revents) {
++          err_open = drain(err_read.fd, result.err);
++        }
++      }
++      exited = wait_child(pid, status, WNOHANG) == pid;
++    }
++    // Whatever it wrote before it exited is in the pipes now
++    if (out_open) {
++      drain(out_read.fd, result.out);
++    }
++    if (err_open) {
++      drain(err_read.fd, result.err);
++    }
++    if (WIFEXITED(status)) {
++      result.outcome = result_t::outcome_e::exited;
++      result.exit_code = WEXITSTATUS(status);
++    } else {
++      result.outcome = result_t::outcome_e::signaled;
++      result.error = "ended by signal " + std::to_string(WIFSIGNALED(status) ? WTERMSIG(status) : 0);
++    }
++    return finish();
++  }
++
++  prepared_t interpret(const result_t &result) {
++    prepared_t prepared;
++    const auto with_stderr = [&](std::string reason) {
++      const auto err = trim(result.err);
++      if (!err.empty()) {
++        reason += ": " + err;
++      }
++      return reason;
++    };
++    switch (result.outcome) {
++      case result_t::outcome_e::not_started:
++        prepared.reason = "could not start it (" + result.error + ')';
++        return prepared;
++      case result_t::outcome_e::timed_out:
++      case result_t::outcome_e::signaled:
++        prepared.reason = with_stderr(result.error);
++        return prepared;
++      case result_t::outcome_e::exited:
++        break;
++    }
++    if (result.exit_code != 0) {
++      prepared.reason = with_stderr("exit code " + std::to_string(result.exit_code));
++      return prepared;
++    }
++    auto name = output_name(result.out);
++    if (!name) {
++      prepared.reason = with_stderr("exit code 0 but no output name on stdout");
++      return prepared;
++    }
++    prepared.ok = true;
++    prepared.output_name = std::move(*name);
++    return prepared;
++  }
++
++  releases_t::~releases_t() {
++    std::unique_lock lock {mutex_};
++    ++generation_;
++    changed_.notify_all();
++    changed_.wait(lock, [&] {
++      return threads_ == 0;
++    });
++  }
++
++  void releases_t::start(std::function<void()> job) {
++    {
++      std::lock_guard lock {mutex_};
++      ++in_flight_;
++      ++threads_;
++    }
++    std::thread([this, job = std::move(job)]() {
++      try {
++        job();
++      } catch (...) {
++      }
++      std::lock_guard lock {mutex_};
++      --in_flight_;
++      --threads_;
++      changed_.notify_all();
++    }).detach();
++  }
++
++  bool releases_t::wait_idle(const std::chrono::milliseconds timeout) {
++    std::unique_lock lock {mutex_};
++    return changed_.wait_for(lock, timeout, [&] {
++      return in_flight_ == 0;
++    });
++  }
++
++  void releases_t::schedule(const std::chrono::milliseconds delay, std::function<void()> job) {
++    std::uint64_t generation;
++    {
++      std::lock_guard lock {mutex_};
++      generation = ++generation_;
++      ++threads_;
++      changed_.notify_all();  // an earlier schedule() gives way
++    }
++    std::thread([this, delay, generation, job = std::move(job)]() mutable {
++      std::unique_lock lock {mutex_};
++      const bool superseded = changed_.wait_for(lock, delay, [&] {
++        return generation_ != generation;
++      });
++      if (!superseded) {
++        // Counted in flight before the lock is let go, so a prepare can't slip in between
++        ++in_flight_;
++        lock.unlock();
++        try {
++          job();
++        } catch (...) {
++        }
++        lock.lock();
++        --in_flight_;
++      }
++      --threads_;
++      changed_.notify_all();
++    }).detach();
++  }
++
++  void releases_t::cancel() {
++    std::lock_guard lock {mutex_};
++    ++generation_;
++    changed_.notify_all();
++  }
++
++  std::size_t releases_t::in_flight() {
++    std::lock_guard lock {mutex_};
++    return in_flight_;
++  }
++
++  display_owner_t::display_owner_t(hooks_t hooks, const std::chrono::milliseconds busy_retry, const std::chrono::milliseconds in_flight_limit):
++      hooks_ {std::move(hooks)},
++      busy_retry_ {busy_retry},
++      in_flight_limit_ {in_flight_limit} {}
++
++  display_owner_t::~display_owner_t() = default;
++
++  void display_owner_t::info(const std::string &text) const {
++    if (hooks_.info) {
++      hooks_.info(text);
++    }
++  }
++
++  void display_owner_t::warning(const std::string &text) const {
++    if (hooks_.warning) {
++      hooks_.warning(text);
++    }
++  }
++
++  bool display_owner_t::in_flight_locked() const {
++    // Bounded: a launch handler that never reported its end must not pin the display forever
++    return in_flight_since_ && std::chrono::steady_clock::now() - *in_flight_since_ < in_flight_limit_;
++  }
++
++  std::optional<display_owner_t::owned_t> display_owner_t::take_owned() {
++    std::lock_guard lock {mutex_};
++    std::optional<owned_t> display;
++    display.swap(owned_);
++    return display;
++  }
++
++  void display_owner_t::start_release(owned_t display, const std::string &reason) {
++    info("Display release command for " + display.output_name + " (" + reason + ").");
++    releases_.start([this, vars = release_variables(display.output_name, display.client_uuid, display.client_name)] {
++      if (hooks_.release) {
++        hooks_.release(vars);
++      }
++    });
++  }
++
++  std::optional<std::string> display_owner_t::prepare(const launch_t &launch) {
++    const auto skip = skip_reason(launch);
++    if (skip != skip_e::none) {
++      info("Display prepare command: not asked for client '" + launch.request.client_name + "': " + describe(skip) + '.');
++      if (skip == skip_e::opted_out || skip == skip_e::explicit_output) {
++        // The first session of a stream wants a monitor: an earlier stream's display goes now
++        releases_.cancel();
++        if (auto old = take_owned()) {
++          start_release(std::move(*old), "the new stream streams a monitor");
++        }
++      }
++      return std::nullopt;
++    }
++
++    // An earlier stream's release still running would take the new display away
++    releases_.cancel();
++    if (!releases_.wait_idle(release_timeout)) {
++      warning("Display prepare command: an earlier release is still running; asking anyway.");
++    }
++    {
++      std::lock_guard lock {mutex_};
++      in_flight_since_ = std::chrono::steady_clock::now();
++    }
++    const auto &request = launch.request;
++    info("Display prepare command: asking for " + std::to_string(request.width) + 'x' + std::to_string(request.height) + '@' +
++         std::to_string(request.refresh_millihz) + " mHz for client '" + request.client_name + "'.");
++    const auto result = hooks_.prepare ? hooks_.prepare(prepare_variables(request)) : result_t {};
++    const auto answer = interpret(result);
++
++    std::optional<owned_t> old;
++    {
++      std::lock_guard lock {mutex_};
++      if (!answer.ok) {
++        // Nothing of ours to protect for this launch; the previous stream's display goes
++        in_flight_since_.reset();
++        old.swap(owned_);
++      } else {
++        if (owned_ && owned_->output_name != answer.output_name) {
++          old.swap(owned_);
++        }
++        owned_ = owned_t {answer.output_name, request.client_uuid, request.client_name};
++      }
++    }
++    if (old) {
++      start_release(std::move(*old), answer.ok ? "the new stream got " + answer.output_name : "the prepare command failed");
++    }
++    if (!answer.ok) {
++      warning("Display prepare command failed after " + std::to_string(result.elapsed.count()) + " ms (" + answer.reason +
++              "); streaming the configured output instead.");
++      return std::nullopt;
++    }
++    info("Display prepare command: capturing " + answer.output_name + " (" + std::to_string(result.elapsed.count()) + " ms).");
++    return answer.output_name;
++  }
++
++  void display_owner_t::launch_ended(const bool raised) {
++    {
++      std::lock_guard lock {mutex_};
++      in_flight_since_.reset();
++    }
++    if (!raised) {
++      gated_release("launch aborted before its session started");
++    }
++  }
++
++  void display_owner_t::gated_release(const std::string &reason) {
++    {
++      std::lock_guard lock {mutex_};
++      if (!owned_) {
++        return;
++      }
++      if (in_flight_locked()) {
++        info("Display release skipped (" + reason + "): a launch is preparing " + owned_->output_name + '.');
++        return;
++      }
++    }
++    if (hooks_.busy && hooks_.busy()) {
++      // A session is starting, streaming or stopping: try again, unless a new stream cancels it
++      releases_.schedule(busy_retry_, [this, reason] {
++        gated_release(reason);
++      });
++      return;
++    }
++    if (auto display = take_owned()) {
++      start_release(std::move(*display), reason);
++    }
++  }
++
++  void display_owner_t::release(const std::string &reason) {
++    releases_.cancel();
++    gated_release(reason);
++  }
++
++  void display_owner_t::schedule_release(const std::chrono::milliseconds delay, const std::string &reason) {
++    {
++      std::lock_guard lock {mutex_};
++      if (!owned_ || in_flight_locked()) {
++        return;  // checked again when it fires
++      }
++    }
++    releases_.schedule(delay, [this, reason] {
++      gated_release(reason);
++    });
++  }
++
++  void display_owner_t::cancel_scheduled() {
++    releases_.cancel();
++  }
++
++  void display_owner_t::release_at_shutdown(const std::chrono::milliseconds wait) {
++    releases_.cancel();
++    {
++      std::lock_guard lock {mutex_};
++      in_flight_since_.reset();
++    }
++    if (auto display = take_owned()) {
++      start_release(std::move(*display), "engine shutdown");
++    }
++    if (!releases_.wait_idle(wait)) {
++      warning("Display release command still running at shutdown.");
++    }
++  }
++
++  bool display_owner_t::owns() {
++    std::lock_guard lock {mutex_};
++    return owned_.has_value();
++  }
++
++  bool display_owner_t::is_owned_output(const std::string_view name) {
++    std::lock_guard lock {mutex_};
++    return owned_ && !name.empty() && owned_->output_name == name;
++  }
++
++  bool display_owner_t::launch_in_flight() {
++    std::lock_guard lock {mutex_};
++    return in_flight_locked();
++  }
++
++  bool display_owner_t::wait_idle(const std::chrono::milliseconds timeout) {
++    return releases_.wait_idle(timeout);
++  }
++}  // namespace pyrovision_display_command
+diff --git a/src/pyrovision_display_command.h b/src/pyrovision_display_command.h
+new file mode 100644
+index 0000000..4734d90
+--- /dev/null
++++ b/src/pyrovision_display_command.h
+@@ -0,0 +1,261 @@
++/**
++ * @file src/pyrovision_display_command.h
++ * @brief Pyrovision: the virtual display command backend's rules and its command runner (patch 0038).
++ *
++ * docs/design/virtual-display-default.md section 2.3. With display_prepare_cmd set, the first
++ * session of a stream asks that command (the Pyrovision Host's `pyrovision-host display
++ * prepare`) for a display at the client's mode, synchronously, before capture starts, and
++ * captures the output it names. Every failure falls back to the configured monitor: a broken
++ * Host must never stop streaming. display_release_cmd gives the display back when the last
++ * session ends. This file holds what can be tested without a stream: the environment, when
++ * to skip, how the answer is read, the runner and the release bookkeeping.
++ */
++#pragma once
++
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++namespace pyrovision_display_command {
++  using namespace std::chrono_literals;
++
++  /// How long display_prepare_cmd may take before the session falls back to the monitor.
++  inline constexpr std::chrono::milliseconds prepare_timeout {6s};
++  /// How long display_release_cmd may take before it is killed.
++  inline constexpr std::chrono::milliseconds release_timeout {6s};
++  /// How much of a command's stdout and stderr is kept (each); the rest is read and dropped.
++  inline constexpr std::size_t max_output_bytes = 4096;
++
++  /// What the prepare command is told about the session (its environment, see prepare_variables).
++  struct request_t {
++    int width = 0;  ///< the client's mode=, after a per-client display_mode override
++    int height = 0;
++    std::uint32_t refresh_millihz = 0;  ///< the stream's rate in mHz (60 fps: 60000)
++    bool hdr = false;  ///< the client asked for HDR and nothing turned it off
++    bool vrr = false;  ///< clientVrrRequested
++    std::uint32_t scale_factor = 100;  ///< the client's scaleFactor, percent
++    std::string client_uuid;
++    std::string client_name;
++  };
++
++  /**
++   * The request for a launch session. A template so the rule is tested on a stand-in with the
++   * same fields; the engine instantiates it with rtsp_stream::launch_session_t.
++   * @param refresh_millihz the stream's rate in mHz, already normalized by the caller
++   * @param hdr whether HDR is effectively requested (rtsp_stream::effective_hdr_requested)
++   */
++  template<class Session>
++  request_t request_from(const Session &session, const std::uint32_t refresh_millihz, const bool hdr) {
++    request_t request;
++    request.width = session.width;
++    request.height = session.height;
++    request.refresh_millihz = refresh_millihz;
++    request.hdr = hdr;
++    request.vrr = session.client_vrr_requested;
++    request.scale_factor = session.scale_factor;
++    request.client_uuid = session.client_uuid;
++    request.client_name = session.client_name;
++    return request;
++  }
++
++  using variables_t = std::vector<std::pair<std::string, std::string>>;
++
++  /**
++   * The prepare command's variables: PYROVISION_DISPLAY_WIDTH, _HEIGHT, _REFRESH_MHZ, _HDR (0/1),
++   * _VRR (0/1), _SCALE_FACTOR (percent), _CLIENT_UUID and _CLIENT_NAME.
++   */
++  variables_t prepare_variables(const request_t &request);
++
++  /// The release command's variables: PYROVISION_DISPLAY_OUTPUT (what prepare named), _CLIENT_UUID, _CLIENT_NAME.
++  variables_t release_variables(const std::string &output_name, const std::string &client_uuid, const std::string &client_name);
++
++  /**
++   * A child's environment as NAME=value strings: base (the engine's own, a null-terminated
++   * array like environ; may be null) with variables replacing any inherited value of the same name.
++   */
++  std::vector<std::string> environment(const char *const *base, const variables_t &variables);
++
++  /// Why a session doesn't ask for a display.
++  enum class skip_e {
++    none,  ///< ask
++    joining,  ///< another session is streaming: a joining client shares its capture (design 2.5)
++    opted_out,  ///< virtualDisplay=0, or a per-client or per-app virtual_display_mode = disabled
++    explicit_output,  ///< a per-client or per-app output_name override names the monitor
++    webrtc,  ///< a WebRTC start: its own capture, never the RTSP stream's display
++  };
++
++  /// What prepare_session knows about the launch, taken from the launch session and the engine.
++  struct launch_t {
++    bool no_active_sessions = true;  ///< the caller's view: no session of its own transport
++    bool rtsp_active = false;  ///< an RTSP session or launch is streaming, starting or pending
++    bool webrtc = false;  ///< the caller is WebRTC's start
++    bool disabled = false;  ///< virtual_display_disabled(...)
++    bool explicit_output = false;  ///< a per-client or per-app output_name override
++    request_t request;
++  };
++
++  /**
++   * Whether the session turned the virtual display off: virtualDisplay=0 (which nvhttp also
++   * turns into the mode override), or a per-client or per-app virtual_display_mode = disabled.
++   */
++  constexpr bool virtual_display_disabled(const bool mode_override_disabled, const std::optional<bool> client_virtual_display_override) {
++    return mode_override_disabled || (client_virtual_display_override.has_value() && !*client_virtual_display_override);
++  }
++
++  /// WebRTC first; then any other stream (either transport's view) means joining.
++  skip_e skip_reason(const launch_t &launch);
++  const char *describe(skip_e reason);
++
++  /**
++   * The output name in the prepare command's stdout: its first non-empty line without the
++   * surrounding white space. Nothing if there is none, or if it has white space or control
++   * characters inside or is longer than 128 bytes (not an output name).
++   */
++  std::optional<std::string> output_name(std::string_view stdout_text);
++
++  struct result_t {
++    enum class outcome_e {
++      exited,  ///< exit_code is valid
++      not_started,  ///< error says why (empty command, not found, spawn failed)
++      timed_out,  ///< killed (its whole process group) at the deadline
++      signaled,  ///< ended by a signal it didn't get from us
++    };
++    outcome_e outcome = outcome_e::not_started;
++    int exit_code = -1;
++    std::string out;  ///< stdout, at most max_output_bytes
++    std::string err;  ///< stderr, at most max_output_bytes
++    std::string error;
++    std::chrono::milliseconds elapsed {0};
++  };
++
++  /**
++   * Runs cmd and waits for it, at most timeout. Not through a shell: cmd is split like a Unix
++   * command line (as session_connect_cmd), and a bare program name is looked up on PATH. The
++   * child gets env (NAME=value), /dev/null as stdin, pipes for stdout and stderr, a process
++   * group of its own (killed as a whole at the deadline) and no other descriptors of the engine.
++   */
++  result_t run(const std::string &cmd, const std::vector<std::string> &env, std::chrono::milliseconds timeout);
++
++  /// What a prepare command's run means for the session.
++  struct prepared_t {
++    bool ok = false;
++    std::string output_name;  ///< ok: the output to capture
++    std::string reason;  ///< not ok: why, for the log (the command's stderr included)
++  };
++
++  /// Exit 0 with an output name on stdout: ok. Anything else is a reason to fall back.
++  prepared_t interpret(const result_t &result);
++
++  /**
++   * Releases in flight and a scheduled release. The engine's stream end schedules the release
++   * (dd_config_revert_delay, 3 s by default), a new stream cancels it, and a prepare waits for
++   * a release still running, so a quick reconnect never has its new display taken away by the
++   * old stream's release.
++   */
++  class releases_t {
++  public:
++    releases_t() = default;
++    releases_t(const releases_t &) = delete;
++    releases_t &operator=(const releases_t &) = delete;
++    /// Cancels the scheduled release and waits for every thread of this object to end.
++    ~releases_t();
++
++    /// Runs job on a thread of its own and counts it in flight until it returns.
++    void start(std::function<void()> job);
++    /// Waits until no release is in flight, at most timeout. True if none is.
++    bool wait_idle(std::chrono::milliseconds timeout);
++    /// Runs job after delay unless cancel() or another schedule() comes first.
++    void schedule(std::chrono::milliseconds delay, std::function<void()> job);
++    /// Forgets the scheduled release, if any.
++    void cancel();
++    std::size_t in_flight();
++
++  private:
++    std::mutex mutex_;
++    std::condition_variable changed_;
++    std::size_t in_flight_ = 0;  ///< jobs running
++    std::size_t threads_ = 0;  ///< threads alive, waiting or running
++    std::uint64_t generation_ = 0;  ///< bumped by schedule() and cancel()
++  };
++
++  /// What display_owner_t does through the engine (the backend) or a test's stand-ins.
++  struct hooks_t {
++    /// Runs display_prepare_cmd with these variables over the engine's environment.
++    std::function<result_t(const variables_t &)> prepare;
++    /// Runs display_release_cmd with these variables (blocking; called on a release thread).
++    std::function<void(const variables_t &)> release;
++    /// Whether a stream session or launch is streaming, starting, pending or stopping.
++    std::function<bool()> busy;
++    std::function<void(const std::string &)> info;
++    std::function<void(const std::string &)> warning;
++  };
++
++  /**
++   * The display the prepare command named, and when it is given back (patch 0038's glue, kept
++   * apart from the engine so it can be tested).
++   *
++   * - prepare(): asks for a display when skip_reason() allows it. A display it already owns
++   *   (the previous stream's, its release cancelled) is released first when the answer names
++   *   another output or fails. A display that was asked for is "in flight" until
++   *   launch_ended(): a launch that replaces the running app terminates the old one after
++   *   preparing, and that revert must not give the new display away.
++   * - release() (the backend's revert) and schedule_release() (its scheduled revert, the stream
++   *   end): skipped while a launch is in flight; while busy() they wait and try again (a new
++   *   stream cancels them, as it cancels the scheduled revert).
++   * - release_at_shutdown(): releases whatever is owned and waits for it.
++   */
++  class display_owner_t {
++  public:
++    explicit display_owner_t(hooks_t hooks, std::chrono::milliseconds busy_retry = 1s, std::chrono::milliseconds in_flight_limit = 60s);
++    display_owner_t(const display_owner_t &) = delete;
++    display_owner_t &operator=(const display_owner_t &) = delete;
++    ~display_owner_t();
++
++    /// The output to capture, or nothing (stream the configured output).
++    std::optional<std::string> prepare(const launch_t &launch);
++    /// The launch that prepared ended: raised (its session is pending), or aborted (release now).
++    void launch_ended(bool raised);
++    /// Gives the owned display back now, unless a launch is in flight; retried while busy().
++    void release(const std::string &reason);
++    /// The same after delay; replaces an earlier scheduled release.
++    void schedule_release(std::chrono::milliseconds delay, const std::string &reason);
++    void cancel_scheduled();
++    /// Releases the owned display regardless of in-flight launches or sessions, and waits.
++    void release_at_shutdown(std::chrono::milliseconds wait);
++
++    bool owns();
++    bool is_owned_output(std::string_view name);
++    bool launch_in_flight();
++    bool wait_idle(std::chrono::milliseconds timeout);
++
++  private:
++    struct owned_t {
++      std::string output_name;
++      std::string client_uuid;
++      std::string client_name;
++    };
++
++    bool in_flight_locked() const;
++    std::optional<owned_t> take_owned();
++    void start_release(owned_t display, const std::string &reason);
++    void gated_release(const std::string &reason);
++    void info(const std::string &text) const;
++    void warning(const std::string &text) const;
++
++    hooks_t hooks_;
++    std::chrono::milliseconds busy_retry_;
++    std::chrono::milliseconds in_flight_limit_;
++    std::mutex mutex_;
++    std::optional<owned_t> owned_;
++    std::optional<std::chrono::steady_clock::time_point> in_flight_since_;
++    releases_t releases_;  // last: its threads end before the members above go
++  };
++}  // namespace pyrovision_display_command
+diff --git a/src/pyrovision_output_mode.h b/src/pyrovision_output_mode.h
+index 41def6b..b780fa6 100644
+--- a/src/pyrovision_output_mode.h
++++ b/src/pyrovision_output_mode.h
+@@ -1,10 +1,16 @@
+ /**
+  * @file src/pyrovision_output_mode.h
+- * @brief Pyrovision: the rule behind patch 0011's refusal of an output without a mode.
++ * @brief Pyrovision: the rules behind wlr capture's refusals: an output without a mode (patch
++ *        0011), and a name that matches no output (patch 0038).
+  */
+ #pragma once
+ 
++#include <cstddef>
+ #include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
+ 
+ namespace pyrovision_output_mode {
+   /**
+@@ -22,4 +28,38 @@ namespace pyrovision_output_mode {
+   constexpr bool log_refusal(const std::uint64_t n) {
+     return n != 0 && (n & (n - 1)) == 0;
+   }
++
++  /**
++   * Which output wlr capture streams for display_name (output_name, or the runtime override
++   * that display_prepare_cmd's answer and POST /api/display set), given the outputs' xdg_output
++   * names in the compositor's order. Empty: the first output. Else the output of that name,
++   * else, for configs from before names, an index written as plain digits. Anything else
++   * matches nothing, which fails the display's init like a 0x0 output, so the caller retries
++   * at its backoff. Upstream took the first output instead, so a display that had gone (the
++   * Host's PYRO-1 removed) silently streamed another screen, the desk's.
++   */
++  inline std::optional<std::size_t> select_output(const std::vector<std::string> &names, const std::string_view display_name) {
++    if (names.empty()) {
++      return std::nullopt;
++    }
++    if (display_name.empty()) {
++      return 0;
++    }
++    for (std::size_t i = 0; i < names.size(); ++i) {
++      if (names[i] == display_name) {
++        return i;
++      }
++    }
++    if (display_name.size() > 9) {
++      return std::nullopt;
++    }
++    std::size_t index = 0;
++    for (const char c : display_name) {
++      if (c < '0' || c > '9') {
++        return std::nullopt;
++      }
++      index = index * 10 + static_cast<std::size_t>(c - '0');
++    }
++    return index < names.size() ? std::optional<std::size_t> {index} : std::nullopt;
++  }
+ }  // namespace pyrovision_output_mode
+diff --git a/src/stream.cpp b/src/stream.cpp
+index cf6d0b2..81e66aa 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -3699,6 +3699,10 @@ namespace stream {
+       VDISPLAY::restorePhysicalHdrProfiles();
+       platf::rtss_set_sync_limiter_override(std::nullopt);
+ #elif defined(__linux__)
++      // Pyrovision: display_prepare_cmd's display goes after the revert delay also when the
++      // app keeps running (a pause; Pyrovision's Desktop never ends), which keeps upstream's
++      // private display for a resume: a resume prepares a display again
++      platf::linux_display::schedule_display_release(config::video.dd.config_revert_delay);
+       if (delay_virtual_display_cleanup_due_to_pause) {
+         BOOST_LOG(info) << "Linux private display: stream paused; scheduling output restore in "
+                         << paused_timeout_secs << "s.";
+diff --git a/src/video.cpp b/src/video.cpp
+index e1aac66..64102d5 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -63,6 +63,9 @@ extern "C" {
+ #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
+   #include "platform/linux/cuda.h"
+ #endif
++#ifdef __linux__
++  #include "platform/linux/display_backend.h"
++#endif
+ 
+ #ifdef _WIN32
+   #include "src/platform/windows/display.h"
+@@ -3078,6 +3081,20 @@ namespace video {
+       BOOST_LOG(warning) << "Runtime display override [" << *runtime_output_override
+                          << "] mapped to [" << output_name
+                          << "] but was not found in the capture display list";
++#ifdef __linux__
++      // Pyrovision (patch 0038): an override that is display_prepare_cmd's answer names the
++      // display this stream was given. If it has gone (the Host's PYRO-1 removed), streaming
++      // the configured or the first output instead would show another screen, the desk's: no
++      // display, so the caller retries at its backoff until the output is back or the
++      // override changes. Other overrides (POST /api/display's monitor switch, per-app
++      // outputs) keep upstream's fallback, so a chosen monitor switched off doesn't freeze
++      // the stream.
++      if (platf::linux_display::is_prepared_output(*runtime_output_override)) {
++        display_names.clear();
++        current_display_index = -1;
++        return;
++      }
++#endif
+     }
+ 
+     if (current_display_name.empty()) {
+diff --git a/src/webrtc_stream.cpp b/src/webrtc_stream.cpp
+index 1e4037d..233055c 100644
+--- a/src/webrtc_stream.cpp
++++ b/src/webrtc_stream.cpp
+@@ -3291,7 +3291,10 @@ namespace webrtc_stream {
+       bool linux_private_display_prepared = false;
+       auto linux_private_display_guard = util::fail_guard([&]() {
+         if (linux_private_display_prepared) {
+-          (void) platf::linux_display::backend().revert();
++          {
++            platf::linux_display::webrtc_display_scope_t webrtc_display_scope;  // Pyrovision: not the RTSP stream's display
++            (void) platf::linux_display::backend().revert();
++          }
+         }
+       });
+ #endif
+@@ -3355,11 +3358,15 @@ namespace webrtc_stream {
+           }
+         }
+ #elif defined(__linux__)
++        // Pyrovision (patch 0038): WebRTC never asks display_prepare_cmd for a display
++        std::optional<platf::linux_display::webrtc_display_scope_t> webrtc_display_scope;
++        webrtc_display_scope.emplace();
+         const auto prepared_display = platf::linux_display::backend().prepare_session(
+           *launch_session,
+           !capture_already_active,
+           allow_display_changes
+         );
++        webrtc_display_scope.reset();
+         if (!prepared_display.output_name.empty()) {
+           pending_output_override_lease =
+             config::set_runtime_output_name_override_with_lease(prepared_display.output_name);
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index 0aa8f14..873677e 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -860,6 +860,10 @@
+     "session_connect_cmd_desc": "A command run in the background when the first client connects. It is not run through a shell. SUNSHINE_SESSION_EVENT, SUNSHINE_CLIENT_NAME, SUNSHINE_CLIENT_ADDRESS and SUNSHINE_APP_NAME are set in its environment.",
+     "session_disconnect_cmd": "Session Disconnect Command",
+     "session_disconnect_cmd_desc": "A command run in the background when the last client disconnects, whether it quit the app or dropped off the network. The app may still be running.",
++    "display_prepare_cmd": "Display Prepare Command (Linux)",
++    "display_prepare_cmd_desc": "A command asked for the stream's display when the first client starts a stream, before capture. It prints the output to capture on stdout. It is not run through a shell, and gets 6 seconds. PYROVISION_DISPLAY_WIDTH, PYROVISION_DISPLAY_HEIGHT, PYROVISION_DISPLAY_REFRESH_MHZ, PYROVISION_DISPLAY_HDR, PYROVISION_DISPLAY_VRR, PYROVISION_DISPLAY_SCALE_FACTOR, PYROVISION_DISPLAY_CLIENT_UUID and PYROVISION_DISPLAY_CLIENT_NAME are set in its environment. If it fails, the configured output is streamed.",
++    "display_release_cmd": "Display Release Command (Linux)",
++    "display_release_cmd_desc": "A command run in the background when the last client leaves, after the display revert delay, to give back the display the prepare command named (PYROVISION_DISPLAY_OUTPUT).",
+     "cancel_ends_shared_stream": "Quit Ends Every Client's Stream",
+     "cancel_ends_shared_stream_desc": "When several clients stream at once, a client's Quit normally disconnects only that client and the app keeps running for the others; the last client's Quit ends the app. Enable to make any client's Quit end every stream and the app, as stock GameStream hosts do.",
+     "min_log_level": "Log Level",
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 263252b..f149d56 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -945,6 +945,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     sunshine_register_component(NAME test_component_pyrovision_session_hook TEST_SOURCE unit/test_pyrovision_session_hook.cpp
+         PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_session_hook.cpp"
+         LINK_LIBRARIES Boost::process)
++    # Real commands (sh, sleep) through posix_spawn: Linux, where display_prepare_cmd exists
++    sunshine_register_component(NAME test_component_pyrovision_display_command TEST_SOURCE unit/test_pyrovision_display_command.cpp
++        PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_display_command.cpp"
++        LINK_LIBRARIES Boost::program_options Threads::Threads)
+ endif()
+ # Real ENet hosts on loopback: the project's enet library (absent when tests/ is configured alone)
+ if(TARGET enet)
+diff --git a/tests/unit/test_pyrovision_display_command.cpp b/tests/unit/test_pyrovision_display_command.cpp
+new file mode 100644
+index 0000000..c3a4b19
+--- /dev/null
++++ b/tests/unit/test_pyrovision_display_command.cpp
+@@ -0,0 +1,542 @@
++/**
++ * @file tests/unit/test_pyrovision_display_command.cpp
++ * @brief Patch 0038: the virtual display command backend (display_prepare_cmd / display_release_cmd).
++ */
++#include "src/pyrovision_display_command.h"
++
++#include <atomic>
++#include <mutex>
++#include <optional>
++#include <chrono>
++#include <cstdint>
++#include <gtest/gtest.h>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace {
++  using namespace std::chrono_literals;
++  namespace pdc = pyrovision_display_command;
++
++  /// The launch session fields request_from reads, named as in rtsp_stream::launch_session_t.
++  struct launch_session_t {
++    int width = 0;
++    int height = 0;
++    int fps = 0;
++    bool client_vrr_requested = false;
++    std::uint32_t scale_factor = 100;
++    std::string client_uuid;
++    std::string client_name;
++  };
++
++  /// The Windows ARM laptop from design section 1.1: mode=2496x1664x120, VRR, HDR
++  launch_session_t laptop() {
++    launch_session_t session;
++    session.width = 2496;
++    session.height = 1664;
++    session.fps = 120000;
++    session.client_vrr_requested = true;
++    session.scale_factor = 150;
++    session.client_uuid = "0123456789ABCDEF0123456789ABCDEF";
++    session.client_name = "Surface Laptop";
++    return session;
++  }
++
++  std::string value(const std::vector<std::string> &env, const std::string &name) {
++    std::string found;
++    int count = 0;
++    for (const auto &entry : env) {
++      if (entry.rfind(name + '=', 0) == 0) {
++        found = entry.substr(name.size() + 1);
++        ++count;
++      }
++    }
++    EXPECT_LE(count, 1) << name << " is in the environment more than once";
++    return count ? found : "<unset>";
++  }
++
++  std::vector<std::string> env_with(const pdc::variables_t &variables) {
++    static const char *const base[] = {"PATH=/usr/bin:/bin", nullptr};
++    return pdc::environment(base, variables);
++  }
++
++  /// Waits for condition, at most 10 s (slow CI machines): true once it holds.
++  template<class Condition>
++  bool eventually(Condition condition) {
++    const auto deadline = std::chrono::steady_clock::now() + 10s;
++    while (!condition()) {
++      if (std::chrono::steady_clock::now() > deadline) {
++        return false;
++      }
++      std::this_thread::sleep_for(2ms);
++    }
++    return true;
++  }
++
++  pdc::prepared_t prepare_with(const std::string &cmd, const std::chrono::milliseconds timeout = 3s) {
++    const auto env = env_with(pdc::prepare_variables(pdc::request_from(laptop(), 120000, true)));
++    return pdc::interpret(pdc::run(cmd, env, timeout));
++  }
++}  // namespace
++
++TEST(PyrovisionDisplayCommand, TheEnvironmentComesFromTheLaunchSession) {
++  const auto request = pdc::request_from(laptop(), 120000, true);
++  const char *const base[] = {
++    "PATH=/usr/bin:/bin",
++    "PYROVISION_DISPLAY_WIDTH=1",  // inherited: replaced
++    "XDG_RUNTIME_DIR=/run/user/1000",
++    nullptr,
++  };
++  const auto env = pdc::environment(base, pdc::prepare_variables(request));
++  EXPECT_EQ(value(env, "PYROVISION_DISPLAY_WIDTH"), "2496");
++  EXPECT_EQ(value(env, "PYROVISION_DISPLAY_HEIGHT"), "1664");
++  EXPECT_EQ(value(env, "PYROVISION_DISPLAY_REFRESH_MHZ"), "120000");
++  EXPECT_EQ(value(env, "PYROVISION_DISPLAY_HDR"), "1");
++  EXPECT_EQ(value(env, "PYROVISION_DISPLAY_VRR"), "1");
++  EXPECT_EQ(value(env, "PYROVISION_DISPLAY_SCALE_FACTOR"), "150");
++  EXPECT_EQ(value(env, "PYROVISION_DISPLAY_CLIENT_UUID"), "0123456789ABCDEF0123456789ABCDEF");
++  EXPECT_EQ(value(env, "PYROVISION_DISPLAY_CLIENT_NAME"), "Surface Laptop");
++  EXPECT_EQ(value(env, "PATH"), "/usr/bin:/bin");  // the engine's own environment stays
++  EXPECT_EQ(value(env, "XDG_RUNTIME_DIR"), "/run/user/1000");  // the Host's socket is found through it
++  EXPECT_EQ(env.size(), 10u);
++
++  // A stock Moonlight on a 1080p TV: no HDR, no VRR, scale 100
++  launch_session_t tv;
++  tv.width = 1920;
++  tv.height = 1080;
++  tv.client_name = "Living room TV";
++  const auto tv_env = env_with(pdc::prepare_variables(pdc::request_from(tv, 60000, false)));
++  EXPECT_EQ(value(tv_env, "PYROVISION_DISPLAY_REFRESH_MHZ"), "60000");
++  EXPECT_EQ(value(tv_env, "PYROVISION_DISPLAY_HDR"), "0");
++  EXPECT_EQ(value(tv_env, "PYROVISION_DISPLAY_VRR"), "0");
++  EXPECT_EQ(value(tv_env, "PYROVISION_DISPLAY_SCALE_FACTOR"), "100");
++  EXPECT_EQ(value(tv_env, "PYROVISION_DISPLAY_CLIENT_UUID"), "");
++}
++
++TEST(PyrovisionDisplayCommand, TheReleaseIsToldWhatPrepareNamed) {
++  const auto env = env_with(pdc::release_variables("PYRO-1", "UUID", "Living room TV"));
++  EXPECT_EQ(value(env, "PYROVISION_DISPLAY_OUTPUT"), "PYRO-1");
++  EXPECT_EQ(value(env, "PYROVISION_DISPLAY_CLIENT_UUID"), "UUID");
++  EXPECT_EQ(value(env, "PYROVISION_DISPLAY_CLIENT_NAME"), "Living room TV");
++  EXPECT_EQ(value(env, "PYROVISION_DISPLAY_WIDTH"), "<unset>");
++}
++
++namespace {
++  pdc::launch_t launch(const bool no_active, const bool disabled, const bool explicit_output) {
++    pdc::launch_t l;
++    l.no_active_sessions = no_active;
++    l.disabled = disabled;
++    l.explicit_output = explicit_output;
++    l.request = pdc::request_from(laptop(), 120000, false);
++    return l;
++  }
++}  // namespace
++
++TEST(PyrovisionDisplayCommand, OnlyTheFirstSessionThatWantsADisplayAsks) {
++  EXPECT_EQ(pdc::skip_reason(launch(true, false, false)), pdc::skip_e::none);
++  // A joining client shares the running capture, whatever it asked
++  EXPECT_EQ(pdc::skip_reason(launch(false, false, false)), pdc::skip_e::joining);
++  EXPECT_EQ(pdc::skip_reason(launch(false, true, true)), pdc::skip_e::joining);
++  // virtualDisplay=0 (or a per-client / per-app virtual_display_mode = disabled)
++  EXPECT_EQ(pdc::skip_reason(launch(true, true, false)), pdc::skip_e::opted_out);
++  EXPECT_EQ(pdc::skip_reason(launch(true, true, true)), pdc::skip_e::opted_out);
++  // A per-client output_name_override: that monitor
++  EXPECT_EQ(pdc::skip_reason(launch(true, false, true)), pdc::skip_e::explicit_output);
++  // Any RTSP stream (also when the caller's own view says none) means joining
++  auto rtsp = launch(true, false, false);
++  rtsp.rtsp_active = true;
++  EXPECT_EQ(pdc::skip_reason(rtsp), pdc::skip_e::joining);
++  // WebRTC never asks, whatever else holds
++  auto webrtc = launch(true, false, false);
++  webrtc.webrtc = true;
++  EXPECT_EQ(pdc::skip_reason(webrtc), pdc::skip_e::webrtc);
++  for (const auto reason : {pdc::skip_e::none, pdc::skip_e::joining, pdc::skip_e::opted_out, pdc::skip_e::explicit_output, pdc::skip_e::webrtc}) {
++    EXPECT_STRNE(pdc::describe(reason), "unknown");
++  }
++}
++
++TEST(PyrovisionDisplayCommand, TheVirtualDisplayIsOffForVirtualDisplay0OrADisabledMode) {
++  EXPECT_FALSE(pdc::virtual_display_disabled(false, std::nullopt));  // nothing said: the default
++  EXPECT_FALSE(pdc::virtual_display_disabled(false, true));  // virtualDisplay=1
++  EXPECT_TRUE(pdc::virtual_display_disabled(false, false));  // virtualDisplay=0
++  EXPECT_TRUE(pdc::virtual_display_disabled(true, std::nullopt));  // per-client or per-app mode disabled
++  EXPECT_TRUE(pdc::virtual_display_disabled(true, true));
++}
++
++TEST(PyrovisionDisplayCommand, TheOutputNameIsTheFirstLineOfStdout) {
++  EXPECT_EQ(pdc::output_name("PYRO-1\n"), "PYRO-1");
++  EXPECT_EQ(pdc::output_name("PYRO-1"), "PYRO-1");
++  EXPECT_EQ(pdc::output_name("\n  \r\n\tHEADLESS-2 \r\n"), "HEADLESS-2");
++  EXPECT_EQ(pdc::output_name("PYRO-1\nsomething else\n"), "PYRO-1");
++  EXPECT_EQ(pdc::output_name(""), std::nullopt);
++  EXPECT_EQ(pdc::output_name("\n \n"), std::nullopt);
++  EXPECT_EQ(pdc::output_name("PYRO 1\n"), std::nullopt);  // not a name: no fallback to a guess
++  EXPECT_EQ(pdc::output_name(std::string {"PYRO\x01-1"}), std::nullopt);
++  EXPECT_EQ(pdc::output_name(std::string(128, 'A')), std::string(128, 'A'));
++  EXPECT_EQ(pdc::output_name(std::string(129, 'A')), std::nullopt);
++}
++
++TEST(PyrovisionDisplayCommand, ExitZeroWithANameCapturesThatOutput) {
++  // The command sees the session's mode and prints the output's name. (Quotes don't nest in
++  // the engine's command splitting, unlike a shell's: one kind per argument.)
++  const auto prepared = prepare_with(
++    "/bin/sh -c 'test $PYROVISION_DISPLAY_WIDTH = 2496 && test $PYROVISION_DISPLAY_HEIGHT = 1664 && "
++    "test $PYROVISION_DISPLAY_REFRESH_MHZ = 120000 && test $PYROVISION_DISPLAY_VRR = 1 && echo PYRO-1'"
++  );
++  EXPECT_TRUE(prepared.ok) << prepared.reason;
++  EXPECT_EQ(prepared.output_name, "PYRO-1");
++}
++
++TEST(PyrovisionDisplayCommand, ANonZeroExitFallsBackWithItsReason) {
++  const auto prepared = prepare_with("/bin/sh -c 'echo PYRO-1; echo a monitor is in DPMS off >&2; exit 1'");
++  EXPECT_FALSE(prepared.ok);
++  EXPECT_EQ(prepared.output_name, "");  // its stdout is not believed
++  EXPECT_EQ(prepared.reason, "exit code 1: a monitor is in DPMS off");
++}
++
++TEST(PyrovisionDisplayCommand, ExitZeroWithoutANameFallsBack) {
++  const auto prepared = prepare_with("/bin/true");
++  EXPECT_FALSE(prepared.ok);
++  EXPECT_EQ(prepared.reason, "exit code 0 but no output name on stdout");
++  EXPECT_FALSE(prepare_with("/bin/sh -c 'x=PYRO; echo $x $x'").ok);  // "PYRO PYRO": not a name
++}
++
++TEST(PyrovisionDisplayCommand, ATimeoutKillsTheCommandAndFallsBack) {
++  // A Host that hangs: the command and what it started are killed at the deadline
++  const auto start = std::chrono::steady_clock::now();
++  const auto result = pdc::run("/bin/sh -c 'sleep 30 & sleep 30'", env_with({}), 300ms);
++  const auto took = std::chrono::steady_clock::now() - start;
++  EXPECT_EQ(result.outcome, pdc::result_t::outcome_e::timed_out);
++  EXPECT_GE(took, 300ms);
++  EXPECT_LT(took, 2s);
++  const auto prepared = pdc::interpret(result);
++  EXPECT_FALSE(prepared.ok);
++  EXPECT_EQ(prepared.reason, "timed out after 300 ms");
++}
++
++TEST(PyrovisionDisplayCommand, AnExitIsSeenWhileSomethingItStartedHoldsStdout) {
++  // Exit 0 at once; the background sleep keeps the pipe open for 2 s
++  const auto start = std::chrono::steady_clock::now();
++  const auto prepared = prepare_with("/bin/sh -c 'sleep 2 & echo PYRO-1'", 5s);
++  EXPECT_LT(std::chrono::steady_clock::now() - start, 1500ms);
++  EXPECT_TRUE(prepared.ok) << prepared.reason;
++  EXPECT_EQ(prepared.output_name, "PYRO-1");
++}
++
++TEST(PyrovisionDisplayCommand, ACommandThatCannotStartFallsBack) {
++  auto result = pdc::run("/nonexistent/pyrovision-host display prepare", env_with({}), 1s);
++  EXPECT_EQ(result.outcome, pdc::result_t::outcome_e::not_started);
++  EXPECT_FALSE(pdc::interpret(result).ok);
++  EXPECT_NE(pdc::interpret(result).reason.find("/nonexistent/pyrovision-host"), std::string::npos);
++  EXPECT_EQ(pdc::run("pyrovision-no-such-command prepare", env_with({}), 1s).outcome, pdc::result_t::outcome_e::not_started);
++  EXPECT_EQ(pdc::run("", env_with({}), 1s).outcome, pdc::result_t::outcome_e::not_started);
++  EXPECT_EQ(pdc::run("   ", env_with({}), 1s).outcome, pdc::result_t::outcome_e::not_started);
++}
++
++TEST(PyrovisionDisplayCommand, TheCommandIsSplitLikeAUnixCommandLineWithoutAShell) {
++  // Quotes group words; $VAR and ; are not a shell's here (sh -c below is the command's own shell)
++  const auto quoted = pdc::run("/bin/sh -c \"echo 'HEADLESS-2'\"", env_with({}), 2s);
++  EXPECT_EQ(pdc::interpret(quoted).output_name, "HEADLESS-2");
++  const auto literal = pdc::run("/bin/echo $HOME;", env_with({}), 2s);
++  EXPECT_EQ(literal.out, "$HOME;\n");
++  // A bare name is found on the engine's PATH
++  EXPECT_EQ(pdc::interpret(pdc::run("echo PYRO-1", env_with({}), 2s)).output_name, "PYRO-1");
++}
++
++TEST(PyrovisionDisplayCommand, ASignalEndsItWithoutAName) {
++  const auto result = pdc::run("/bin/sh -c 'echo PYRO-1; kill -TERM $$'", env_with({}), 2s);
++  EXPECT_EQ(result.outcome, pdc::result_t::outcome_e::signaled);
++  EXPECT_FALSE(pdc::interpret(result).ok);
++}
++
++TEST(PyrovisionDisplayCommand, OutputIsCappedAndStdinIsEmpty) {
++  // Much more than a pipe holds: read to the end (the command isn't blocked) and kept capped
++  const auto big = pdc::run("/bin/sh -c 'yes PYRO-1 | head -c 200000; echo err >&2'", env_with({}), 3s);
++  EXPECT_EQ(big.outcome, pdc::result_t::outcome_e::exited);
++  EXPECT_EQ(big.out.size(), pdc::max_output_bytes);
++  EXPECT_EQ(big.err, "err\n");
++  // stdin is /dev/null: a command that reads it doesn't hang
++  const auto reader = pdc::run("/bin/sh -c 'cat; echo PYRO-1'", env_with({}), 2s);
++  EXPECT_EQ(pdc::interpret(reader).output_name, "PYRO-1");
++}
++
++TEST(PyrovisionDisplayCommand, AScheduledReleaseRunsAfterItsDelayUnlessCancelled) {
++  std::atomic<int> runs {0};
++  {
++    pdc::releases_t releases;
++    const auto start = std::chrono::steady_clock::now();
++    std::atomic<std::chrono::steady_clock::duration> ran_after {};
++    releases.schedule(200ms, [&] {
++      ran_after = std::chrono::steady_clock::now() - start;
++      ++runs;
++    });
++    ASSERT_TRUE(eventually([&] {
++      return runs.load() == 1;
++    }));
++    EXPECT_GE(ran_after.load(), 200ms);  // never early; how late doesn't matter
++
++    // A new stream cancels it (stream.cpp cancel_scheduled_revert)
++    releases.schedule(50ms, [&] {
++      runs += 10;
++    });
++    releases.cancel();
++    // A second schedule replaces the first
++    releases.schedule(50ms, [&] {
++      runs += 100;
++    });
++    releases.schedule(50ms, [&] {
++      runs += 1000;
++    });
++    ASSERT_TRUE(eventually([&] {
++      return runs.load() >= 1001;
++    }));
++  }  // the destructor waits for every thread: a cancelled or replaced job can't run later
++  EXPECT_EQ(runs.load(), 1001);
++}
++
++TEST(PyrovisionDisplayCommand, APrepareWaitsForARunningRelease) {
++  pdc::releases_t releases;
++  std::atomic<bool> released {false};
++  releases.start([&] {
++    std::this_thread::sleep_for(200ms);
++    released = true;
++  });
++  EXPECT_EQ(releases.in_flight(), 1u);
++  EXPECT_FALSE(releases.wait_idle(10ms));
++  EXPECT_TRUE(releases.wait_idle(5s));
++  EXPECT_TRUE(released.load());
++  EXPECT_EQ(releases.in_flight(), 0u);
++  EXPECT_TRUE(releases.wait_idle(0ms));
++}
++
++TEST(PyrovisionDisplayCommand, DestroyingTheReleasesWaitsForTheirThreads) {
++  std::atomic<int> runs {0};
++  {
++    pdc::releases_t releases;
++    releases.schedule(10s, [&] {
++      ++runs;
++    });  // cancelled by the destructor, which doesn't wait the 10 s
++    releases.start([&] {
++      std::this_thread::sleep_for(50ms);
++      ++runs;
++    });
++  }
++  EXPECT_EQ(runs.load(), 1);
++}
++
++// ---- display_owner_t: the backend's glue (when to prepare, when to release) ----
++
++namespace {
++  /// display_owner_t with stand-in commands: prepare answers what `answer` holds.
++  struct owner_fixture_t {
++    std::mutex mutex;
++    std::vector<std::string> prepared;  // client names asked for
++    std::vector<std::string> released;  // PYROVISION_DISPLAY_OUTPUT of each release
++    std::string answer = "PYRO-1";
++    int exit_code = 0;
++    std::atomic<bool> busy {false};
++    pdc::display_owner_t owner {pdc::hooks_t {
++      .prepare = [this](const pdc::variables_t &variables) {
++        pdc::result_t result;
++        result.outcome = pdc::result_t::outcome_e::exited;
++        std::lock_guard lock {mutex};
++        for (const auto &[name, value] : variables) {
++          if (name == "PYROVISION_DISPLAY_CLIENT_NAME") {
++            prepared.push_back(value);
++          }
++        }
++        result.exit_code = exit_code;
++        result.out = answer + "\n";
++        return result;
++      },
++      .release = [this](const pdc::variables_t &variables) {
++        std::lock_guard lock {mutex};
++        for (const auto &[name, value] : variables) {
++          if (name == "PYROVISION_DISPLAY_OUTPUT") {
++            released.push_back(value);
++          }
++        }
++      },
++      .busy = [this] {
++        return busy.load();
++      },
++    },
++                                 20ms};
++
++    std::vector<std::string> releases() {
++      std::lock_guard lock {mutex};
++      return released;
++    }
++
++    std::size_t prepares() {
++      std::lock_guard lock {mutex};
++      return prepared.size();
++    }
++
++    /// Lets every release that was started finish, and checks the list then.
++    std::vector<std::string> settled_releases() {
++      EXPECT_TRUE(owner.wait_idle(5s));
++      return releases();
++    }
++  };
++
++  const std::vector<std::string> none {};
++  const std::vector<std::string> pyro1 {"PYRO-1"};
++}  // namespace
++
++TEST(PyrovisionDisplayOwner, AFirstSessionGetsTheDisplayAndALaterOneJoins) {
++  owner_fixture_t f;
++  EXPECT_EQ(f.owner.prepare(launch(true, false, false)), "PYRO-1");
++  EXPECT_TRUE(f.owner.owns());
++  EXPECT_TRUE(f.owner.is_owned_output("PYRO-1"));
++  EXPECT_FALSE(f.owner.is_owned_output("DP-1"));
++  f.owner.launch_ended(true);
++  // A second device: no new prepare, the display stays
++  EXPECT_EQ(f.owner.prepare(launch(false, false, false)), std::nullopt);
++  EXPECT_EQ(f.prepares(), 1u);
++  EXPECT_EQ(f.settled_releases(), none);
++  EXPECT_TRUE(f.owner.owns());
++}
++
++TEST(PyrovisionDisplayOwner, AppReplacementDoesNotReleaseTheDisplayJustPrepared) {
++  // A Fire TV streams Desktop on PYRO-1; the stream ended and its release is scheduled
++  owner_fixture_t f;
++  ASSERT_EQ(f.owner.prepare(launch(true, false, false)), "PYRO-1");
++  f.owner.launch_ended(true);
++  // Then a /launch of another app: prepare_session -> proc::execute -> terminate() of the old
++  // app -> should_dispatch_revert -> schedule_revert (and an immediate revert on other paths)
++  ASSERT_EQ(f.owner.prepare(launch(true, false, false)), "PYRO-1");
++  EXPECT_TRUE(f.owner.launch_in_flight());
++  f.owner.schedule_release(10ms, "app-end delay");
++  f.owner.release("immediate restore");
++  std::this_thread::sleep_for(100ms);  // well past the delay (a release would only add to the list)
++  EXPECT_EQ(f.settled_releases(), none);
++  // The launch is raised: its session is pending and then streaming (busy)
++  f.busy = true;
++  f.owner.launch_ended(true);
++  f.owner.release("a revert while the new stream runs");
++  std::this_thread::sleep_for(100ms);  // several busy retries
++  EXPECT_EQ(f.settled_releases(), none);
++  EXPECT_TRUE(f.owner.owns());
++  // The new stream ends: the release goes through
++  f.owner.cancel_scheduled();
++  f.busy = false;
++  f.owner.schedule_release(10ms, "stream end");
++  ASSERT_TRUE(eventually([&] {
++    return !f.releases().empty();
++  }));
++  EXPECT_EQ(f.settled_releases(), pyro1);
++  EXPECT_FALSE(f.owner.owns());
++}
++
++TEST(PyrovisionDisplayOwner, ALaunchAbortedBeforeItsSessionReleasesTheDisplay) {
++  owner_fixture_t f;
++  ASSERT_EQ(f.owner.prepare(launch(true, false, false)), "PYRO-1");
++  f.owner.launch_ended(false);
++  EXPECT_EQ(f.settled_releases(), pyro1);
++  EXPECT_FALSE(f.owner.owns());
++}
++
++TEST(PyrovisionDisplayOwner, AReleaseWaitsWhileAStreamIsBusy) {
++  owner_fixture_t f;
++  ASSERT_EQ(f.owner.prepare(launch(true, false, false)), "PYRO-1");
++  f.owner.launch_ended(true);
++  f.busy = true;  // e.g. the stream is still stopping when the immediate revert comes
++  f.owner.release("immediate restore");
++  std::this_thread::sleep_for(100ms);
++  EXPECT_EQ(f.releases(), none);
++  f.busy = false;  // retried every 20 ms here (1 s in the engine)
++  ASSERT_TRUE(eventually([&] {
++    return !f.releases().empty();
++  }));
++  EXPECT_EQ(f.settled_releases(), pyro1);
++}
++
++TEST(PyrovisionDisplayOwner, AFirstSessionThatWantsAMonitorReleasesTheOldDisplay) {
++  owner_fixture_t f;
++  ASSERT_EQ(f.owner.prepare(launch(true, false, false)), "PYRO-1");
++  f.owner.launch_ended(true);
++  f.owner.schedule_release(10s, "stream end");  // the previous stream ended
++  f.owner.cancel_scheduled();  // the new stream's start (stream.cpp)
++  // virtualDisplay=0: no prepare, and the old display goes now
++  EXPECT_EQ(f.owner.prepare(launch(true, true, false)), std::nullopt);
++  EXPECT_EQ(f.settled_releases(), pyro1);
++  EXPECT_EQ(f.prepares(), 1u);
++  EXPECT_FALSE(f.owner.owns());
++}
++
++TEST(PyrovisionDisplayOwner, AFailedPrepareReleasesThePreviousStreamsDisplay) {
++  owner_fixture_t f;
++  ASSERT_EQ(f.owner.prepare(launch(true, false, false)), "PYRO-1");
++  f.owner.launch_ended(true);
++  f.exit_code = 1;  // the Host refuses now (a monitor in DPMS off)
++  EXPECT_EQ(f.owner.prepare(launch(true, false, false)), std::nullopt);
++  EXPECT_EQ(f.settled_releases(), pyro1);
++  EXPECT_FALSE(f.owner.owns());
++  EXPECT_FALSE(f.owner.launch_in_flight());
++}
++
++TEST(PyrovisionDisplayOwner, ANewNameReleasesTheOldDisplay) {
++  owner_fixture_t f;
++  ASSERT_EQ(f.owner.prepare(launch(true, false, false)), "PYRO-1");
++  f.owner.launch_ended(true);
++  f.answer = "PYRO-2";
++  EXPECT_EQ(f.owner.prepare(launch(true, false, false)), "PYRO-2");
++  EXPECT_EQ(f.settled_releases(), pyro1);
++  EXPECT_TRUE(f.owner.is_owned_output("PYRO-2"));
++  // The same name again: kept, nothing released
++  f.owner.launch_ended(true);
++  EXPECT_EQ(f.owner.prepare(launch(true, false, false)), "PYRO-2");
++  EXPECT_EQ(f.settled_releases(), pyro1);
++}
++
++TEST(PyrovisionDisplayOwner, WebRTCNeverPreparesOrTakesTheDisplay) {
++  owner_fixture_t f;
++  ASSERT_EQ(f.owner.prepare(launch(true, false, false)), "PYRO-1");
++  f.owner.launch_ended(true);
++  auto webrtc = launch(true, false, false);  // its own transport has no session yet
++  webrtc.webrtc = true;
++  EXPECT_EQ(f.owner.prepare(webrtc), std::nullopt);
++  EXPECT_EQ(f.prepares(), 1u);
++  EXPECT_EQ(f.settled_releases(), none);
++  EXPECT_TRUE(f.owner.owns());
++}
++
++TEST(PyrovisionDisplayOwner, ShutdownReleasesEvenDuringALaunch) {
++  owner_fixture_t f;
++  ASSERT_EQ(f.owner.prepare(launch(true, false, false)), "PYRO-1");  // still in flight
++  f.busy = true;
++  f.owner.release_at_shutdown(5s);
++  EXPECT_EQ(f.releases(), pyro1);  // waited for
++  EXPECT_FALSE(f.owner.owns());
++}
++
++TEST(PyrovisionDisplayOwner, AnInFlightLaunchIsForgottenAfterItsLimit) {
++  // A launch handler that never reported its end must not pin the display
++  std::vector<std::string> released;
++  std::mutex mutex;
++  pdc::display_owner_t owner {pdc::hooks_t {
++    .prepare = [](const pdc::variables_t &) {
++      pdc::result_t result;
++      result.outcome = pdc::result_t::outcome_e::exited;
++      result.exit_code = 0;
++      result.out = "PYRO-1\n";
++      return result;
++    },
++    .release = [&](const pdc::variables_t &) {
++      std::lock_guard lock {mutex};
++      released.push_back("released");
++    },
++  },
++                              20ms,
++                              50ms};
++  ASSERT_EQ(owner.prepare(launch(true, false, false)), "PYRO-1");
++  EXPECT_TRUE(owner.launch_in_flight());
++  ASSERT_TRUE(eventually([&] {
++    return !owner.launch_in_flight();
++  }));
++  owner.release("stream end");
++  EXPECT_TRUE(owner.wait_idle(5s));
++  std::lock_guard lock {mutex};
++  EXPECT_EQ(released.size(), 1u);
++}
+diff --git a/tests/unit/test_pyrovision_output_mode.cpp b/tests/unit/test_pyrovision_output_mode.cpp
+index 4c6b4db..b352845 100644
+--- a/tests/unit/test_pyrovision_output_mode.cpp
++++ b/tests/unit/test_pyrovision_output_mode.cpp
+@@ -1,6 +1,7 @@
+ /**
+  * @file tests/unit/test_pyrovision_output_mode.cpp
+  * @brief Patch 0011: wlr capture refuses an output without a mode, and is retried at the backoff.
++ *        Patch 0038: it refuses a name that matches no output instead of streaming the first one.
+  */
+ #include "src/pyrovision_output_mode.h"
+ #include "src/video_policy.h"
+@@ -9,6 +10,8 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <gtest/gtest.h>
++#include <string>
++#include <vector>
+ 
+ using namespace std::chrono_literals;
+ 
+@@ -49,3 +52,38 @@ TEST(PyrovisionOutputMode, ADarkOutputIsRetriedAtTheDisplayBackoff) {
+   EXPECT_EQ(tries, 35u);
+   EXPECT_EQ(logged, 6u);
+ }
++
++namespace {
++  // This PC with the Host's stream output: the LG, the Dell, then PYRO-1
++  const std::vector<std::string> outputs {"DP-1", "DP-2", "PYRO-1"};
++}  // namespace
++
++TEST(PyrovisionOutputMode, AnOutputIsSelectedByName) {
++  EXPECT_EQ(pyrovision_output_mode::select_output(outputs, "PYRO-1"), 2u);
++  EXPECT_EQ(pyrovision_output_mode::select_output(outputs, "DP-2"), 1u);
++  EXPECT_EQ(pyrovision_output_mode::select_output(outputs, ""), 0u);  // nothing configured: the first, as before
++}
++
++TEST(PyrovisionOutputMode, AnIndexStillSelectsForOldConfigs) {
++  EXPECT_EQ(pyrovision_output_mode::select_output(outputs, "0"), 0u);
++  EXPECT_EQ(pyrovision_output_mode::select_output(outputs, "2"), 2u);
++  EXPECT_EQ(pyrovision_output_mode::select_output(outputs, "3"), std::nullopt);  // out of range: not output 0 instead
++  EXPECT_EQ(pyrovision_output_mode::select_output(outputs, "-1"), std::nullopt);
++  // A name made of digits wins over the index it spells
++  EXPECT_EQ(pyrovision_output_mode::select_output({"A", "B", "0"}, "0"), 2u);
++  // Unnamed outputs are listed by index (wl_display_names)
++  EXPECT_EQ(pyrovision_output_mode::select_output({"", ""}, "1"), 1u);
++}
++
++TEST(PyrovisionOutputMode, ANameThatMatchesNothingIsRefused) {
++  // PYRO-1 removed (the Host's watchdog, a Hyprland restart): never the desk's monitor instead.
++  // Upstream's index fallback read "PYRO-1" as a number (util::from_view doesn't check digits).
++  const std::vector<std::string> desk {"DP-1", "DP-2"};
++  EXPECT_EQ(pyrovision_output_mode::select_output(desk, "PYRO-1"), std::nullopt);
++  EXPECT_EQ(pyrovision_output_mode::select_output(desk, "HEADLESS-2"), std::nullopt);
++  EXPECT_EQ(pyrovision_output_mode::select_output(desk, "dp-1"), std::nullopt);  // names are exact
++  EXPECT_EQ(pyrovision_output_mode::select_output(desk, "1x"), std::nullopt);
++  EXPECT_EQ(pyrovision_output_mode::select_output(desk, "00000000001"), std::nullopt);
++  EXPECT_EQ(pyrovision_output_mode::select_output({}, ""), std::nullopt);  // no outputs at all
++  EXPECT_EQ(pyrovision_output_mode::select_output({}, "0"), std::nullopt);
++}
+-- 
+2.56.0
+

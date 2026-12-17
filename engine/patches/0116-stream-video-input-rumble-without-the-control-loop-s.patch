@@ -1,0 +1,1057 @@
+From 68fd7e0dfd486145b0fd5868a7dcb422fcfd9dc6 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 14:43:50 +0000
+Subject: [PATCH 116/120] stream, video, input: rumble without the control
+ loop's wait, polls that don't spin, batching and FEC fields fixed
+
+Pyrovision. Four small fixes, each with its test.
+
+- Gamepad feedback and HDR changes wake the control loop. The loop sends
+  queued rumble, LED and trigger effects and HDR metadata only between its
+  enet_host_service waits of 150 ms, which a client packet ends early: Moonlight
+  pings every 100 ms, so rumble for a player not touching the pad came up to
+  100 ms late. safe::queue_t and safe::event_t take a raise listener, run
+  outside their lock after each raise, and the session's feedback queue and
+  HDR event call 0033's wake() through it (control_server_t::waker, a weak
+  handle: a listener that outlives the control server does nothing).
+- The encode loop's control polls don't spin. `while (ev->peek()) if (auto v =
+  ev->pop(0ms))` went round again while a producer held the mailbox's lock
+  (pop(0ms) only try_locks), on the encode thread. video::policy::drain_ready
+  takes what is there and leaves a value still being raised for the next frame
+  (runtime bitrate in the three encode loops, reference frame invalidation).
+- Input batching: the overflow check was inverted (__builtin_add_overflow is
+  true on overflow), so two relative mouse moves or scrolls that fit were never
+  merged and two that didn't were, wrapped round. input::validation::
+  merged_delta merges only sums that fit 16 bits. Touch, pen, controller touch
+  and motion messages with a NaN or an infinity are dropped (all_finite):
+  std::clamp keeps NaN, and a NaN converted to an integer coordinate has no
+  defined result.
+- The FEC percentage of a block raised to the client's minimum parity is one
+  the client maps back to the parity sent, within its 8-bit field
+  (stream::fec_parity_for_minimum). Upstream wrote 100 * minimum / data shards:
+  300 for one shard and a minimum of 3, which spilled into the shard index next
+  to it, and a rounded-down value the client read as a shard fewer. Upstream's
+  value stays wherever it was right (every block for Moonlight's minimum of 2);
+  else the smallest that gives the minimum, at most 255 and within one
+  Reed-Solomon code.
+
+Tests: test_component_pyrovision_control_polls (drain_ready on a contended
+mailbox, the old loop spinning on it, raise listeners on events and queues and
+outside the lock), test_component_pyrovision_input_values,
+test_component_pyrovision_fec_parity (every block size, percentage and minimum:
+the client's count matches and the code holds it).
+
+---
+ src/input.cpp                                |  58 ++++---
+ src/input_validation_policy.cpp              |  18 ++
+ src/input_validation_policy.h                |  15 ++
+ src/stream.cpp                               |  31 +++-
+ src/stream_protocol.cpp                      |  21 +++
+ src/stream_protocol.h                        |  23 +++
+ src/thread_safe.h                            | 143 +++++++++++-----
+ src/video.cpp                                |  32 ++--
+ src/video_policy.h                           |  17 ++
+ tests/CMakeLists.txt                         |   7 +
+ tests/unit/test_pyrovision_control_polls.cpp | 167 +++++++++++++++++++
+ tests/unit/test_pyrovision_fec_parity.cpp    | 100 +++++++++++
+ tests/unit/test_pyrovision_input_values.cpp  |  44 +++++
+ 13 files changed, 585 insertions(+), 91 deletions(-)
+ create mode 100644 tests/unit/test_pyrovision_control_polls.cpp
+ create mode 100644 tests/unit/test_pyrovision_fec_parity.cpp
+ create mode 100644 tests/unit/test_pyrovision_input_values.cpp
+
+diff --git a/src/input.cpp b/src/input.cpp
+index b73f508..1823b4d 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -27,6 +27,7 @@ extern "C" {
+ #include "config.h"
+ #include "globals.h"
+ #include "input.h"
++#include "input_validation_policy.h"
+ #include "logging.h"
+ #include "mouse_input.h"
+ #include "platform/common.h"
+@@ -1169,6 +1170,11 @@ namespace input {
+     if (!config::input.mouse) {
+       return;
+     }
++    // Pyrovision: a NaN or an infinity is no position, size or pressure
++    if (!validation::all_finite({from_netfloat(packet->x), from_netfloat(packet->y), from_netfloat(packet->pressureOrDistance),
++                                 from_netfloat(packet->contactAreaMajor), from_netfloat(packet->contactAreaMinor)})) {
++      return;
++    }
+ 
+     // Convert the client normalized coordinates to touchport coordinates
+     auto coords = client_to_touchport(input, {from_clamped_netfloat(packet->x, 0.0f, 1.0f) * 65535.f, from_clamped_netfloat(packet->y, 0.0f, 1.0f) * 65535.f}, {65535.f, 65535.f});
+@@ -1220,6 +1226,11 @@ namespace input {
+     if (!config::input.mouse) {
+       return;
+     }
++    // Pyrovision: a NaN or an infinity is no position, size or pressure
++    if (!validation::all_finite({from_netfloat(packet->x), from_netfloat(packet->y), from_netfloat(packet->pressureOrDistance),
++                                 from_netfloat(packet->contactAreaMajor), from_netfloat(packet->contactAreaMinor)})) {
++      return;
++    }
+ 
+     // Convert the client normalized coordinates to touchport coordinates
+     auto coords = client_to_touchport(input, {from_clamped_netfloat(packet->x, 0.0f, 1.0f) * 65535.f, from_clamped_netfloat(packet->y, 0.0f, 1.0f) * 65535.f}, {65535.f, 65535.f});
+@@ -1285,6 +1296,11 @@ namespace input {
+       return;
+     }
+ 
++    // Pyrovision: a NaN or an infinity is no position or pressure
++    if (!validation::all_finite({from_netfloat(packet->x), from_netfloat(packet->y), from_netfloat(packet->pressure)})) {
++      return;
++    }
++
+     platf::gamepad_touch_t touch {
+       {gamepad.id, packet->controllerNumber},
+       packet->eventType,
+@@ -1318,6 +1334,11 @@ namespace input {
+       return;
+     }
+ 
++    // Pyrovision: a NaN or an infinity is no motion (the virtual pads convert it to integers)
++    if (!validation::all_finite({from_netfloat(packet->x), from_netfloat(packet->y), from_netfloat(packet->z)})) {
++      return;
++    }
++
+     platf::gamepad_motion_t motion {
+       {gamepad.id, packet->controllerNumber},
+       packet->motionType,
+@@ -1492,20 +1513,17 @@ namespace input {
+    * @return The status of the batching operation.
+    */
+   batch_result_e batch(PNV_REL_MOUSE_MOVE_PACKET dest, PNV_REL_MOUSE_MOVE_PACKET src) {
+-    short deltaX;
+-    short deltaY;
+-
+-    // Batching is safe as long as the result doesn't overflow a 16-bit integer
+-    if (!__builtin_add_overflow(util::endian::big(dest->deltaX), util::endian::big(src->deltaX), &deltaX)) {
+-      return batch_result_e::terminate_batch;
+-    }
+-    if (!__builtin_add_overflow(util::endian::big(dest->deltaY), util::endian::big(src->deltaY), &deltaY)) {
++    // Batching is safe as long as the result fits a 16-bit integer (Pyrovision: the test was
++    // inverted, so moves that fit were never merged and moves that didn't were, wrapped round)
++    const auto deltaX = validation::merged_delta(util::endian::big(dest->deltaX), util::endian::big(src->deltaX));
++    const auto deltaY = validation::merged_delta(util::endian::big(dest->deltaY), util::endian::big(src->deltaY));
++    if (!deltaX || !deltaY) {
+       return batch_result_e::terminate_batch;
+     }
+ 
+     // Take the sum of deltas
+-    dest->deltaX = util::endian::big(deltaX);
+-    dest->deltaY = util::endian::big(deltaY);
++    dest->deltaX = util::endian::big<short>(*deltaX);
++    dest->deltaY = util::endian::big<short>(*deltaY);
+     return batch_result_e::batched;
+   }
+ 
+@@ -1533,16 +1551,15 @@ namespace input {
+    * @return The status of the batching operation.
+    */
+   batch_result_e batch(PNV_SCROLL_PACKET dest, PNV_SCROLL_PACKET src) {
+-    short scrollAmt;
+-
+-    // Batching is safe as long as the result doesn't overflow a 16-bit integer
+-    if (!__builtin_add_overflow(util::endian::big(dest->scrollAmt1), util::endian::big(src->scrollAmt1), &scrollAmt)) {
++    // Batching is safe as long as the result fits a 16-bit integer (Pyrovision: was inverted)
++    const auto scrollAmt = validation::merged_delta(util::endian::big(dest->scrollAmt1), util::endian::big(src->scrollAmt1));
++    if (!scrollAmt) {
+       return batch_result_e::terminate_batch;
+     }
+ 
+     // Take the sum of delta
+-    dest->scrollAmt1 = util::endian::big(scrollAmt);
+-    dest->scrollAmt2 = util::endian::big(scrollAmt);
++    dest->scrollAmt1 = util::endian::big<short>(*scrollAmt);
++    dest->scrollAmt2 = util::endian::big<short>(*scrollAmt);
+     return batch_result_e::batched;
+   }
+ 
+@@ -1553,15 +1570,14 @@ namespace input {
+    * @return The status of the batching operation.
+    */
+   batch_result_e batch(PSS_HSCROLL_PACKET dest, PSS_HSCROLL_PACKET src) {
+-    short scrollAmt;
+-
+-    // Batching is safe as long as the result doesn't overflow a 16-bit integer
+-    if (!__builtin_add_overflow(util::endian::big(dest->scrollAmount), util::endian::big(src->scrollAmount), &scrollAmt)) {
++    // Batching is safe as long as the result fits a 16-bit integer (Pyrovision: was inverted)
++    const auto scrollAmt = validation::merged_delta(util::endian::big(dest->scrollAmount), util::endian::big(src->scrollAmount));
++    if (!scrollAmt) {
+       return batch_result_e::terminate_batch;
+     }
+ 
+     // Take the sum of delta
+-    dest->scrollAmount = util::endian::big(scrollAmt);
++    dest->scrollAmount = util::endian::big<short>(*scrollAmt);
+     return batch_result_e::batched;
+   }
+ 
+diff --git a/src/input_validation_policy.cpp b/src/input_validation_policy.cpp
+index d54b660..d869877 100644
+--- a/src/input_validation_policy.cpp
++++ b/src/input_validation_policy.cpp
+@@ -4,6 +4,10 @@
+  */
+ #include "input_validation_policy.h"
+ 
++#include <algorithm>
++#include <cmath>
++#include <limits>
++
+ extern "C" {
+ #include <moonlight-common-c/src/Input.h>
+ }
+@@ -136,4 +140,18 @@ namespace input::validation {
+       static_cast<int>(monitor_logical_h)
+     };
+   }
++
++  std::optional<std::int16_t> merged_delta(const std::int16_t first, const std::int16_t second) {
++    const int sum = int {first} + int {second};
++    if (sum < std::numeric_limits<std::int16_t>::min() || sum > std::numeric_limits<std::int16_t>::max()) {
++      return std::nullopt;
++    }
++    return static_cast<std::int16_t>(sum);
++  }
++
++  bool all_finite(const std::initializer_list<float> values) {
++    return std::all_of(values.begin(), values.end(), [](const float value) {
++      return std::isfinite(value);
++    });
++  }
+ }  // namespace input::validation
+diff --git a/src/input_validation_policy.h b/src/input_validation_policy.h
+index 4a532fc..51b30c7 100644
+--- a/src/input_validation_policy.h
++++ b/src/input_validation_policy.h
+@@ -7,6 +7,7 @@
+ // standard includes
+ #include <cstddef>
+ #include <cstdint>
++#include <initializer_list>
+ #include <optional>
+ #include <utility>
+ #include <vector>
+@@ -72,4 +73,18 @@ namespace input::validation {
+    * @return Monitor-local dimensions, or std::nullopt if dimensions are invalid.
+    */
+   std::optional<normalized_touch_port_t> normalize_touch_port(const touch_port_t &touch_port, std::pair<float, float> &coords);
++
++  /**
++   * @brief Pyrovision: two queued relative mouse moves or scrolls merge into one when the sum of
++   * their 16-bit deltas fits in 16 bits.
++   * @return The merged delta, or nothing when it doesn't fit (the messages are then sent apart).
++   */
++  std::optional<std::int16_t> merged_delta(std::int16_t first, std::int16_t second);
++
++  /**
++   * @brief Pyrovision: every value a client sent is a number. A touch, pen or motion message with
++   * a NaN or an infinity in it is dropped: clamping keeps NaN, and converting one to an integer
++   * coordinate has no defined result.
++   */
++  bool all_finite(std::initializer_list<float> values);
+ }  // namespace input::validation
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 54a8ea0..9cac21a 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -520,7 +520,7 @@ namespace stream {
+     int bind(net::af_e address_family, std::uint16_t port) {
+       _host = net::host_create(address_family, _addr, port);
+       // Pyrovision: lets a stop requested on another thread end the loop's service wait (wake)
+-      if (_host && !_wake.arm(_host.get())) {
++      if (_host && !_wake->arm(_host.get())) {
+         BOOST_LOG(warning) << "Control stream: no wake socket; a stop waits for the next control pass (up to 150 ms)"sv;
+       }
+ 
+@@ -533,7 +533,19 @@ namespace stream {
+      * next 150 ms pass. Any thread.
+      */
+     void wake() const {
+-      _wake.wake();
++      _wake->wake();
++    }
++
++    /**
++     * @brief Pyrovision: wake() for a mailbox's raise listener. It may run on any thread after
++     * this server has gone; it then does nothing.
++     */
++    std::function<void()> waker() const {
++      return [weak = std::weak_ptr<const pyrovision_control_wake::wake_t> {_wake}]() {
++        if (const auto wake = weak.lock()) {
++          wake->wake();
++        }
++      };
+     }
+ 
+     // Get session associated with address.
+@@ -588,7 +600,9 @@ namespace stream {
+ 
+     ENetAddress _addr;
+     net::host_t _host;
+-    pyrovision_control_wake::wake_t _wake;  ///< Pyrovision: wake(); destroyed before _host
++    /// Pyrovision: wake(); released before _host (a raise listener may keep it a moment longer:
++    /// it holds only its own socket)
++    std::shared_ptr<pyrovision_control_wake::wake_t> _wake = std::make_shared<pyrovision_control_wake::wake_t>();
+   };
+ 
+   struct broadcast_ctx_t {
+@@ -1331,8 +1345,11 @@ namespace stream {
+ 
+       // increase the FEC percentage for this frame if the parity shard minimum is not met
+       if (parity_shards < minparityshards && fecpercentage != 0) {
+-        parity_shards = minparityshards;
+-        fecpercentage = (100 * parity_shards) / data_shards;
++        // Pyrovision: as a percentage the client maps back to the parity sent, within its 8-bit
++        // field (stream_protocol.h)
++        const auto raised = stream::fec_parity_for_minimum(data_shards, fecpercentage, minparityshards);
++        parity_shards = raised.parity_shards;
++        fecpercentage = raised.percentage;
+ 
+         BOOST_LOG(verbose) << "Increasing FEC percentage to "sv << fecpercentage << " to meet parity shard minimum"sv << std::endl;
+       }
+@@ -4336,6 +4353,10 @@ namespace stream {
+ 
+       session.control.expected_peer_address = addr_string;
+       session.control.enet_recv_baseline = session.broadcast_ref->control_server._host->totalReceivedPackets;
++      // Pyrovision: gamepad feedback (rumble, LEDs, trigger effects) and HDR changes wake the
++      // control loop, which sends them at once instead of after its wait of up to 150 ms
++      session.control.feedback_queue->set_raise_listener(session.broadcast_ref->control_server.waker());
++      session.control.hdr_queue->set_raise_listener(session.broadcast_ref->control_server.waker());
+       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
+ 
+ #ifdef _WIN32
+diff --git a/src/stream_protocol.cpp b/src/stream_protocol.cpp
+index eb3af2d..e195fe7 100644
+--- a/src/stream_protocol.cpp
++++ b/src/stream_protocol.cpp
+@@ -117,4 +117,25 @@ namespace stream {
+     }
+     return result;
+   }
++
++  fec_parity_t fec_parity_for_minimum(const std::size_t data_shards, const std::size_t percentage, const std::size_t min_parity_shards) {
++    if (data_shards == 0 || percentage == 0) {
++      return {};
++    }
++    const auto parity_for = [data_shards](const std::size_t p) {
++      return (data_shards * p + 99) / 100;
++    };
++    if (parity_for(percentage) >= min_parity_shards) {
++      return {parity_for(percentage), percentage};
++    }
++    constexpr std::size_t max_percentage = 255;  // the 8-bit field
++    constexpr std::size_t max_shards = 255;  // one Reed-Solomon code
++    auto wanted = 100 * min_parity_shards / data_shards;
++    if (wanted > max_percentage || parity_for(wanted) != min_parity_shards) {
++      wanted = 100 * (min_parity_shards - 1) / data_shards + 1;
++    }
++    const auto room = data_shards < max_shards ? 100 * (max_shards - data_shards) / data_shards : 0;
++    wanted = std::max(percentage, std::min({wanted, max_percentage, room}));
++    return {parity_for(wanted), wanted};
++  }
+ }  // namespace stream
+diff --git a/src/stream_protocol.h b/src/stream_protocol.h
+index a7b1531..679fbbf 100644
+--- a/src/stream_protocol.h
++++ b/src/stream_protocol.h
+@@ -61,6 +61,29 @@ namespace stream {
+   video_pacing_reservation_t video_pacing_reservation(int ceiling_kbps, const video_pacing_demand_t &demand);
+   bool reserve_video_pacing_capacity(std::uint64_t &used_ns_per_second, const video_pacing_reservation_t &reservation);
+ 
++  /// Pyrovision: the parity shards of one FEC block and the percentage its packets carry
++  struct fec_parity_t {
++    std::size_t parity_shards = 0;
++    std::size_t percentage = 0;
++
++    friend bool operator==(const fec_parity_t &, const fec_parity_t &) = default;
++  };
++
++  /**
++   * @brief Pyrovision: a block of @p data_shards raised to the client's minimum parity.
++   *
++   * The client reads only the percentage, an 8-bit field (moonlight-common-c RtpVideoQueue.c:
++   * `(fecInfo & 0xFF0) >> 4`), and takes ceil(data_shards * percentage / 100) parity shards from
++   * it. Upstream wrote 100 * minimum / data_shards there: 300 for one data shard and a minimum of
++   * 3, which spilled into the shard index next to it, and a value rounded down when it doesn't
++   * divide, so the client counted a shard fewer than were sent. The percentage is now one the
++   * client maps back to the parity sent: upstream's when it already is, else the smallest that
++   * gives the minimum, at most 255, and leaving the block within one Reed-Solomon code (255
++   * shards). A minimum it can't describe gets the most parity it can.
++   * @param percentage The block's FEC percentage before the minimum (0: no FEC).
++   */
++  fec_parity_t fec_parity_for_minimum(std::size_t data_shards, std::size_t percentage, std::size_t min_parity_shards);
++
+   inline std::string canonical_codec_name(std::string_view codec) {
+     if (codec.empty()) {
+       return {};
+diff --git a/src/thread_safe.h b/src/thread_safe.h
+index 8a04ace..18fe7f9 100644
+--- a/src/thread_safe.h
++++ b/src/thread_safe.h
+@@ -12,6 +12,7 @@
+ #include <cstdint>
+ #include <functional>
+ #include <map>
++#include <memory>
+ #include <mutex>
+ #include <utility>
+ #include <vector>
+@@ -55,6 +56,9 @@ namespace safe {
+     };
+   }  // namespace detail
+ 
++  /// Pyrovision: run after a raise, outside the mailbox's lock (set_raise_listener)
++  using raise_listener_t = std::shared_ptr<const std::function<void()>>;
++
+   template<class T>
+   class event_t {
+   public:
+@@ -62,20 +66,36 @@ namespace safe {
+ 
+     template<class... Args>
+     void raise(Args &&...args) {
++      raise_listener_t listener;
++      {
++        std::lock_guard lg {_lock};
++        if (!_poll_state.running()) {
++          return;
++        }
++
++        if constexpr (std::is_same_v<std::optional<T>, status_t>) {
++          _status = std::make_optional<T>(std::forward<Args>(args)...);
++        } else {
++          _status = status_t {std::forward<Args>(args)...};
++        }
++        _poll_state.set_ready((bool) _status);
++        _generation.fetch_add(1, std::memory_order_release);
++
++        _cv.notify_all();
++        listener = _raise_listener;
++      }
++      if (listener) {
++        (*listener)();
++      }
++    }
++
++    /**
++     * @brief Pyrovision: run @p listener after every raise, for a consumer that waits somewhere
++     * other than this event (the stream's control loop waits in ENet's poll). Empty: none.
++     */
++    void set_raise_listener(std::function<void()> listener) {
+       std::lock_guard lg {_lock};
+-      if (!_poll_state.running()) {
+-        return;
+-      }
+-
+-      if constexpr (std::is_same_v<std::optional<T>, status_t>) {
+-        _status = std::make_optional<T>(std::forward<Args>(args)...);
+-      } else {
+-        _status = status_t {std::forward<Args>(args)...};
+-      }
+-      _poll_state.set_ready((bool) _status);
+-      _generation.fetch_add(1, std::memory_order_release);
+-
+-      _cv.notify_all();
++      _raise_listener = listener ? std::make_shared<const std::function<void()>>(std::move(listener)) : nullptr;
+     }
+ 
+     // pop and view should not be used interchangeably
+@@ -221,6 +241,7 @@ namespace safe {
+     detail::poll_state_t _poll_state;
+     status_t _status {util::false_v<status_t>};
+     std::atomic<std::uint64_t> _generation {};
++    raise_listener_t _raise_listener;
+ 
+     std::condition_variable _cv;
+     std::mutex _lock;
+@@ -340,58 +361,89 @@ namespace safe {
+     /// order. For independent snapshots whose older values may be discarded.
+     template<class Predicate>
+     bool raise_latest(T value, Predicate matches) {
+-      std::lock_guard ul {_lock};
+-      if (!_poll_state.running()) {
+-        return false;
+-      }
+-      for (auto &pending : _queue) {
+-        if (matches(pending)) {
+-          pending = std::move(value);
+-          return true;
++      raise_listener_t listener;
++      {
++        std::lock_guard ul {_lock};
++        if (!_poll_state.running()) {
++          return false;
+         }
++        bool replaced = false;
++        for (auto &pending : _queue) {
++          if (matches(pending)) {
++            pending = std::move(value);
++            replaced = true;
++            break;
++          }
++        }
++        if (!replaced) {
++          if (_queue.size() >= _max_elements) {
++            return false;
++          }
++          _queue.emplace_back(std::move(value));
++          _poll_state.set_ready(true);
++          _cv.notify_all();
++        }
++        listener = _raise_listener;
+       }
+-      if (_queue.size() >= _max_elements) {
+-        return false;
++      if (listener) {
++        (*listener)();
+       }
+-      _queue.emplace_back(std::move(value));
+-      _poll_state.set_ready(true);
+-      _cv.notify_all();
+       return true;
+     }
+ 
+     template<class... Args>
+     void raise(Args &&...args) {
+-      std::lock_guard ul {_lock};
++      raise_listener_t listener;
++      {
++        std::lock_guard ul {_lock};
+ 
+-      if (!_poll_state.running()) {
+-        return;
++        if (!_poll_state.running()) {
++          return;
++        }
++
++        if (_queue.size() == _max_elements) {
++          _queue.clear();
++          _poll_state.set_ready(false);
++        }
++
++        _queue.emplace_back(std::forward<Args>(args)...);
++        _poll_state.set_ready(true);
++
++        _cv.notify_all();
++        listener = _raise_listener;
+       }
+-
+-      if (_queue.size() == _max_elements) {
+-        _queue.clear();
+-        _poll_state.set_ready(false);
++      if (listener) {
++        (*listener)();
+       }
+-
+-      _queue.emplace_back(std::forward<Args>(args)...);
+-      _poll_state.set_ready(true);
+-
+-      _cv.notify_all();
+     }
+ 
+     template<class... Args>
+     bool try_raise(Args &&...args) {
+-      std::lock_guard ul {_lock};
++      raise_listener_t listener;
++      {
++        std::lock_guard ul {_lock};
+ 
+-      if (!_poll_state.running() || _queue.size() >= _max_elements) {
+-        return false;
++        if (!_poll_state.running() || _queue.size() >= _max_elements) {
++          return false;
++        }
++
++        _queue.emplace_back(std::forward<Args>(args)...);
++        _poll_state.set_ready(true);
++        _cv.notify_all();
++        listener = _raise_listener;
++      }
++      if (listener) {
++        (*listener)();
+       }
+-
+-      _queue.emplace_back(std::forward<Args>(args)...);
+-      _poll_state.set_ready(true);
+-      _cv.notify_all();
+       return true;
+     }
+ 
++    /// Pyrovision: as event_t::set_raise_listener, for every item raised or replaced
++    void set_raise_listener(std::function<void()> listener) {
++      std::lock_guard ul {_lock};
++      _raise_listener = listener ? std::make_shared<const std::function<void()>>(std::move(listener)) : nullptr;
++    }
++
+     // Pyrovision: run f on the pending items under the queue's lock; f may look at them and
+     // erase some in the same step (no producer can add one in between)
+     template<class F>
+@@ -512,6 +564,7 @@ namespace safe {
+   private:
+     detail::poll_state_t _poll_state;
+     std::uint32_t _max_elements;
++    raise_listener_t _raise_listener;
+ 
+     std::mutex _lock;
+     std::condition_variable _cv;
+diff --git a/src/video.cpp b/src/video.cpp
+index 4005c03..3da290e 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -5739,11 +5739,9 @@ namespace video {
+       // avcodec-based ones) report failure and we rebuild this session by breaking out, so
+       // capture_async re-enters with config (held by reference) anew.
+       std::optional<int> latest_bitrate;
+-      while (bitrate_events->peek()) {
+-        if (auto new_bitrate = bitrate_events->pop(0ms)) {
+-          latest_bitrate = *new_bitrate;
+-        }
+-      }
++      policy::drain_ready(*bitrate_events, [&latest_bitrate](const int bitrate) {
++        latest_bitrate = bitrate;
++      });
+       if (latest_bitrate) {
+         config.bitrate = *latest_bitrate;
+         config.client_requested_bitrate = *latest_bitrate;
+@@ -5757,11 +5755,9 @@ namespace video {
+ 
+       bool requested_idr_frame = false;
+ 
+-      while (invalidate_ref_frames_events->peek()) {
+-        if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
+-          session->invalidate_ref_frames(frames->first, frames->second);
+-        }
+-      }
++      policy::drain_ready(*invalidate_ref_frames_events, [&session](const std::pair<int64_t, int64_t> &frames) {
++        session->invalidate_ref_frames(frames.first, frames.second);
++      });
+ 
+       if (idr_events->peek()) {
+         requested_idr_frame = true;
+@@ -6395,11 +6391,9 @@ namespace video {
+           if (ctx->bitrate_events->peek()) {
+             // Coalesce rapid ABR updates to the latest requested value.
+             std::optional<int> latest_bitrate;
+-            while (ctx->bitrate_events->peek()) {
+-              if (auto new_bitrate = ctx->bitrate_events->pop(0ms)) {
+-                latest_bitrate = *new_bitrate;
+-              }
+-            }
++            policy::drain_ready(*ctx->bitrate_events, [&latest_bitrate](const int bitrate) {
++              latest_bitrate = bitrate;
++            });
+             if (latest_bitrate) {
+               ctx->config.bitrate = *latest_bitrate;
+               ctx->config.client_requested_bitrate = *latest_bitrate;
+@@ -6698,11 +6692,9 @@ namespace video {
+       }
+ 
+       std::optional<int> latest_bitrate;
+-      while (bitrate_events->peek()) {
+-        if (auto new_bitrate = bitrate_events->pop(0ms)) {
+-          latest_bitrate = *new_bitrate;
+-        }
+-      }
++      policy::drain_ready(*bitrate_events, [&latest_bitrate](const int bitrate) {
++        latest_bitrate = bitrate;
++      });
+       if (latest_bitrate) {
+         config.client_requested_bitrate = std::clamp(*latest_bitrate, 0, std::max(maximum_wire_kbps, starting_wire_kbps));
+         config.bitrate = std::max(0, config.client_requested_bitrate - audio_control_reserve_kbps);
+diff --git a/src/video_policy.h b/src/video_policy.h
+index 0bdb9b4..52b56df 100644
+--- a/src/video_policy.h
++++ b/src/video_policy.h
+@@ -10,6 +10,23 @@
+ #include <utility>
+ 
+ namespace video::policy {
++  /**
++   * Pyrovision: take what a control mailbox (a safe::event_t or safe::queue_t) holds now, without
++   * waiting, oldest first. pop(0ms) gives up when the mailbox is empty or when a producer holds its
++   * lock; the loops this replaces went round again on peek() in the second case, spinning on the
++   * encode thread until the producer let go. A value still being raised is taken next frame.
++   * @return How many values were taken.
++   */
++  template<class Mailbox, class Take>
++  std::size_t drain_ready(Mailbox &mailbox, Take &&take) {
++    std::size_t taken = 0;
++    while (auto value = mailbox.pop(std::chrono::milliseconds::zero())) {
++      take(*value);
++      ++taken;
++    }
++    return taken;
++  }
++
+   template<class Queue, class Context, class ShutdownSignal, class JoinSignal>
+   bool try_admit_capture_session(
+     Queue &queue,
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1993bf0..f3c279e 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -451,6 +451,8 @@ endif()
+ 
+ sunshine_register_component(NAME test_component_stream_protocol TEST_SOURCE unit/test_stream.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp")
++sunshine_register_component(NAME test_component_pyrovision_fec_parity TEST_SOURCE unit/test_pyrovision_fec_parity.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp")
+ sunshine_register_component(NAME test_component_video_pacing TEST_SOURCE unit/test_video_pacing.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp")
+ if(SUNSHINE_TEST_ENABLE_COMPONENT)
+@@ -603,6 +605,9 @@ sunshine_register_component(NAME test_component_network_policy TEST_SOURCE unit/
+ sunshine_register_component(NAME test_component_input_validation TEST_SOURCE unit/test_input.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/input_validation_policy.cpp"
+     LINK_LIBRARIES sunshine_test_moonlight_headers)
++sunshine_register_component(NAME test_component_pyrovision_input_values TEST_SOURCE unit/test_pyrovision_input_values.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/input_validation_policy.cpp"
++    LINK_LIBRARIES sunshine_test_moonlight_headers)
+ sunshine_register_component(NAME test_component_display_device_policy TEST_SOURCE unit/test_display_device.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/display_device_policy.cpp"
+     INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}"
+@@ -976,6 +981,8 @@ endif()
+ sunshine_register_component(NAME test_component_video_policy TEST_SOURCE unit/test_video.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/video_policy.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json)
++sunshine_register_component(NAME test_component_pyrovision_control_polls TEST_SOURCE unit/test_pyrovision_control_polls.cpp
++    LINK_LIBRARIES nlohmann_json::nlohmann_json)
+ sunshine_register_component(NAME test_component_video_capture_source TEST_SOURCE unit/test_video_capture_source.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/video_policy.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json)
+diff --git a/tests/unit/test_pyrovision_control_polls.cpp b/tests/unit/test_pyrovision_control_polls.cpp
+new file mode 100644
+index 0000000..1db5381
+--- /dev/null
++++ b/tests/unit/test_pyrovision_control_polls.cpp
+@@ -0,0 +1,167 @@
++/**
++ * @file tests/unit/test_pyrovision_control_polls.cpp
++ * @brief The encode loop's control polls (runtime bitrate, reference frame invalidation) take
++ *        what is ready and never spin on a mailbox a producer holds; a raise listener tells a
++ *        consumer that waits elsewhere (the control loop, in ENet) that feedback is ready.
++ */
++#include "../tests_common.h"
++
++#include "src/thread_safe.h"
++#include "src/video_policy.h"
++
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <future>
++#include <memory>
++#include <optional>
++#include <thread>
++#include <utility>
++#include <vector>
++
++namespace {
++  /// A mailbox whose producer holds the lock: peek() says something is there, and pop(0ms)'s
++  /// try_lock fails every time (safe::event_t and safe::queue_t behave so while a raise runs)
++  struct contended_mailbox_t {
++    std::size_t pops = 0;
++
++    bool peek() const {
++      return true;
++    }
++
++    std::optional<int> pop(std::chrono::milliseconds) {
++      ++pops;
++      return std::nullopt;
++    }
++  };
++}  // namespace
++
++TEST(PyrovisionControlPolls, AContendedMailboxIsLeftForTheNextFrame) {
++  contended_mailbox_t mailbox;
++  std::vector<int> taken;
++  EXPECT_EQ(video::policy::drain_ready(mailbox, [&taken](const int value) {
++              taken.push_back(value);
++            }),
++            0u);
++  EXPECT_EQ(mailbox.pops, 1u);
++  EXPECT_TRUE(taken.empty());
++}
++
++TEST(PyrovisionControlPolls, TheOldLoopSpunOnAContendedMailbox) {
++  // What video.cpp did before: go round while peek() says there is something. With the
++  // producer holding the lock it never ends; bounded here to show it.
++  contended_mailbox_t mailbox;
++  constexpr std::size_t bound = 100000;
++  std::size_t rounds = 0;
++  while (mailbox.peek() && rounds < bound) {
++    if (auto value = mailbox.pop(std::chrono::milliseconds::zero())) {
++      break;
++    }
++    ++rounds;
++  }
++  EXPECT_EQ(rounds, bound);
++}
++
++TEST(PyrovisionControlPolls, AnEventGivesItsLatestValue) {
++  safe::event_t<int> bitrate_events;
++  bitrate_events.raise(20000);
++  bitrate_events.raise(30000);
++  std::optional<int> latest;
++  EXPECT_EQ(video::policy::drain_ready(bitrate_events, [&latest](const int bitrate) {
++              latest = bitrate;
++            }),
++            1u);
++  EXPECT_EQ(latest, 30000);
++  EXPECT_FALSE(bitrate_events.peek());
++  EXPECT_EQ(video::policy::drain_ready(bitrate_events, [](int) {
++              FAIL() << "nothing was raised";
++            }),
++            0u);
++}
++
++TEST(PyrovisionControlPolls, AQueueGivesEveryValueInOrder) {
++  safe::queue_t<std::pair<std::int64_t, std::int64_t>> invalidations;
++  invalidations.raise(1, 2);
++  invalidations.raise(5, 7);
++  std::vector<std::pair<std::int64_t, std::int64_t>> taken;
++  EXPECT_EQ(video::policy::drain_ready(invalidations, [&taken](const auto &frames) {
++              taken.push_back(frames);
++            }),
++            2u);
++  EXPECT_EQ(taken, (std::vector<std::pair<std::int64_t, std::int64_t>> {{1, 2}, {5, 7}}));
++}
++
++TEST(PyrovisionControlPolls, AStoppedMailboxGivesNothing) {
++  safe::event_t<int> bitrate_events;
++  bitrate_events.raise(20000);
++  bitrate_events.stop();
++  EXPECT_EQ(video::policy::drain_ready(bitrate_events, [](int) {}), 0u);
++}
++
++TEST(PyrovisionControlPolls, EveryRaiseOfAnEventCallsItsListener) {
++  safe::event_t<int> hdr_events;
++  std::atomic<int> woken {0};
++  hdr_events.raise(1);  // no listener yet
++  hdr_events.set_raise_listener([&woken]() {
++    ++woken;
++  });
++  hdr_events.raise(2);
++  hdr_events.raise(3);
++  EXPECT_EQ(woken, 2);
++  hdr_events.set_raise_listener({});
++  hdr_events.raise(4);
++  EXPECT_EQ(woken, 2);
++  hdr_events.set_raise_listener([&woken]() {
++    ++woken;
++  });
++  hdr_events.stop();
++  hdr_events.raise(5);  // a stopped event takes nothing and wakes nobody
++  EXPECT_EQ(woken, 2);
++}
++
++TEST(PyrovisionControlPolls, EveryItemAQueueTakesCallsItsListener) {
++  safe::queue_t<int> feedback {2};
++  std::atomic<int> woken {0};
++  feedback.set_raise_listener([&woken]() {
++    ++woken;
++  });
++  feedback.raise(1);
++  EXPECT_TRUE(feedback.try_raise(2));
++  EXPECT_EQ(woken, 2);
++  EXPECT_FALSE(feedback.try_raise(3));  // full: refused, nobody woken
++  EXPECT_EQ(woken, 2);
++  EXPECT_TRUE(feedback.raise_latest(20, [](int pending) {
++    return pending == 2;
++  }));  // replaced in place: still news
++  EXPECT_EQ(woken, 3);
++  EXPECT_FALSE(feedback.raise_latest(30, [](int) {
++    return false;
++  }));  // full and nothing to replace
++  EXPECT_EQ(woken, 3);
++  std::vector<int> taken;
++  video::policy::drain_ready(feedback, [&taken](int value) {
++    taken.push_back(value);
++  });
++  EXPECT_EQ(taken, (std::vector<int> {1, 20}));
++}
++
++TEST(PyrovisionControlPolls, TheListenerRunsOutsideTheLock) {
++  // The listener takes the item at once with a blocking pop: under the queue's lock it would
++  // wait for itself
++  struct shared_t {
++    safe::queue_t<int> feedback;
++    std::optional<int> seen;
++    std::promise<void> done;
++  };
++  const auto shared = std::make_shared<shared_t>();
++  shared->feedback.set_raise_listener([state = shared.get()]() {
++    state->seen = state->feedback.pop();
++  });
++  auto done = shared->done.get_future();
++  std::thread([shared]() {
++    shared->feedback.raise(7);
++    shared->done.set_value();
++  }).detach();  // detached: a raise that waits for itself must fail the test, not hang it
++  ASSERT_EQ(done.wait_for(std::chrono::seconds {5}), std::future_status::ready);
++  EXPECT_EQ(shared->seen, 7);
++}
+diff --git a/tests/unit/test_pyrovision_fec_parity.cpp b/tests/unit/test_pyrovision_fec_parity.cpp
+new file mode 100644
+index 0000000..66c74bf
+--- /dev/null
++++ b/tests/unit/test_pyrovision_fec_parity.cpp
+@@ -0,0 +1,100 @@
++/**
++ * @file tests/unit/test_pyrovision_fec_parity.cpp
++ * @brief A block raised to the client's minimum parity says so with a percentage the client maps
++ *        back to the parity sent, within its 8-bit field.
++ */
++#include "../tests_common.h"
++
++#include "src/stream_protocol.h"
++
++#include <cstddef>
++
++using stream::fec_parity_for_minimum;
++using stream::fec_parity_t;
++
++namespace {
++  /// What moonlight-common-c does with the percentage (RtpVideoQueue.c)
++  std::size_t client_parity(std::size_t data_shards, std::size_t percentage) {
++    return (data_shards * percentage + 99) / 100;
++  }
++
++  /// The bits the sender writes (stream.cpp: x << 12 | data_shards << 22 | percentage << 4) and
++  /// what the client reads back
++  struct fec_info_t {
++    std::size_t index, data_shards, percentage;
++  };
++
++  fec_info_t round_trip(std::size_t index, std::size_t data_shards, std::size_t percentage) {
++    const auto fec_info = static_cast<std::uint32_t>(index << 12 | data_shards << 22 | percentage << 4);
++    return {(fec_info >> 12) & 0x3FF, fec_info >> 22, (fec_info & 0xFF0) >> 4};
++  }
++}  // namespace
++
++TEST(PyrovisionFecParity, NoMinimumOrOneAlreadyMetChangesNothing) {
++  EXPECT_EQ(fec_parity_for_minimum(10, 20, 2), (fec_parity_t {2, 20}));
++  EXPECT_EQ(fec_parity_for_minimum(212, 20, 2), (fec_parity_t {43, 20}));
++  EXPECT_EQ(fec_parity_for_minimum(5, 20, 0), (fec_parity_t {1, 20}));
++  EXPECT_EQ(fec_parity_for_minimum(5, 0, 2), (fec_parity_t {0, 0}));  // no FEC
++}
++
++TEST(PyrovisionFecParity, MoonlightsMinimumOfTwoKeepsUpstreamsPercentage) {
++  // Moonlight and the TV ask for 2: upstream's values were right there, and stay
++  EXPECT_EQ(fec_parity_for_minimum(1, 20, 2), (fec_parity_t {2, 200}));
++  EXPECT_EQ(fec_parity_for_minimum(2, 20, 2), (fec_parity_t {2, 100}));
++  EXPECT_EQ(fec_parity_for_minimum(3, 20, 2), (fec_parity_t {2, 66}));
++  EXPECT_EQ(fec_parity_for_minimum(5, 20, 2), (fec_parity_t {2, 40}));
++}
++
++TEST(PyrovisionFecParity, AMinimumOfThreeOnOneShardFitsTheField) {
++  // Upstream: 300, written as 300 << 4, which the client read as 44 % on shard index 1
++  const auto old_field = round_trip(0, 1, 300);
++  EXPECT_EQ(old_field.percentage, 44u);
++  EXPECT_EQ(old_field.index, 1u);
++
++  const auto raised = fec_parity_for_minimum(1, 20, 3);
++  EXPECT_EQ(raised, (fec_parity_t {3, 201}));
++  const auto field = round_trip(0, 1, raised.percentage);
++  EXPECT_EQ(field.percentage, 201u);
++  EXPECT_EQ(field.index, 0u);
++  EXPECT_EQ(client_parity(1, field.percentage), 3u);
++}
++
++TEST(PyrovisionFecParity, AMinimumTheFieldCantDescribeGetsTheMostItCan) {
++  EXPECT_EQ(fec_parity_for_minimum(1, 20, 4), (fec_parity_t {3, 255}));
++  EXPECT_EQ(fec_parity_for_minimum(1, 20, 254), (fec_parity_t {3, 255}));
++  EXPECT_EQ(fec_parity_for_minimum(2, 20, 8), (fec_parity_t {6, 255}));
++}
++
++TEST(PyrovisionFecParity, ARoundedDownPercentageIsRoundedUp) {
++  // 100 * 4 / 201 = 1 %, which the client reads as 3 parity shards, not 4
++  EXPECT_EQ(client_parity(201, 100 * 4 / 201), 3u);
++  const auto raised = fec_parity_for_minimum(201, 1, 4);
++  EXPECT_EQ(client_parity(201, raised.percentage), raised.parity_shards);
++  EXPECT_GE(raised.parity_shards, 4u);
++}
++
++TEST(PyrovisionFecParity, EveryBlockAgreesWithTheClientAndFitsOneCode) {
++  for (std::size_t data = 1; data <= 254; ++data) {
++    for (const std::size_t percentage : {1u, 5u, 10u, 20u, 50u, 80u, 100u, 255u}) {
++      // the most data shards a block holds at this percentage (stream.cpp)
++      if (data > 255 * 100 / (100 + percentage)) {
++        continue;
++      }
++      for (std::size_t minimum = 0; minimum <= 254; ++minimum) {
++        const auto result = fec_parity_for_minimum(data, percentage, minimum);
++        ASSERT_LE(result.percentage, 255u) << data << ' ' << percentage << ' ' << minimum;
++        ASSERT_GE(result.percentage, percentage) << data << ' ' << percentage << ' ' << minimum;
++        ASSERT_EQ(client_parity(data, result.percentage), result.parity_shards) << data << ' ' << percentage << ' ' << minimum;
++        ASSERT_LE(data + result.parity_shards, 255u) << data << ' ' << percentage << ' ' << minimum;
++        // The minimum is met whenever some percentage the field holds gives it within the code
++        bool possible = false;
++        for (std::size_t p = 1; p <= 255 && !possible; ++p) {
++          possible = client_parity(data, p) >= minimum && data + client_parity(data, p) <= 255;
++        }
++        if (possible) {
++          ASSERT_GE(result.parity_shards, minimum) << data << ' ' << percentage << ' ' << minimum;
++        }
++      }
++    }
++  }
++}
+diff --git a/tests/unit/test_pyrovision_input_values.cpp b/tests/unit/test_pyrovision_input_values.cpp
+new file mode 100644
+index 0000000..3419b11
+--- /dev/null
++++ b/tests/unit/test_pyrovision_input_values.cpp
+@@ -0,0 +1,44 @@
++/**
++ * @file tests/unit/test_pyrovision_input_values.cpp
++ * @brief Queued mouse moves and scrolls merge when their sum fits 16 bits; touch, pen and motion
++ *        values must be numbers.
++ */
++#include "../tests_common.h"
++
++#include "src/input_validation_policy.h"
++
++#include <cstdint>
++#include <limits>
++#include <optional>
++
++using input::validation::all_finite;
++using input::validation::merged_delta;
++
++TEST(PyrovisionInputValues, DeltasThatFitAreMerged) {
++  // Two ordinary moves: merged (input.cpp's batch() refused exactly these before)
++  EXPECT_EQ(merged_delta(3, 4), std::optional<std::int16_t> {7});
++  EXPECT_EQ(merged_delta(-120, 120), std::optional<std::int16_t> {0});
++  EXPECT_EQ(merged_delta(-5, -7), std::optional<std::int16_t> {-12});
++  EXPECT_EQ(merged_delta(32766, 1), std::optional<std::int16_t> {32767});
++  EXPECT_EQ(merged_delta(-32767, -1), std::optional<std::int16_t> {-32768});
++}
++
++TEST(PyrovisionInputValues, DeltasThatDontFitAreSentApart) {
++  // These were merged, wrapped round: a move or scroll the other way
++  EXPECT_EQ(merged_delta(32767, 1), std::nullopt);
++  EXPECT_EQ(merged_delta(-32768, -1), std::nullopt);
++  EXPECT_EQ(merged_delta(20000, 20000), std::nullopt);
++  EXPECT_EQ(merged_delta(-20000, -20000), std::nullopt);
++}
++
++TEST(PyrovisionInputValues, OnlyNumbersAreTaken) {
++  constexpr auto nan = std::numeric_limits<float>::quiet_NaN();
++  constexpr auto inf = std::numeric_limits<float>::infinity();
++  EXPECT_TRUE(all_finite({0.0f, 0.5f, 1.0f}));
++  EXPECT_TRUE(all_finite({-1e30f, 1e30f, std::numeric_limits<float>::max()}));
++  EXPECT_TRUE(all_finite({}));
++  EXPECT_FALSE(all_finite({nan, 0.5f}));
++  EXPECT_FALSE(all_finite({0.5f, 0.5f, -nan}));
++  EXPECT_FALSE(all_finite({inf}));
++  EXPECT_FALSE(all_finite({0.0f, -inf}));
++}
+-- 
+2.56.0
+

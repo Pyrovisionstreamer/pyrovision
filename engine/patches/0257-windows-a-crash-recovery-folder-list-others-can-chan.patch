@@ -1,0 +1,628 @@
+From eb0c28db1cb44938bc917de7123f9b15e810faac Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 23:31:10 +0000
+Subject: [PATCH] windows: a crash-recovery folder list others can change is
+ reset, and the undo file gives Users nothing
+
+0254 made ProgramData\Pyrovision with SYSTEM and Administrators only
+when missing, but left the list of a folder that was already there. An
+older engine made that folder with the inherited ProgramData list, under
+which Users can create entries, and an MSI-only upgrade never runs the
+elevated setup that sets the list. A user could then put
+nvprefs_undo.json or nvcp_overrides.json there first (crash recovery
+lost) or a link the overrides write follows.
+
+pyrovision_data_dir now leaves the list only when it is protected
+(SE_DACL_PROTECTED) and no allow entry gives anyone but SYSTEM and
+Administrators a right that changes the folder (write data or add
+entries, extended attributes, attributes, delete, delete child, list,
+owner, generic write or all). Otherwise:
+- every entry of the folder must be a plain file with one name or a
+  plain folder (no reparse point), owned by SYSTEM or Administrators,
+  each opened without following a link and checked on its handle; when
+  one isn't, the folder is not changed and not used, and the caller logs
+  why (no names);
+- the protected SYSTEM and Administrators list is then set on the
+  folder through its one handle, opened with MAXIMUM_ALLOWED (all checks
+  use it too; a second open would hit a sharing violation), so
+  SetSecurityInfo does not pass it on to the entries (a hard link in the
+  folder would otherwise carry it to its target), and the list is read
+  back.
+The callers that write a recovery file log the reason of a refusal.
+https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-control
+https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-getsecuritydescriptorcontrol
+https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-setsecurityinfo
+https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew
+https://learn.microsoft.com/en-us/windows/win32/secauthz/access-mask
+https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants
+https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-getaclinformation
+https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-getace
+https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-ace_header
+https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-access_allowed_ace
+https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstfileexw
+https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findnextfilew
+
+The NVIDIA settings undo file no longer gets upstream's Users read,
+write and delete entry (relax_permissions): it keeps the folder's list.
+An undo file whose list lets another account change it (one an older
+engine left after a crash) is not applied: it is deleted through the
+checked handle, so the OpenGL present setting it held stays as the
+crashed session left it. The undo file is used only when it has one
+name (no hard link to another file).
+
+Not built or run on Windows. Covered by regression_recovery_folder_wiring
+(source checks) and test_component_nvprefs_cleanup.
+---
+ src/platform/windows/frame_limiter_nvcp.cpp   |   4 +-
+ .../windows/nvprefs/nvprefs_interface.cpp     |   4 +-
+ src/platform/windows/nvprefs/undo_file.cpp    |  70 ++----
+ src/platform/windows/protected_data_dir.h     | 238 +++++++++++++++---
+ src/platform/windows/rtss_integration.cpp     |   4 +-
+ tests/unit/test_nvprefs_cleanup.py            |   7 +-
+ .../test_pyrovision_recovery_folder_wiring.py |  61 ++++-
+ 7 files changed, 288 insertions(+), 100 deletions(-)
+
+diff --git a/src/platform/windows/frame_limiter_nvcp.cpp b/src/platform/windows/frame_limiter_nvcp.cpp
+index cbda0bc..9c9dde7 100644
+--- a/src/platform/windows/frame_limiter_nvcp.cpp
++++ b/src/platform/windows/frame_limiter_nvcp.cpp
+@@ -552,8 +552,8 @@ namespace platf::frame_limiter_nvcp {
+       const auto &file_path = *file_path_opt;
+       // Pyrovision: ProgramData\Pyrovision made with SYSTEM and Administrators only when missing,
+       // and only a real folder they own (pyrovision_data_dir), not the inherited ProgramData list
+-      if (!pyrovision::pyrovision_data_dir()) {
+-        BOOST_LOG(warning) << "NVIDIA Control Panel overrides: failed to create recovery directory, or it isn't a folder SYSTEM or Administrators own";
++      if (std::string why; !pyrovision::pyrovision_data_dir(&why)) {
++        BOOST_LOG(warning) << "NVIDIA Control Panel overrides: failed to create recovery directory, or it isn't a folder SYSTEM or Administrators own: " << why;
+         return false;
+       }
+ 
+diff --git a/src/platform/windows/nvprefs/nvprefs_interface.cpp b/src/platform/windows/nvprefs/nvprefs_interface.cpp
+index d771f90..1f0395c 100644
+--- a/src/platform/windows/nvprefs/nvprefs_interface.cpp
++++ b/src/platform/windows/nvprefs/nvprefs_interface.cpp
+@@ -188,8 +188,8 @@ namespace nvprefs {
+       if (!pimpl->undo_file) {
+         // Prepare ProgramData\Pyrovision if it doesn't exist (Pyrovision: with SYSTEM and
+         // Administrators only, and only a real folder they own, not the inherited ProgramData list)
+-        if (!pyrovision::pyrovision_data_dir()) {
+-          error_message("Couldn't create undo folder");
++        if (std::string why; !pyrovision::pyrovision_data_dir(&why)) {
++          error_message("Couldn't create undo folder: " + why);
+           return false;
+         }
+ 
+diff --git a/src/platform/windows/nvprefs/undo_file.cpp b/src/platform/windows/nvprefs/undo_file.cpp
+index e70a3d2..0a14982 100644
+--- a/src/platform/windows/nvprefs/undo_file.cpp
++++ b/src/platform/windows/nvprefs/undo_file.cpp
+@@ -6,65 +6,38 @@
+ #include "undo_file.h"
+ #include "src/platform/windows/protected_data_dir.h"
+ 
+-namespace {
+-
+-  using namespace nvprefs;
+-
+-  DWORD relax_permissions(HANDLE file_handle) {
+-    PACL old_dacl = nullptr;
+-
+-    safe_hlocal<PSECURITY_DESCRIPTOR> sd;
+-    DWORD status = GetSecurityInfo(file_handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &old_dacl, nullptr, &sd);
+-    if (status != ERROR_SUCCESS) {
+-      return status;
+-    }
+-
+-    safe_sid users_sid;
+-    SID_IDENTIFIER_AUTHORITY nt_authorithy = SECURITY_NT_AUTHORITY;
+-    if (!AllocateAndInitializeSid(&nt_authorithy, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0, &users_sid)) {
+-      return GetLastError();
+-    }
+-
+-    EXPLICIT_ACCESS ea = {};
+-    ea.grfAccessPermissions = GENERIC_READ | GENERIC_WRITE | DELETE;
+-    ea.grfAccessMode = GRANT_ACCESS;
+-    ea.grfInheritance = NO_INHERITANCE;
+-    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+-    ea.Trustee.ptstrName = (LPTSTR) users_sid.get();
+-
+-    safe_hlocal<PACL> new_dacl;
+-    status = SetEntriesInAcl(1, &ea, old_dacl, &new_dacl);
+-    if (status != ERROR_SUCCESS) {
+-      return status;
+-    }
+-
+-    status = SetSecurityInfo(file_handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, new_dacl.get(), nullptr);
+-    if (status != ERROR_SUCCESS) {
+-      return status;
+-    }
+-
+-    return 0;
+-  }
+-
+-}  // namespace
+-
+ namespace nvprefs {
+ 
+   std::optional<undo_file_t> undo_file_t::open_existing_file(std::filesystem::path file_path, bool &access_denied) {
+     undo_file_t file;
+-    // Pyrovision: opened without following a link, and used only when it is a plain file SYSTEM or
+-    // Administrators own; anyone else's (a user can create files in a ProgramData\Pyrovision an
++    // Pyrovision: opened without following a link, and used only when it is a plain file with one
++    // name (no hard link to another file) SYSTEM or Administrators own; anyone else's (a user can create files in a ProgramData\Pyrovision an
+     // older engine made with the inherited list) is left as it is and never restored or deleted
+     file.file_handle.reset(CreateFileW(file_path.c_str(), GENERIC_READ | DELETE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+     if (file.file_handle) {
+       FILE_ATTRIBUTE_TAG_INFO tag {};
++      FILE_STANDARD_INFO standard {};
+       if (!GetFileInformationByHandleEx(file.file_handle.get(), FileAttributeTagInfo, &tag, sizeof(tag)) ||
+           (tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
++          !GetFileInformationByHandleEx(file.file_handle.get(), FileStandardInfo, &standard, sizeof(standard)) || standard.NumberOfLinks != 1 ||
+           !pyrovision::detail::owned_by_system_or_administrators(file.file_handle.get())) {
+-        error_message("The undo file isn't a plain file owned by SYSTEM or Administrators; it is left as it is and not used");
++        error_message("The undo file isn't a plain file with one name owned by SYSTEM or Administrators; it is left as it is and not used");
+         access_denied = true;
+         return std::nullopt;
+       }
++      // Pyrovision: an undo file whose list lets another account change it (an older engine gave
++      // Users write and delete) may hold that account's data: it is not applied, and is deleted
++      // through this checked handle so that the next session can make a new one
++      if (!pyrovision::detail::dacl_writable_only_by_admins(file.file_handle.get())) {
++        error_message("The undo file's list lets other accounts change it (an older engine made it); it is not used and is deleted");
++        if (!file.delete_file()) {
++          error_message("Couldn't delete the undo file other accounts can change");
++          access_denied = true;
++          return std::nullopt;
++        }
++        access_denied = false;
++        return std::nullopt;
++      }
+       access_denied = false;
+       return file;
+     } else {
+@@ -79,10 +52,9 @@ namespace nvprefs {
+     file.file_handle.reset(CreateFileW(file_path.c_str(), GENERIC_WRITE | STANDARD_RIGHTS_ALL, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+ 
+     if (file.file_handle) {
+-      // give GENERIC_READ, GENERIC_WRITE and DELETE permissions to Users group
+-      if (relax_permissions(file.file_handle.get()) != 0) {
+-        error_message("Failed to relax permissions on undo file");
+-      }
++      // Pyrovision: the file keeps the folder's list (SYSTEM and Administrators only); upstream gave
++      // Users read, write and delete, so a user could rewrite it after a crash and the next start
++      // applied it as SYSTEM
+       return file;
+     } else {
+       return std::nullopt;
+diff --git a/src/platform/windows/protected_data_dir.h b/src/platform/windows/protected_data_dir.h
+index c5864b4..036c46c 100644
+--- a/src/platform/windows/protected_data_dir.h
++++ b/src/platform/windows/protected_data_dir.h
+@@ -14,6 +14,7 @@
+ #include <optional>
+ #include <sddl.h>
+ #include <string>
++#include <utility>
+ 
+ namespace pyrovision {
+   namespace detail {
+@@ -29,51 +30,216 @@ namespace pyrovision {
+     }
+ 
+     /**
+-     * @brief %ProgramData% and the folders below it, each created with SYSTEM and Administrators
+-     * only (protected) when missing, then opened without following a link: each must be a real
+-     * folder owned by SYSTEM or Administrators (a user can create folders in ProgramData first).
+-     * The last one gets the protected list again when reset_last_list is set. nullopt when any of
+-     * that fails.
++     * @brief Whether the object's DACL is protected (SE_DACL_PROTECTED: inheritable ACEs of its
++     * parent don't change it); false when the DACL can't be read, so the caller sets it.
++     * https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-control
++     * https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-getsecuritydescriptorcontrol
+      */
+-    inline std::optional<std::wstring> protected_folder(const wchar_t *const *parts, int count, bool reset_last_list) {
+-      wchar_t base[MAX_PATH];
+-      const DWORD length = GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH);
+-      if (length == 0 || length >= MAX_PATH) {
+-        return std::nullopt;
+-      }
++    inline bool dacl_protected(HANDLE handle) {
+       PSECURITY_DESCRIPTOR descriptor = nullptr;
+-      if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr)) {
+-        return std::nullopt;
++      if (GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, nullptr, &descriptor) != ERROR_SUCCESS) {
++        return false;
+       }
+-      std::wstring path = base;
+-      bool ok = true;
+-      for (int i = 0; i < count && ok; ++i) {
+-        path += L'\\';
+-        path += parts[i];
+-        SECURITY_ATTRIBUTES attributes {sizeof(attributes), descriptor, FALSE};
+-        if (!CreateDirectoryW(path.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) {
++      SECURITY_DESCRIPTOR_CONTROL control = 0;
++      DWORD revision = 0;
++      const bool is_protected = GetSecurityDescriptorControl(descriptor, &control, &revision) && (control & SE_DACL_PROTECTED);
++      LocalFree(descriptor);
++      return is_protected;
++    }
++
++    /**
++     * @brief Whether only SYSTEM and Administrators get a right that changes the object in its
++     * DACL: writing data or (a folder) adding entries, extended attributes, attributes, deleting
++     * it or its entries, its list or its owner, or the generic write and all rights; effective
++     * and inherit-only entries alike. Deny entries are skipped; a null or unreadable DACL, or an
++     * allow entry of another type (object, callback), counts as no.
++     * https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants
++     * https://learn.microsoft.com/en-us/windows/win32/secauthz/access-mask
++     * https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-getaclinformation
++     * https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-getace
++     * https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-ace_header
++     * https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-access_allowed_ace
++     */
++    inline bool dacl_writable_only_by_admins(HANDLE handle) {
++      constexpr ACCESS_MASK change_rights = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD |
++                                            DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
++      PACL dacl = nullptr;
++      PSECURITY_DESCRIPTOR descriptor = nullptr;
++      if (GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &descriptor) != ERROR_SUCCESS) {
++        return false;
++      }
++      ACL_SIZE_INFORMATION size {};
++      bool ok = dacl != nullptr && GetAclInformation(dacl, &size, sizeof(size), AclSizeInformation);
++      for (DWORD i = 0; ok && i < size.AceCount; ++i) {
++        void *ace = nullptr;
++        if (!GetAce(dacl, i, &ace)) {
+           ok = false;
+           break;
+         }
+-        HANDLE handle = CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+-        if (handle == INVALID_HANDLE_VALUE) {
++        const auto *header = static_cast<const ACE_HEADER *>(ace);
++        if (header->AceType == ACCESS_DENIED_ACE_TYPE) {
++          continue;
++        }
++        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
++          ok = false;
++          break;
++        }
++        auto *allowed = static_cast<ACCESS_ALLOWED_ACE *>(ace);
++        const PSID sid = &allowed->SidStart;
++        if ((allowed->Mask & change_rights) && !IsWellKnownSid(sid, WinLocalSystemSid) && !IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) {
++          ok = false;
++        }
++      }
++      LocalFree(descriptor);
++      return ok;
++    }
++
++    /**
++     * @brief Whether every entry of the folder at path is a plain file with one name or a plain
++     * folder (neither a reparse point), owned by SYSTEM or Administrators. Each entry is opened
++     * without following a link and checked on that handle. Listed by path: the caller holds the
++     * folder open without FILE_SHARE_DELETE, and a user can't rename or replace a folder SYSTEM or
++     * Administrators own in ProgramData. FindNextFileW's end is ERROR_NO_MORE_FILES:
++     * https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstfileexw
++     * https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findnextfilew
++     */
++    inline bool entries_are_ours(const std::wstring &path) {
++      WIN32_FIND_DATAW data {};
++      HANDLE find = FindFirstFileExW((path + L"\\*").c_str(), FindExInfoStandard, &data, FindExSearchNameMatch, nullptr, 0);
++      if (find == INVALID_HANDLE_VALUE) {
++        return false;
++      }
++      bool ok = true;
++      do {
++        const std::wstring name = data.cFileName;
++        if (name == L"." || name == L"..") {
++          continue;
++        }
++        if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
++          ok = false;
++          break;
++        }
++        HANDLE entry = CreateFileW((path + L'\\' + name).c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++        if (entry == INVALID_HANDLE_VALUE) {
+           ok = false;
+           break;
+         }
+         FILE_ATTRIBUTE_TAG_INFO tag {};
++        FILE_STANDARD_INFO standard {};
++        ok = GetFileInformationByHandleEx(entry, FileAttributeTagInfo, &tag, sizeof(tag)) && !(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
++             ((tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
++              (GetFileInformationByHandleEx(entry, FileStandardInfo, &standard, sizeof(standard)) && standard.NumberOfLinks == 1)) &&
++             owned_by_system_or_administrators(entry);
++        CloseHandle(entry);
++      } while (ok && FindNextFileW(find, &data));
++      if (ok && GetLastError() != ERROR_NO_MORE_FILES) {
++        ok = false;
++      }
++      FindClose(find);
++      return ok;
++    }
++
++    /// When protected_folder gives the last folder the protected list again.
++    enum class reset_list_e {
++      always,  ///< Every time, passed on to what is in it.
++      when_not_admin_only,  ///< Only when its list isn't protected or lets others change it; not passed on.
++    };
++
++    /**
++     * @brief %ProgramData% and the folders below it, each created with SYSTEM and Administrators
++     * only (protected) when missing, then opened without following a link: each must be a real
++     * folder owned by SYSTEM or Administrators (a user can create folders in ProgramData first).
++     * The last one gets the protected list again as reset_last_list says. With
++     * when_not_admin_only, a list that isn't protected or gives anyone but SYSTEM and
++     * Administrators a right to change the folder (an older engine made it with ProgramData's
++     * inherited list, under which Users can create entries) is replaced only when every entry in
++     * the folder passes entries_are_ours, and on the folder's one handle, opened with MAXIMUM_ALLOWED, so that
++     * SetSecurityInfo does not pass the new list on to the entries ("If the supplied handle was
++     * opened with an ACCESS_MASK value of MAXIMUM_ALLOWED, then the SetSecurityInfo function will
++     * not propagate ACEs to children"):
++     * https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-setsecurityinfo
++     * nullopt when any of that fails; why (when given) then says which step, without names.
++     */
++    inline std::optional<std::wstring> protected_folder(const wchar_t *const *parts, int count, reset_list_e reset_last_list, std::string *why) {
++      const auto refuse = [why](std::string reason) {
++        if (why) {
++          *why = std::move(reason);
++        }
++        return std::nullopt;
++      };
++      wchar_t base[MAX_PATH];
++      const DWORD length = GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH);
++      if (length == 0 || length >= MAX_PATH) {
++        return refuse("ProgramData isn't set");
++      }
++      PSECURITY_DESCRIPTOR descriptor = nullptr;
++      if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr)) {
++        return refuse("couldn't build the folder's list");
++      }
++      BOOL present = FALSE;
++      BOOL defaulted = FALSE;
++      PACL protected_list = nullptr;
++      const bool have_list = GetSecurityDescriptorDacl(descriptor, &present, &protected_list, &defaulted) && present;
++      std::string reason;
++      std::wstring path = base;
++      bool ok = have_list;
++      if (!ok) {
++        reason = "couldn't build the folder's list";
++      }
++      for (int i = 0; i < count && ok; ++i) {
++        path += L'\\';
++        path += parts[i];
++        SECURITY_ATTRIBUTES attributes {sizeof(attributes), descriptor, FALSE};
++        if (!CreateDirectoryW(path.c_str(), &attributes)) {
++          if (const DWORD error = GetLastError(); error != ERROR_ALREADY_EXISTS) {
++            ok = false;
++            reason = "couldn't make the folder (error " + std::to_string(error) + ")";
++            break;
++          }
++        }
++        // The last folder of when_not_admin_only is opened once with MAXIMUM_ALLOWED, and every check
++        // and the reset use that one handle: a second open (ReOpenFile) asking for more than this
++        // handle shares would fail with ERROR_SHARING_VIOLATION ("You cannot request an access mode
++        // that conflicts with the sharing mode ... in an open request that already has an open handle"):
++        // https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew
++        // https://learn.microsoft.com/en-us/windows/win32/secauthz/access-mask
++        const bool whole_folder = i == count - 1 && reset_last_list == reset_list_e::when_not_admin_only;
++        const DWORD access = whole_folder ? MAXIMUM_ALLOWED : READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES;
++        HANDLE handle = CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++        if (handle == INVALID_HANDLE_VALUE) {
++          const DWORD error = GetLastError();
++          ok = false;
++          reason = "couldn't open the folder (error " + std::to_string(error) + ")";
++          break;
++        }
++        FILE_ATTRIBUTE_TAG_INFO tag {};
+         ok = GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag)) && (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && owned_by_system_or_administrators(handle);
+-        if (ok && reset_last_list && i == count - 1) {
+-          BOOL present = FALSE;
+-          BOOL defaulted = FALSE;
+-          PACL dacl = nullptr;
+-          ok = GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted) && present &&
+-               SetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS;
++        if (!ok) {
++          reason = "a folder on the path is a link, not a folder, or isn't owned by SYSTEM or Administrators";
++        } else if (i == count - 1 && reset_last_list == reset_list_e::always) {
++          const DWORD error = SetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, protected_list, nullptr);
++          ok = error == ERROR_SUCCESS;
++          if (!ok) {
++            reason = "couldn't set the folder's list (error " + std::to_string(error) + ")";
++          }
++        } else if (whole_folder && !(dacl_protected(handle) && dacl_writable_only_by_admins(handle))) {
++          if (!entries_are_ours(path)) {
++            ok = false;
++            reason = "the folder's list lets other accounts add entries, and an entry in it is a link, has more than one name or isn't owned by SYSTEM or Administrators; it is left as it is until an administrator removes that entry";
++          } else {
++            // handle was opened with MAXIMUM_ALLOWED (whole_folder): the list isn't passed on
++            const DWORD error = SetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, protected_list, nullptr);
++            ok = error == ERROR_SUCCESS && dacl_protected(handle) && dacl_writable_only_by_admins(handle);
++            if (!ok) {
++              reason = "couldn't give the folder the SYSTEM and Administrators list (error " + std::to_string(error) + ")";
++            }
++          }
+         }
+         CloseHandle(handle);
+       }
+       LocalFree(descriptor);
+       if (!ok) {
+-        return std::nullopt;
++        return refuse(reason);
+       }
+       return path;
+     }
+@@ -88,19 +254,23 @@ namespace pyrovision {
+    */
+   inline std::optional<std::wstring> protected_data_dir() {
+     const wchar_t *parts[] = {L"Pyrovision", L"Engine"};
+-    return detail::protected_folder(parts, 2, true);
++    return detail::protected_folder(parts, 2, detail::reset_list_e::always, nullptr);
+   }
+ 
+   /**
+    * @brief %ProgramData%\Pyrovision, the folder of the engine's crash-recovery files (NVIDIA
+    * settings undo, NVIDIA Control Panel overrides), made when missing with SYSTEM and
+    * Administrators only, then opened without following a link: it must be a real folder owned by
+-   * SYSTEM or Administrators. Its list is left as it is (the setup sets it). nullopt when any of
+-   * that fails: the caller then writes nothing there.
++   * SYSTEM or Administrators. A protected list that lets only SYSTEM and Administrators change the
++   * folder (the setup's) is left as it is. Another list (an older engine made the folder with the
++   * inherited ProgramData list, under which Users can create entries) is replaced by SYSTEM and
++   * Administrators only, protected, without passing it on to the entries, and only when every
++   * entry is a plain file or folder SYSTEM or Administrators own (protected_folder). nullopt when
++   * any of that fails: the caller then writes nothing there, and logs why (no names in it).
+    */
+-  inline std::optional<std::wstring> pyrovision_data_dir() {
++  inline std::optional<std::wstring> pyrovision_data_dir(std::string *why = nullptr) {
+     const wchar_t *parts[] = {L"Pyrovision"};
+-    return detail::protected_folder(parts, 1, false);
++    return detail::protected_folder(parts, 1, detail::reset_list_e::when_not_admin_only, why);
+   }
+ 
+   /**
+diff --git a/src/platform/windows/rtss_integration.cpp b/src/platform/windows/rtss_integration.cpp
+index ea2e262..bf73508 100644
+--- a/src/platform/windows/rtss_integration.cpp
++++ b/src/platform/windows/rtss_integration.cpp
+@@ -369,8 +369,8 @@ namespace platf {
+       const auto &file_path = *file_path_opt;
+       // Pyrovision: ProgramData\Pyrovision made with SYSTEM and Administrators only when missing,
+       // and only a real folder they own (pyrovision_data_dir), not the inherited ProgramData list
+-      if (!pyrovision::pyrovision_data_dir()) {
+-        BOOST_LOG(warning) << "RTSS overrides: failed to create recovery directory, or it isn't a folder SYSTEM or Administrators own";
++      if (std::string why; !pyrovision::pyrovision_data_dir(&why)) {
++        BOOST_LOG(warning) << "RTSS overrides: failed to create recovery directory, or it isn't a folder SYSTEM or Administrators own: " << why;
+         return false;
+       }
+ 
+diff --git a/tests/unit/test_nvprefs_cleanup.py b/tests/unit/test_nvprefs_cleanup.py
+index 433b7e1..afbdd6e 100644
+--- a/tests/unit/test_nvprefs_cleanup.py
++++ b/tests/unit/test_nvprefs_cleanup.py
+@@ -69,10 +69,13 @@ template<class Char> bool CreateDirectoryW(const Char *name, void *) { return fs
+ int GetLastError() { return ERROR_ALREADY_EXISTS; }
+ // 0254: the folder is made through protected_data_dir.h's helper (SYSTEM and Administrators only on Windows)
+ namespace pyrovision {
+-  std::optional<std::wstring> pyrovision_data_dir() {
++  std::optional<std::wstring> pyrovision_data_dir(std::string *why = nullptr) {
+     std::error_code ec;
+     fs::create_directory(program_data / "Pyrovision", ec);
+-    if (ec) { return std::nullopt; }
++    if (ec) {
++      if (why) { *why = "fixture"; }
++      return std::nullopt;
++    }
+     return (program_data / "Pyrovision").wstring();
+   }
+ }
+diff --git a/tests/unit/test_pyrovision_recovery_folder_wiring.py b/tests/unit/test_pyrovision_recovery_folder_wiring.py
+index 59adfec..0c33316 100644
+--- a/tests/unit/test_pyrovision_recovery_folder_wiring.py
++++ b/tests/unit/test_pyrovision_recovery_folder_wiring.py
+@@ -5,10 +5,16 @@ Source checks (the Windows sources are not built on Linux):
+ - ProgramData\\Pyrovision is made through pyrovision_data_dir() (SYSTEM and Administrators only,
+   and only a real folder they own), never with the inherited ProgramData list: no
+   CreateDirectoryW(..., nullptr) in nvprefs and no create_directories in the NVIDIA Control Panel
+-  overrides.
++  overrides. A ProgramData\\Pyrovision an older engine made with the inherited list gets the
++  protected list (0257); a protected list (the setup's) is left as it is.
+ - A recovery file is used only when it is a plain file SYSTEM or Administrators own: the NVIDIA
+   settings undo file is opened without following a link and its owner checked, and the overrides
+-  file is checked before it is read.
++  file is checked before it is read. The undo file gives Users no access, and one whose list lets
++  others change it (an older engine's) is not applied but deleted through its handle (0257).
++- A folder list that isn't protected or lets others change it is replaced only when every entry
++  is a plain file with one name or a plain folder SYSTEM or Administrators own, without passing
++  the list on (the folder's one handle is opened with MAXIMUM_ALLOWED), and the refusal's reason is
++  logged (0257). The undo file is used only when it has one name (0257).
+ - pyrovision-app.ps1 moves no crash-recovery file out of ProgramData\\Sunshine (another host's
+   may be there under the same names).
+ """
+@@ -38,12 +44,42 @@ def body(text, start, end):
+ 
+ helper = read("src/platform/windows/protected_data_dir.h")
+ check('L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"' in helper, "the protected descriptor is SYSTEM and Administrators only")
+-made = body(helper, "inline std::optional<std::wstring> pyrovision_data_dir()", "\n  }")
+-check('{L"Pyrovision"}' in made and "protected_folder(parts, 1, false)" in made,
+-      "pyrovision_data_dir makes ProgramData\\Pyrovision protected and leaves its list as the setup sets it")
++made = body(helper, "inline std::optional<std::wstring> pyrovision_data_dir(std::string *why = nullptr)", "\n  }")
++check('{L"Pyrovision"}' in made and "protected_folder(parts, 1, detail::reset_list_e::when_not_admin_only, why)" in made,
++      "pyrovision_data_dir makes ProgramData\\Pyrovision protected and resets only a list others can change (0257)")
+ engine = body(helper, "inline std::optional<std::wstring> protected_data_dir()", "\n  }")
+-check('{L"Pyrovision", L"Engine"}' in engine and "protected_folder(parts, 2, true)" in engine,
++check('{L"Pyrovision", L"Engine"}' in engine and "protected_folder(parts, 2, detail::reset_list_e::always, nullptr)" in engine,
+       "protected_data_dir still resets ProgramData\\Pyrovision\\Engine's list")
++protected = body(helper, "inline bool dacl_protected(HANDLE handle)", "\n    }\n")
++check("DACL_SECURITY_INFORMATION" in protected and "GetSecurityDescriptorControl(descriptor, &control, &revision)" in protected
++      and "(control & SE_DACL_PROTECTED)" in protected and "LocalFree(descriptor);" in protected,
++      "a folder's list counts as protected only when SE_DACL_PROTECTED is set (0257)")
++folder = body(helper, "inline std::optional<std::wstring> protected_folder(", "\n    }\n  }  // namespace detail")
++check("i == count - 1 && reset_last_list == reset_list_e::always" in folder
++      and "whole_folder && !(dacl_protected(handle) && dacl_writable_only_by_admins(handle))" in folder,
++      "protected_folder resets the last folder's list always, or when it isn't protected or lets others change it (0257)")
++when = body(folder, "!(dacl_protected(handle) && dacl_writable_only_by_admins(handle))", "CloseHandle(handle);\n      }")
++check(when.find("entries_are_ours(path)") >= 0 and when.find("entries_are_ours(path)") < when.find("SetSecurityInfo(")
++      and "SetSecurityInfo(handle," in when and "ReOpenFile(" not in folder
++      and "const bool whole_folder = i == count - 1 && reset_last_list == reset_list_e::when_not_admin_only;" in folder
++      and "const DWORD access = whole_folder ? MAXIMUM_ALLOWED : READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES;" in folder
++      and "CreateFileW(path.c_str(), access," in folder
++      and "ok = error == ERROR_SUCCESS && dacl_protected(handle) && dacl_writable_only_by_admins(handle);" in when,
++      "an inherited list is replaced only after every entry passed, on the folder's one MAXIMUM_ALLOWED handle (no propagation, no second open), and checked after (0257)")
++check("return refuse(reason);" in folder and "std::string *why" in folder,
++      "protected_folder says why it refused")
++admins = body(helper, "inline bool dacl_writable_only_by_admins(HANDLE handle)", "\n    }\n")
++check("FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD" in admins
++      and "DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL" in admins
++      and "dacl != nullptr && GetAclInformation(dacl, &size, sizeof(size), AclSizeInformation)" in admins
++      and "header->AceType != ACCESS_ALLOWED_ACE_TYPE" in admins and "WinLocalSystemSid" in admins
++      and "WinBuiltinAdministratorsSid" in admins and "LocalFree(descriptor);" in admins,
++      "a list counts as admin-only when no allow entry gives a change right to anyone but SYSTEM and Administrators (0257)")
++entries = body(helper, "inline bool entries_are_ours(const std::wstring &path)", "\n    }\n")
++check("FILE_ATTRIBUTE_REPARSE_POINT" in entries and "FILE_FLAG_OPEN_REPARSE_POINT" in entries
++      and "standard.NumberOfLinks == 1" in entries and "owned_by_system_or_administrators(entry)" in entries
++      and "GetLastError() != ERROR_NO_MORE_FILES" in entries and "FindClose(find);" in entries,
++      "every entry is checked: no reparse point, one name for a file, owned by SYSTEM or Administrators (0257)")
+ owned = body(helper, "inline HANDLE open_owned_file(", "\n  }\n")
+ check("FILE_FLAG_OPEN_REPARSE_POINT" in owned and "FILE_ATTRIBUTE_REPARSE_POINT" in owned and
+       "standard.NumberOfLinks == 1" in owned and "owned_by_system_or_administrators(handle)" in owned,
+@@ -57,18 +93,25 @@ check("open_owned_file(path)" in delete_owned and "SetFileInformationByHandle(ha
+ 
+ nvprefs = read("src/platform/windows/nvprefs/nvprefs_interface.cpp")
+ check("CreateDirectoryW(" not in nvprefs, "nvprefs creates no folder with the inherited list")
+-check("pyrovision::pyrovision_data_dir()" in nvprefs, "nvprefs makes its folder through pyrovision_data_dir")
++check("pyrovision::pyrovision_data_dir(&why)" in nvprefs, "nvprefs makes its folder through pyrovision_data_dir")
+ 
+ undo = read("src/platform/windows/nvprefs/undo_file.cpp")
+ opened = body(undo, "undo_file_t::open_existing_file", "undo_file_t::create_new_file")
+ check("FILE_FLAG_OPEN_REPARSE_POINT" in opened, "the undo file is opened without following a link")
+ check("owned_by_system_or_administrators(file.file_handle.get())" in opened and "return std::nullopt;" in opened,
+       "an undo file SYSTEM or Administrators don't own is not used")
++check("relax_permissions" not in undo and "DOMAIN_ALIAS_RID_USERS" not in undo,
++      "the undo file gives Users no access (upstream's relax_permissions is gone, 0257)")
++permissive = body(opened, "if (!pyrovision::detail::dacl_writable_only_by_admins(file.file_handle.get())) {", "access_denied = false;\n      return file;")
++check("standard.NumberOfLinks != 1" in opened and opened.find("standard.NumberOfLinks != 1") < opened.find("return file;"),
++      "the undo file is used only when it has one name (no hard link) (0257)")
++check(permissive != "" and "file.delete_file()" in permissive and "return std::nullopt;" in permissive and "remove(" not in permissive,
++      "an undo file others can change is not applied and is deleted through its handle (0257)")
+ 
+ nvcp = read("src/platform/windows/frame_limiter_nvcp.cpp")
+ check("create_directories(" not in nvcp, "the overrides make no folder with the inherited list")
+ write = body(nvcp, "bool write_overrides_file(", "std::ofstream out(")
+-check("pyrovision::pyrovision_data_dir()" in write and "return false;" in write,
++check("pyrovision::pyrovision_data_dir(&why)" in write and "return false;" in write,
+       "the overrides file is written only in a folder pyrovision_data_dir made or checked")
+ read_file = body(nvcp, "std::optional<restore_info_t> read_overrides_file()", "nlohmann::json j;")
+ check("pyrovision::pyrovision_data_dir()" in read_file and "pyrovision::read_owned_file(" in read_file
+@@ -84,7 +127,7 @@ check("if (g_recovery_file_owned) {\n        delete_overrides_file();" in stop,
+ 
+ rtss = read("src/platform/windows/rtss_integration.cpp")
+ rtss_write = body(rtss, "bool write_overrides_file(const recovery_snapshot_t &snapshot)", "nlohmann::json j;")
+-check("pyrovision::pyrovision_data_dir()" in rtss_write and "return false;" in rtss_write and "create_directories(" not in rtss_write,
++check("pyrovision::pyrovision_data_dir(&why)" in rtss_write and "return false;" in rtss_write and "create_directories(" not in rtss_write,
+       "the RTSS overrides file is written only in a folder pyrovision_data_dir made or checked")
+ rtss_temp = body(rtss, "const fs::path temporary_path =", "return true;\n    }")
+ check("CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT" in rtss_temp and "ERROR_FILE_EXISTS" in rtss_temp
+-- 
+2.56.1
+

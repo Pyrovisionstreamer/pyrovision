@@ -1,0 +1,63 @@
+From b4247e36dcc6d17e7b2a30e8d9e6d6a9bac85317 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 10:39:11 +0000
+Subject: [PATCH] packaging: the state move renames through
+ NtSetInformationFile
+
+MoveFolder (0093) renames the checked handle with FILE_RENAME_INFO whose RootDirectory is the new
+parent's handle; kernel32's SetFileInformationByHandle(FileRenameInfo) refuses a RootDirectory
+with ERROR_INVALID_PARAMETER, so every same-drive upgrade from r24 failed in PvMoveEngineState
+("moving C:\Program Files\Pyrovision\Engine\config to C:\Program Files\Pyrovision\config: The
+parameter is incorrect") and rolled back. NtSetInformationFile(FileRenameInformation) takes the
+same buffer; its NTSTATUS goes through RtlNtStatusToDosError, so ERROR_NOT_SAME_DEVICE still
+reaches the caller (VM 0020 section A).
+---
+ packaging/windows/safe-fs/PyrovisionSafeFs.cs | 11 +++++++++--
+ tests/unit/test_windows_installer_policy.py   |  2 +-
+ 2 files changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/packaging/windows/safe-fs/PyrovisionSafeFs.cs b/packaging/windows/safe-fs/PyrovisionSafeFs.cs
+index 3288431..e8c4735 100644
+--- a/packaging/windows/safe-fs/PyrovisionSafeFs.cs
++++ b/packaging/windows/safe-fs/PyrovisionSafeFs.cs
+@@ -95,6 +95,11 @@ namespace Pyrovision {
+     [DllImport("ntdll.dll")]
+     static extern int RtlNtStatusToDosError(int status);
+ 
++    // FileRenameInformation (10): kernel32's SetFileInformationByHandle(FileRenameInfo) refuses a
++    // RootDirectory (ERROR_INVALID_PARAMETER), so a rename into a folder held by its handle goes here
++    [DllImport("ntdll.dll")]
++    static extern int NtSetInformationFile(SafeFileHandle handle, out IO_STATUS_BLOCK status, IntPtr buffer, uint length, int infoClass);
++
+     // The Win32 code stays in HResult (0x8007xxxx), so a caller can tell ERROR_NOT_SAME_DEVICE apart
+     static IOException Fail(string what, int error) {
+       return new IOException(what + ": " + new Win32Exception(error).Message, unchecked((int)0x80070000) | (error & 0xFFFF));
+@@ -441,8 +446,10 @@ namespace Pyrovision {
+             Marshal.WriteIntPtr(buffer, 8, parent.DangerousGetHandle());
+             Marshal.WriteInt32(buffer, 16, text.Length);
+             Marshal.Copy(text, 0, new IntPtr(buffer.ToInt64() + 20), text.Length);
+-            if (!SetFileInformationByHandle(source, FileRenameInfo, buffer, (uint)size)) {
+-              throw Fail("moving " + full + " to " + Full(toParent) + "\\" + name, Marshal.GetLastWin32Error());
++            IO_STATUS_BLOCK status;
++            int result = NtSetInformationFile(source, out status, buffer, (uint)size, 10);  // FileRenameInformation
++            if (result != 0) {
++              throw Fail("moving " + full + " to " + Full(toParent) + "\\" + name, RtlNtStatusToDosError(result));
+             }
+           } finally {
+             if (added) parent.DangerousRelease();
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index 7f04832..c0cb818 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -984,7 +984,7 @@ def one_install_review():
+     mover_cs = re.search(r"public static void MoveFolder\(.*?\n    \}\n", safe, re.S)
+     mover_cs = mover_cs.group(0) if mover_cs else ""
+     order = ["OpenFolderFor(full, DELETE | READ_CONTROL)", "FindLinkOrStranger(source, full, false)", "OpenFolder(toParent)",
+-             "SetFileInformationByHandle(source, FileRenameInfo, buffer, (uint)size)"]
++             "NtSetInformationFile(source, out status, buffer, (uint)size, 10)"]
+     check(all(x in mover_cs for x in order) and [mover_cs.index(x) for x in order] == sorted(mover_cs.index(x) for x in order),
+           "the same-drive move: one handle opened, looked at for links, and that handle renamed into the install folder's handle")
+     check("unchecked((int)0x80070000) | (error & 0xFFFF)" in safe, "a failed rename keeps its Win32 code (ERROR_NOT_SAME_DEVICE falls back to the copy)")
+-- 
+2.56.0
+

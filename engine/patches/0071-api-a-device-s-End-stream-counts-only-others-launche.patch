@@ -1,0 +1,370 @@
+From 0f2c2ff95a2e42ad888ccc5148d9341f77998143 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 15:14:22 +0000
+Subject: [PATCH 71/72] api: a device's End stream counts only others'
+ launches, and decides again
+
+Review of 0070. The scoped close treated any pending launch or starting
+stream as another device's, the asking client's own included, so a lone TV
+that was reconnecting, or whose stream was still starting, got "device" and
+the game kept running with nobody. The RTSP server now knows whose each
+startup is (as each admitted launch already did) and
+has_pending_launch_or_startup_from_others leaves the asking client's own
+out; one without a uuid counts as another's. After disconnecting the asking
+client the close decides again, as /cancel does: when the others ended
+meanwhile it ends the app (pyrovision_close_app::run_scoped).
+
+Test: test_component_pyrovision_close_app (OnlyAnotherClientsLaunchIsAnotherClients,
+TheLastOneLeavingMeanwhileEndsTheApp, AnotherClientStillStreamingKeepsTheApp).
+---
+ src/nvhttp.cpp                           | 62 ++++++++++++++---------
+ src/pyrovision_close_app.h               | 25 +++++++++
+ src/rtsp.cpp                             | 64 ++++++++++++++++++++----
+ src/rtsp.h                               |  6 +++
+ tests/unit/test_pyrovision_close_app.cpp | 49 ++++++++++++++++++
+ 5 files changed, 173 insertions(+), 33 deletions(-)
+
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 5dde36a..94144ca 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -7318,36 +7318,52 @@ namespace nvhttp {
+     // As /cancel: one stream operation at a time, so no /launch or /resume runs between the
+     // decision and what it ends
+     std::lock_guard launch_lock {launch_request_mutex};
+-    std::vector<pyrovision_cancel::session_t> sessions;
+-    for (const auto &info : stream::get_all_session_info()) {
+-      sessions.push_back({info.client_uuid, info.state});
+-    }
+-    const auto ended = pyrovision_close_app::scope(client_uuid, sessions, rtsp_stream::has_pending_launch_or_startup(), config::sunshine.cancel_ends_shared_stream);
+-    if (ended == pyrovision_close_app::ended_e::device) {
+-      BOOST_LOG(info) << "End stream for client "sv << client_uuid << " while "sv
+-                      << pyrovision_cancel::other_active_sessions(client_uuid, sessions)
+-                      << " other session(s) stream or a launch waits: disconnecting only that client"sv;
+-      (void) disconnect_client(client_uuid);
+-      return ended;
+-    }
+-    pyrovision_close_app::run(
+-      []() {
+-        // Synchronous: the sessions have joined when it returns
+-        rtsp_stream::terminate_sessions();
++    bool decided = false;
++    return pyrovision_close_app::run_scoped(
++      [&client_uuid, &decided]() {
++        std::vector<pyrovision_cancel::session_t> sessions;
++        for (const auto &info : stream::get_all_session_info()) {
++          sessions.push_back({info.client_uuid, info.state});
++        }
++        // Only another client's admitted launch or starting stream counts: the asking client's
++        // own (a reconnect, a stream still starting) isn't someone else's work
++        const auto ended = pyrovision_close_app::scope(client_uuid, sessions, rtsp_stream::has_pending_launch_or_startup_from_others(client_uuid), config::sunshine.cancel_ends_shared_stream);
++        if (ended == pyrovision_close_app::ended_e::device) {
++          BOOST_LOG(info) << "End stream for client "sv << client_uuid << ": "sv
++                          << pyrovision_cancel::other_active_sessions(client_uuid, sessions)
++                          << " other session(s) stream, or another client's launch waits: "sv
++                          << (decided ? "only that client ended"sv : "disconnecting only that client"sv);
++        } else if (decided) {
++          BOOST_LOG(info) << "No other client streams any more: ending the app as the last client's Quit does"sv;
++        }
++        decided = true;
++        return ended;
+       },
+-      []() {
+-        return proc::proc.running() > 0;
+-      },
+-      []() {
+-        proc::proc.terminate();
++      [&client_uuid]() {
++        // Then decided again, as cancel() does: the others may have ended meanwhile (their own
++        // Quit waits for this lock), and the app mustn't keep running with nobody
++        (void) disconnect_client(client_uuid);
+       },
+       []() {
++        pyrovision_close_app::run(
++          []() {
++            // Synchronous: the sessions have joined when it returns
++            rtsp_stream::terminate_sessions();
++          },
++          []() {
++            return proc::proc.running() > 0;
++          },
++          []() {
++            proc::proc.terminate();
++          },
++          []() {
+ #if defined(_WIN32) || defined(__linux__)
+-        cleanup_virtual_display_if_idle();
++            cleanup_virtual_display_if_idle();
+ #endif
++          }
++        );
+       }
+     );
+-    return ended;
+   }
+ 
+   bool disconnect_client(const std::string &uuid) {
+diff --git a/src/pyrovision_close_app.h b/src/pyrovision_close_app.h
+index 4ac1a5b..2ec1b21 100644
+--- a/src/pyrovision_close_app.h
++++ b/src/pyrovision_close_app.h
+@@ -47,6 +47,31 @@ namespace pyrovision_close_app {
+     return ended_e::all;
+   }
+ 
++  /**
++   * Whether a pending launch or starting stream of @p client belongs to someone other than the
++   * asking client (one without a uuid can't be told apart, so it counts as another).
++   */
++  inline bool another_client(std::string_view asking, std::string_view client) {
++    return client.empty() || client != asking;
++  }
++
++  /**
++   * A scoped close: when @p decide says `device`, disconnect the asking client, then decide again
++   * (the others may have ended meanwhile, as `/cancel` does) and end everything if it now says
++   * `all`. Returns what was ended.
++   */
++  template<class Decide, class Disconnect, class EndAll>
++  ended_e run_scoped(Decide &&decide, Disconnect &&disconnect, EndAll &&end_all) {
++    if (decide() == ended_e::device) {
++      disconnect();
++      if (decide() == ended_e::device) {
++        return ended_e::device;
++      }
++    }
++    end_all();
++    return ended_e::all;
++  }
++
+   /**
+    * @param end_streams Ends every stream and waits for them (`rtsp_stream::terminate_sessions`).
+    * @param app_running Whether an app still runs (it may have ended meanwhile).
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index 0e28ce4..854f6b3 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -39,6 +39,7 @@ extern "C" {
+ #include "input.h"
+ #include "logging.h"
+ #include "network.h"
++#include "pyrovision_close_app.h"
+ #include "nvhttp.h"
+ #include "pyrowave_protocol.h"
+ #include "pyrowave_bandwidth.h"
+@@ -862,6 +863,7 @@ namespace rtsp_stream {
+     template<class Function>
+     void run_startup(
+       std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes,
++      const std::string &client_uuid,
+       Function &&fn
+     ) {
+       if (stopping.load(std::memory_order_acquire)) {
+@@ -869,27 +871,39 @@ namespace rtsp_stream {
+       }
+ 
+       startup_tasks.fetch_add(1, std::memory_order_acq_rel);
++      {
++        // Pyrovision: whose stream is starting (has_pending_launch_or_startup_from_others)
++        std::lock_guard<std::mutex> lock(startup_clients_mutex);
++        startup_clients.insert(client_uuid);
++      }
+       try {
+-        startup_pool.push([this, task = std::forward<Function>(fn), virtual_display_guid_bytes]() mutable {
++        startup_pool.push([this, task = std::forward<Function>(fn), virtual_display_guid_bytes, client_uuid]() mutable {
+           try {
+             task();
+           } catch (...) {
+-            finish_startup(virtual_display_guid_bytes);
++            finish_startup(virtual_display_guid_bytes, client_uuid);
+             throw;
+           }
+         });
+       } catch (...) {
+-        finish_startup(virtual_display_guid_bytes);
++        finish_startup(virtual_display_guid_bytes, client_uuid);
+         throw;
+       }
+     }
+ 
+     void finish_startup(
+-      std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes
++      std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes,
++      const std::string &client_uuid
+     ) {
+       stream::session::cleanup_reservation_t cleanup_reservation;
+       std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex());
+       startup_tasks.fetch_sub(1, std::memory_order_acq_rel);
++      {
++        std::lock_guard<std::mutex> lock(startup_clients_mutex);
++        if (const auto it = startup_clients.find(client_uuid); it != startup_clients.end()) {
++          startup_clients.erase(it);
++        }
++      }
+       const stream::session::shared_runtime_finalize_context_t finalize_context {
+         .virtual_display_guid_bytes = virtual_display_guid_bytes,
+       };
+@@ -1042,6 +1056,28 @@ namespace rtsp_stream {
+       return has_pending_launch || startup_count() > 0;
+     }
+ 
++    /**
++     * Pyrovision: whether a launch was admitted, or a stream is starting, for a client other
++     * than @p client_uuid (one without a uuid counts as another). The asking client's own
++     * reconnect or start isn't another device's work.
++     */
++    bool has_pending_launch_or_startup_from_others(std::string_view client_uuid) {
++      {
++        std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
++        const auto now = std::chrono::steady_clock::now();
++        for (const auto &entry : _launch_sessions) {
++          if (entry.session && entry.expires_at > now &&
++              pyrovision_close_app::another_client(client_uuid, entry.session->client_uuid)) {
++            return true;
++          }
++        }
++      }
++      std::lock_guard<std::mutex> lock(startup_clients_mutex);
++      return std::any_of(startup_clients.begin(), startup_clients.end(), [client_uuid](const std::string &starting) {
++        return pyrovision_close_app::another_client(client_uuid, starting);
++      });
++    }
++
+     bool has_launch_session(uint32_t id, std::string_view unique_id) {
+       std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
+       const auto now = std::chrono::steady_clock::now();
+@@ -1755,6 +1791,9 @@ namespace rtsp_stream {
+     boost::asio::steady_timer raised_timer {io_context};
+     thread_pool_util::ThreadPool startup_pool;
+     std::atomic_int startup_tasks {0};
++    // Pyrovision: the client of each startup counted in startup_tasks
++    std::mutex startup_clients_mutex;
++    std::multiset<std::string> startup_clients;
+     std::atomic_bool stopping {false};
+ 
+     std::shared_ptr<socket_t> next_socket;
+@@ -1784,6 +1823,10 @@ namespace rtsp_stream {
+     return server.has_pending_launch_or_startup();
+   }
+ 
++  bool has_pending_launch_or_startup_from_others(std::string_view client_uuid) {
++    return server.has_pending_launch_or_startup_from_others(client_uuid);
++  }
++
+   void set_vulkan_hdr_layer_pending_stream(bool active) {
+     server.set_pending_vulkan_hdr_layer_stream(active);
+   }
+@@ -2582,6 +2625,7 @@ namespace rtsp_stream {
+       auto launch_session = session->clone_for_startup();
+       server->run_startup(
+         launch_session->virtual_display_guid_bytes,
++        client_uuid,
+         [server, socket = std::move(socket), session = std::move(session), launch_session, config = std::move(config), remote_address = std::move(remote_address), client_uuid, sequence_number]() mutable {
+         // Apply deferred updates and take the hot-apply gate on the startup worker so
+         // display/config churn cannot stall the RTSP io_context.
+@@ -2589,9 +2633,9 @@ namespace rtsp_stream {
+         if (!server->has_launch_session(launch_session->id, launch_session->unique_id)) {
+           // The launch may have timed out or been canceled while this worker
+           // waited for lifecycle ownership. Never resurrect that stale request.
+-          server->post([server, socket = std::move(socket), session = std::move(session), sequence_number, virtual_display_guid_bytes = launch_session->virtual_display_guid_bytes]() mutable {
+-            auto fg = util::fail_guard([server, virtual_display_guid_bytes]() {
+-              server->finish_startup(virtual_display_guid_bytes);
++          server->post([server, socket = std::move(socket), session = std::move(session), sequence_number, virtual_display_guid_bytes = launch_session->virtual_display_guid_bytes, client_uuid]() mutable {
++            auto fg = util::fail_guard([server, virtual_display_guid_bytes, client_uuid]() {
++              server->finish_startup(virtual_display_guid_bytes, client_uuid);
+             });
+             OPTION_ITEM completion_option {};
+             completion_option.option = const_cast<char *>("CSeq");
+@@ -2645,9 +2689,9 @@ namespace rtsp_stream {
+         // scope. A failed start can hold the last reference, and ~session_t may then run
+         // end_broadcast(), which joins a control thread that itself waits on this gate.
+         lifecycle_lock.unlock();
+-        server->post([server, socket = std::move(socket), session = std::move(session), sequence_number, startup_failed, startup_status, startup_error = std::move(startup_error), virtual_display_guid_bytes = launch_session->virtual_display_guid_bytes]() mutable {
+-          auto fg = util::fail_guard([server, virtual_display_guid_bytes]() {
+-            server->finish_startup(virtual_display_guid_bytes);
++        server->post([server, socket = std::move(socket), session = std::move(session), sequence_number, startup_failed, startup_status, startup_error = std::move(startup_error), virtual_display_guid_bytes = launch_session->virtual_display_guid_bytes, client_uuid]() mutable {
++          auto fg = util::fail_guard([server, virtual_display_guid_bytes, client_uuid]() {
++            server->finish_startup(virtual_display_guid_bytes, client_uuid);
+           });
+           OPTION_ITEM completion_option {};
+           completion_option.option = const_cast<char *>("CSeq");
+diff --git a/src/rtsp.h b/src/rtsp.h
+index 3f8111e..a9f60dc 100644
+--- a/src/rtsp.h
++++ b/src/rtsp.h
+@@ -336,6 +336,12 @@ namespace rtsp_stream {
+    */
+   bool has_pending_launch_or_startup();
+ 
++  /**
++   * @brief Pyrovision: whether a launch or startup is pending for a client other than
++   *        @p client_uuid (one without a uuid counts as another).
++   */
++  bool has_pending_launch_or_startup_from_others(std::string_view client_uuid);
++
+   /**
+    * @brief Publish whether an HDR stream launch is pending before the RTSP session is active.
+    *
+diff --git a/tests/unit/test_pyrovision_close_app.cpp b/tests/unit/test_pyrovision_close_app.cpp
+index 556df51..314baad 100644
+--- a/tests/unit/test_pyrovision_close_app.cpp
++++ b/tests/unit/test_pyrovision_close_app.cpp
+@@ -96,6 +96,55 @@ TEST(PyrovisionCloseApp, ASecondClientArrivingKeepsItsStream) {
+   EXPECT_EQ(scope("tv", {{"tv", "running"}, {"phone", "running"}}, true, true), ended_e::all);
+ }
+ 
++TEST(PyrovisionCloseApp, OnlyAnotherClientsLaunchIsAnotherClients) {
++  // A lone TV reconnecting, or its stream still starting: its own, so its End stream ends all
++  EXPECT_FALSE(pyrovision_close_app::another_client("tv", "tv"));
++  EXPECT_EQ(scope("tv", {{"tv", "running"}}, pyrovision_close_app::another_client("tv", "tv")), ended_e::all);
++  EXPECT_TRUE(pyrovision_close_app::another_client("tv", "phone"));
++  // A launch without a client uuid can't be told apart: someone else's
++  EXPECT_TRUE(pyrovision_close_app::another_client("tv", ""));
++}
++
++TEST(PyrovisionCloseApp, TheLastOneLeavingMeanwhileEndsTheApp) {
++  // The phone streamed when the TV's End stream was decided; by the time the TV is
++  // disconnected, the phone has ended too: decided again, nobody is left, the app ends
++  std::vector<std::string> steps;
++  bool phone = true;
++  const auto ended = pyrovision_close_app::run_scoped(
++    [&]() {
++      steps.push_back("decide");
++      return phone ? ended_e::device : ended_e::all;
++    },
++    [&]() {
++      steps.push_back("disconnect tv");
++      phone = false;
++    },
++    [&]() {
++      steps.push_back("end all");
++    }
++  );
++  EXPECT_EQ(ended, ended_e::all);
++  EXPECT_EQ(steps, (std::vector<std::string> {"decide", "disconnect tv", "decide", "end all"}));
++}
++
++TEST(PyrovisionCloseApp, AnotherClientStillStreamingKeepsTheApp) {
++  std::vector<std::string> steps;
++  const auto ended = pyrovision_close_app::run_scoped(
++    [&]() {
++      steps.push_back("decide");
++      return ended_e::device;
++    },
++    [&]() {
++      steps.push_back("disconnect tv");
++    },
++    [&]() {
++      steps.push_back("end all");
++    }
++  );
++  EXPECT_EQ(ended, ended_e::device);
++  EXPECT_EQ(steps, (std::vector<std::string> {"decide", "disconnect tv", "decide"}));
++}
++
+ TEST(PyrovisionCloseApp, AnAppWithNoStreamStillEnds) {
+   // Windows: a game left running with no stream keeps the monitors off
+   engine_t engine {.streams = 0, .app = true};
+-- 
+2.56.0
+

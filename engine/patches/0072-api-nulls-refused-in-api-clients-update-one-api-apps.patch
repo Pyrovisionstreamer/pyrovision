@@ -1,0 +1,152 @@
+From 0aa06e52ddb865400d99c56a597f739357d329e8 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 15:14:30 +0000
+Subject: [PATCH 72/72] api: nulls refused in /api/clients/update; one
+ /api/apps/close at a time
+
+- A null in /api/clients/update meant something different per field: a
+  400 for strings and flags, false for prefer_10bit_sdr, cleared commands
+  for do and undo (Linux). It is now refused with a 400 for every field but
+  config_overrides and hdr_profile, where it clears them, as 0064 says.
+  Test: test_component_pyrovision_client_record (ANullIsRefusedButWhereItClears).
+- /api/apps/close had an unbounded queue on its worker: closes for everyone
+  sent while one ran would each run later and could end a stream that had
+  started meanwhile. While one runs, another now gets a 503 at once (the
+  Host waits and asks again), and one that reaches the worker after
+  shutdown began ends nothing.
+---
+ src/confighttp.cpp                           | 34 ++++++++++++++++++--
+ src/pyrovision_client_record.h               | 29 ++++++++++++++++-
+ tests/unit/test_pyrovision_client_record.cpp | 15 +++++++++
+ 3 files changed, 75 insertions(+), 3 deletions(-)
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 0334137..fc8e0c3 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -9,6 +9,7 @@
+ // standard includes
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <boost/regex.hpp>
+ #include <cctype>
+ #include <chrono>
+@@ -851,6 +852,12 @@ namespace confighttp {
+     ss << request->content.rdbuf();
+     try {
+       nlohmann::json input_tree = nlohmann::json::parse(ss.str());
++      // Pyrovision: a null clears only config_overrides and hdr_profile; elsewhere it meant
++      // something different per field (a 400, false, commands cleared), so it is refused
++      if (const auto field = pyrovision_client_record::null_field(input_tree); !field.empty()) {
++        bad_request(response, request, field + " can't be null");
++        return;
++      }
+       nlohmann::json output_tree;
+       std::string uuid = input_tree.value("uuid", "");
+       std::optional<std::string> hdr_profile;
+@@ -1664,8 +1671,31 @@ namespace confighttp {
+     register_api_route("^/api/apps$", "GET", getApps);
+     // It waits for every stream to stop and for the app's end (up to its exit timeout and undo
+     // commands): on its own worker, so the API, Restore displays' terminate_virtual included,
+-    // keeps answering meanwhile
+-    register_blocking_api_route("^/api/apps/close$", "POST", closeApp, &close_route_pool);
++    // keeps answering meanwhile. One at a time: while one runs another gets a 503 at once, so
++    // no close waits in a queue to end a stream that starts later. One that reaches the worker
++    // after shutdown began does nothing.
++    auto close_running = std::make_shared<std::atomic_bool>(false);
++    register_api_route("^/api/apps/close$", "POST", [&close_route_pool, close_running, shutdown_event](resp_https_t response, req_https_t request) {
++      if (close_running->exchange(true)) {
++        service_unavailable(response, "Another close is still running");
++        return;
++      }
++      close_route_pool.push([close_running, shutdown_event, response = std::move(response), request = std::move(request)]() mutable {
++        auto done = util::fail_guard([&close_running]() {
++          close_running->store(false);
++        });
++        if (shutdown_event->peek()) {
++          service_unavailable(response, "The engine is stopping");
++          return;
++        }
++        try {
++          closeApp(response, request);
++        } catch (const std::exception &e) {
++          BOOST_LOG(error) << "Close app failed: " << e.what();
++          bad_request(response, request, "Internal server error");
++        }
++      });
++    });
+     register_api_route("^/api/logs$", "GET", getLogs);
+     register_api_route("^/api/config$", "GET", getConfig);
+     // Partial updates for config settings; merges with existing file and
+diff --git a/src/pyrovision_client_record.h b/src/pyrovision_client_record.h
+index fe18621..99886e1 100644
+--- a/src/pyrovision_client_record.h
++++ b/src/pyrovision_client_record.h
+@@ -15,9 +15,36 @@ namespace pyrovision_client_record {
+   /** What `/api/clients/list` shows that isn't the client's settings. */
+   inline constexpr std::array<std::string_view, 3> not_settings {"uuid", "connected", "last_seen"};
+ 
++  /** The fields where a null means "clear it". */
++  inline constexpr std::array<std::string_view, 2> nullable {"config_overrides", "hdr_profile"};
++
++  /**
++   * The first field of `request` that is null where null means nothing, or empty if none. Each
++   * field read its null its own way (a string or flag: a 400; `prefer_10bit_sdr`: false; `do` and
++   * `undo`: cleared), so a null is refused for all of them but `nullable`.
++   */
++  inline std::string null_field(const nlohmann::json &request) {
++    if (!request.is_object()) {
++      return {};
++    }
++    for (const auto &[field, value] : request.items()) {
++      if (!value.is_null()) {
++        continue;
++      }
++      bool allowed = false;
++      for (const auto name : nullable) {
++        allowed = allowed || field == name;
++      }
++      if (!allowed) {
++        return field;
++      }
++    }
++    return {};
++  }
++
+   /**
+    * Fill each setting `request` doesn't name from the client's `stored` record (its
+-   * `/api/clients/list` entry). What is sent stays as sent (a null: see `updateClient`).
++   * `/api/clients/list` entry). What is sent stays as sent (a null: `null_field`).
+    */
+   inline void keep_unsent(nlohmann::json &request, const nlohmann::json &stored) {
+     if (!request.is_object() || !stored.is_object()) {
+diff --git a/tests/unit/test_pyrovision_client_record.cpp b/tests/unit/test_pyrovision_client_record.cpp
+index 11fbfa7..6a6b975 100644
+--- a/tests/unit/test_pyrovision_client_record.cpp
++++ b/tests/unit/test_pyrovision_client_record.cpp
+@@ -52,6 +52,21 @@ TEST(PyrovisionClientRecord, OnlySettingsAreCopied) {
+   EXPECT_EQ(request["uuid"], "D611");
+ }
+ 
++TEST(PyrovisionClientRecord, ANullIsRefusedButWhereItClears) {
++  // Each would have meant something else: a 400, false (prefer_10bit_sdr), commands cleared (do, undo)
++  for (const auto *field : {"uuid", "name", "display_mode", "output_name_override", "always_use_virtual_display", "virtual_display_mode", "virtual_display_layout", "prefer_10bit_sdr", "enable_legacy_ordering", "allow_client_commands", "perm", "do", "undo"}) {
++    nlohmann::json request {{"uuid", "D611"}, {"name", "TV"}};
++    request[field] = nullptr;
++    EXPECT_EQ(record::null_field(request), field) << field;
++  }
++  for (const auto *field : {"config_overrides", "hdr_profile"}) {
++    nlohmann::json request {{"uuid", "D611"}};
++    request[field] = nullptr;
++    EXPECT_EQ(record::null_field(request), "") << field;
++  }
++  EXPECT_EQ(record::null_field({{"uuid", "D611"}, {"name", ""}, {"perm", 0}}), "");
++}
++
+ TEST(PyrovisionClientRecord, NoRecordChangesNothing) {
+   nlohmann::json request {{"uuid", "D611"}};
+   record::keep_unsent(request, nlohmann::json::array());
+-- 
+2.56.0
+

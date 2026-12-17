@@ -1,0 +1,1085 @@
+From cd2a34c810f9a501e4fcd54bc455b91d5f8157c0 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 02 Nov 2026 15:59:08 +0000
+Subject: [PATCH] video: runtime bitrate changes without a keyframe on VA-API
+ and native NVENC
+
+A runtime bitrate change (GET /bitrate) on an FFmpeg VA-API encoder
+(h264/hevc/av1_vaapi) rebuilt the encoder: a new encoder, an IDR and a
+gap at the client, mid-game. FFmpeg builds its VA rate control
+(VAEncMiscParameterRateControl, VAEncMiscParameterHRD) at open and sends
+it only with IDR pictures, while VA-API takes it with any picture and
+radeonsi (need_rate_control) and iHD re-program the rate controller
+without a keyframe.
+
+The engine now links with --wrap=vaCreateBuffer,--wrap=vaEndPicture
+(src/platform/linux/pyrovision_vaapi_wrap.cpp). For an avcodec VA-API
+session's display (tracked while the session lives) FFmpeg's rate
+buffers are kept as templates; set_bitrate sets a target, the next
+picture gets both buffers rewritten (rate, window, HRD buffer and initial
+fullness at FFmpeg's share) just before vaEndPicture, and later IDRs
+carry the target instead of the open-time rate. The HRD buffer follows
+the open path's rule (vaapi.cpp's one frame, FFmpeg's second, the
+paced-link cap of 0042/0043): src/pyrovision_avcodec_rate.cpp
+va_hrd_buffer_bits. No rate control seen (CQP, nothing encoded yet):
+rebuild as before.
+
+Native NVENC no longer resets the encoder and forces an IDR when a
+change raises the rate.
+
+/api/abr/capabilities lists seamless_runtime_bitrate: the codecs whose
+changes need no keyframe or new encoder with the active encoder
+(pyrowave always; h264, hevc, av1 with nvenc or vaapi), so a client
+avoids the others mid-stream. rtsp.cpp logs the encoder bitrate it
+derives from the wire ask at info.
+
+Tests: test_component_pyrovision_vaapi_rate (registry),
+test_component_pyrovision_avcodec_rate (buffer rule, codec list).
+
+---
+ cmake/compile_definitions/linux.cmake        |   6 +-
+ cmake/targets/linux.cmake                    |   7 +
+ src/nvenc/nvenc_base.cpp                     |  13 +-
+ src/nvhttp.cpp                               |  14 +-
+ src/platform/linux/pyrovision_vaapi_rate.cpp | 184 +++++++++++++++++
+ src/platform/linux/pyrovision_vaapi_rate.h   |  80 ++++++++
+ src/platform/linux/pyrovision_vaapi_wrap.cpp |  59 ++++++
+ src/pyrovision_avcodec_rate.cpp              |  37 ++++
+ src/pyrovision_avcodec_rate.h                |  41 ++++
+ src/rtsp.cpp                                 |   6 +-
+ src/video.cpp                                | 108 +++++++++-
+ tests/CMakeLists.txt                         |   5 +
+ tests/unit/test_pyrovision_avcodec_rate.cpp  |  52 +++++
+ tests/unit/test_pyrovision_vaapi_rate.cpp    | 200 +++++++++++++++++++
+ 14 files changed, 801 insertions(+), 11 deletions(-)
+ create mode 100644 src/platform/linux/pyrovision_vaapi_rate.cpp
+ create mode 100644 src/platform/linux/pyrovision_vaapi_rate.h
+ create mode 100644 src/platform/linux/pyrovision_vaapi_wrap.cpp
+ create mode 100644 tests/unit/test_pyrovision_vaapi_rate.cpp
+
+diff --git a/cmake/compile_definitions/linux.cmake b/cmake/compile_definitions/linux.cmake
+index 60c55cd..03d155f 100644
+--- a/cmake/compile_definitions/linux.cmake
++++ b/cmake/compile_definitions/linux.cmake
+@@ -100,7 +100,11 @@ if(LIBVA_FOUND)
+     list(APPEND PLATFORM_LIBRARIES ${LIBVA_LIBRARIES} ${LIBVA_DRM_LIBRARIES})
+     list(APPEND PLATFORM_TARGET_FILES
+             "${CMAKE_SOURCE_DIR}/src/platform/linux/vaapi.h"
+-            "${CMAKE_SOURCE_DIR}/src/platform/linux/vaapi.cpp")
++            "${CMAKE_SOURCE_DIR}/src/platform/linux/vaapi.cpp"
++            # Pyrovision: live VA-API bitrate changes (targets/linux.cmake wraps the libva calls)
++            "${CMAKE_SOURCE_DIR}/src/platform/linux/pyrovision_vaapi_rate.h"
++            "${CMAKE_SOURCE_DIR}/src/platform/linux/pyrovision_vaapi_rate.cpp"
++            "${CMAKE_SOURCE_DIR}/src/platform/linux/pyrovision_vaapi_wrap.cpp")
+ endif()
+ 
+ # vulkan video encoding (via FFmpeg)
+diff --git a/cmake/targets/linux.cmake b/cmake/targets/linux.cmake
+index 7cf51dc..05c1ef4 100644
+--- a/cmake/targets/linux.cmake
++++ b/cmake/targets/linux.cmake
+@@ -4,6 +4,13 @@
+ # name to Linux users and package managers.
+ set_target_properties(sunshine PROPERTIES OUTPUT_NAME vibepollo)
+ 
++# Pyrovision: FFmpeg's VA-API encoders send rate control only with IDR pictures. Route the two
++# libva calls involved through src/platform/linux/pyrovision_vaapi_wrap.cpp so a runtime
++# bitrate change reaches the driver with the next picture, without a keyframe.
++if(LIBVA_FOUND)
++    target_link_options(sunshine PRIVATE "LINKER:--wrap=vaCreateBuffer,--wrap=vaEndPicture")
++endif()
++
+ # Using newer c++ compilers / features on older distros causes runtime dyn link errors.
+ # CUDA can require an older host compiler than the system C++ compiler (for
+ # example, GCC 15 for CUDA with GCC 16 on Arch). In that configuration CUDA's
+diff --git a/src/nvenc/nvenc_base.cpp b/src/nvenc/nvenc_base.cpp
+index d0d7cf0..9061b46 100644
+--- a/src/nvenc/nvenc_base.cpp
++++ b/src/nvenc/nvenc_base.cpp
+@@ -1236,12 +1236,13 @@ namespace nvenc {
+     reconfigure_params.reInitEncodeParams = saved_init_params;
+     reconfigure_params.reInitEncodeParams.encodeConfig = &enc_config;
+ 
+-    // When raising the ceiling, reset the rate controller and force an IDR so the higher bitrate
+-    // takes effect immediately instead of draining the old VBV first.
+-    if (new_bitrate_bps > prev_bitrate_bps) {
+-      reconfigure_params.resetEncoder = 1;
+-      reconfigure_params.forceIDR = 1;
+-    }
++    // Pyrovision: no IDR in either direction. Upstream reset the encoder and forced an IDR on a
++    // raise so the higher rate applied at once; with a few frames of VBV (one at the defaults)
++    // the old buffer drains within frames anyway, and the IDR is a visible hitch plus a burst
++    // that a paced 100 Mbps link queues behind. NVENC changes average/max rate and the VBV
++    // size without a reset (NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE, every GPU since Kepler).
++    reconfigure_params.resetEncoder = 0;
++    reconfigure_params.forceIDR = 0;
+ 
+     if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &reconfigure_params))) {
+       BOOST_LOG(error) << "NvEnc: nvEncReconfigureEncoder() for " << bitrate_kbps << " kbps failed: " << last_nvenc_error_string;
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 91e2cd0..af7dc7f 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -52,6 +52,7 @@
+ #include "httpcommon.h"
+ #include "http_pairing_policy.h"
+ #include "pyrovision_admission_wait.h"
++#include "pyrovision_avcodec_rate.h"
+ #include "pyrovision_cancel_scope.h"
+ #include "pyrovision_gpu_memory.h"
+ #include "pyrovision_vram_check.h"
+@@ -6641,7 +6642,18 @@ namespace nvhttp {
+     // Server-side adaptive bitrate decisioning is not implemented. Reporting it unsupported makes
+     // Foundation-compatible clients (e.g. Moonlight V+) drive their own local ABR controller, which
+     // applies decisions through the runtime /bitrate endpoint above.
+-    const std::string body = R"({"supported":false,"version":1,"features":["runtime_bitrate"]})";
++    // Pyrovision: which codecs take a runtime bitrate without a keyframe or a new encoder (a
++    // client should not change the others mid-stream, every change is a visible hitch).
++#if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
++    constexpr bool vaapi_hook = true;
++#else
++    constexpr bool vaapi_hook = false;
++#endif
++    std::string seamless;
++    for (const auto codec : pyrovision_avcodec_rate::seamless_runtime_bitrate_codecs(video::active_encoder_name(), vaapi_hook)) {
++      seamless += (seamless.empty() ? "\"" : ",\"") + std::string {codec} + "\"";
++    }
++    const std::string body = R"({"supported":false,"version":1,"features":["runtime_bitrate"],"seamless_runtime_bitrate":[)" + seamless + "]}";
+     SimpleWeb::CaseInsensitiveMultimap headers;
+     headers.emplace("Content-Type", "application/json");
+     response->write(SimpleWeb::StatusCode::success_ok, body, headers);
+diff --git a/src/platform/linux/pyrovision_vaapi_rate.cpp b/src/platform/linux/pyrovision_vaapi_rate.cpp
+new file mode 100644
+index 0000000..e98d6c1
+--- /dev/null
++++ b/src/platform/linux/pyrovision_vaapi_rate.cpp
+@@ -0,0 +1,184 @@
++/**
++ * @file src/platform/linux/pyrovision_vaapi_rate.cpp
++ * @brief Pyrovision Engine: live VA-API rate control (see the header).
++ */
++// local includes
++#include "pyrovision_vaapi_rate.h"
++
++// standard includes
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <set>
++#include <utility>
++
++// lib includes
++#include <va/va.h>
++
++namespace pyrovision_vaapi_rate {
++  namespace {
++    constexpr std::size_t header_bytes = offsetof(VAEncMiscParameterBuffer, data);
++
++    std::optional<VAEncMiscParameterType> misc_type(const void *data, std::size_t size) {
++      if (!data || size < header_bytes) {
++        return std::nullopt;
++      }
++      VAEncMiscParameterType type;
++      std::memcpy(&type, data, sizeof(type));
++      return type;
++    }
++
++    struct context_t {
++      std::vector<std::uint8_t> rate_control;  ///< FFmpeg's last rate-control buffer (template)
++      std::vector<std::uint8_t> hrd;  ///< FFmpeg's last HRD buffer (template), may be empty
++      bool dirty = false;  ///< A target change not yet sent with a picture
++    };
++
++    struct display_t {
++      std::optional<target_t> target;
++      std::map<unsigned, context_t> contexts;
++    };
++
++    std::mutex mutex;
++    std::map<void *, display_t> displays;
++    std::atomic<std::size_t> tracked {0};
++  }  // namespace
++
++  bool is_rate_misc(int va_buffer_type, std::size_t size, unsigned num_elements, const void *data) {
++    if (va_buffer_type != VAEncMiscParameterBufferType || num_elements != 1) {
++      return false;
++    }
++    const auto type = misc_type(data, size);
++    return (type == VAEncMiscParameterTypeRateControl && size >= header_bytes + sizeof(VAEncMiscParameterRateControl)) ||
++           (type == VAEncMiscParameterTypeHRD && size >= header_bytes + sizeof(VAEncMiscParameterHRD));
++  }
++
++  bool rewrite_misc(std::uint8_t *data, std::size_t size, const target_t &target) {
++    const auto type = misc_type(data, size);
++    if (type == VAEncMiscParameterTypeRateControl && size >= header_bytes + sizeof(VAEncMiscParameterRateControl)) {
++      VAEncMiscParameterRateControl rc;
++      std::memcpy(&rc, data + header_bytes, sizeof(rc));
++      if (target.bits_per_second > 0) {
++        rc.bits_per_second = target.bits_per_second;
++        if (target.hrd_buffer_bits > 0) {
++          // FFmpeg: rc_window_size = hrd_buffer_size * 1000 / rc_bits_per_second (ms)
++          rc.window_size = static_cast<std::uint32_t>(std::uint64_t(target.hrd_buffer_bits) * 1000 / target.bits_per_second);
++        }
++      }
++      std::memcpy(data + header_bytes, &rc, sizeof(rc));
++      return true;
++    }
++    if (type == VAEncMiscParameterTypeHRD && size >= header_bytes + sizeof(VAEncMiscParameterHRD)) {
++      VAEncMiscParameterHRD hrd;
++      std::memcpy(&hrd, data + header_bytes, sizeof(hrd));
++      if (target.hrd_buffer_bits > 0) {
++        // FFmpeg's default initial fullness is 3/4 of the buffer; keep whatever share it chose
++        const std::uint64_t fullness = hrd.buffer_size > 0 ?
++                                         std::uint64_t(hrd.initial_buffer_fullness) * target.hrd_buffer_bits / hrd.buffer_size :
++                                         std::uint64_t(target.hrd_buffer_bits) * 3 / 4;
++        hrd.buffer_size = target.hrd_buffer_bits;
++        hrd.initial_buffer_fullness = static_cast<std::uint32_t>(std::min<std::uint64_t>(fullness, target.hrd_buffer_bits));
++      }
++      std::memcpy(data + header_bytes, &hrd, sizeof(hrd));
++      return true;
++    }
++    return false;
++  }
++
++  void track(void *display) {
++    if (!display) {
++      return;
++    }
++    std::lock_guard lock {mutex};
++    // A display handle is the session's own (vaapi.cpp opens one per encoder); a new session
++    // on a reused address starts clean
++    displays[display] = display_t {};
++    tracked = displays.size();
++  }
++
++  void untrack(void *display) {
++    if (!display) {
++      return;
++    }
++    std::lock_guard lock {mutex};
++    displays.erase(display);
++    tracked = displays.size();
++  }
++
++  bool set_target(void *display, const target_t &target) {
++    if (!display || target.bits_per_second == 0) {
++      return false;
++    }
++    std::lock_guard lock {mutex};
++    auto it = displays.find(display);
++    if (it == displays.end()) {
++      return false;
++    }
++    bool any = false;
++    for (auto &[id, context] : it->second.contexts) {
++      if (!context.rate_control.empty()) {
++        context.dirty = true;
++        any = true;
++      }
++    }
++    if (any) {
++      it->second.target = target;
++    }
++    return any;
++  }
++
++  const void *on_create_buffer(void *display, unsigned context, int va_buffer_type, std::size_t size, unsigned num_elements, const void *data, std::vector<std::uint8_t> &scratch) {
++    if (tracked.load(std::memory_order_relaxed) == 0 || !is_rate_misc(va_buffer_type, size, num_elements, data)) {
++      return data;
++    }
++    std::lock_guard lock {mutex};
++    auto it = displays.find(display);
++    if (it == displays.end()) {
++      return data;
++    }
++    const auto *bytes = static_cast<const std::uint8_t *>(data);
++    auto &slot = misc_type(data, size) == VAEncMiscParameterTypeRateControl ? it->second.contexts[context].rate_control :
++                                                                              it->second.contexts[context].hrd;
++    slot.assign(bytes, bytes + size);
++    if (!it->second.target) {
++      return data;
++    }
++    // FFmpeg resends its open-time values with an IDR: send the target instead
++    scratch.assign(bytes, bytes + size);
++    rewrite_misc(scratch.data(), scratch.size(), *it->second.target);
++    return scratch.data();
++  }
++
++  std::vector<std::vector<std::uint8_t>> take_pending(void *display, unsigned context) {
++    std::vector<std::vector<std::uint8_t>> out;
++    if (tracked.load(std::memory_order_relaxed) == 0) {
++      return out;
++    }
++    std::lock_guard lock {mutex};
++    auto it = displays.find(display);
++    if (it == displays.end() || !it->second.target) {
++      return out;
++    }
++    auto ctx = it->second.contexts.find(context);
++    if (ctx == it->second.contexts.end() || !ctx->second.dirty) {
++      return out;
++    }
++    ctx->second.dirty = false;
++    for (const auto *tmpl : {&ctx->second.rate_control, &ctx->second.hrd}) {
++      if (tmpl->empty()) {
++        continue;
++      }
++      out.push_back(*tmpl);
++      rewrite_misc(out.back().data(), out.back().size(), *it->second.target);
++    }
++    return out;
++  }
++
++  std::size_t tracked_count() {
++    return tracked.load();
++  }
++}  // namespace pyrovision_vaapi_rate
+diff --git a/src/platform/linux/pyrovision_vaapi_rate.h b/src/platform/linux/pyrovision_vaapi_rate.h
+new file mode 100644
+index 0000000..9ae0408
+--- /dev/null
++++ b/src/platform/linux/pyrovision_vaapi_rate.h
+@@ -0,0 +1,80 @@
++/**
++ * @file src/platform/linux/pyrovision_vaapi_rate.h
++ * @brief Pyrovision Engine: change a running FFmpeg VA-API encoder's bitrate without a new
++ *        encoder or a keyframe.
++ * @details FFmpeg's VA-API encoders (h264/hevc/av1_vaapi) build their rate control
++ *          (VAEncMiscParameterRateControl and VAEncMiscParameterHRD) once at open and send it
++ *          to the driver only with IDR pictures, so upstream Sunshine rebuilt the encoder for
++ *          a runtime bitrate change: a new encoder, an IDR and a gap at the client. The driver
++ *          side has no such limit: VA-API takes rate-control parameters with any picture, and
++ *          radeonsi (radeon_vcn_enc.c, need_rate_control) and Intel's iHD re-program the rate
++ *          controller mid-stream without a keyframe.
++ *
++ *          The engine links with `--wrap=vaCreateBuffer --wrap=vaEndPicture`
++ *          (pyrovision_vaapi_wrap.cpp), so FFmpeg's libva calls pass through here:
++ *          - vaCreateBuffer: the rate-control and HRD buffers FFmpeg creates for an encoder on
++ *            a tracked display are kept as templates per VA context, and once a target is set
++ *            they are sent with the target's values (FFmpeg resends its open-time values with
++ *            every IDR).
++ *          - vaEndPicture: the first picture after a change gets the two buffers, rewritten,
++ *            rendered just before the picture ends (after FFmpeg's own, so they win).
++ *          Only displays an encode session tracked are touched; everything else passes through.
++ *          The registry is plain data, testable without libva or a GPU.
++ */
++#pragma once
++
++// standard includes
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace pyrovision_vaapi_rate {
++  /// The rate-control values to send instead of FFmpeg's.
++  struct target_t {
++    std::uint32_t bits_per_second = 0;  ///< VAEncMiscParameterRateControl::bits_per_second (the peak in VBR, as FFmpeg)
++    std::uint32_t hrd_buffer_bits = 0;  ///< VAEncMiscParameterHRD::buffer_size; 0 = leave the HRD as FFmpeg sent it
++  };
++
++  /**
++   * @brief Rewrite one VAEncMiscParameterBuffer (header and payload, as passed to
++   *        vaCreateBuffer) for @p target.
++   * @details Rate control: bits_per_second, and window_size as FFmpeg derives it
++   *          (buffer * 1000 / rate) when the HRD changes. HRD: buffer_size, and the initial
++   *          fullness at the same share of the buffer. target_percentage, QP limits and flags
++   *          stay FFmpeg's.
++   * @return False when the buffer is neither (unchanged).
++   */
++  bool rewrite_misc(std::uint8_t *data, std::size_t size, const target_t &target);
++
++  /// Whether a vaCreateBuffer call is a rate-control or HRD misc parameter buffer.
++  bool is_rate_misc(int va_buffer_type, std::size_t size, unsigned num_elements, const void *data);
++
++  /// An encode session on @p display opened: its rate-control buffers are watched.
++  void track(void *display);
++
++  /// The session closed (call before the display can be terminated).
++  void untrack(void *display);
++
++  /**
++   * @brief Send @p target with the display's encoder from its next picture on.
++   * @return False when the display isn't tracked or no rate control was seen on it (CQP, or
++   *         no picture encoded yet): the caller must rebuild the encoder instead.
++   */
++  bool set_target(void *display, const target_t &target);
++
++  /**
++   * @brief vaCreateBuffer hook.
++   * @return The data to create the buffer with: @p data itself, or @p scratch rewritten for
++   *         the display's target.
++   */
++  const void *on_create_buffer(void *display, unsigned context, int va_buffer_type, std::size_t size, unsigned num_elements, const void *data, std::vector<std::uint8_t> &scratch);
++
++  /**
++   * @brief vaEndPicture hook: the misc parameter buffers to render into this picture (rate
++   *        control first, then HRD), once after each change.
++   */
++  std::vector<std::vector<std::uint8_t>> take_pending(void *display, unsigned context);
++
++  /// Tracked displays (tests).
++  std::size_t tracked_count();
++}  // namespace pyrovision_vaapi_rate
+diff --git a/src/platform/linux/pyrovision_vaapi_wrap.cpp b/src/platform/linux/pyrovision_vaapi_wrap.cpp
+new file mode 100644
+index 0000000..94ec5d5
+--- /dev/null
++++ b/src/platform/linux/pyrovision_vaapi_wrap.cpp
+@@ -0,0 +1,59 @@
++/**
++ * @file src/platform/linux/pyrovision_vaapi_wrap.cpp
++ * @brief Pyrovision Engine: the libva calls FFmpeg's VA-API encoders make, routed through
++ *        pyrovision_vaapi_rate (live bitrate changes without a keyframe).
++ * @details The engine is linked with `-Wl,--wrap=vaCreateBuffer,--wrap=vaEndPicture`
++ *          (cmake/targets/linux.cmake), so every reference to those two in the engine and the
++ *          static FFmpeg it links resolves here and `__real_*` is libva's. Displays no encode
++ *          session tracks pass straight through.
++ */
++// standard includes
++#include <atomic>
++#include <vector>
++
++// lib includes
++#include <va/va.h>
++
++// local includes
++#include "pyrovision_vaapi_rate.h"
++#include "src/logging.h"
++
++using namespace std::literals;
++
++extern "C" {
++  VAStatus __real_vaCreateBuffer(VADisplay dpy, VAContextID context, VABufferType type, unsigned int size, unsigned int num_elements, void *data, VABufferID *buf_id);
++  VAStatus __real_vaEndPicture(VADisplay dpy, VAContextID context);
++
++  VAStatus __wrap_vaCreateBuffer(VADisplay dpy, VAContextID context, VABufferType type, unsigned int size, unsigned int num_elements, void *data, VABufferID *buf_id) {
++    thread_local std::vector<std::uint8_t> scratch;
++    const void *use = pyrovision_vaapi_rate::on_create_buffer(dpy, context, type, size, num_elements, data, scratch);
++    return __real_vaCreateBuffer(dpy, context, type, size, num_elements, const_cast<void *>(use), buf_id);
++  }
++
++  VAStatus __wrap_vaEndPicture(VADisplay dpy, VAContextID context) {
++    auto pending = pyrovision_vaapi_rate::take_pending(dpy, context);
++    std::vector<VABufferID> ids;
++    ids.reserve(pending.size());
++    for (auto &buffer : pending) {
++      VABufferID id = VA_INVALID_ID;
++      const auto status = __real_vaCreateBuffer(dpy, context, VAEncMiscParameterBufferType, static_cast<unsigned int>(buffer.size()), 1, buffer.data(), &id);
++      if (status == VA_STATUS_SUCCESS) {
++        ids.push_back(id);
++      } else {
++        BOOST_LOG(warning) << "VA-API live bitrate: vaCreateBuffer failed: "sv << vaErrorStr(status);
++      }
++    }
++    if (!ids.empty()) {
++      const auto status = vaRenderPicture(dpy, context, ids.data(), static_cast<int>(ids.size()));
++      if (status != VA_STATUS_SUCCESS) {
++        BOOST_LOG(warning) << "VA-API live bitrate: vaRenderPicture failed: "sv << vaErrorStr(status);
++      }
++    }
++    const auto status = __real_vaEndPicture(dpy, context);
++    // Like FFmpeg's parameter buffers (VA-API 1.x): the driver is done with them at vaEndPicture
++    for (auto id : ids) {
++      vaDestroyBuffer(dpy, id);
++    }
++    return status;
++  }
++}
+diff --git a/src/pyrovision_avcodec_rate.cpp b/src/pyrovision_avcodec_rate.cpp
+index dd9e92f..f33eb09 100644
+--- a/src/pyrovision_avcodec_rate.cpp
++++ b/src/pyrovision_avcodec_rate.cpp
+@@ -4,6 +4,7 @@
+  */
+ // local includes
+ #include "pyrovision_avcodec_rate.h"
++#include "pyrovision_link_pacing.h"
+ 
+ namespace pyrovision_avcodec_rate {
+   fields_t fields_for(int bitrate_kbps, const shape_t &shape) {
+@@ -41,4 +42,40 @@ namespace pyrovision_avcodec_rate {
+     constexpr std::string_view suffix = "_nvenc";
+     return codec_name.size() > suffix.size() && codec_name.substr(codec_name.size() - suffix.size()) == suffix;
+   }
++
++  bool is_vaapi(std::string_view codec_name) {
++    constexpr std::string_view suffix = "_vaapi";
++    return codec_name.size() > suffix.size() && codec_name.substr(codec_name.size() - suffix.size()) == suffix;
++  }
++
++  std::int64_t va_hrd_buffer_bits(const fields_t &fields, const va_buffer_rule_t &rule) {
++    std::int64_t buffer = fields.set_rc_buffer_size ? fields.rc_buffer_size : 0;
++    if (rule.device_frame_vbv && rule.framerate_num > 0 && rule.framerate_den > 0) {
++      // vaapi.cpp init_codec_options: ctx->rc_buffer_size = ctx->bit_rate * framerate.den / framerate.num
++      buffer = static_cast<int>(fields.bit_rate * rule.framerate_den / rule.framerate_num);
++    }
++    if (rule.link_bps && !rule.keyframe_cap_off) {
++      // video.cpp's link pacing step after init_codec_options (0042/0043)
++      const std::int64_t current = buffer > 0             ? buffer :
++                                   fields.rc_max_rate > 0 ? fields.rc_max_rate :
++                                                            fields.bit_rate;
++      const auto capped = pyrovision_link_pacing::paced_buffer_bits(rule.link_bps, rule.fps, rule.fec_percentage, fields.bit_rate, current);
++      if (capped < current) {
++        buffer = capped;
++      }
++    }
++    // FFmpeg vaapi_encode_init_rate_control: rc_buffer_size, else rc_max_rate, else bit_rate
++    if (buffer > 0) {
++      return buffer;
++    }
++    return fields.rc_max_rate > 0 ? fields.rc_max_rate : fields.bit_rate;
++  }
++
++  std::vector<std::string_view> seamless_runtime_bitrate_codecs(std::string_view encoder_name, bool vaapi_hook) {
++    std::vector<std::string_view> codecs {"pyrowave"};
++    if (encoder_name == "nvenc" || (encoder_name == "vaapi" && vaapi_hook)) {
++      codecs.insert(codecs.end(), {"h264", "hevc", "av1"});
++    }
++    return codecs;
++  }
+ }  // namespace pyrovision_avcodec_rate
+diff --git a/src/pyrovision_avcodec_rate.h b/src/pyrovision_avcodec_rate.h
+index c27a7e4..2c000ed 100644
+--- a/src/pyrovision_avcodec_rate.h
++++ b/src/pyrovision_avcodec_rate.h
+@@ -15,6 +15,7 @@
+ // standard includes
+ #include <cstdint>
+ #include <string_view>
++#include <vector>
+ 
+ namespace pyrovision_avcodec_rate {
+   /// What the rate fields depend on besides the bitrate (fixed for the life of an encoder).
+@@ -48,4 +49,44 @@ namespace pyrovision_avcodec_rate {
+    * @param codec_name `AVCodec::name`, e.g. "hevc_nvenc".
+    */
+   bool applies_live_bitrate(std::string_view codec_name);
++
++  /**
++   * @brief Whether an FFmpeg encoder is a VA-API one (h264_vaapi, hevc_vaapi, av1_vaapi).
++   * @details FFmpeg's VA-API encoders send their rate control (VAEncMiscParameterRateControl
++   *          and HRD) only with IDR pictures, so a live change needs the engine's libva hook
++   *          (platform/linux/pyrovision_vaapi_rate.h) to reach the driver without a keyframe.
++   * @param codec_name `AVCodec::name`.
++   */
++  bool is_vaapi(std::string_view codec_name);
++
++  /// How the open path sized a VA-API encoder's rate-control buffer, besides the bitrate.
++  struct va_buffer_rule_t {
++    bool device_frame_vbv = false;  ///< vaapi.cpp's init_codec_options set one frame of buffer (AV1, Intel, strict_rc_buffer)
++    int framerate_num = 60;  ///< AVCodecContext::framerate that frame was sized with
++    int framerate_den = 1;
++    std::uint64_t link_bps = 0;  ///< The client's announced link (link pacing, 0042/0043); 0 = none
++    int fps = 60;  ///< config.framerate, as link pacing uses it
++    int fec_percentage = 20;  ///< config::stream.fec_percentage
++    bool keyframe_cap_off = false;  ///< PYROVISION_TEST_KEYFRAME_CAP=off
++  };
++
++  /**
++   * @brief The VA-API HRD buffer (bits) an encoder opened with these fields would get: the
++   *        device's one-frame buffer or none, capped for a paced link as the open path does,
++   *        then FFmpeg's own choice (rc_buffer_size, else rc_max_rate, else bit_rate).
++   */
++  std::int64_t va_hrd_buffer_bits(const fields_t &fields, const va_buffer_rule_t &rule);
++
++  /**
++   * @brief The codecs whose runtime bitrate changes (GET /bitrate) this engine applies without
++   *        a keyframe or a new encoder, for /api/abr/capabilities' `seamless_runtime_bitrate`.
++   * @details PyroWave always (intra-only, the budget is a parameter). H.264, HEVC and AV1 with
++   *          native NVENC ("nvenc": reconfigure without an IDR) and FFmpeg VA-API ("vaapi",
++   *          when the engine was built with the libva hook). Not FFmpeg NVENC
++   *          ("nvenc_legacy": FFmpeg forces an IDR), software or the others (rebuild).
++   *          A VA-API driver without rate control (CQP) still rebuilds; that case is rare.
++   * @param encoder_name video::active_encoder_name().
++   * @param vaapi_hook The engine links the libva hook (Linux builds with VA-API).
++   */
++  std::vector<std::string_view> seamless_runtime_bitrate_codecs(std::string_view encoder_name, bool vaapi_hook);
+ }  // namespace pyrovision_avcodec_rate
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index 15d48b6..0e28ce4 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -2515,7 +2515,11 @@ namespace rtsp_stream {
+         return false;
+       }
+ 
+-      BOOST_LOG(debug) << "Final adjusted video encoding bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
++      // Pyrovision: at info, next to "Host Streaming bitrate" (the wire ask), so the encoder
++      // rate a runtime /bitrate change (an encoder rate for every codec but PyroWave) is
++      // compared with is in the log
++      BOOST_LOG(info) << "Video encoder bitrate is ["sv << configuredBitrateKbps << "kbps] (wire ask "sv
++                      << config.monitor.client_requested_bitrate << " kbps less the FEC, audio and overhead reserves)"sv;
+       config.monitor.bitrate = (int) configuredBitrateKbps;
+     }
+ 
+diff --git a/src/video.cpp b/src/video.cpp
+index 270a818..4005c03 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -67,6 +67,12 @@ extern "C" {
+ #ifdef __linux__
+   #include "platform/linux/display_backend.h"
+ #endif
++#if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
++  #include "platform/linux/pyrovision_vaapi_rate.h"
++extern "C" {
++  #include <libavutil/hwcontext.h>
++}
++#endif
+ 
+ #ifdef _WIN32
+   #include "src/platform/windows/display.h"
+@@ -1171,6 +1177,42 @@ namespace video {
+     }
+   }
+ 
++#if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
++  /// An avcodec session's VA display, tracked by pyrovision_vaapi_rate while the session lives.
++  class va_rate_tracker_t {
++  public:
++    va_rate_tracker_t() = default;
++
++    va_rate_tracker_t(va_rate_tracker_t &&other) noexcept:
++        display {std::exchange(other.display, nullptr)} {
++    }
++
++    va_rate_tracker_t &operator=(va_rate_tracker_t &&other) noexcept {
++      if (this != &other) {
++        reset();
++        display = std::exchange(other.display, nullptr);
++      }
++      return *this;
++    }
++
++    ~va_rate_tracker_t() {
++      reset();
++    }
++
++    void reset(void *new_display = nullptr) {
++      if (display) {
++        pyrovision_vaapi_rate::untrack(display);
++      }
++      display = new_display;
++      if (display) {
++        pyrovision_vaapi_rate::track(display);
++      }
++    }
++
++    void *display = nullptr;
++  };
++#endif
++
+   class avcodec_encode_session_t: public encode_session_t {
+   public:
+     avcodec_encode_session_t() = default;
+@@ -1189,6 +1231,11 @@ namespace video {
+       // wedged AMF runtime turns that into a permanent hang on the session teardown path
+       // (vibeshine#187). avcodec_free_context() is documented to be safe without a drain.
+ 
++#if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
++      // Before the display can be terminated (and its address reused by another session)
++      va_rate.reset();
++#endif
++
+       // Order matters here because the context relies on the hwdevice still being valid
+       avcodec_ctx.reset();
+       device.reset();
+@@ -1196,6 +1243,11 @@ namespace video {
+ 
+     // Ensure objects are destroyed in the correct order
+     avcodec_encode_session_t &operator=(avcodec_encode_session_t &&other) {
++#if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
++      // First, while this session's own display is still alive
++      va_rate = std::move(other.va_rate);
++      va_rule = other.va_rule;
++#endif
+       device = std::move(other.device);
+       avcodec_ctx = std::move(other.avcodec_ctx);
+       replacements = std::move(other.replacements);
+@@ -1244,8 +1296,31 @@ namespace video {
+      *          encoder reads the fields only when it opens, so it answers false and is rebuilt.
+      */
+     bool set_bitrate(int bitrate_kbps) override {
+-      if (!avcodec_ctx || !avcodec_ctx->codec || bitrate_kbps <= 0 ||
+-          !pyrovision_avcodec_rate::applies_live_bitrate(avcodec_ctx->codec->name)) {
++      if (!avcodec_ctx || !avcodec_ctx->codec || bitrate_kbps <= 0) {
++        return false;
++      }
++#if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
++      // Pyrovision: FFmpeg VA-API, live and without a keyframe (pyrovision_vaapi_rate.h): the
++      // driver gets the new rate control with the next picture. The HRD buffer follows the
++      // open path's rule (one frame or FFmpeg's second, the paced-link cap), as a rebuild
++      // would set it.
++      if (va_rate.display && pyrovision_avcodec_rate::is_vaapi(avcodec_ctx->codec->name)) {
++        const auto fields = pyrovision_avcodec_rate::fields_for(bitrate_kbps, rate_shape);
++        const auto hrd_bits = pyrovision_avcodec_rate::va_hrd_buffer_bits(fields, va_rule);
++        const pyrovision_vaapi_rate::target_t target {
++          static_cast<std::uint32_t>(fields.rc_max_rate > 0 ? fields.rc_max_rate : fields.bit_rate),
++          static_cast<std::uint32_t>(std::clamp<std::int64_t>(hrd_bits, 0, UINT32_MAX)),
++        };
++        if (!pyrovision_vaapi_rate::set_target(va_rate.display, target)) {
++          return false;  // no rate control seen (CQP, or nothing encoded yet): rebuild
++        }
++        apply_avcodec_rate(avcodec_ctx.get(), fields);
++        BOOST_LOG(info) << "VA-API live bitrate: "sv << target.bits_per_second / 1000 << " kbps, buffer "sv
++                        << target.hrd_buffer_bits / 1000 << " kbit, from the next picture without a keyframe"sv;
++        return true;
++      }
++#endif
++      if (!pyrovision_avcodec_rate::applies_live_bitrate(avcodec_ctx->codec->name)) {
+         return false;
+       }
+       apply_avcodec_rate(avcodec_ctx.get(), pyrovision_avcodec_rate::fields_for(bitrate_kbps, rate_shape));
+@@ -1306,6 +1381,13 @@ namespace video {
+ 
+     // What the rate-control fields were opened with besides the bitrate (set_bitrate)
+     pyrovision_avcodec_rate::shape_t rate_shape;
++
++#if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
++    // FFmpeg VA-API encoders: the display whose rate control set_bitrate rewrites, and how the
++    // open path sized the buffer
++    va_rate_tracker_t va_rate;
++    pyrovision_avcodec_rate::va_buffer_rule_t va_rule;
++#endif
+   };
+ 
+   class nvenc_encode_session_t: public encode_session_t {
+@@ -4278,6 +4360,7 @@ namespace video {
+     // to try applying each set.
+     avcodec_ctx_t ctx;
+     pyrovision_avcodec_rate::shape_t rate_shape;
++    pyrovision_avcodec_rate::va_buffer_rule_t va_rule;
+     for (int retries = 0; retries < 2; retries++) {
+ #ifdef _WIN32
+       std::optional<amf_main10_compatibility_override_t> amf_main10_compatibility_override;
+@@ -4532,6 +4615,14 @@ namespace video {
+       // Allow the encoding device a final opportunity to set/unset or override any options
+       encode_device->init_codec_options(ctx.get(), &options);
+ 
++      // How the buffer was sized, so a live VA-API bitrate change sizes it the same way
++      va_rule.device_frame_vbv = rate_shape.no_rc_buf_limit && ctx->rc_buffer_size > 0;
++      va_rule.framerate_num = ctx->framerate.num;
++      va_rule.framerate_den = ctx->framerate.den;
++      va_rule.link_bps = config.pyrovision_peer_link_bps;
++      va_rule.fps = config.framerate;
++      va_rule.fec_percentage = config::stream.fec_percentage;
++
+       // Pyrovision link pacing (0042): on a paced link a keyframe must leave within a few frame
+       // intervals, or the frames behind it queue for hundreds of ms. Cap the rate-control
+       // buffer (VA-API's default is one second of bitrate) at keyframe_intervals at the pace.
+@@ -4539,6 +4630,7 @@ namespace video {
+       // encoder's own buffer (quality comparisons).
+       const char *keyframe_cap_env = std::getenv("PYROVISION_TEST_KEYFRAME_CAP");
+       const bool keyframe_cap_off = keyframe_cap_env && std::string_view {keyframe_cap_env} == "off";
++      va_rule.keyframe_cap_off = keyframe_cap_off;
+       if (config.pyrovision_peer_link_bps && keyframe_cap_off) {
+         BOOST_LOG(warning) << "Link pacing: TEST ONLY rate-control buffer left as is (PYROVISION_TEST_KEYFRAME_CAP=off)"sv;
+       } else if (config.pyrovision_peer_link_bps) {
+@@ -4653,6 +4745,18 @@ namespace video {
+       config.videoFormat <= 1 ? (1 - (int) video_format[encoder_t::VUI_PARAMETERS]) * (1 + config.videoFormat) : 0
+     );
+     session->rate_shape = rate_shape;
++#if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
++    // FFmpeg VA-API: watch this session's display for live bitrate changes. vaapi.cpp opens a
++    // display per encoder; its AVVAAPIDeviceContext starts with the VADisplay.
++    if (session->avcodec_ctx->codec && pyrovision_avcodec_rate::is_vaapi(session->avcodec_ctx->codec->name) &&
++        session->avcodec_ctx->hw_frames_ctx) {
++      const auto *frames = reinterpret_cast<const AVHWFramesContext *>(session->avcodec_ctx->hw_frames_ctx->data);
++      if (frames && frames->device_ctx && frames->device_ctx->hwctx) {
++        session->va_rule = va_rule;
++        session->va_rate.reset(*static_cast<void **>(frames->device_ctx->hwctx));
++      }
++    }
++#endif
+ 
+     return session;
+   }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 232c559..5ef8d93 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -922,6 +922,11 @@ sunshine_register_component(NAME test_component_pyrovision_pairing TEST_SOURCE u
+     LINK_LIBRARIES nlohmann_json::nlohmann_json OpenSSL::Crypto)
+ sunshine_register_component(NAME test_component_pyrovision_avcodec_rate TEST_SOURCE unit/test_pyrovision_avcodec_rate.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_avcodec_rate.cpp")
++if(LIBVA_FOUND)
++    # The registry only (no libva calls): the --wrap hook itself needs the engine link
++    sunshine_register_component(NAME test_component_pyrovision_vaapi_rate TEST_SOURCE unit/test_pyrovision_vaapi_rate.cpp
++        PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/linux/pyrovision_vaapi_rate.cpp")
++endif()
+ sunshine_register_component(NAME test_component_pyrovision_latency_window TEST_SOURCE unit/test_pyrovision_latency_window.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_latency_window.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_cancel_scope TEST_SOURCE unit/test_pyrovision_cancel_scope.cpp
+diff --git a/tests/unit/test_pyrovision_avcodec_rate.cpp b/tests/unit/test_pyrovision_avcodec_rate.cpp
+index 078748d..7eb4e6b 100644
+--- a/tests/unit/test_pyrovision_avcodec_rate.cpp
++++ b/tests/unit/test_pyrovision_avcodec_rate.cpp
+@@ -65,3 +65,55 @@ TEST(PyrovisionAvcodecRate, OnlyFfmpegNvencAppliesALiveChange) {
+     EXPECT_FALSE(rate::applies_live_bitrate(name)) << name;
+   }
+ }
++
++TEST(PyrovisionAvcodecRate, OnlyVaapiEncodersAreVaapi) {
++  for (const char *name : {"h264_vaapi", "hevc_vaapi", "av1_vaapi"}) {
++    EXPECT_TRUE(rate::is_vaapi(name)) << name;
++  }
++  for (const char *name : {"hevc_nvenc", "libx265", "_vaapi", "vaapi", "", "hevc_vaapi_x"}) {
++    EXPECT_FALSE(rate::is_vaapi(name)) << name;
++  }
++}
++
++namespace {
++  // The vaapi encoder's flags: NO_RC_BUF_LIMIT, no CBR_WITH_VBR
++  const rate::shape_t vaapi_shape {.framerate = 60, .no_rc_buf_limit = true};
++}  // namespace
++
++TEST(PyrovisionAvcodecRate, VaapiOneFrameBufferFollowsTheBitrate) {
++  // AV1 (and Intel, strict_rc_buffer): vaapi.cpp sizes one frame at the bitrate
++  const rate::va_buffer_rule_t rule {.device_frame_vbv = true, .framerate_num = 60, .framerate_den = 1};
++  EXPECT_EQ(rate::va_hrd_buffer_bits(rate::fields_for(30988, vaapi_shape), rule), 30'988'000 / 60);
++  EXPECT_EQ(rate::va_hrd_buffer_bits(rate::fields_for(35788, vaapi_shape), rule), 35'788'000 / 60);
++}
++
++TEST(PyrovisionAvcodecRate, VaapiDefaultBufferIsOneSecondOfTheMaximum) {
++  const rate::va_buffer_rule_t rule {};
++  EXPECT_EQ(rate::va_hrd_buffer_bits(rate::fields_for(30988, vaapi_shape), rule), 30'988'000);
++}
++
++TEST(PyrovisionAvcodecRate, VaapiBufferIsCappedOnAPacedLinkAsAtOpen) {
++  // 100 Mbps announced, 60 fps, FEC 20 %: 3 intervals at 90 % of the link less FEC = 3.75 Mbit,
++  // once the video with FEC needs more than a third of the pace (above 24.75 Mbps)
++  const rate::va_buffer_rule_t rule {.link_bps = 100'000'000, .fps = 60, .fec_percentage = 20};
++  EXPECT_EQ(rate::va_hrd_buffer_bits(rate::fields_for(30988, vaapi_shape), rule), 3'750'000);
++  EXPECT_EQ(rate::va_hrd_buffer_bits(rate::fields_for(20000, vaapi_shape), rule), 20'000'000);
++  // never raises a smaller buffer (one frame)
++  auto frame = rule;
++  frame.device_frame_vbv = true;
++  EXPECT_EQ(rate::va_hrd_buffer_bits(rate::fields_for(30988, vaapi_shape), frame), 30'988'000 / 60);
++  // test switch: left alone
++  auto off = rule;
++  off.keyframe_cap_off = true;
++  EXPECT_EQ(rate::va_hrd_buffer_bits(rate::fields_for(30988, vaapi_shape), off), 30'988'000);
++}
++
++TEST(PyrovisionAvcodecRate, SeamlessCodecsFollowTheEncoder) {
++  using list = std::vector<std::string_view>;
++  EXPECT_EQ(rate::seamless_runtime_bitrate_codecs("vaapi", true), (list {"pyrowave", "h264", "hevc", "av1"}));
++  EXPECT_EQ(rate::seamless_runtime_bitrate_codecs("nvenc", false), (list {"pyrowave", "h264", "hevc", "av1"}));
++  EXPECT_EQ(rate::seamless_runtime_bitrate_codecs("vaapi", false), (list {"pyrowave"}));
++  for (const char *name : {"nvenc_legacy", "software", "vulkan", "amdvce_ffmpeg", ""}) {
++    EXPECT_EQ(rate::seamless_runtime_bitrate_codecs(name, true), (list {"pyrowave"})) << name;
++  }
++}
+diff --git a/tests/unit/test_pyrovision_vaapi_rate.cpp b/tests/unit/test_pyrovision_vaapi_rate.cpp
+new file mode 100644
+index 0000000..967c1cd
+--- /dev/null
++++ b/tests/unit/test_pyrovision_vaapi_rate.cpp
+@@ -0,0 +1,200 @@
++/**
++ * @file tests/unit/test_pyrovision_vaapi_rate.cpp
++ * @brief Live VA-API rate control: FFmpeg's rate-control buffers captured, rewritten and
++ *        resent with the next picture (src/platform/linux/pyrovision_vaapi_rate.h).
++ */
++#include <cstring>
++#include <gtest/gtest.h>
++#include <src/platform/linux/pyrovision_vaapi_rate.h>
++#include <va/va.h>
++#include <vector>
++
++namespace {
++  namespace rate = pyrovision_vaapi_rate;
++
++  constexpr std::size_t header = offsetof(VAEncMiscParameterBuffer, data);
++
++  // What FFmpeg's vaapi_encode_make_misc_param_buffer passes to vaCreateBuffer
++  template<class T>
++  std::vector<std::uint8_t> misc(VAEncMiscParameterType type, const T &payload) {
++    std::vector<std::uint8_t> bytes(header + sizeof(T));
++    std::memcpy(bytes.data(), &type, sizeof(type));
++    std::memcpy(bytes.data() + header, &payload, sizeof(T));
++    return bytes;
++  }
++
++  template<class T>
++  T payload(const std::vector<std::uint8_t> &bytes) {
++    T out;
++    std::memcpy(&out, bytes.data() + header, sizeof(T));
++    return out;
++  }
++
++  VAEncMiscParameterType type_of(const std::vector<std::uint8_t> &bytes) {
++    VAEncMiscParameterType type;
++    std::memcpy(&type, bytes.data(), sizeof(type));
++    return type;
++  }
++
++  // FFmpeg's values for VBR at 30988 kbps with a one-frame (60 fps) buffer
++  VAEncMiscParameterRateControl ffmpeg_rc() {
++    VAEncMiscParameterRateControl rc {};
++    rc.bits_per_second = 30'988'000;
++    rc.target_percentage = 99;
++    rc.window_size = 516'466 * 1000 / 30'988'000;
++    rc.min_qp = 0;
++    rc.max_qp = 0;
++    rc.rc_flags.bits.mb_rate_control = 2;
++    rc.quality_factor = 0;
++    return rc;
++  }
++
++  VAEncMiscParameterHRD ffmpeg_hrd() {
++    VAEncMiscParameterHRD hrd {};
++    hrd.buffer_size = 516'466;
++    hrd.initial_buffer_fullness = 516'466 * 3 / 4;
++    return hrd;
++  }
++
++  // One FFmpeg IDR: the two global params created for (display, context)
++  void ffmpeg_idr(void *display, unsigned context, std::vector<std::vector<std::uint8_t>> *sent = nullptr) {
++    for (auto bytes : {misc(VAEncMiscParameterTypeRateControl, ffmpeg_rc()), misc(VAEncMiscParameterTypeHRD, ffmpeg_hrd())}) {
++      std::vector<std::uint8_t> scratch;
++      const auto *use = static_cast<const std::uint8_t *>(
++        rate::on_create_buffer(display, context, VAEncMiscParameterBufferType, bytes.size(), 1, bytes.data(), scratch)
++      );
++      if (sent) {
++        sent->emplace_back(use, use + bytes.size());
++      }
++    }
++  }
++
++  int display_a = 0;
++  int display_b = 0;
++  void *const A = &display_a;
++  void *const B = &display_b;
++
++  struct VaapiRate: ::testing::Test {
++    void TearDown() override {
++      rate::untrack(A);
++      rate::untrack(B);
++    }
++  };
++}  // namespace
++
++TEST_F(VaapiRate, RecognisesOnlyRateControlAndHrdMiscBuffers) {
++  const auto rc = misc(VAEncMiscParameterTypeRateControl, ffmpeg_rc());
++  const auto hrd = misc(VAEncMiscParameterTypeHRD, ffmpeg_hrd());
++  const auto fr = misc(VAEncMiscParameterTypeFrameRate, VAEncMiscParameterFrameRate {});
++  EXPECT_TRUE(rate::is_rate_misc(VAEncMiscParameterBufferType, rc.size(), 1, rc.data()));
++  EXPECT_TRUE(rate::is_rate_misc(VAEncMiscParameterBufferType, hrd.size(), 1, hrd.data()));
++  EXPECT_FALSE(rate::is_rate_misc(VAEncMiscParameterBufferType, fr.size(), 1, fr.data()));
++  EXPECT_FALSE(rate::is_rate_misc(VAEncSequenceParameterBufferType, rc.size(), 1, rc.data()));
++  EXPECT_FALSE(rate::is_rate_misc(VAEncMiscParameterBufferType, rc.size(), 2, rc.data()));
++  EXPECT_FALSE(rate::is_rate_misc(VAEncMiscParameterBufferType, header + 4, 1, rc.data()));  // truncated
++  EXPECT_FALSE(rate::is_rate_misc(VAEncMiscParameterBufferType, rc.size(), 1, nullptr));
++}
++
++TEST_F(VaapiRate, RewriteKeepsFfmpegsModeAndScalesTheBuffer) {
++  auto rc = misc(VAEncMiscParameterTypeRateControl, ffmpeg_rc());
++  auto hrd = misc(VAEncMiscParameterTypeHRD, ffmpeg_hrd());
++  const rate::target_t target {35'788'000, 596'466};
++  ASSERT_TRUE(rate::rewrite_misc(rc.data(), rc.size(), target));
++  ASSERT_TRUE(rate::rewrite_misc(hrd.data(), hrd.size(), target));
++  const auto r = payload<VAEncMiscParameterRateControl>(rc);
++  EXPECT_EQ(r.bits_per_second, 35'788'000u);
++  EXPECT_EQ(r.target_percentage, 99u);
++  EXPECT_EQ(r.window_size, 596'466u * 1000 / 35'788'000);
++  EXPECT_EQ(r.rc_flags.bits.mb_rate_control, 2u);
++  const auto h = payload<VAEncMiscParameterHRD>(hrd);
++  EXPECT_EQ(h.buffer_size, 596'466u);
++  // the same share of the buffer as FFmpeg's 3/4 (integer maths)
++  EXPECT_EQ(h.initial_buffer_fullness, std::uint64_t(516'466u * 3 / 4) * 596'466u / 516'466u);
++  EXPECT_NEAR(double(h.initial_buffer_fullness) / h.buffer_size, 0.75, 1e-5);
++}
++
++TEST_F(VaapiRate, UntrackedDisplaysPassThrough) {
++  const auto rc = misc(VAEncMiscParameterTypeRateControl, ffmpeg_rc());
++  std::vector<std::uint8_t> scratch;
++  EXPECT_EQ(rate::on_create_buffer(A, 1, VAEncMiscParameterBufferType, rc.size(), 1, rc.data(), scratch), rc.data());
++  EXPECT_FALSE(rate::set_target(A, {40'000'000, 0}));
++  EXPECT_TRUE(rate::take_pending(A, 1).empty());
++}
++
++TEST_F(VaapiRate, NoRateControlSeenMeansRebuild) {
++  rate::track(A);
++  // CQP (no rate-control buffer), or nothing encoded yet
++  EXPECT_FALSE(rate::set_target(A, {40'000'000, 0}));
++}
++
++TEST_F(VaapiRate, AChangeIsSentOnceWithTheNextPicture) {
++  rate::track(A);
++  std::vector<std::vector<std::uint8_t>> sent;
++  ffmpeg_idr(A, 7, &sent);
++  // before a change FFmpeg's own values go out untouched
++  EXPECT_EQ(payload<VAEncMiscParameterRateControl>(sent[0]).bits_per_second, 30'988'000u);
++  EXPECT_TRUE(rate::take_pending(A, 7).empty());
++
++  ASSERT_TRUE(rate::set_target(A, {35'788'000, 596'466}));
++  auto pending = rate::take_pending(A, 7);
++  ASSERT_EQ(pending.size(), 2u);
++  EXPECT_EQ(type_of(pending[0]), VAEncMiscParameterTypeRateControl);
++  EXPECT_EQ(payload<VAEncMiscParameterRateControl>(pending[0]).bits_per_second, 35'788'000u);
++  EXPECT_EQ(type_of(pending[1]), VAEncMiscParameterTypeHRD);
++  EXPECT_EQ(payload<VAEncMiscParameterHRD>(pending[1]).buffer_size, 596'466u);
++  // the driver keeps it: the following pictures carry nothing
++  EXPECT_TRUE(rate::take_pending(A, 7).empty());
++  EXPECT_TRUE(rate::take_pending(A, 8).empty());
++}
++
++TEST_F(VaapiRate, AnIdrAfterAChangeCarriesTheTargetNotFfmpegsOpenTimeRate) {
++  rate::track(A);
++  ffmpeg_idr(A, 7);
++  ASSERT_TRUE(rate::set_target(A, {20'000'000, 333'333}));
++  (void) rate::take_pending(A, 7);
++  std::vector<std::vector<std::uint8_t>> sent;
++  ffmpeg_idr(A, 7, &sent);  // e.g. a client's IDR request after a loss
++  ASSERT_EQ(sent.size(), 2u);
++  EXPECT_EQ(payload<VAEncMiscParameterRateControl>(sent[0]).bits_per_second, 20'000'000u);
++  EXPECT_EQ(payload<VAEncMiscParameterHRD>(sent[1]).buffer_size, 333'333u);
++  // and the next change still starts from FFmpeg's template, not a rewritten copy
++  ASSERT_TRUE(rate::set_target(A, {30'988'000, 516'466}));
++  const auto pending = rate::take_pending(A, 7);
++  ASSERT_EQ(pending.size(), 2u);
++  EXPECT_EQ(payload<VAEncMiscParameterHRD>(pending[1]).initial_buffer_fullness, 516'466u * 3 / 4);
++}
++
++TEST_F(VaapiRate, RapidChangesSendTheLatest) {
++  rate::track(A);
++  ffmpeg_idr(A, 7);
++  ASSERT_TRUE(rate::set_target(A, {25'000'000, 0}));
++  ASSERT_TRUE(rate::set_target(A, {45'000'000, 0}));
++  const auto pending = rate::take_pending(A, 7);
++  ASSERT_EQ(pending.size(), 2u);
++  EXPECT_EQ(payload<VAEncMiscParameterRateControl>(pending[0]).bits_per_second, 45'000'000u);
++  // hrd_buffer_bits 0: FFmpeg's HRD and window stay
++  EXPECT_EQ(payload<VAEncMiscParameterRateControl>(pending[0]).window_size, ffmpeg_rc().window_size);
++  EXPECT_EQ(payload<VAEncMiscParameterHRD>(pending[1]).buffer_size, ffmpeg_hrd().buffer_size);
++}
++
++TEST_F(VaapiRate, SessionsOnOtherDisplaysAreSeparate) {
++  rate::track(A);
++  rate::track(B);
++  ffmpeg_idr(A, 1);
++  ffmpeg_idr(B, 1);
++  ASSERT_TRUE(rate::set_target(A, {10'000'000, 0}));
++  EXPECT_TRUE(rate::take_pending(B, 1).empty());
++  EXPECT_EQ(rate::take_pending(A, 1).size(), 2u);
++}
++
++TEST_F(VaapiRate, UntrackForgetsTheSession) {
++  rate::track(A);
++  ffmpeg_idr(A, 1);
++  ASSERT_TRUE(rate::set_target(A, {10'000'000, 0}));
++  rate::untrack(A);
++  EXPECT_EQ(rate::tracked_count(), 0u);
++  EXPECT_TRUE(rate::take_pending(A, 1).empty());
++  // a new session on a reused address starts clean
++  rate::track(A);
++  EXPECT_FALSE(rate::set_target(A, {10'000'000, 0}));
++}
+-- 
+2.56.0
+

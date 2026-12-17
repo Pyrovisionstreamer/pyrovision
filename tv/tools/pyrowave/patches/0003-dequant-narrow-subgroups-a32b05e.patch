@@ -1,0 +1,63 @@
+Dequant: plane offsets for subgroup sizes below 16 (upstream a32b05e, shader source only).
+
+Upstream commit a32b05e03d70826b19d4d11ff74fe166ed74371b (2026-11-11, PR 35, "Fix dequant
+plane offsets for subgroup sizes below 16", by Lucas Zampieri, https://github.com/Themaister/pyrowave,
+MIT): the per-plane byte offsets came from a subgroupInclusiveAdd over the first 16 threads,
+which covers 16 planes only when the subgroup is at least 16 wide. On GPUs that run the
+dequant dispatch with 4- or 8-wide subgroups (Mali-G52 and similar) planes 8 to 15 and the
+sign bits were read from the wrong offsets and the picture was garbage. Dequant is a compute
+dispatch on both decode paths.
+
+This is `git diff 186f0393 a32b05e -- shaders/wavelet_dequant.comp` unchanged (no other
+commit between them touched the file). The compiled modules are not rebuilt here:
+tv/tools/build-pyrowave.sh splices a32b05e's own wavelet_dequant[0..2] modules into
+186f0393's shaders/slangmosh.hpp (tv/tools/pyrowave/pyrowave_bank.py, checked module by
+module).
+
+diff --git a/shaders/wavelet_dequant.comp b/shaders/wavelet_dequant.comp
+index ebce604..86f406e 100644
+--- a/shaders/wavelet_dequant.comp
++++ b/shaders/wavelet_dequant.comp
+@@ -161,6 +161,7 @@ mat2x4 decode_payload(uint code_word, uint q_bits, uint offset, uint block_index
+ 
+ shared uint shared_sign_offset;
+ shared uint shared_plane_byte_offsets[16];
++shared uint shared_plane_byte_costs[16];
+ shared uint shared_sign_scan[128 / 4];
+ 
+ const int MaxScaleExp = 4;
+@@ -278,10 +279,30 @@ void main()
+         msbs |= msbs_shift;
+         uint byte_cost = bitCount(lsbs) + bitCount(msbs) + q_bits * 8;
+ 
+-        uint byte_scan = offset_u32 * 4 + 8 + 3 * bitCount(ballot) + subgroupInclusiveAdd(byte_cost);
+-        if (local_index == 15)
+-            shared_sign_offset = 8 * byte_scan;
+-        shared_plane_byte_offsets[local_index] = byte_scan - byte_cost;
++        if (gl_SubgroupSize >= 16)
++        {
++            uint byte_scan = offset_u32 * 4 + 8 + 3 * bitCount(ballot) + subgroupInclusiveAdd(byte_cost);
++            if (local_index == 15)
++                shared_sign_offset = 8 * byte_scan;
++            shared_plane_byte_offsets[local_index] = byte_scan - byte_cost;
++        }
++        else
++            shared_plane_byte_costs[local_index] = byte_cost;
++    }
++
++    if (gl_SubgroupSize < 16)
++    {
++        // Subgroup scan only covers 16 threads when the subgroup is at least 16 wide.
++        barrier();
++        if (local_index < 16)
++        {
++            uint byte_start = offset_u32 * 4 + 8 + 3 * bitCount(ballot);
++            for (uint i = 0; i < local_index; i++)
++                byte_start += shared_plane_byte_costs[i];
++            shared_plane_byte_offsets[local_index] = byte_start;
++            if (local_index == 15)
++                shared_sign_offset = 8 * (byte_start + shared_plane_byte_costs[15]);
++        }
+     }
+ 
+     barrier();

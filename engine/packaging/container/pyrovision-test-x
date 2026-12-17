@@ -1,0 +1,98 @@
+#!/bin/bash
+# The test-x image's entrypoint (Containerfile, `--target test-x`): stands in for steam-headless's
+# desktop on a test PC, never for a tester (engine-container.md §5.4). Runs as uid 99:100.
+#   Xvfb :55 (PV_TEST_SCREEN, default 1920x1080x24; TCP off) with Xauthority file
+#   /run/pv-test/Xauthority, a moving test pattern (ffplay, testsrc2 at 60 fps), and
+#   PulseAudio with a null sink at /run/pv-test/pulse/native playing a quiet tone.
+# The engine's container shares the /tmp/.X11-unix and /run/pv-test volumes; run both with --ipc
+# host (MIT-SHM). The first child to stop ends the container with its code; TERM or INT stops all.
+set -euo pipefail
+
+run_dir=/run/pv-test
+xauth_file=$run_dir/Xauthority
+pulse_dir=$run_dir/pulse
+socket=/tmp/.X11-unix/X55
+screen=${PV_TEST_SCREEN:-1920x1080x24}
+[[ $screen =~ ^[0-9]+x[0-9]+$ ]] && screen+=x24
+if [[ ! $screen =~ ^([0-9]{3,5})x([0-9]{3,5})x(16|24)$ ]]; then
+  echo "pyrovision-test-x: PV_TEST_SCREEN is '$screen', not WIDTHxHEIGHT[x24] (such as 1600x900)" >&2
+  exit 2
+fi
+width=${BASH_REMATCH[1]} height=${BASH_REMATCH[2]}
+
+log() { echo "pyrovision-test-x: $*"; }
+
+# Waits up to $2 seconds for the socket $1 while the process $3 runs
+wait_socket() {
+  local n
+  for ((n = 0; n < $2; n++)); do
+    [[ -S $1 ]] && return 0
+    kill -0 "$3" 2>/dev/null || return 1
+    read -rt 1 <> <(:) || true
+  done
+  [[ -S $1 ]]
+}
+
+umask 077
+mkdir -p "$pulse_dir" "$run_dir/xdg"
+chmod 0700 "$run_dir" "$pulse_dir" "$run_dir/xdg"
+
+# One wildcard entry (FamilyWild, display 55, MIT-MAGIC-COOKIE-1) matches any client container's
+# host name. The cookie goes to xauth on stdin, never on a command line.
+cookie=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+rm -f "$xauth_file"
+: >"$xauth_file"
+printf 'ffff 0000 0002 3535 0012 4d49542d4d414749432d434f4f4b49452d31 0010 %s\n' "$cookie" |
+  xauth -q -f "$xauth_file" nmerge -
+unset cookie
+export DISPLAY=:55 XAUTHORITY=$xauth_file XDG_RUNTIME_DIR=$run_dir/xdg
+
+pids=() names=()
+start() { names+=("$1"); shift; "$@" & pids+=($!); }
+stop_all() {
+  local p
+  for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null || true; done
+}
+trap stop_all TERM INT
+
+# A killed container can leave its socket in the shared volume; Xvfb's lock is in this
+# container's /tmp, so nothing else removes it
+rm -f "$socket"
+start Xvfb Xvfb :55 -auth "$xauth_file" -nolisten tcp -noreset -screen 0 "$screen"
+wait_socket "$socket" 30 "${pids[0]}" || { log "Xvfb made no $socket in 30 s"; stop_all; exit 1; }
+
+# Xvfb has no XVideo, so ffplay uses SDL's software renderer. No window manager: the window is
+# placed at 0,0 at screen size.
+start pattern env SDL_VIDEODRIVER=x11 SDL_RENDER_DRIVER=software \
+  ffplay -hide_banner -loglevel warning -nostats -an -noborder -left 0 -top 0 -x "$width" -y "$height" \
+  -window_title pv-test-pattern -f lavfi -i "testsrc2=size=${width}x${height}:rate=60"
+
+# No default.pa (-n): only these modules. Anonymous auth is safe: the socket's folder is 0700 and
+# the engine runs as the same uid.
+start pulseaudio pulseaudio -n --daemonize=no --system=no --use-pid-file=no --realtime=no \
+  --high-priority=no --exit-idle-time=-1 --log-target=stderr --log-level=warning \
+  --load="module-native-protocol-unix socket=$pulse_dir/native auth-anonymous=1" \
+  --load="module-null-sink sink_name=pv_test sink_properties=device.description=pv-test"
+wait_socket "$pulse_dir/native" 30 "${pids[2]}" || { log "PulseAudio made no socket in 30 s"; stop_all; exit 1; }
+
+# A quiet 440 Hz into the default sink (pv_test, or the engine's once it makes its own default)
+start tone env PULSE_SERVER="unix:$pulse_dir/native" \
+  ffmpeg -hide_banner -loglevel warning -nostats -re -f lavfi -i "sine=frequency=440:sample_rate=48000" \
+  -af volume=0.05 -f pulse pv-test-tone
+
+log "Xvfb :55 at ${width}x${height}, test pattern, PulseAudio at $pulse_dir/native, tone"
+
+# A signal also wakes `wait` (status 128+n, no pid); then wait again for the first child to stop.
+first='' rc=0
+while :; do
+  first=''
+  wait -n -p first "${pids[@]}" && rc=0 || rc=$?
+  [[ -n ${first:-} ]] && break
+  ((rc == 127)) && break
+done
+for i in "${!pids[@]}"; do
+  [[ ${pids[i]} == "${first:-}" ]] && log "${names[i]} stopped (exit $rc); stopping the others"
+done
+stop_all
+wait || true
+exit "$rc"

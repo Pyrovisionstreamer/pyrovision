@@ -1,0 +1,213 @@
+From 835d9c82bd4b6d7ef42f82945e13aab1e5a113d5 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 06 Dec 2026 20:49:20 +0000
+Subject: [PATCH] display helper: the REVERT grace ends after 5 s, not 6.25 s
+
+After a stream ended, the PC's monitors stayed in the TV's mode 8.5 to 30 s
+on the Windows test PC (2026-11-25 logs). Two waits make that up:
+
+- The engine sends REVERT when the stream's last session has ended. A
+  client that leaves cleanly ends it at once (0.25 s or so); a client that
+  went silent is found only by the control stream's peer timeout (0117:
+  at least ping_timeout, 10 s, at most 30 s), and that wait is what keeps
+  a Wi-Fi stream through a quiet spell. Not changed.
+- The display helper then waits a 5 s grace before it restores, so a
+  client that starts again at once (a Pyrovision TV reconnects for a
+  bitrate, codec or size change and is back in 1 to 3 s) DISARMs or
+  APPLYs over the pending restore instead of a restore and a new mode
+  change. The grace stays 5 s. But it was slept as 100 slices of 50 ms
+  counted as 50 ms each, and Windows wakes a sleeping thread on its
+  clock's ticks (Sleep: "If dwMilliseconds is greater than one tick but
+  less than two, the wait can be anywhere between one and two ticks, and
+  so on",
+  https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-sleep):
+  every helper session with a stream waited 6.25 to 6.30 s, about 62.5 ms
+  per slice. The wait now ends at its deadline on the clock
+  (display_helper_v2/grace_wait.h), so the restore starts about 1.25 s
+  sooner after every stream and after a lost heartbeat.
+
+A zero grace (boot restore, current-snapshot-only) is unchanged. Tested
+on Linux: test_component_pyrovision_grace_wait (new); the helper itself
+is Windows-only and not built here.
+---
+ .../display_helper_v2/async_dispatcher.cpp    | 16 ++---
+ .../windows/display_helper_v2/grace_wait.h    | 42 ++++++++++++
+ tests/CMakeLists.txt                          |  2 +
+ tests/unit/test_pyrovision_grace_wait.cpp     | 68 +++++++++++++++++++
+ 4 files changed, 119 insertions(+), 9 deletions(-)
+ create mode 100644 src/platform/windows/display_helper_v2/grace_wait.h
+ create mode 100644 tests/unit/test_pyrovision_grace_wait.cpp
+
+diff --git a/src/platform/windows/display_helper_v2/async_dispatcher.cpp b/src/platform/windows/display_helper_v2/async_dispatcher.cpp
+index 85a1c2c..42e0b57 100644
+--- a/src/platform/windows/display_helper_v2/async_dispatcher.cpp
++++ b/src/platform/windows/display_helper_v2/async_dispatcher.cpp
+@@ -1,6 +1,7 @@
+ #include "src/platform/windows/display_helper_v2/async_dispatcher.h"
+ 
+ #include "src/platform/windows/display_helper_v2/diagnostics.h"
++#include "src/platform/windows/display_helper_v2/grace_wait.h"
+ 
+ namespace display_helper::v2 {
+   AsyncDispatcher::AsyncDispatcher(
+@@ -242,16 +243,13 @@ namespace display_helper::v2 {
+     ]() mutable {
+       // Sleep in slices so a DISARM/APPLY during the revert grace window can
+       // cancel the pending restore before it touches the display stack.
+-      auto remaining = delay;
++      // Pyrovision (0249): until the deadline on the clock, not a count of
++      // nominal slices, which overslept the 5 s grace to 6.25 s (grace_wait.h).
+       constexpr auto kSlice = std::chrono::milliseconds(50);
+-      while (remaining > std::chrono::milliseconds::zero()) {
+-        if (token.is_cancelled()) {
+-          completion(RecoveryOutcome {});
+-          return;
+-        }
+-        const auto slice = remaining > kSlice ? kSlice : remaining;
+-        clock_.sleep_for(slice);
+-        remaining -= slice;
++      if (delay > std::chrono::milliseconds::zero() &&
++          !wait_until_deadline(clock_, delay, kSlice, [&token] { return token.is_cancelled(); })) {
++        completion(RecoveryOutcome {});
++        return;
+       }
+ 
+       completion(recovery_operation_.run(token));
+diff --git a/src/platform/windows/display_helper_v2/grace_wait.h b/src/platform/windows/display_helper_v2/grace_wait.h
+new file mode 100644
+index 0000000..45ef562
+--- /dev/null
++++ b/src/platform/windows/display_helper_v2/grace_wait.h
+@@ -0,0 +1,42 @@
++/**
++ * @file src/platform/windows/display_helper_v2/grace_wait.h
++ * @brief Pyrovision (0249): a cancellable wait that ends on time, however long each sleep takes.
++ *
++ * The REVERT grace (5 s) was slept as 100 slices of 50 ms, counting each slice as 50 ms. Windows
++ * wakes a sleeping thread on its clock's ticks ("If dwMilliseconds is greater than one tick but
++ * less than two, the wait can be anywhere between one and two ticks, and so on",
++ * https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-sleep): the grace took
++ * 6.25 to 6.30 s in all 11 helper sessions with a stream on the Windows test PC (2026-11-25), about
++ * 62.5 ms per slice, four ticks of 15.625 ms. The wait now ends at its deadline on the clock's own
++ * time.
++ * Platform-free: Linux tests it.
++ */
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++
++namespace display_helper::v2 {
++
++  /**
++   * Waits @p delay on @p clock (now() and sleep_for(milliseconds)) in sleeps of at most @p slice,
++   * checking @p cancelled before each. True when the delay passed, false when cancelled first.
++   * A zero delay returns at once (true unless already cancelled).
++   */
++  template<class Clock, class Cancelled>
++  bool wait_until_deadline(Clock &clock, std::chrono::milliseconds delay, std::chrono::milliseconds slice, Cancelled &&cancelled) {
++    const auto deadline = clock.now() + delay;
++    while (true) {
++      if (cancelled()) {
++        return false;
++      }
++      const auto now = clock.now();
++      if (now >= deadline) {
++        return true;
++      }
++      const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
++      clock.sleep_for(std::min(left, slice));
++    }
++  }
++
++}  // namespace display_helper::v2
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index e43db69..1f5dd10 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1005,6 +1005,8 @@ sunshine_register_component(NAME test_component_pyrovision_link_rate_actuator TE
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
+ # Pyrovision (0248): a pad that cannot be made is tried once per slot and arrival; the serverinfo answer
+ sunshine_register_component(NAME test_component_pyrovision_pad_alloc TEST_SOURCE unit/test_pyrovision_pad_alloc.cpp)
++# Pyrovision (0249): the Windows display helper's REVERT grace ends on time; the wait is platform-free
++sunshine_register_component(NAME test_component_pyrovision_grace_wait TEST_SOURCE unit/test_pyrovision_grace_wait.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_wlr_capture TEST_SOURCE unit/test_pyrovision_wlr_capture.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_session_end TEST_SOURCE unit/test_pyrovision_session_end.cpp)
+diff --git a/tests/unit/test_pyrovision_grace_wait.cpp b/tests/unit/test_pyrovision_grace_wait.cpp
+new file mode 100644
+index 0000000..b15ef4b
+--- /dev/null
++++ b/tests/unit/test_pyrovision_grace_wait.cpp
+@@ -0,0 +1,68 @@
++/**
++ * @file tests/unit/test_pyrovision_grace_wait.cpp
++ * @brief Pyrovision 0249: the display helper's REVERT grace ends on time when sleeps overrun.
++ */
++#include "src/platform/windows/display_helper_v2/grace_wait.h"
++
++#include <gtest/gtest.h>
++#include <vector>
++
++namespace {
++  using namespace std::chrono_literals;
++
++  /// A clock whose every sleep lasts `overrun` longer than asked (Windows' tick rounding)
++  struct overrun_clock_t {
++    std::chrono::milliseconds overrun {0};
++    std::chrono::steady_clock::time_point t {};
++    std::vector<std::chrono::milliseconds> asked;
++
++    std::chrono::steady_clock::time_point now() const {
++      return t;
++    }
++
++    void sleep_for(std::chrono::milliseconds d) {
++      asked.push_back(d);
++      t += d + overrun;
++    }
++  };
++
++  constexpr auto never = [] {
++    return false;
++  };
++}  // namespace
++
++TEST(PyrovisionGraceWait, FiveSecondsWithFiftyMillisecondSlicesThatTakeSixtyTwoAndAHalf) {
++  overrun_clock_t clock;
++  clock.overrun = 12ms;  // 50 ms asked, 62 ms slept (the test PC's 62.5 ms, whole ms here)
++  const auto start = clock.now();
++  EXPECT_TRUE(display_helper::v2::wait_until_deadline(clock, 5000ms, 50ms, never));
++  const auto took = clock.now() - start;
++  EXPECT_GE(took, 5000ms);
++  // at most one slice past the deadline, not the 6.2 s a count of 100 slices took
++  EXPECT_LT(took, 5000ms + 50ms + clock.overrun);
++  EXPECT_LT(clock.asked.size(), 100u);
++}
++
++TEST(PyrovisionGraceWait, AnExactClockSleepsTheDelayInSlices) {
++  overrun_clock_t clock;
++  EXPECT_TRUE(display_helper::v2::wait_until_deadline(clock, 120ms, 50ms, never));
++  EXPECT_EQ(clock.asked, (std::vector<std::chrono::milliseconds> {50ms, 50ms, 20ms}));
++}
++
++TEST(PyrovisionGraceWait, ACancelEndsTheWaitBeforeTheNextSleep) {
++  overrun_clock_t clock;
++  int checks = 0;
++  EXPECT_FALSE(display_helper::v2::wait_until_deadline(clock, 5000ms, 50ms, [&] {
++    return ++checks > 3;  // a DISARM arrives during the third slice
++  }));
++  EXPECT_EQ(clock.asked.size(), 3u);
++}
++
++TEST(PyrovisionGraceWait, ZeroDelayDoesNotSleep) {
++  overrun_clock_t clock;
++  EXPECT_TRUE(display_helper::v2::wait_until_deadline(clock, 0ms, 50ms, never));
++  EXPECT_TRUE(clock.asked.empty());
++  EXPECT_FALSE(display_helper::v2::wait_until_deadline(clock, 0ms, 50ms, [] {
++    return true;
++  }));
++}
+-- 
+2.56.0
+

@@ -1,0 +1,625 @@
+From 28520f0ff769d96c81b10379cb76ecde761867ef Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 14:36:55 +0000
+Subject: [PATCH] packaging: the MSI and the engine files' versions follow the
+ engine release; every file replaced at an upgrade
+
+VM 0020 F10 (a release blocker): every Pyrovision MSI (e21, r24, r26, r27)
+had ProductVersion 2.0.290.0. Upstream's ordinal encoding
+(windows_wix.cmake) maps "<x.y.z>-<pre>..." to x.y.(z*100+ordinal), and
+"-daily..." is 90 whatever follows, so our "-pyrovision.<release>" was
+lost. The consequences:
+- PVNEWERINSTALLED (UpgradeVersion Minimum=the product's version,
+  IncludeMinimum=no) never fired, so the "A newer version of Pyrovision is
+  installed" refusal never showed, and PVALLOWDOWNGRADE had nothing to lift.
+- msiexec /i of r26's MSI over r27 exited 0 but left no
+  pyrovision-engine.exe, no tools\pyrovision-service.exe and no service.
+  Costing skipped the higher-versioned keyfiles, then
+  RemoveExistingProducts removed r27's.
+
+A Pyrovision build (BUILD_VERSION ending in -pyrovision.<release>, as
+build-windows.sh sets it) is now 2.1.<release>.0
+(cmake/packaging/pyrovision_msi_version.cmake). The scheme:
+- 2.1 is above 2.0.290.0, so the first such MSI upgrades every install
+  there is.
+- The third field, the only one that moves, is engine/UPSTREAM's release.
+  It rises with every engine change and is no longer reset at an upstream
+  bump (engine/UPSTREAM says so), so each release sorts strictly after the
+  last, up to 65534.
+- It doesn't depend on upstream's own version, which a later pin may lower
+  or keep.
+A version without the suffix (an upstream build) keeps upstream's
+encoding.
+
+The setup EXE compares an installed product's ARP DisplayVersion (the full
+"...-pyrovision.<release>") with the payload's ProductVersion. It now maps
+that DisplayVersion to the same 2.1.<release>.0
+(TryEncodePyrovisionRelease), so its Upgrade/Downgrade/Reinstall choice
+agrees with the MSI. An installed release before this one (its MSI
+was 2.0.290.0, its DisplayVersion "...-pyrovision.27") now reads as
+2.1.27.0. That is below every new release, so the setup still offers an
+upgrade, and the MSI's own check agrees: 2.0.290.0 < 2.1.<release>.0. A
+DisplayVersion without the suffix reads as before.
+
+The Windows installer policy test (Linux too) derives releases 37, 38 and
+39 with cmake -P through the same function, checks them strictly
+increasing, within MSI's limits and above 2.0.290, and checks that
+windows_wix.cmake, the template and the setup EXE use it (a mutation
+returning 2.0.290 fails it).
+
+Review of the merge (M1, L2, L5):
+
+- The engine files' version resources (FILEVERSION and PRODUCTVERSION of
+  every exe the build stamps) are 2.1.<release>.<slot>
+  (emit_windows_versioninfo.cmake through pyrovision_msi_version.cmake;
+  windows.rc now takes major and minor from the generated header, as
+  tool_version.rc.in already did).
+  - They were the build time from upstream's tag: 2.0.290.<2-minute slot>.
+    A release built earlier lost its keyfiles to an older release built
+    later, and an upstream pin moving from -daily to -rc lowered every
+    file.
+  - Now every file of release N+1 is above every file of release N,
+    whenever either was built, and above every file shipped so far
+    (2.0.290.x).
+  - The slot counts whole hours since a Unix time pinned in engine/UPSTREAM
+    (windows_version_anchor, passed as PYROVISION_VERSION_ANCHOR). It only
+    orders rebuilds of one release, and lasts 65534 hours (7.4 years).
+    Upstream's 2-minute step from its tag stopped every build 91 days
+    after the tag.
+  - No git tag is read for a Pyrovision build, so a source bundle's tree
+    builds too. A Pyrovision build without the anchor stops and says so.
+- The MSI sets REINSTALLMODE=amus at any major upgrade
+  (WIX_UPGRADE_DETECTED, WIX_DOWNGRADE_DETECTED or PVNEWERINSTALLED; not
+  at a repair or an uninstall), before costing.
+  - This covers the case the versions can't: the same release built
+    twice, where an earlier build installed over a later one is an
+    equal-version upgrade and costing kept the later build's higher
+    files, which RemoveExistingProducts then removed. It covers a
+    downgrade allowed with PVALLOWDOWNGRADE=1 too.
+  - It was chosen over moving RemoveExistingProducts before costing
+    (afterInstallValidate). That would make the replacement an uninstall
+    followed by an install: a failed install would leave neither
+    version, where now the whole transaction rolls back to the old one.
+- The setup's pages show the product's version, the repo's VERSION
+  (PYROVISION_PRODUCT_VERSION, which build-windows.sh passes). It is in
+  the MSI as PYROVISION_PRODUCT_VERSION and in the Apps entry as
+  PyrovisionVersion. So the Upgrade page reads "0.2.2 -> 0.2.3", not
+  "2.1.27 -> 2.1.<release>.0". An install from before this one reads "Earlier
+  version".
+  The installed side reads PyrovisionVersion from the Apps entry itself,
+  HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Pyrovision
+  in the 64-bit registry view. The product the setup finds is the MSI's
+  own {ProductCode} registration, which doesn't have the value (review 2
+  M1).
+
+The policy test derives the reviewer's three cases with cmake -P through
+the same scripts:
+- the same release rebuilt: same release fields, later slot, and amus at
+  the equal-version upgrade;
+- release 38 built a month after release 39: still below it;
+- a -daily to -rc pin move: still rising.
+It also checks the 7-year runway, the stop past it, the stop without an
+anchor, the amus action and its condition, and the product version
+wiring. Two mutations fail it: a 2-minute slot, and dropping the
+Pyrovision branch.
+
+---
+ cmake/compile_definitions/windows.cmake       |   2 +
+ cmake/packaging/pyrovision_msi_version.cmake  |  69 ++++++++
+ cmake/packaging/windows_wix.cmake             |  11 ++
+ cmake/prep/emit_windows_versioninfo.cmake     |  29 +++-
+ .../bootstrapper/VibeshineInstaller.cs        |  57 +++++-
+ packaging/windows/wix/WIX.template.in         |   3 +
+ packaging/windows/wix/custom_actions.wxs      |   9 +
+ .../windows/wix/patch_custom_actions.wxs      |   1 +
+ src/platform/windows/windows.rc               |   4 +-
+ tests/unit/test_windows_installer_policy.py   | 163 ++++++++++++++++++
+ 10 files changed, 344 insertions(+), 4 deletions(-)
+ create mode 100644 cmake/packaging/pyrovision_msi_version.cmake
+
+diff --git a/cmake/compile_definitions/windows.cmake b/cmake/compile_definitions/windows.cmake
+index 53f2a69..deae3f2 100644
+--- a/cmake/compile_definitions/windows.cmake
++++ b/cmake/compile_definitions/windows.cmake
+@@ -94,6 +94,8 @@ add_custom_target(generate_windows_versioninfo
+             "-DPROJECT_VERSION_MINOR=${PROJECT_VERSION_MINOR}"
+             "-DPROJECT_VERSION_PATCH=${PROJECT_VERSION_PATCH}"
+             "-DPROJECT_VERSION_PRERELEASE=${PROJECT_VERSION_PRERELEASE}"
++            # Pyrovision: the version slot's anchor (engine/UPSTREAM windows_version_anchor)
++            "-DPYROVISION_VERSION_ANCHOR=${PYROVISION_VERSION_ANCHOR}"
+             -P "${CMAKE_SOURCE_DIR}/cmake/prep/emit_windows_versioninfo.cmake"
+     COMMAND ${CMAKE_COMMAND} -E touch "${SUNSHINE_WINDOWS_VERSIONINFO_STAMP}"
+     BYPRODUCTS
+diff --git a/cmake/packaging/pyrovision_msi_version.cmake b/cmake/packaging/pyrovision_msi_version.cmake
+new file mode 100644
+index 0000000..c44c9ba
+--- /dev/null
++++ b/cmake/packaging/pyrovision_msi_version.cmake
+@@ -0,0 +1,69 @@
++# Pyrovision: the MSI ProductVersion of a Pyrovision build.
++#
++# Windows Installer orders products by the first three ProductVersion fields only (the fourth is
++# ignored; limits 255.255.65535). Upstream's ordinal encoding (windows_wix.cmake) maps every
++# "<x.y.z>-daily...-pyrovision.<release>" to x.y.(z*100+90), so every Pyrovision MSI since e21 was
++# 2.0.290.0: the "a newer version is installed" refusal (PVNEWERINSTALLED) never fired, and a bare
++# msiexec /i of an older MSI over a newer one removed the engine's files (VM 0020 F10).
++#
++# A Pyrovision build is 2.1.<release>.0, release being engine/UPSTREAM's (the
++# "-pyrovision.<release>" suffix of BUILD_VERSION, build-windows.sh). Why this scheme:
++# - 2.1 is above every MSI shipped so far (2.0.290.0), so the first one upgrades them all;
++# - the third field is the release itself, which goes up with every engine change and is never
++#   reset (engine/UPSTREAM), so each release orders strictly after the one before, up to 65534;
++# - it doesn't depend on upstream's version, which a newer Vibepollo pin may lower or keep.
++# The setup EXE maps an installed product's DisplayVersion the same way
++# (VibeshineInstaller.cs, TryEncodeSemanticVersion), and the Windows installer policy test
++# derives releases 37-39 with this function.
++set(PYROVISION_MSI_VERSION_PREFIX "2.1")
++set(PYROVISION_VERSION_MAJOR 2)
++set(PYROVISION_VERSION_MINOR 1)
++
++# The engine files' version resources (cmake/prep/emit_windows_versioninfo.cmake) follow the same
++# scheme: 2.1.<release>.<slot>, slot = whole hours since PYROVISION_VERSION_ANCHOR (engine/UPSTREAM
++# windows_version_anchor, a pinned Unix time) + 1. Windows Installer replaces a file only with one
++# of a higher version unless told otherwise, and with the build time as the version a newer
++# release built earlier lost to an older one built later (review M1); with the release first,
++# every file of release N+1 is above every file of release N, whenever either was built. The
++# slot only orders rebuilds of one release, and an hour a step lasts 65534 hours (7.4 years) from
++# the anchor, where upstream's two-minute step from its tag stopped the build after 91 days (L2).
++set(PYROVISION_VERSION_SLOT_SECONDS 3600)
++
++# pyrovision_release_of(<full version> <out var>): the <release> of "...-pyrovision.<release>", or "".
++function(pyrovision_release_of full_version out_var)
++  set(_release "")
++  if("${full_version}" MATCHES "-pyrovision\\.([1-9][0-9]*)$")
++    set(_release "${CMAKE_MATCH_1}")
++  endif()
++  set(${out_var} "${_release}" PARENT_SCOPE)
++endfunction()
++
++# pyrovision_version_slot(<anchor> <now> <out var>): hours since the anchor + 1 (fails past 65534).
++function(pyrovision_version_slot anchor now out_var)
++  if(NOT "${anchor}" MATCHES "^[0-9]+$")
++    message(FATAL_ERROR "Pyrovision's Windows version slot needs PYROVISION_VERSION_ANCHOR (engine/UPSTREAM windows_version_anchor), a Unix time; got '${anchor}'.")
++  endif()
++  math(EXPR _elapsed "${now} - ${anchor}")
++  if(_elapsed LESS 0)
++    message(FATAL_ERROR "This PC's clock (${now}) is before PYROVISION_VERSION_ANCHOR (${anchor}).")
++  endif()
++  math(EXPR _slot "${_elapsed} / ${PYROVISION_VERSION_SLOT_SECONDS} + 1")
++  if(_slot GREATER 65534)
++    message(FATAL_ERROR "The version slot ${_slot} is past 65534: move engine/UPSTREAM windows_version_anchor forward (to a time before this build) together with a new release.")
++  endif()
++  set(${out_var} "${_slot}" PARENT_SCOPE)
++endfunction()
++
++# pyrovision_msi_version(<full version> <out var>): "2.1.<release>.0", or "" when the version
++# carries no "-pyrovision.<release>" suffix (an upstream build keeps upstream's encoding).
++function(pyrovision_msi_version full_version out_var)
++  set(_msi "")
++  pyrovision_release_of("${full_version}" _release)
++  if(NOT "${_release}" STREQUAL "")
++    if(_release GREATER 65534)
++      message(FATAL_ERROR "Pyrovision release ${_release} doesn't fit the MSI ProductVersion's third field (65534 at most).")
++    endif()
++    set(_msi "${PYROVISION_MSI_VERSION_PREFIX}.${_release}.0")
++  endif()
++  set(${out_var} "${_msi}" PARENT_SCOPE)
++endfunction()
+diff --git a/cmake/packaging/windows_wix.cmake b/cmake/packaging/windows_wix.cmake
+index 7a14ffa..3d06a40 100644
+--- a/cmake/packaging/windows_wix.cmake
++++ b/cmake/packaging/windows_wix.cmake
+@@ -59,6 +59,11 @@ set(CPACK_WIX_CANDLE_EXTRA_FLAGS
+   "-dPyrovisionPublisherWebsite=${SUNSHINE_PUBLISHER_WEBSITE}"
+   "-dPyrovisionPublisherIssueUrl=${SUNSHINE_PUBLISHER_ISSUE_URL}"
+ )
++# Pyrovision: the product's version (the repo's VERSION, build-windows.sh), which the setup shows
++if(NOT DEFINED PYROVISION_PRODUCT_VERSION OR "${PYROVISION_PRODUCT_VERSION}" STREQUAL "")
++  set(PYROVISION_PRODUCT_VERSION "${PROJECT_VERSION_NUMERIC}")
++endif()
++list(APPEND CPACK_WIX_CANDLE_EXTRA_FLAGS "-dPyrovisionProductVersion=${PYROVISION_PRODUCT_VERSION}")
+ 
+ # Daily packages forbid unattended trust changes; production defaults stay zero.
+ set(SUNSHINE_DAILY_UNSIGNED_DRIVER_POLICY 0)
+@@ -218,6 +223,12 @@ foreach(_v IN ITEMS _WIX_MAJ _WIX_MIN _WIX_PAT _WIX_REV)
+ endforeach()
+ 
+ set(CPACK_WIX_PRODUCT_VERSION "${_WIX_MAJ}.${_WIX_MIN}.${_WIX_PAT}.${_WIX_REV}")
++# Pyrovision: a Pyrovision build is 2.1.<release>.0 instead (pyrovision_msi_version.cmake says why)
++include("${CMAKE_CURRENT_LIST_DIR}/pyrovision_msi_version.cmake")
++pyrovision_msi_version("${PROJECT_VERSION_FULL}" _pyrovision_msi_version)
++if(NOT "${_pyrovision_msi_version}" STREQUAL "")
++  set(CPACK_WIX_PRODUCT_VERSION "${_pyrovision_msi_version}")
++endif()
+ 
+ # Ensure WiX uses a valid numeric version; some templates reference CPACK_PACKAGE_VERSION
+ set(CPACK_PACKAGE_VERSION "${CPACK_WIX_PRODUCT_VERSION}")
+diff --git a/cmake/prep/emit_windows_versioninfo.cmake b/cmake/prep/emit_windows_versioninfo.cmake
+index de8eeb3..fc761f7 100644
+--- a/cmake/prep/emit_windows_versioninfo.cmake
++++ b/cmake/prep/emit_windows_versioninfo.cmake
+@@ -257,7 +257,34 @@ set(_previous_revision "")
+ set(_computed_revision "")
+ set(_cache_key "")
+ 
+-if(_patch GREATER 65534)
++# Pyrovision: a Pyrovision build (BUILD_VERSION "...-pyrovision.<release>") is
++# 2.1.<release>.<slot>, as its MSI is 2.1.<release>.0 (cmake/packaging/pyrovision_msi_version.cmake
++# says why); no git tag is read, so a source bundle's tree builds too.
++include("${CMAKE_CURRENT_LIST_DIR}/../packaging/pyrovision_msi_version.cmake")
++pyrovision_release_of("${PROJECT_VERSION_FULL}" _pv_release)
++if(NOT "${_pv_release}" STREQUAL "")
++    set(_rc_major "${PYROVISION_VERSION_MAJOR}")
++    set(_rc_minor "${PYROVISION_VERSION_MINOR}")
++    set(_rc_build "${_pv_release}")
++    set(_cache_key "${_rc_major}.${_rc_minor}.${_rc_build}")
++    set(_source_kind "pyrovision-release")
++    set(_anchor_time "${PYROVISION_VERSION_ANCHOR}")
++    _wv_current_time(_source_time)
++    if(DEFINED TEST_SOURCE_TIME_EPOCH AND NOT "${TEST_SOURCE_TIME_EPOCH}" STREQUAL "")
++        set(_source_time "${TEST_SOURCE_TIME_EPOCH}")
++    endif()
++    pyrovision_version_slot("${_anchor_time}" "${_source_time}" _rc_revision)
++    set(_computed_revision "${_rc_revision}")
++    _wv_read_previous_from_cache("${CACHE_FILE}" "${_cache_key}" _previous_from_cache)
++    _wv_read_previous_from_header("${OUTPUT_FILE}" "${_cache_key}" _previous_from_header)
++    foreach(_seen IN ITEMS "${_previous_from_cache}" "${_previous_from_header}")
++        if("${_seen}" MATCHES "^[0-9]+$" AND _seen GREATER _rc_revision)
++            message(FATAL_ERROR
++                "emit_windows_versioninfo: slot ${_rc_revision} is older than slot ${_seen} already built for ${_cache_key}: "
++                "this PC's clock went back. Correct it.")
++        endif()
++    endforeach()
++elseif(_patch GREATER 65534)
+     math(EXPR _rc_build "${_patch} / 100")
+     math(EXPR _rc_revision "${_patch} % 100")
+     set(_cache_key "${_rc_major}.${_rc_minor}.${_rc_build}")
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index b420859..14137d4 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -1573,7 +1573,30 @@ namespace VibepolloInstaller {
+         0);
+     }
+ 
++    // The one Apps entry Pyrovision writes (custom_actions.wxs, ArpCustomUninstallEntry), in the
++    // 64-bit registry, holds the product's version as PyrovisionVersion. The installed product
++    // the setup finds is the MSI's own {ProductCode} registration, which doesn't (review 2 M1).
++    internal const string PyrovisionAppsEntryKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Pyrovision";
++    internal const string PyrovisionVersionValue = "PyrovisionVersion";
++
++    private static string ReadInstalledPyrovisionVersion() {
++      try {
++        using (var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
++        using (var key = machine.OpenSubKey(PyrovisionAppsEntryKey)) {
++          return key == null ? string.Empty : (Convert.ToString(key.GetValue(PyrovisionVersionValue)) ?? string.Empty).Trim();
++        }
++      } catch {
++        return string.Empty;
++      }
++    }
++
+     private string GetInstalledVersionText() {
++      // Pyrovision: the product's version (0.2.3), not the MSI's (2.1.<release>); an install from before
++      // it was recorded is just "Earlier version"
++      if (_installedProduct != null && _installedProduct.Kind == InstallerRunner.InstalledProductKind.Vibepollo) {
++        var installed = ReadInstalledPyrovisionVersion();
++        return string.IsNullOrWhiteSpace(installed) ? "Earlier version" : installed;
++      }
+       if (_installedProduct == null || _installedProduct.Version == null) {
+         return "Earlier version";
+       }
+@@ -2458,6 +2481,9 @@ namespace VibepolloInstaller {
+     }
+ 
+     private string GetTargetVersionText() {
++      if (_payloadMsiInfo != null && !string.IsNullOrWhiteSpace(_payloadMsiInfo.ProductVersionText)) {
++        return _payloadMsiInfo.ProductVersionText.Trim();
++      }
+       if (_payloadMsiInfo != null && !string.IsNullOrWhiteSpace(_payloadMsiInfo.VersionText)) {
+         return _payloadMsiInfo.VersionText;
+       }
+@@ -3397,6 +3423,8 @@ namespace VibepolloInstaller {
+       public string LocalGamepadCertificateThumbprint { get; set; }
+       public string LocalGamepadCertificateSubject { get; set; }
+       public string LocalGamepadDriverVersion { get; set; }
++      // Pyrovision: the product's version (PYROVISION_PRODUCT_VERSION), for the pages
++      public string ProductVersionText { get; set; }
+     }
+ 
+     // Copy of the currently installed Vibeshine MSI (from the Windows
+@@ -3800,7 +3828,8 @@ namespace VibepolloInstaller {
+           HasLocalGamepadCertificate = string.Equals(localGamepadPackage, "1", StringComparison.Ordinal) && IsCertificateThumbprint(localGamepadCertificateThumbprint),
+           LocalGamepadCertificateThumbprint = localGamepadCertificateThumbprint ?? string.Empty,
+           LocalGamepadCertificateSubject = ReadMsiProperty(packageHandle, "LOCAL_GAMEPAD_CERTIFICATE_SUBJECT") ?? string.Empty,
+-          LocalGamepadDriverVersion = ReadMsiProperty(packageHandle, "LOCAL_GAMEPAD_DRIVER_VERSION") ?? string.Empty
++          LocalGamepadDriverVersion = ReadMsiProperty(packageHandle, "LOCAL_GAMEPAD_DRIVER_VERSION") ?? string.Empty,
++          ProductVersionText = ReadMsiProperty(packageHandle, "PYROVISION_PRODUCT_VERSION") ?? string.Empty
+         };
+       } finally {
+         MsiCloseHandle(packageHandle);
+@@ -4187,6 +4216,12 @@ namespace VibepolloInstaller {
+       if (string.IsNullOrWhiteSpace(value)) {
+         return false;
+       }
++      // Pyrovision: "...-pyrovision.<release>" is MSI ProductVersion 2.1.<release>.0, as
++      // cmake/packaging/pyrovision_msi_version.cmake sets it, so the installed product's
++      // DisplayVersion and a payload's ProductVersion compare in one ordering (VM 0020 F10).
++      if (TryEncodePyrovisionRelease(value, out encoded)) {
++        return true;
++      }
+ 
+       var core = value;
+       var prerelease = string.Empty;
+@@ -4221,6 +4256,26 @@ namespace VibepolloInstaller {
+       return true;
+     }
+ 
++    internal const int PyrovisionMsiMajor = 2;
++    internal const int PyrovisionMsiMinor = 1;
++    private const string PyrovisionReleaseMarker = "-pyrovision.";
++
++    internal static bool TryEncodePyrovisionRelease(string value, out Version encoded) {
++      encoded = null;
++      var at = value.LastIndexOf(PyrovisionReleaseMarker, StringComparison.Ordinal);
++      if (at < 0) {
++        return false;
++      }
++      var digits = value.Substring(at + PyrovisionReleaseMarker.Length);
++      int release;
++      if (digits.Length == 0 || digits.Length > 5 || digits[0] == '0' || !digits.All(char.IsDigit)
++          || !int.TryParse(digits, out release) || release > 65534) {
++        return false;
++      }
++      encoded = new Version(PyrovisionMsiMajor, PyrovisionMsiMinor, release, 0);
++      return true;
++    }
++
+     private static int GetPrereleaseOrdinal(string prerelease) {
+       if (string.IsNullOrWhiteSpace(prerelease)) {
+         return 99;
+diff --git a/packaging/windows/wix/WIX.template.in b/packaging/windows/wix/WIX.template.in
+index 96414df..74cf5cb 100644
+--- a/packaging/windows/wix/WIX.template.in
++++ b/packaging/windows/wix/WIX.template.in
+@@ -54,6 +54,9 @@
+              bootstrapper must NOT run its legacy uninstall-then-install
+              workaround before launching it. -->
+         <Property Id="VIBESHINE_TRANSACTIONAL_REPLACEMENT" Value="1" Secure="yes"/>
++        <!-- Pyrovision: the product's version, which the setup shows (2.1.x means nothing to a
++             tester); also in the Apps entry's PyrovisionVersion (custom_actions.wxs). -->
++        <Property Id="PYROVISION_PRODUCT_VERSION" Value="$(var.PyrovisionProductVersion)"/>
+ 
+         <WixVariable Id="WixUILicenseRtf" Value="$(var.CPACK_WIX_LICENSE_RTF)"/>
+ 
+diff --git a/packaging/windows/wix/custom_actions.wxs b/packaging/windows/wix/custom_actions.wxs
+index 0f3b8e1..7c35f5b 100644
+--- a/packaging/windows/wix/custom_actions.wxs
++++ b/packaging/windows/wix/custom_actions.wxs
+@@ -35,6 +35,13 @@
+     <CustomAction Id="EnsureDriverSelectionsRepair" Property="REINSTALL" Value="InstallerDriverSelections"/>
+     <CustomAction Id="ExtendDriverSelectionsRepair" Property="REINSTALL" Value="[REINSTALL],InstallerDriverSelections"/>
+     <CustomAction Id="DefaultDriverSelectionsRepairMode" Property="REINSTALLMODE" Value="m"/>
++    <!-- Pyrovision (review M1): at a major upgrade, newer, older or equal, every file is replaced
++         ("a"), whatever its version. RemoveExistingProducts runs after InstallInitialize (the
++         whole replacement is one transaction, rolled back to the old version on a failure), so
++         costing sees the old product's files still installed and, with the default "o", skipped
++         every keyfile whose installed version was higher: the upgrade then removed them with the
++         old product, leaving no engine (VM 0020 F10). -->
++    <CustomAction Id="ReplaceEveryFileOnUpgrade" Property="REINSTALLMODE" Value="amus"/>
+     <Property Id="ALLOW_LOCAL_GAMEPAD_CERTIFICATE_TRUST" Value="$(var.VhfGamepadAllowLocalTest)" Secure="yes"/>
+     <Property Id="LOCAL_GAMEPAD_CERTIFICATE_THUMBPRINT" Value="$(var.LocalGamepadCertificateThumbprint)" Secure="yes"/>
+     <Property Id="LOCAL_GAMEPAD_CERTIFICATE_SUBJECT" Value="$(var.LocalGamepadCertificateSubject)"/>
+@@ -361,6 +368,8 @@
+           <RegistryValue Name="HelpLink" Type="string" Value="$(var.PyrovisionPublisherIssueUrl)" />
+           <RegistryValue Name="InstallLocation" Type="string" Value="[INSTALL_ROOT]" />
+           <RegistryValue Name="DisplayIcon" Type="string" Value="[INSTALL_ROOT]pyrovision.exe" />
++          <!-- Pyrovision: the product's version for the next setup's Upgrade page -->
++          <RegistryValue Name="PyrovisionVersion" Type="string" Value="$(var.PyrovisionProductVersion)" />
+           <RegistryValue Name="UninstallString" Type="string" Value="&quot;[INSTALL_ROOT]uninstall.exe&quot;" />
+           <RegistryValue Name="QuietUninstallString" Type="string" Value="&quot;[INSTALL_ROOT]uninstall.exe&quot; /quiet" />
+           <RegistryValue Name="NoModify" Type="integer" Value="1" />
+diff --git a/packaging/windows/wix/patch_custom_actions.wxs b/packaging/windows/wix/patch_custom_actions.wxs
+index 51751af..6c5f113 100644
+--- a/packaging/windows/wix/patch_custom_actions.wxs
++++ b/packaging/windows/wix/patch_custom_actions.wxs
+@@ -117,6 +117,7 @@
+       <Custom Action="EnsureDriverSelectionsRepair" After="DefaultGamepadDriverSelection">Installed AND NOT REMOVE AND REINSTALL=""</Custom>
+       <Custom Action="ExtendDriverSelectionsRepair" After="EnsureDriverSelectionsRepair">Installed AND NOT REMOVE AND REINSTALL&lt;&gt;"" AND REINSTALL&lt;&gt;"ALL" AND NOT (REINSTALL &gt;&lt; "InstallerDriverSelections")</Custom>
+       <Custom Action="DefaultDriverSelectionsRepairMode" After="ExtendDriverSelectionsRepair">Installed AND NOT REMOVE AND REINSTALLMODE=""</Custom>
++      <Custom Action="ReplaceEveryFileOnUpgrade" After="DefaultDriverSelectionsRepairMode">(WIX_UPGRADE_DETECTED OR WIX_DOWNGRADE_DETECTED OR PVNEWERINSTALLED) AND NOT Installed AND NOT REMOVE</Custom>
+       <!-- Pyrovision: name another installed host for the launch condition (quiet installs too),
+            and at the uninstall for the driver conditions; then log which drivers stay and why. -->
+       <Custom Action="FindOtherStreamHost" Before="LaunchConditions">NOT Installed OR (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
+diff --git a/src/platform/windows/windows.rc b/src/platform/windows/windows.rc
+index fbb3178..f2a4d7f 100644
+--- a/src/platform/windows/windows.rc
++++ b/src/platform/windows/windows.rc
+@@ -9,8 +9,8 @@
+ #define TOSTRING(x) STRINGIFY(x)
+ 
+ VS_VERSION_INFO VERSIONINFO
+-FILEVERSION     PROJECT_VERSION_MAJOR,PROJECT_VERSION_MINOR,RC_VERSION_BUILD,RC_VERSION_REVISION
+-PRODUCTVERSION  PROJECT_VERSION_MAJOR,PROJECT_VERSION_MINOR,RC_VERSION_BUILD,RC_VERSION_REVISION
++FILEVERSION     RC_VERSION_MAJOR,RC_VERSION_MINOR,RC_VERSION_BUILD,RC_VERSION_REVISION
++PRODUCTVERSION  RC_VERSION_MAJOR,RC_VERSION_MINOR,RC_VERSION_BUILD,RC_VERSION_REVISION
+ FILEOS          VOS__WINDOWS32
+ FILETYPE        VFT_APP
+ FILESUBTYPE     VFT2_UNKNOWN
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index e659757..6e6c8ee 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -1579,6 +1579,169 @@ def source_offer():
+           and "^[A-Za-z0-9][A-Za-z0-9._-]*$" in build, "the release step fills the tag in (checked) at build time")
+ 
+ 
++@section
++def msi_product_version():
++    """VM 0020 F10: every Pyrovision MSI was ProductVersion 2.0.290.0, so a newer installed one was
++    never found (PVNEWERINSTALLED) and an older MSI over a newer one removed the engine's files. A
++    build is 2.1.<release>.0 (cmake/packaging/pyrovision_msi_version.cmake), strictly increasing in
++    the three fields Windows Installer compares and above every MSI shipped before; the setup EXE
++    reads an installed DisplayVersion the same way."""
++    import os
++    import shutil
++    import subprocess
++    import tempfile
++    cmake = os.environ.get("CMAKE_COMMAND") or shutil.which("cmake")
++    check(cmake is not None, "cmake is on PATH (the MSI version is derived by cmake's own function)")
++    if cmake is None:
++        return
++    module = ROOT / "cmake" / "packaging" / "pyrovision_msi_version.cmake"
++    base = "2.0.2-daily.d20261019.1.6.g7ff7975"
++    cases = [f"{base}-pyrovision.{r}" for r in (37, 38, 39)] + [base, "2.0.2"]
++    with tempfile.TemporaryDirectory(prefix="pv-msi-version-") as scratch:
++        script = pathlib.Path(scratch) / "derive.cmake"
++        script.write_text(f'include("{module.as_posix()}")\n'
++                          + "".join(f'pyrovision_msi_version("{v}" out)\nmessage(STATUS "{v}=${{out}}")\n' for v in cases),
++                          encoding="utf-8")
++        run = subprocess.run([cmake, "-P", str(script)], capture_output=True, text=True, check=False)
++    check(run.returncode == 0, f"cmake -P derives the MSI versions: {run.stderr.strip()}")
++    got = dict(line.split("-- ", 1)[1].rsplit("=", 1) for line in (run.stdout + run.stderr).splitlines()
++               if line.startswith("-- ") and "=" in line)
++    versions = []
++    for release in (37, 38, 39):
++        text = got.get(f"{base}-pyrovision.{release}", "")
++        check(re.fullmatch(r"\d+\.\d+\.\d+\.0", text) is not None, f"release {release}: a four-part version ({text!r})")
++        fields = tuple(int(f) for f in text.split(".")[:3]) if text else (0, 0, 0)
++        check(fields[0] <= 255 and fields[1] <= 255 and fields[2] <= 65534, f"release {release}: {text} fits MSI's limits")
++        check(fields > (2, 0, 290), f"release {release}: {text} upgrades every MSI shipped so far (2.0.290.0)")
++        versions.append(fields)
++    check(versions == sorted(set(versions)) and len(versions) == 3,
++          f"releases 37, 38, 39 strictly increase in the first three fields: {versions}")
++    check(versions[1] == (2, 1, 38), f"release 38 is 2.1.38.0 ({versions[1]})")
++    check(got.get(base) == "" and got.get("2.0.2") == "", "a version without -pyrovision.<release> keeps upstream's encoding")
++    wix = read("cmake", "packaging", "windows_wix.cmake")
++    check('pyrovision_msi_version("${PROJECT_VERSION_FULL}" _pyrovision_msi_version)' in wix
++          and 'set(CPACK_WIX_PRODUCT_VERSION "${_pyrovision_msi_version}")' in wix,
++          "windows_wix.cmake sets the MSI's ProductVersion from it")
++    template = read("packaging", "windows", "wix", "WIX.template.in")
++    check('Version="$(var.CPACK_PACKAGE_VERSION)"' in template
++          and '<UpgradeVersion Minimum="$(var.CPACK_PACKAGE_VERSION)" IncludeMinimum="no"' in template,
++          "the Product version and the newer-installed check both use it")
++    cs = read("packaging", "windows", "bootstrapper", "VibeshineInstaller.cs")
++    check("internal const int PyrovisionMsiMajor = 2;" in cs and "internal const int PyrovisionMsiMinor = 1;" in cs
++          and "new Version(PyrovisionMsiMajor, PyrovisionMsiMinor, release, 0)" in cs
++          and "if (TryEncodePyrovisionRelease(value, out encoded))" in method_any(cs, "TryEncodeSemanticVersion"),
++          "the setup EXE maps an installed DisplayVersion ...-pyrovision.<release> to the same 2.1.<release>.0")
++
++
++@section
++def engine_file_versions():
++    """Review M1 and L2: the engine files' version resources are 2.1.<release>.<slot>
++    (emit_windows_versioninfo.cmake through pyrovision_msi_version.cmake), so a file of a later
++    release is always above one of an earlier release, whenever each was built and whatever
++    upstream's version; the slot counts hours from engine/UPSTREAM's pinned anchor (no git tag,
++    no 91-day stop). The MSI replaces every file at any major upgrade (REINSTALLMODE=amus), which
++    covers the same release built twice. The reviewer's three cases: the same release rebuilt, an
++    older release built after a newer one, and an upstream pin moving from -daily to -rc."""
++    import os
++    import shutil
++    import subprocess
++    import tempfile
++    cmake = os.environ.get("CMAKE_COMMAND") or shutil.which("cmake")
++    check(cmake is not None, "cmake is on PATH (the file versions are derived by the build's own script)")
++    if cmake is None:
++        return
++    emit = ROOT / "cmake" / "prep" / "emit_windows_versioninfo.cmake"
++    anchor = 1790812800  # 2026-10-01T00:00:00Z, as engine/UPSTREAM pins it
++    hour = 3600
++
++    def file_version(full, when, anchor=anchor, scratch=None):
++        out = pathlib.Path(scratch) / f"v{abs(hash((full, when)))}.h"
++        major, minor, patch = re.match(r"(\d+)\.(\d+)\.(\d+)", full).groups()
++        args = [cmake, f"-DOUTPUT_FILE={out}", f"-DSOURCE_DIR={scratch}", f"-DPROJECT_VERSION_FULL={full}",
++                f"-DPROJECT_VERSION_MAJOR={major}", f"-DPROJECT_VERSION_MINOR={minor}", f"-DPROJECT_VERSION_PATCH={patch}",
++                f"-DTEST_SOURCE_TIME_EPOCH={when}"]
++        if anchor is not None:
++            args.append(f"-DPYROVISION_VERSION_ANCHOR={anchor}")
++        run = subprocess.run(args + ["-P", str(emit)], capture_output=True, text=True, check=False)
++        if run.returncode != 0:
++            return None, run.stderr + run.stdout
++        text = out.read_text(encoding="utf-8")
++        fields = tuple(int(re.search(rf"#define RC_VERSION_{n} (\d+)", text).group(1))
++                       for n in ("MAJOR", "MINOR", "BUILD", "REVISION"))
++        return fields, ""
++
++    daily = "2.0.2-daily.d20261019.1.6.g7ff7975"
++    t0 = anchor + 41 * 24 * hour  # 2026-11-11
++    with tempfile.TemporaryDirectory(prefix="pv-file-version-") as scratch:
++        r38_early, err = file_version(f"{daily}-pyrovision.38", t0, scratch=scratch)
++        check(r38_early is not None, f"release 38 gets a file version: {err}")
++        if r38_early is None:
++            return
++        check(r38_early[:3] == (2, 1, 38) and r38_early[3] == 41 * 24 + 1,
++              f"release 38 is 2.1.38.<hours since the anchor + 1> ({r38_early})")
++        # 1. The same release rebuilt later: the same release fields, a higher slot. Installing the
++        #    earlier build over the later one is an equal-version major upgrade, which replaces every
++        #    file (REINSTALLMODE=amus below) instead of keeping the later build's and then removing them.
++        r38_late, _ = file_version(f"{daily}-pyrovision.38", t0 + 5 * hour, scratch=scratch)
++        check(r38_late is not None and r38_late[:3] == r38_early[:3] and r38_late[3] > r38_early[3],
++              f"the same release rebuilt: same release, later slot ({r38_early} then {r38_late})")
++        # 2. An older release built after a newer one: still below it
++        r39, _ = file_version(f"{daily}-pyrovision.39", t0, scratch=scratch)
++        r38_after_39, _ = file_version(f"{daily}-pyrovision.38", t0 + 30 * 24 * hour, scratch=scratch)
++        check(r39 is not None and r38_after_39 is not None and r38_after_39 < r39,
++              f"release 38 built a month after release 39 is still below it ({r38_after_39} < {r39})")
++        # 3. The upstream pin moves from -daily (ordinal 90) to an -rc of the same or the next patch:
++        #    the files don't fall, because upstream's version isn't in them
++        r40_daily, _ = file_version(f"{daily}-pyrovision.40", t0, scratch=scratch)
++        r41_rc, _ = file_version("2.0.2-rc.1-pyrovision.41", t0, scratch=scratch)
++        r42_rc_next, _ = file_version("2.0.3-rc.1-pyrovision.42", t0, scratch=scratch)
++        check(None not in (r40_daily, r41_rc, r42_rc_next) and r40_daily < r41_rc < r42_rc_next,
++              f"a -daily to -rc pin move keeps the files rising ({r40_daily} < {r41_rc} < {r42_rc_next})")
++        # Every file of a release from here on is above every file shipped so far (2.0.290.x)
++        check(r38_early > (2, 0, 290, 65534), f"above every earlier file version 2.0.290.x ({r38_early})")
++        # L2: no stop after 91 days; 7 years on the slot still fits, then the build says what to do
++        later, err = file_version(f"{daily}-pyrovision.38", anchor + 7 * 365 * 24 * hour, scratch=scratch)
++        check(later is not None and later[3] <= 65534, f"7 years after the anchor still builds ({later}) {err}")
++        too_late, err = file_version(f"{daily}-pyrovision.38", anchor + 8 * 365 * 24 * hour, scratch=scratch)
++        check(too_late is None and "windows_version_anchor" in err, "past 65534 hours the build stops and says to move the anchor")
++        missing, err = file_version(f"{daily}-pyrovision.38", t0, anchor=None, scratch=scratch)
++        check(missing is None and "PYROVISION_VERSION_ANCHOR" in err, "a Pyrovision build without the anchor stops and says so")
++        # A build without the suffix keeps upstream's encoding (its MSI does too)
++        upstream, err = file_version("2.0.2", t0, anchor=None, scratch=scratch)
++        check(upstream is None or upstream[:2] == (2, 0), f"an upstream build keeps upstream's file versions ({upstream})")
++    rc = read("src", "platform", "windows", "windows.rc")
++    check("FILEVERSION     RC_VERSION_MAJOR,RC_VERSION_MINOR,RC_VERSION_BUILD,RC_VERSION_REVISION" in rc
++          and "PRODUCTVERSION  RC_VERSION_MAJOR,RC_VERSION_MINOR,RC_VERSION_BUILD,RC_VERSION_REVISION" in rc,
++          "the engine's own resource takes major and minor from the generated header too")
++    check('"-DPYROVISION_VERSION_ANCHOR=${PYROVISION_VERSION_ANCHOR}"' in read("cmake", "compile_definitions", "windows.cmake"),
++          "the build hands the anchor to the generator")
++    # M1 (b): every file replaced at a major upgrade in either direction, before costing
++    patch = read("packaging", "windows", "wix", "patch_custom_actions.wxs")
++    custom = read("packaging", "windows", "wix", "custom_actions.wxs")
++    check('<CustomAction Id="ReplaceEveryFileOnUpgrade" Property="REINSTALLMODE" Value="amus"/>' in custom,
++          "the upgrade's file rule is amus (every file, whatever its version)")
++    check('<Custom Action="ReplaceEveryFileOnUpgrade" After="DefaultDriverSelectionsRepairMode">'
++          '(WIX_UPGRADE_DETECTED OR WIX_DOWNGRADE_DETECTED OR PVNEWERINSTALLED) AND NOT Installed AND NOT REMOVE</Custom>' in patch,
++          "it applies at any major upgrade (newer, older or equal), before costing, never at a repair or uninstall")
++    template = read("packaging", "windows", "wix", "WIX.template.in")
++    check('Schedule="afterInstallInitialize"' in template and 'AllowDowngrades="yes"' in template,
++          "the replacement stays one transaction (RemoveExistingProducts after InstallInitialize)")
++    # L5: the product version on the setup's pages
++    cs = read("packaging", "windows", "bootstrapper", "VibeshineInstaller.cs")
++    check('<Property Id="PYROVISION_PRODUCT_VERSION" Value="$(var.PyrovisionProductVersion)"/>' in template
++          and '<RegistryValue Name="PyrovisionVersion" Type="string" Value="$(var.PyrovisionProductVersion)" />' in custom
++          and 'ReadMsiProperty(packageHandle, "PYROVISION_PRODUCT_VERSION")' in cs
++          and 'internal const string PyrovisionAppsEntryKey = @"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Pyrovision";' in cs
++          and 'RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64)' in method_any(cs, "ReadInstalledPyrovisionVersion")
++          and "machine.OpenSubKey(PyrovisionAppsEntryKey)" in method_any(cs, "ReadInstalledPyrovisionVersion")
++          and "key.GetValue(PyrovisionVersionValue)" in method_any(cs, "ReadInstalledPyrovisionVersion")
++          and "var installed = ReadInstalledPyrovisionVersion();" in method_any(cs, "GetInstalledVersionText")
++          and '<RegistryKey Root="HKLM" Key="SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Pyrovision">' in custom
++          and "return _payloadMsiInfo.ProductVersionText.Trim();" in method_any(cs, "GetTargetVersionText")
++          and "ProductVersionText" not in method_any(cs, "GetInstalledVersionText"),
++          "the setup's pages show the product's version (0.2.2 -> 0.2.3), not the MSI's 2.1.x")
++
++
+ if failures:
+     print("\n".join(failures))
+     sys.exit(1)
+-- 
+2.56.0
+

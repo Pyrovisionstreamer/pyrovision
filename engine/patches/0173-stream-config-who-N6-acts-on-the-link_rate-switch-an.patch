@@ -1,0 +1,2499 @@
+From 32ab130183498a1e4e5f032fb01b45b67e14c77b Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 10:03:03 +0000
+Subject: [PATCH 173/173] stream, config: who N6 acts on, the link_rate switch
+ and the client's takeover (inert)
+
+N6, part 4 (inert: nothing is fed to 0170's controller or 0171's latch, and no bitrate or pace
+changes; 0174 feeds the signals, 0175 actuates the latch, 0176 the bitrate).
+
+Our clients are never touched. A session whose ANNOUNCE carries any Pyrovision key (an attribute
+with a dot-separated part starting "pyrovision", case ignored, parsed or not, with a value or
+without) gets neither the rate controller nor the latch, Auto bitrate on or off. cmd_announce reads
+it first, from every a= line, before the link, the route and 0152's plan. The keys the engine reads
+and Pyrovision TV sends are pinned in pyrovision_link_rate_session.h's KEYS (pyrovisionRoute,
+pyrovisionLinkMbps, pyrovisionNudge, and the reserved pyrovisionClient marker); a source scan fails
+on any other (and fails without the TV's file). Pyrovision TV 0.2.1 and older send a key only on a
+wired link with a known speed (pyrovisionLinkMbps) or when the decoder asks for nudges
+(pyrovisionNudge); without one they count as any client. Such a session gets no N6 log line and no
+place for the encoder's rate control, and the takeover skips it under the sessions' lock only,
+before the FEC reports' lock: its config, pacing and bitrate path are release 36's byte for byte
+(the wiring check pins the code with 0173's lines taken out against release 36's text; 0174-0176
+re-pin only the functions they edit, by adding their own lines, never by recomputing a hash).
+
+link_rate = adaptive | observe | off (default adaptive), parsed as wifi_pacing (lowercase), after
+wifi_pacing in stream_t, on the per-client allowlist, documented in configuration.md and en.json as
+inactive until a later release (0176 removes the note).
+
+Which parts a session gets (pyrovision_link_rate_session::eligibility, design section 2):
+- rate, the most restrictive matching row: a key, PyroWave, link_rate = off, the client's takeover,
+  an encoder whose rate control doesn't follow the bitrate or isn't known, an encoder that doesn't
+  change this codec's rate live (observe; the encoder that opened, once it says), observe
+  (observe), else apply;
+- latch: a key, PyroWave, wifi_pacing = off, paced already (an announced link, the pyrowaveLinkMbps
+  alias and the TEST ONLY link included, or 0152's plan), else on, whatever link_rate says.
+
+Rate control per encoder (pyrovision_rate_control.h), published by the encoder as it opens into a
+slot the session makes, with whether it changes this codec's rate live (both in one atomic, written
+and read as one pair): nvenc, nvenc_legacy, software, quicksync and mediafoundation follow the
+bitrate; vaapi follows the branch init_codec_options takes, now chosen by vaapi_branch() with release
+36's options and log lines unchanged: VBR or CBR with a one-frame buffer and FFmpeg's default rate
+control (the non-Intel H.264/HEVC path, an AMD host's) follow the bitrate, so N6 is on there; the two
+constant-QP branches don't, so N6 is off and the latch follows wifi_pacing; vulkan by vk.rc_mode (0,
+the driver's default, isn't known); amdvce_experimental, amdvce_ffmpeg and videotoolbox aren't known
+(none changes rate live). rate_control_e moves from pyrovision_link_rate.h into that header.
+
+Takeover (design sections 4.3-4.4, amended): /bitrate and /api/abr/capabilities call
+stream::link_rate_client_takeover with their kind after the permission check, beside 0147's mark,
+so before /bitrate reads its argument (a /bitrate that then fails has taken over too) and before
+the client's value. An empty uuid matches nothing. Once; the rate part is off for the rest of the
+stream. Only the controller's own change is put back (the value before its first change; the
+encoder's rate and pyro_bitrate_kbps, never monitor.bitrate), inside the FEC reports' lock, on
+either call whenever one of its changes is in force, acting or not (an encoder rebuild that ended
+its acting, a pending non-live restore fired at once): on /bitrate before the client's value, so a
+/bitrate that then fails (400, 404, the pacing ceiling) leaves the client's own rate; no session is
+left below its rate or goes above it. When the controller stops acting with a change in force and
+no takeover (a re-opened encoder publishes a rate control that isn't followed, or isn't live),
+session_t::refresh leaves the restore pending as after a change that wasn't live (0176 fires it). It
+logs only when it restored. Nothing arms the restore before 0176. A client that asks for capabilities before
+its ANNOUNCE isn't marked (as 0147's mark; accepted).
+
+Tests: test_component_pyrovision_link_rate_session, 28 tests, also clean under ASan/UBSan: the keys,
+the switch, VA-API's branch against release 36's code, the AMD default-RC test (N6 on), the
+constant-QP test (N6 off, latch per wifi_pacing), each encoder's mode, the takeover tests (a failed
+/bitrate, /bitrate after a rebuild, a stop without a takeover), and the matrix: 47,592 rows, each a
+distinct input, columns only where the code differs (11 key columns, 4 codecs, 19 encoder modes, 3
+link_rate, 3 wifi_pacing, the opened encoder's seamless, 4 calls: none, a takeover without a value,
+a value between N6's cut and the ask, a value below the cut; and N6's history where it applies, a
+re-opened encoder that ends its acting included) through the ANNOUNCE's own parsing and
+0152's plan(), against an oracle built from the design's table row by row, with the final bitrate. regression_link_rate_session_wiring: the key scan, the read order,
+the takeover after the permission check, the restore the only new bitrate writer, unarmed and never
+writing monitor.bitrate,
+VA-API's branches, the switch, and the differential against release 36.
+
+---
+ docs/configuration.md                         |  39 +
+ src/config.cpp                                |  17 +
+ src/config.h                                  |   6 +
+ src/nvhttp.cpp                                |   7 +
+ src/platform/common.h                         |   4 +
+ src/platform/linux/vaapi.cpp                  |  39 +-
+ src/pyrovision_link_rate.h                    |  17 +-
+ src/pyrovision_link_rate_session.h            | 410 ++++++++
+ src/pyrovision_rate_control.h                 | 158 ++++
+ src/rtsp.cpp                                  |  32 +
+ src/stream.cpp                                |  77 ++
+ src/stream.h                                  |  16 +
+ src/video.cpp                                 |  35 +
+ src/video.h                                   |   4 +
+ .../assets/web/public/assets/locale/en.json   |   2 +
+ tests/CMakeLists.txt                          |   6 +
+ .../test_pyrovision_link_rate_session.cpp     | 881 ++++++++++++++++++
+ ...est_pyrovision_link_rate_session_wiring.py | 330 +++++++
+ 18 files changed, 2053 insertions(+), 27 deletions(-)
+ create mode 100644 src/pyrovision_link_rate_session.h
+ create mode 100644 src/pyrovision_rate_control.h
+ create mode 100644 tests/unit/test_pyrovision_link_rate_session.cpp
+ create mode 100644 tests/unit/test_pyrovision_link_rate_session_wiring.py
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 0d6fc87..eb13017 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -2826,6 +2826,45 @@ back to a physical output, the virtual-only promotion is not applied.
+     </tr>
+ </table>
+ 
++### link_rate
++
++<table>
++    <tr>
++        <td>Description</td>
++        <td colspan="2">
++            **Inactive until a later release:** this release reads the switch and records which streams it
++            would apply to (the log says so at each stream's start), but it changes no bitrate yet; what
++            follows describes it once it is active.
++            How the host adjusts the bitrate of a client that doesn't set its own. `adaptive`: H.264, HEVC
++            and AV1 video is lowered while the network loses frames that error correction can't repair, then
++            raised step by step back to the client's bitrate while the link stays clean; never above it. Only
++            encoders that change rate without a keyframe (native NVENC, VA-API) and whose rate control follows
++            the bitrate (not constant QP) are adjusted; if one ever can't change it live, the host stops
++            adjusting that stream and puts the client's bitrate back once, with a keyframe. A client that sets
++            its own bitrate (`/bitrate`, or asking for `/api/abr/capabilities` once its stream has started)
++            keeps it for the rest of the stream. `observe`: the first decision of each episode is logged and
++            shown in the stats; the bitrate isn't changed. `off`: the host never changes the bitrate. Pyrovision TV (any `pyrovision...`
++            stream attribute) and PyroWave are not affected. It can be set per client and per app.
++        </td>
++    </tr>
++    <tr>
++        <td>Default</td>
++        <td colspan="2">@code{}
++            adaptive
++            @endcode</td>
++    </tr>
++    <tr>
++        <td>Choices</td>
++        <td colspan="2">adaptive, observe, off</td>
++    </tr>
++    <tr>
++        <td>Example</td>
++        <td colspan="2">@code{}
++            link_rate = off
++            @endcode</td>
++    </tr>
++</table>
++
+ ## Config Files
+ 
+ ### file_apps
+diff --git a/src/config.cpp b/src/config.cpp
+index 8d45934..599a8cd 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -56,6 +56,7 @@
+ #include "process_catalog.h"
+ #include "pyrovision_adaptive_fec.h"
+ #include "pyrovision_quiet_host.h"
++#include "pyrovision_link_rate_session.h"
+ #include "pyrovision_wifi_pacing.h"
+ #include "pyrovision_wlr_capture.h"
+ #include "rtsp.h"
+@@ -1017,6 +1018,7 @@ namespace config {
+ 
+     0,  // pacing_max_bitrate_kbps (0 = legacy 1 Gbps Ethernet assumption)
+     0,  // wifi_pacing (pyrovision_wifi_pacing::mode_e::adaptive)
++    0,  // link_rate (pyrovision_link_rate_session::mode_e::adaptive)
+     0,  // packetsize (0 = off)
+     true,  // fec_adaptive (fec_mode = adaptive)
+     true,  // dscp_tagging
+@@ -2240,6 +2242,20 @@ namespace config {
+         }
+       }
+     }
++    {
++      // Pyrovision (N6, pyrovision_link_rate_session.h): the bitrate of a client that doesn't set
++      // its own follows the link, is only observed, or is never changed
++      std::string link_rate;
++      string_f(vars, "link_rate", link_rate);
++      if (!link_rate.empty()) {
++        if (const auto mode = pyrovision_link_rate_session::parse_mode(link_rate)) {
++          stream.link_rate = int(*mode);
++        } else {
++          BOOST_LOG(warning) << "config: link_rate is adaptive, observe or off, not ["sv << link_rate << "]; keeping "sv
++                             << pyrovision_link_rate_session::mode_name(pyrovision_link_rate_session::mode_e(stream.link_rate));
++        }
++      }
++    }
+     int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
+     vars.erase("pyrowave_send_rate_mbps");
+     int_between_f(vars, "pyrowave_critical_fec_percentage", stream.pyrowave_critical_fec_percentage, {0, 255});
+@@ -2744,6 +2760,7 @@ namespace config {
+ 
+         // Codec / capture negotiation
+         "fec_percentage",
++        "link_rate",  // Pyrovision (N6): per client, e.g. off for one that misbehaves
+         "video_max_batch_size_kb",
+         "pyrowave_critical_fec_percentage",
+         "qp",
+diff --git a/src/config.h b/src/config.h
+index 83e031b..dd24d82 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -315,6 +315,12 @@ namespace config {
+     /// (an A/B arm); `off` (1) keeps the sender's own pace unless it announces a link
+     int wifi_pacing;
+ 
++    /// Pyrovision (N6): `link_rate` (pyrovision_link_rate_session::mode_e as int): `adaptive`
++    /// (default, 0): the bitrate of a client that doesn't set its own follows the link (never above
++    /// the client's rate); `observe` (1): decisions logged, never applied; `off` (2): never changed.
++    /// Never for Pyrovision clients (any pyrovision... ANNOUNCE key) or PyroWave
++    int link_rate;
++
+     // Limit the packetsize to avoid fragmentation on a low MTU link. 0 = off.
+     int packetsize;
+ 
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 1457c21..2fa3d60 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -6674,6 +6674,10 @@ namespace nvhttp {
+     // Pyrovision (pyrovision_adaptive_fec.h): this client adapts its bitrate, so adaptive FEC
+     // follows the loss for its streams (the others are held at fec_percentage)
+     stream::fec_client_adapts_bitrate(verified_client->uuid);
++    // Pyrovision (N6, pyrovision_link_rate_session.h): ... and sets its own bitrate: the link-rate
++    // controller is off for its streams, a rate it applied put back first, so the value below comes
++    // last (a /bitrate that fails still takes over)
++    stream::link_rate_client_takeover(verified_client->uuid, pyrovision_link_rate_session::takeover_e::bitrate);
+ 
+     auto args = request->parse_query_string();
+     const int requested = (int) util::from_view(get_arg(args, "bitrate", "0"));
+@@ -6734,6 +6738,9 @@ namespace nvhttp {
+     // TV with Auto on, at stream start; Moonlight V+), so adaptive FEC follows the loss for its
+     // streams. A session that isn't running yet (before ANNOUNCE) gets nothing from it
+     stream::fec_client_adapts_bitrate(verified_client->uuid);
++    // Pyrovision (N6, pyrovision_link_rate_session.h): ... and the link-rate controller is off for
++    // its streams, a change of its own put back at once (no client value follows)
++    stream::link_rate_client_takeover(verified_client->uuid, pyrovision_link_rate_session::takeover_e::capabilities);
+ 
+     // Server-side adaptive bitrate decisioning is not implemented. Reporting it unsupported makes
+     // Foundation-compatible clients (e.g. Moonlight V+) drive their own local ABR controller, which
+diff --git a/src/platform/common.h b/src/platform/common.h
+index 33a77d3..67b88ed 100644
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -29,6 +29,7 @@
+ #include "src/config.h"
+ #include "src/amf/amf_initialization_policy.h"
+ #include "src/host_stats_types.h"
++#include "src/pyrovision_rate_control.h"
+ #include "src/logging.h"
+ #include "src/thread_safe.h"
+ #include "src/utility.h"
+@@ -426,6 +427,9 @@ namespace platf {
+   struct avcodec_encode_device_t: encode_device_t {
+     void *data {};
+     AVFrame *frame {};
++    /// Pyrovision (N6, pyrovision_rate_control.h): the rate control init_codec_options chose
++    /// (VA-API sets it; unknown where the device chooses none)
++    pyrovision_link_rate::rate_control_e pyrovision_rate_control = pyrovision_link_rate::rate_control_e::unknown;
+ 
+     virtual bool initialize_hardware_device() {
+       return true;
+diff --git a/src/platform/linux/vaapi.cpp b/src/platform/linux/vaapi.cpp
+index 525ef76..55b116d 100644
+--- a/src/platform/linux/vaapi.cpp
++++ b/src/platform/linux/vaapi.cpp
+@@ -44,6 +44,7 @@ extern "C" {
+ #include "src/config.h"
+ #include "src/logging.h"
+ #include "src/platform/common.h"
++#include "src/pyrovision_rate_control.h"
+ #include "src/utility.h"
+ #include "src/video.h"
+ 
+@@ -280,26 +281,38 @@ namespace va {
+       // When we have to resort to the default 1 second VBV for encoding quality reasons,
+       // we stick to CBR in order to avoid encoding huge frames after bitrate undershoots
+       // leave headroom available in the RC window.
+-      if (config::video.vaapi.strict_rc_buffer ||
+-          (vendor && strstr(vendor, "Intel")) ||
+-          ctx->codec_id == AV_CODEC_ID_AV1) {
++      //
++      // Pyrovision (N6, pyrovision_rate_control.h): the branch is chosen by vaapi_branch and
++      // published with what it does with the bitrate (the default branch is FFmpeg's auto mode, CBR
++      // or VBR with our settings: it follows the bitrate; the two CQP branches ignore it)
++      const bool frame_vbv = config::video.vaapi.strict_rc_buffer ||
++                             (vendor && strstr(vendor, "Intel")) ||
++                             ctx->codec_id == AV_CODEC_ID_AV1;
++      const auto branch = pyrovision_link_rate::vaapi_branch(frame_vbv, (rc_attr.value & VA_RC_VBR) != 0, (rc_attr.value & VA_RC_CBR) != 0);
++      pyrovision_rate_control = pyrovision_link_rate::rate_control_of(branch);
++      if (frame_vbv) {
+         ctx->rc_buffer_size = ctx->bit_rate * ctx->framerate.den / ctx->framerate.num;
+-
+-        if (rc_attr.value & VA_RC_VBR) {
++      }
++      switch (branch) {
++        case pyrovision_link_rate::va_branch_e::vbr_frame:
+           BOOST_LOG(info) << "Using VBR with single frame VBV size"sv;
+           av_dict_set(options, "rc_mode", "VBR", 0);
+-        } else if (rc_attr.value & VA_RC_CBR) {
++          break;
++        case pyrovision_link_rate::va_branch_e::cbr_frame:
+           BOOST_LOG(info) << "Using CBR with single frame VBV size"sv;
+           av_dict_set(options, "rc_mode", "CBR", 0);
+-        } else {
++          break;
++        case pyrovision_link_rate::va_branch_e::cqp_frame:
+           BOOST_LOG(warning) << "Using CQP with single frame VBV size"sv;
+           av_dict_set_int(options, "qp", config::video.qp, 0);
+-        }
+-      } else if (!(rc_attr.value & (VA_RC_CBR | VA_RC_VBR))) {
+-        BOOST_LOG(warning) << "Using CQP rate control"sv;
+-        av_dict_set_int(options, "qp", config::video.qp, 0);
+-      } else {
+-        BOOST_LOG(info) << "Using default rate control"sv;
++          break;
++        case pyrovision_link_rate::va_branch_e::cqp:
++          BOOST_LOG(warning) << "Using CQP rate control"sv;
++          av_dict_set_int(options, "qp", config::video.qp, 0);
++          break;
++        case pyrovision_link_rate::va_branch_e::driver_default:
++          BOOST_LOG(info) << "Using default rate control"sv;
++          break;
+       }
+     }
+ 
+diff --git a/src/pyrovision_link_rate.h b/src/pyrovision_link_rate.h
+index b5b57c0..8a11d4b 100644
+--- a/src/pyrovision_link_rate.h
++++ b/src/pyrovision_link_rate.h
+@@ -44,6 +44,7 @@
+ 
+ #include "pyrovision_fec_cap.h"
+ #include "pyrovision_link_pacing.h"
++#include "pyrovision_rate_control.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -307,20 +308,8 @@ namespace pyrovision_link_rate {
+ 
+   // --- What the session tells the controller ---
+ 
+-  /// The encoder's rate control: whether its output follows the bitrate it is given
+-  enum class rate_control_e {
+-    unknown,  ///< not known (a driver's default mode): treated as not rate controlled
+-    bitrate,  ///< CBR or VBR: the output follows the bitrate
+-    constant_qp,  ///< constant QP (VA-API's fallback, a CQP mode): the bitrate is ignored
+-  };
+-
+-  /// Pyrovision: N6 acts only on an encoder whose output is known to follow its bitrate. A
+-  /// constant-QP encoder ignores the target, so a cut would lower nothing it sends; a mode not
+-  /// known fails safe the same way (N6 off is release 35's behaviour; the pace latch still applies,
+-  /// it is in pyrovision_burst_latch.h)
+-  inline bool rate_controlled(const rate_control_e mode) {
+-    return mode == rate_control_e::bitrate;
+-  }
++  // rate_control_e and rate_controlled(): pyrovision_rate_control.h (0173: where each encoder's
++  // mode comes from)
+ 
+   /// The stream as negotiated
+   struct stream_t {
+diff --git a/src/pyrovision_link_rate_session.h b/src/pyrovision_link_rate_session.h
+new file mode 100644
+index 0000000..a521622
+--- /dev/null
++++ b/src/pyrovision_link_rate_session.h
+@@ -0,0 +1,410 @@
++/**
++ * @file src/pyrovision_link_rate_session.h
++ * @brief Pyrovision (N6, 0173): which sessions the link-rate controller (pyrovision_link_rate.h)
++ *        and the pace latch (pyrovision_burst_latch.h) act on, the `link_rate` switch, and the
++ *        client's takeover of its own bitrate.
++ *
++ * - **Our clients are never touched.** A session whose ANNOUNCE carries any Pyrovision key (an
++ *   attribute with a `pyrovision...` name, parsed or not, valid or not, with a value or without:
++ *   pyrovision_key) gets neither the rate controller nor the latch, whatever the switches say,
++ *   Auto bitrate on or off. The keys the engine and Pyrovision TV know are pinned in KEYS; a test
++ *   checks that every `pyrovision...` attribute in the engine's sources is in it, and the matcher
++ *   catches a future key that isn't. Pyrovision TV 0.2.2 sends pyrovisionRoute on every
++ *   H.264/HEVC/AV1 session. 0.2.1 and older send a key only sometimes (pyrovisionLinkMbps on a wired
++ *   link with a known speed, pyrovisionNudge when its decoder asks for nudges): with one they are
++ *   left alone like 0.2.2, without one (mostly on Wi-Fi) they count as any other client.
++ * - **The rate controller** applies only to an H.264/HEVC/AV1 session whose encoder changes rate
++ *   live (seamless: native NVENC, FFmpeg VA-API with the libva hook) and follows the bitrate
++ *   (pyrovision_rate_control.h), while the client hasn't taken its bitrate over, with
++ *   `link_rate = adaptive`. Not live, with a rate-controlled encoder: observe only. `observe`:
++ *   observe only. `off`: none. It never goes above the client's own rate (pyrovision_link_rate.h).
++ * - **The latch** follows `wifi_pacing`, whatever `link_rate` is: on an H.264/HEVC/AV1 session
++ *   that isn't paced already (no announced link, 0040, the pyrowaveLinkMbps alias included; not
++ *   paced by 0152's plan) while `wifi_pacing` isn't off. A client with its own bitrate tuner gets it
++ *   too.
++ * - **Takeover** (design §4.3-§4.4): a client that sets its bitrate (GET /bitrate) or asks for
++ *   /api/abr/capabilities takes its bitrate over: the rate controller is off for the rest of the
++ *   session. Once: a later call is no transition. Only the controller's own change is ever put
++ *   back (the bitrate before its first change), once, at the takeover, whenever one is in force:
++ *   acting or not (an encoder rebuild that ended its acting, a change that wasn't live with its
++ *   restore pending), by either call. On /bitrate it comes before the client's value, which comes
++ *   last when the call succeeds; a /bitrate that then fails (400, 404, the pacing ceiling) has
++ *   already put the client's own rate back, so no session stays below it (review B1's M1 for
++ *   capabilities; coordinator 2026-11-11 for /bitrate).
++ * - **Stopping without a takeover** (design §4.3, review B2's N1): when the controller stops acting
++ *   while a change of its own is in force (a re-opened encoder publishes a rate control that isn't
++ *   followed, or doesn't change this codec's rate live; session_t::refresh), the restore becomes
++ *   pending as after a change that wasn't live, and 0176 fires it at the next safe point.
++ *
++ * 0173 is inert: it decides and records, nothing is fed to the controllers and no bitrate is
++ * changed (0174 feeds the signals, 0175 actuates the latch, 0176 the bitrate: until 0176 calls
++ * takeover_t::note_applied, take_over() never returns a restore).
++ */
++#pragma once
++
++#include "pyrovision_rate_control.h"
++#include "pyrovision_wifi_pacing.h"
++
++#include <array>
++#include <cctype>
++#include <optional>
++#include <string_view>
++#include <vector>
++
++namespace pyrovision_link_rate_session {
++  using pyrovision_link_rate::rate_control_e;
++
++  // --- Our clients: any Pyrovision key ---
++
++  /// A key is ours when a dot-separated part of its name starts with this (case ignored)
++  inline constexpr std::string_view key_prefix = "pyrovision";
++
++  /**
++   * Every Pyrovision ANNOUNCE key the engine reads or Pyrovision TV sends (its SdpGenerator.c), in
++   * full. Pinned: test_pyrovision_link_rate_session checks that each matches pyrovision_key and that
++   * every `pyrovision...` attribute in the engine's sources is listed here.
++   */
++  inline constexpr std::array<std::string_view, 4> KEYS {
++    "x-ss-video[0].pyrovisionRoute",  ///< 0152: the route (Pyrovision TV 0.2.2 on every H.264/HEVC/AV1 session)
++    "x-ss-video[0].pyrovisionLinkMbps",  ///< 0040: the link
++    "x-ss-video[0].pyrovisionNudge",  ///< decoder nudges
++    "x-ss-video[0].pyrovisionClient",  ///< the marker (reserved, design C2: sent by no client yet)
++  };
++
++  namespace detail {
++    inline bool starts_with_prefix(const std::string_view part) {
++      if (part.size() < key_prefix.size()) {
++        return false;
++      }
++      for (std::size_t i = 0; i < key_prefix.size(); ++i) {
++        if (std::tolower(static_cast<unsigned char>(part[i])) != key_prefix[i]) {
++          return false;
++        }
++      }
++      return true;
++    }
++  }  // namespace detail
++
++  /// @p name is an ANNOUNCE attribute's name (without "a=" and the value): it is one of ours
++  inline bool pyrovision_key(const std::string_view name) {
++    std::size_t start = 0;
++    while (start <= name.size()) {
++      const auto dot = name.find('.', start);
++      const auto part = name.substr(start, dot == std::string_view::npos ? std::string_view::npos : dot - start);
++      if (detail::starts_with_prefix(part)) {
++        return true;
++      }
++      if (dot == std::string_view::npos) {
++        break;
++      }
++      start = dot + 1;
++    }
++    return false;
++  }
++
++  /// The attribute name of an SDP line ("a=<name>:<value>" or "a=<name>"); empty for other lines
++  inline std::string_view attribute_name(const std::string_view line) {
++    if (line.size() < 2 || line.substr(0, 2) != "a=") {
++      return {};
++    }
++    const auto rest = line.substr(2);
++    return rest.substr(0, rest.find(':'));
++  }
++
++  /// The ANNOUNCE's lines carry a Pyrovision key: every `a=` line, those without a value included
++  inline bool announces_pyrovision(const std::vector<std::string_view> &lines) {
++    for (const auto line : lines) {
++      if (pyrovision_key(attribute_name(line))) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  // --- The switch: link_rate = adaptive | observe | off ---
++
++  enum class mode_e {
++    adaptive,  ///< default: the bitrate follows the link for a client that doesn't set its own
++    observe,  ///< the decisions are logged and shown; the bitrate isn't changed
++    off,  ///< the host never changes the bitrate
++  };
++
++  /// The config value, exactly as written (lowercase); nullopt for anything else
++  inline std::optional<mode_e> parse_mode(const std::string_view text) {
++    if (text == "adaptive") {
++      return mode_e::adaptive;
++    }
++    if (text == "observe") {
++      return mode_e::observe;
++    }
++    if (text == "off") {
++      return mode_e::off;
++    }
++    return std::nullopt;
++  }
++
++  inline std::string_view mode_name(const mode_e mode) {
++    switch (mode) {
++      case mode_e::adaptive:
++        return "adaptive";
++      case mode_e::observe:
++        return "observe";
++      case mode_e::off:
++        return "off";
++    }
++    return "adaptive";
++  }
++
++  // --- What the ANNOUNCE decides ---
++
++  /// The codec name seamless_runtime_bitrate_codecs uses for a video format (0 H.264, 1 HEVC, 2 AV1,
++  /// 3 PyroWave)
++  inline std::string_view codec_name(const int video_format) {
++    switch (video_format) {
++      case 0:
++        return "h264";
++      case 1:
++        return "hevc";
++      case 2:
++        return "av1";
++      case 3:
++        return "pyrowave";
++      default:
++        return {};
++    }
++  }
++
++  /// @p codecs from pyrovision_avcodec_rate::seamless_runtime_bitrate_codecs: the session's codec
++  /// takes a runtime bitrate without a keyframe or a new encoder
++  inline bool seamless(const std::vector<std::string_view> &codecs, const int video_format) {
++    const auto name = codec_name(video_format);
++    if (name.empty()) {
++      return false;
++    }
++    for (const auto codec : codecs) {
++      if (codec == name) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  /// What the ANNOUNCE decides (stream::config_t::pyrovision_link_rate)
++  struct announce_t {
++    bool pyrovision_client = false;  ///< any Pyrovision key (read before anything else)
++    bool pyrowave = false;
++    /// Paced already: an announced link (0040, the pyrowaveLinkMbps alias and the TEST ONLY link
++    /// included) or 0152's plan (a wireless route, Nightjar's clientWireless)
++    bool paced = false;
++    /// The configured encoder changes this codec's rate live (seamless). A guess: the encoder that
++    /// opens publishes its own (video.cpp, publish_rate_control), which eligibility() prefers
++    bool seamless = false;
++    mode_e link_rate = mode_e::adaptive;
++    pyrovision_wifi_pacing::mode_e wifi_pacing = pyrovision_wifi_pacing::mode_e::adaptive;
++  };
++
++  // --- Takeover and restore (design §4.3-§4.4) ---
++
++  /// The call that takes the client's bitrate over
++  enum class takeover_e {
++    bitrate,  ///< GET /bitrate: the client's own value follows when it succeeds (it may fail)
++    capabilities,  ///< /api/abr/capabilities: no value follows
++  };
++
++  struct takeover_result_t {
++    /// The rate controller was acting and is now off (the active-to-off transition)
++    bool transition = false;
++    /// The bitrate to put back (before the client's value, for /bitrate): only the controller's
++    /// own change, whenever one is in force
++    std::optional<int> restore_kbps;
++  };
++
++  class takeover_t {
++  public:
++    /// The client has taken its bitrate over
++    bool taken() const {
++      return taken_;
++    }
++
++    /// A change wasn't live: observe only, one restore pending (0176)
++    bool not_live() const {
++      return not_live_;
++    }
++
++    /// 0176's actuator applied a change; the bitrate before the controller's first one is kept
++    void note_applied(const int before_kbps) {
++      if (!before_kbps_) {
++        before_kbps_ = before_kbps;
++      }
++    }
++
++    /// 0176: a change the encoder made by rebuilding (not live): observe only from now on
++    void note_not_live() {
++      not_live_ = true;
++    }
++
++    /// A change of the controller's is in force (applied and not yet put back)
++    bool change_in_force() const {
++      return before_kbps_.has_value();
++    }
++
++    /// The controller stopped acting while a change of its own is in force, without a takeover: a
++    /// re-opened encoder published a rate control that isn't followed, or doesn't change this
++    /// codec's rate live (design §4.3, review B2's N1, coordinator 2026-11-11). The restore is then
++    /// pending exactly as after a change that wasn't live (0176 fires it at the next safe point)
++    void note_not_acting() {
++      if (before_kbps_ && !taken_) {
++        not_acting_ = true;
++      }
++    }
++
++    /// The restore pending after a change that wasn't live, or after the controller stopped acting
++    /// with a change in force (0176 fires it), or nullopt
++    std::optional<int> pending_restore_kbps() const {
++      return (not_live_ || not_acting_) && !taken_ ? before_kbps_ : std::nullopt;
++    }
++
++    /**
++     * The client set its bitrate (GET /bitrate, whether it succeeds or not) or asked for
++     * /api/abr/capabilities, after the permission check.
++     * @param kind which call. Both restore alike (the /bitrate that follows may fail), so the kind
++     *        changes nothing here; it is kept for 0176's log line
++     * @param acting the rate controller applied to the session until now (eligibility() said apply):
++     *        the transition only
++     * @return the transition and the restore, once: a later call returns neither, and nothing is
++     *         left to restore after it (so nothing can come after the client's value)
++     */
++    takeover_result_t take_over(const takeover_e kind, const bool acting) {
++      takeover_result_t result;
++      if (taken_) {
++        return result;
++      }
++      taken_ = true;
++      result.transition = acting;
++      (void) kind;
++      // Whatever the call and whether the controller still acts: a /bitrate may fail after this,
++      // and capabilities sets no rate, so only this puts the client's own rate back. The restore and
++      // a successful /bitrate's value usually coalesce (bitrate_events keeps the latest, and both
++      // arrive within a frame), but not always: the encoder may apply the restore alone first, a
++      // transient step (on an encoder that isn't live, one more rebuild); the final rate is the
++      // client's either way
++      result.restore_kbps = before_kbps_;
++      // Served: no pending non-live restore is left to follow the client's value
++      before_kbps_.reset();
++      return result;
++    }
++
++  private:
++    bool taken_ = false;
++    bool not_live_ = false;
++    bool not_acting_ = false;
++    std::optional<int> before_kbps_;
++  };
++
++  // --- Eligibility ---
++
++  /// What the rate controller does for a session
++  enum class rate_e {
++    none,
++    observe,  ///< decisions logged and shown, never applied
++    apply,
++  };
++
++  inline std::string_view rate_name(const rate_e rate) {
++    switch (rate) {
++      case rate_e::apply:
++        return "apply";
++      case rate_e::observe:
++        return "observe";
++      case rate_e::none:
++        break;
++    }
++    return "none";
++  }
++
++  struct eligibility_t {
++    rate_e rate = rate_e::none;
++    /// Why (the first rule that decided): "pyrovision_client", "pyrowave", "disabled",
++    /// "client_controlled", "encoder_not_rate_controlled", "encoder" (not live), "observe", "eligible"
++    std::string_view rate_reason;
++    bool latch = false;
++    /// Why: "pyrovision_client", "pyrowave", "wifi_pacing_off", "paced", "eligible"
++    std::string_view latch_reason;
++  };
++
++  /**
++   * Which parts apply to a session. Rate, the first rule that matches: a Pyrovision key, PyroWave,
++   * `link_rate = off`, the client's takeover, an encoder that doesn't follow its bitrate (or whose
++   * mode isn't known), an encoder that doesn't change rate live (or a change that wasn't, 0176) and
++   * `observe` give observe, else apply. Latch: a Pyrovision key, PyroWave, `wifi_pacing = off`,
++   * paced already; else on.
++   * @param rate_control the encoder's, as it opened (unknown before)
++   * @param opened_seamless the opened encoder's seamless, once published (else the ANNOUNCE's)
++   */
++  inline eligibility_t eligibility(const announce_t &session, const rate_control_e rate_control, const takeover_t &takeover,
++                                   const std::optional<bool> opened_seamless = std::nullopt) {
++    const bool seamless = opened_seamless.value_or(session.seamless);
++    eligibility_t result;
++    if (session.pyrovision_client) {
++      result.rate_reason = result.latch_reason = "pyrovision_client";
++      return result;
++    }
++    if (session.pyrowave) {
++      result.rate_reason = result.latch_reason = "pyrowave";
++      return result;
++    }
++
++    if (session.wifi_pacing == pyrovision_wifi_pacing::mode_e::off) {
++      result.latch_reason = "wifi_pacing_off";
++    } else if (session.paced) {
++      result.latch_reason = "paced";
++    } else {
++      result.latch = true;
++      result.latch_reason = "eligible";
++    }
++
++    if (session.link_rate == mode_e::off) {
++      result.rate_reason = "disabled";
++    } else if (takeover.taken()) {
++      result.rate_reason = "client_controlled";
++    } else if (!pyrovision_link_rate::rate_controlled(rate_control)) {
++      result.rate_reason = "encoder_not_rate_controlled";
++    } else if (!seamless || takeover.not_live()) {
++      result.rate = rate_e::observe;
++      result.rate_reason = "encoder";
++    } else if (session.link_rate == mode_e::observe) {
++      result.rate = rate_e::observe;
++      result.rate_reason = "observe";
++    } else {
++      result.rate = rate_e::apply;
++      result.rate_reason = "eligible";
++    }
++    return result;
++  }
++
++  /// A session's N6 state, under the session's fec_status_mutex (stream.cpp)
++  struct session_t {
++    announce_t announce;
++    takeover_t takeover;
++
++    /// @p opened_seamless: whether the encoder that opened changes this codec's rate live, once it
++    /// has published it (until then the ANNOUNCE's guess from the configured encoder)
++    eligibility_t eligibility(const rate_control_e rate_control, const std::optional<bool> opened_seamless = std::nullopt) const {
++      return pyrovision_link_rate_session::eligibility(announce, rate_control, takeover, opened_seamless);
++    }
++
++    /**
++     * What the encoder publishes now, checked against a change in force (0176 calls this on every
++     * tick and after every republish, under the same lock): when the controller no longer applies
++     * while one of its changes is in force, the restore becomes pending (takeover_t::note_not_acting)
++     * @return the eligibility now
++     */
++    eligibility_t refresh(const rate_control_e rate_control, const std::optional<bool> opened_seamless = std::nullopt) {
++      const auto now = eligibility(rate_control, opened_seamless);
++      if (now.rate != rate_e::apply && takeover.change_in_force()) {
++        takeover.note_not_acting();
++      }
++      return now;
++    }
++  };
++}  // namespace pyrovision_link_rate_session
+diff --git a/src/pyrovision_rate_control.h b/src/pyrovision_rate_control.h
+new file mode 100644
+index 0000000..497c316
+--- /dev/null
++++ b/src/pyrovision_rate_control.h
+@@ -0,0 +1,158 @@
++/**
++ * @file src/pyrovision_rate_control.h
++ * @brief Pyrovision (N6): whether an encoder's output follows the bitrate it is given, per encoder,
++ *        as the session's encoder opens.
++ *
++ * The link-rate controller (pyrovision_link_rate.h) drives only an encoder whose rate control
++ * follows the bitrate. Where each encoder's mode comes from:
++ *  - nvenc (native): NV_ENC_PARAMS_RC_CBR always (nvenc/nvenc_base.cpp); nvenc_legacy (FFmpeg):
++ *    `rc` CBR (video.cpp's encoder table): bitrate.
++ *  - software (libx264/libx265), quicksync (CBR_WITH_VBR forces VBR), mediafoundation (`rate_control`
++ *    cbr): the rate fields of pyrovision_avcodec_rate.cpp's fields_for: bitrate.
++ *  - vaapi: the branch vaapi.cpp's init_codec_options takes (vaapi_branch): VBR or CBR with a
++ *    one-frame buffer, or FFmpeg's own choice ("default rate control": FFmpeg's auto mode picks CBR
++ *    when rc_max_rate equals bit_rate, which fields_for sets, else VBR; never constant QP without a
++ *    qp, which that branch doesn't set): bitrate. The two constant-QP branches (a driver with
++ *    neither CBR nor VBR) ignore the bitrate. The default branch is the non-Intel H.264/HEVC path,
++ *    an AMD host's included.
++ *  - vulkan: config::video.vk.rc_mode: 2 (CBR) and 4 (VBR) bitrate, 1 constant QP, 0 (the driver's
++ *    default) not known.
++ *  - amdvce_experimental and amdvce_ffmpeg (Windows): not known here (their mode is the Windows AMD
++ *    track's to report); videotoolbox: not known. None of them changes rate live, so N6 wouldn't
++ *    drive them anyway (pyrovision_avcodec_rate.h, seamless_runtime_bitrate_codecs).
++ *
++ * Data only, so it is tested without a GPU.
++ */
++#pragma once
++
++#include <atomic>
++#include <string_view>
++
++namespace pyrovision_link_rate {
++
++  /// The encoder's rate control: whether its output follows the bitrate it is given
++  enum class rate_control_e {
++    unknown,  ///< not known (a driver's default mode): treated as not rate controlled
++    bitrate,  ///< CBR or VBR: the output follows the bitrate
++    constant_qp,  ///< constant QP (VA-API's fallback, a CQP mode): the bitrate is ignored
++  };
++
++  /// Pyrovision: N6 acts only on an encoder whose output is known to follow its bitrate. A
++  /// constant-QP encoder ignores the target, so a cut would lower nothing it sends; a mode not
++  /// known fails safe the same way (N6 off is release 35's behaviour; the pace latch still applies,
++  /// it is in pyrovision_burst_latch.h)
++  inline bool rate_controlled(const rate_control_e mode) {
++    return mode == rate_control_e::bitrate;
++  }
++
++  inline std::string_view rate_control_name(const rate_control_e mode) {
++    switch (mode) {
++      case rate_control_e::bitrate:
++        return "bitrate";
++      case rate_control_e::constant_qp:
++        return "constant QP";
++      case rate_control_e::unknown:
++        break;
++    }
++    return "not known";
++  }
++
++  /**
++   * Where the session's encoder says, as it opens, what it does with the bitrate and whether it
++   * changes this codec's rate live (video::config_t::pyrovision_rate_control). Both in one atomic,
++   * written and read in one operation each, so a reader never pairs one opening's rate control with
++   * another's seamless (review B2's L-c): -1 until the encoder opens, else pack().
++   */
++  struct encoder_slot_t {
++    static constexpr int not_opened = -1;
++    std::atomic<int> packed {not_opened};
++
++    static constexpr int pack(const rate_control_e rate_control, const bool seamless) {
++      return int(rate_control) | (seamless ? 1 << 8 : 0);
++    }
++
++    static constexpr rate_control_e rate_control_of(const int packed) {
++      return rate_control_e(packed & 0xff);
++    }
++
++    static constexpr bool seamless_of(const int packed) {
++      return ((packed >> 8) & 1) != 0;
++    }
++  };
++
++  /// The rate-control branch FFmpeg VA-API's init_codec_options takes (platform/linux/vaapi.cpp)
++  enum class va_branch_e {
++    vbr_frame,  ///< VBR with a one-frame buffer
++    cbr_frame,  ///< CBR with a one-frame buffer
++    cqp_frame,  ///< constant QP (a one-frame buffer set, which constant QP ignores)
++    cqp,  ///< constant QP: the driver offers neither CBR nor VBR
++    driver_default,  ///< FFmpeg's own choice ("Using default rate control")
++  };
++
++  /**
++   * The branch vaapi.cpp takes.
++   * @param frame_vbv a one-frame buffer: strict_rc_buffer, an Intel driver, or AV1
++   * @param has_vbr the driver offers VA_RC_VBR
++   * @param has_cbr the driver offers VA_RC_CBR
++   */
++  inline va_branch_e vaapi_branch(const bool frame_vbv, const bool has_vbr, const bool has_cbr) {
++    if (frame_vbv) {
++      if (has_vbr) {
++        return va_branch_e::vbr_frame;
++      }
++      if (has_cbr) {
++        return va_branch_e::cbr_frame;
++      }
++      return va_branch_e::cqp_frame;
++    }
++    if (!has_cbr && !has_vbr) {
++      return va_branch_e::cqp;
++    }
++    return va_branch_e::driver_default;
++  }
++
++  /// What a VA-API branch does with the bitrate: the default branch is FFmpeg's auto mode, which
++  /// picks CBR (rc_max_rate == bit_rate) or VBR with our settings, so it follows the bitrate
++  inline rate_control_e rate_control_of(const va_branch_e branch) {
++    switch (branch) {
++      case va_branch_e::vbr_frame:
++      case va_branch_e::cbr_frame:
++      case va_branch_e::driver_default:
++        return rate_control_e::bitrate;
++      case va_branch_e::cqp_frame:
++      case va_branch_e::cqp:
++        return rate_control_e::constant_qp;
++    }
++    return rate_control_e::unknown;
++  }
++
++  /**
++   * The rate control of the session's encoder, as it opened.
++   * @param encoder_name video::encoder_t::name ("nvenc", "vaapi", ...)
++   * @param device what the encode device decided as it opened (VA-API: rate_control_of its branch;
++   *        unknown when it decided nothing)
++   * @param vk_rc_mode config::video.vk.rc_mode (0 driver, 1 cqp, 2 cbr, 4 vbr)
++   */
++  inline rate_control_e rate_control_for(const std::string_view encoder_name, const rate_control_e device, const int vk_rc_mode) {
++    if (encoder_name == "nvenc" || encoder_name == "nvenc_legacy" || encoder_name == "software" || encoder_name == "quicksync" ||
++        encoder_name == "mediafoundation") {
++      return rate_control_e::bitrate;
++    }
++    if (encoder_name == "vaapi") {
++      return device;
++    }
++    if (encoder_name == "vulkan") {
++      switch (vk_rc_mode) {
++        case 2:
++        case 4:
++          return rate_control_e::bitrate;
++        case 1:
++          return rate_control_e::constant_qp;
++        default:
++          return rate_control_e::unknown;
++      }
++    }
++    // amdvce_experimental, amdvce_ffmpeg (the Windows AMD track reports their mode), videotoolbox
++    return rate_control_e::unknown;
++  }
++}  // namespace pyrovision_link_rate
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index aa748c8..dbcf4bd 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -44,7 +44,9 @@ extern "C" {
+ #include "pyrowave_protocol.h"
+ #include "pyrowave_bandwidth.h"
+ #include "pyrovision_decoder_nudge.h"
++#include "pyrovision_avcodec_rate.h"
+ #include "pyrovision_link_pacing.h"
++#include "pyrovision_link_rate_session.h"
+ #include "pyrovision_wifi_pacing.h"
+ #include "pyrovision_listener_policy.h"
+ #if defined(_WIN32)
+@@ -2291,6 +2293,10 @@ namespace rtsp_stream {
+     }
+ 
+     stream::config_t config {};
++    // Pyrovision (N6, pyrovision_link_rate_session.h): a Pyrovision client (any pyrovision... key,
++    // parsed or not, with a value or without) gets neither the link-rate controller nor the pace
++    // latch. Read first, from every a= line, before anything below
++    config.pyrovision_link_rate.pyrovision_client = pyrovision_link_rate_session::announces_pyrovision(lines);
+     config.gen1_framegen_fix = false;
+     config.gen2_framegen_fix = false;
+     config.frame_generation_enabled = false;
+@@ -2742,6 +2748,32 @@ namespace rtsp_stream {
+       }
+     }
+ 
++    // Pyrovision (N6, pyrovision_link_rate_session.h): which parts of N6 the session gets. The
++    // switches, PyroWave, whether it is paced already (an announced link, the pyrowaveLinkMbps alias
++    // and the TEST ONLY link included, or the plan above) and whether the encoder changes this
++    // codec's rate live. Recorded only (0173); a Pyrovision client's session logs nothing
++    {
++      auto &link_rate = config.pyrovision_link_rate;
++#if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
++      constexpr bool vaapi_hook = true;
++#else
++      constexpr bool vaapi_hook = false;
++#endif
++      link_rate.pyrowave = pyrowave_session;
++      link_rate.paced = config.monitor.pyrovision_announced_link_bps != 0 || config.monitor.pyrovision_wifi_pacing;
++      link_rate.seamless = pyrovision_link_rate_session::seamless(
++        pyrovision_avcodec_rate::seamless_runtime_bitrate_codecs(video::active_encoder_name(), vaapi_hook), config.monitor.videoFormat);
++      link_rate.link_rate = pyrovision_link_rate_session::mode_e(config::stream.link_rate);
++      link_rate.wifi_pacing = pyrovision_wifi_pacing::mode_e(config::stream.wifi_pacing);
++      if (!link_rate.pyrovision_client && !link_rate.pyrowave) {
++        const auto parts = pyrovision_link_rate_session::eligibility(link_rate, pyrovision_link_rate::rate_control_e::bitrate, {});
++        BOOST_LOG(info) << "Link rate: link_rate = "sv << pyrovision_link_rate_session::mode_name(link_rate.link_rate)
++                        << ", bitrate "sv << pyrovision_link_rate_session::rate_name(parts.rate) << " ("sv << parts.rate_reason
++                        << ", if the encoder follows its bitrate); pace latch "sv << (parts.latch ? "on"sv : "off"sv) << " ("sv
++                        << parts.latch_reason << "); not wired yet"sv;
++      }
++    }
++
+     if (config.monitor.videoFormat == 1 && video::active_hevc_mode == 1) {
+       BOOST_LOG(warning) << "HEVC is disabled, yet the client requested HEVC"sv;
+ 
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 1b88a12..30ba9a2 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -66,6 +66,7 @@ extern "C" {
+ #include "pyrovision_fec_status.h"
+ #include "pyrovision_idr_limiter.h"
+ #include "pyrovision_link_pacing.h"
++#include "pyrovision_link_rate_session.h"
+ #include "pyrovision_send_refusal.h"
+ #include "pyrovision_session_hook.h"
+ #include "pyrovision_stream_timings.h"
+@@ -856,6 +857,9 @@ namespace stream {
+     /// Pyrovision, under the same lock: the FEC percentage of the session's H.264/HEVC/AV1
+     /// frames, which follows the client's loss with fec_mode = adaptive (pyrovision_adaptive_fec.h)
+     pyrovision_adaptive_fec::controller_t fec_adaptive;
++    /// Pyrovision (N6), under the same lock: which parts of N6 the session gets, and the client's
++    /// takeover of its bitrate (pyrovision_link_rate_session.h). Inert in 0173: recorded only
++    pyrovision_link_rate_session::session_t link_rate;
+     /// Pyrovision, control thread only: the first malformed report was logged
+     bool fec_status_rejection_logged = false;
+     /// Pyrovision, control thread only: reports handled in the current 100 ms; past
+@@ -1090,6 +1094,73 @@ namespace stream {
+     return widened;
+   }
+ 
++  /// Pyrovision (N6): what the session's encoder published as it opened: its rate control
++  /// (unknown before it opened, and for Pyrovision clients and PyroWave, which have nowhere to
++  /// publish it) and whether it changes this codec's rate live (nullopt before it opened)
++  struct link_rate_encoder_t {
++    pyrovision_link_rate::rate_control_e rate_control = pyrovision_link_rate::rate_control_e::unknown;
++    std::optional<bool> seamless;
++  };
++
++  static link_rate_encoder_t link_rate_encoder(const session_t &session) {
++    link_rate_encoder_t result;
++    if (const auto &slot = session.config.monitor.pyrovision_rate_control) {
++      // One read for both: the pair one opening published (encoder_slot_t)
++      if (const int packed = slot->packed.load(std::memory_order_acquire); packed != pyrovision_link_rate::encoder_slot_t::not_opened) {
++        result.rate_control = pyrovision_link_rate::encoder_slot_t::rate_control_of(packed);
++        result.seamless = pyrovision_link_rate::encoder_slot_t::seamless_of(packed);
++      }
++    }
++    return result;
++  }
++
++  int link_rate_client_takeover(const std::string &client_uuid, const pyrovision_link_rate_session::takeover_e kind) {
++    // As 0147's mark: an empty uuid matches nothing (set_bitrate_for_sessions would take it as
++    // every session)
++    if (client_uuid.empty()) {
++      return 0;
++    }
++    auto ref = broadcast.ref_if_running();
++    if (!ref) {
++      return 0;
++    }
++    int transitions = 0;
++    auto lg = ref->control_server._sessions.lock();
++    for (auto *session : *ref->control_server._sessions) {
++      // The sessions set_bitrate_for_sessions changes for this client
++      if (!session || !session->video.bitrate_events || session->device_uuid != client_uuid) {
++        continue;
++      }
++      // Pyrovision clients: nothing at all (N6 never touches our TV's sessions): skipped under the
++      // sessions' lock only, before the FEC reports' lock or any N6 state
++      if (session->config.pyrovision_link_rate.pyrovision_client) {
++        continue;
++      }
++      pyrovision_link_rate_session::takeover_result_t result;
++      {
++        std::lock_guard fec_lg {session->fec_status_mutex};
++        const auto encoder = link_rate_encoder(*session);
++        const auto before = session->link_rate.eligibility(encoder.rate_control, encoder.seamless);
++        result = session->link_rate.takeover.take_over(kind, before.rate == pyrovision_link_rate_session::rate_e::apply);
++        // Only the controller's own change is put back: the encoder's rate and pyro_bitrate_kbps,
++        // never monitor.bitrate (admission's, design §2), inside this section, before a successful
++        // /bitrate's own value (set_bitrate_for_sessions, after this returns). Never in 0173:
++        // nothing applies a rate before 0176 (takeover_t::note_applied)
++        if (result.restore_kbps) {
++          session->pyro_bitrate_kbps.store(*result.restore_kbps, std::memory_order_relaxed);
++          session->video.bitrate_events->raise(*result.restore_kbps);
++        }
++      }
++      transitions += result.transition;
++      // Only when something changed (never in 0173)
++      if (result.restore_kbps) {
++        BOOST_LOG(info) << "Link rate: the client sets its own bitrate; the host's own change is undone (back at "sv
++                        << *result.restore_kbps << " kbps) and it leaves the bitrate alone for the rest of this stream"sv;
++      }
++    }
++    return transitions;
++  }
++
+   std::vector<session_info_t> get_all_session_info() {
+     std::vector<session_info_t> result;
+     auto now = std::chrono::steady_clock::now();
+@@ -5557,6 +5628,12 @@ namespace stream {
+         }
+         session->config.monitor.pyrovision_fec_cap = std::move(cap);
+       }
++      // Pyrovision (N6, pyrovision_link_rate_session.h): what the ANNOUNCE decided, and where the
++      // encoder publishes its rate control as it opens; nothing for a Pyrovision client or PyroWave
++      session->link_rate.announce = config.pyrovision_link_rate;
++      if (!config.pyrovision_link_rate.pyrovision_client && !config.pyrovision_link_rate.pyrowave) {
++        session->config.monitor.pyrovision_rate_control = std::make_shared<pyrovision_link_rate::encoder_slot_t>();
++      }
+       session->video.ping_payload = launch_session.av_ping_payload;
+       if (config.encryptionFlagsEnabled & SS_ENC_VIDEO) {
+         BOOST_LOG(info) << "Video encryption enabled"sv;
+diff --git a/src/stream.h b/src/stream.h
+index 25a935e..d4465c9 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -27,6 +27,7 @@
+ #include "remote_session.h"
+ #include "pyrovision_fec_status.h"
+ #include "pyrovision_latency_window.h"
++#include "pyrovision_link_rate_session.h"
+ #include "pyrovision_wifi_pacing.h"
+ 
+ namespace rtsp_stream {
+@@ -77,6 +78,9 @@ namespace stream {
+     std::string frame_generation_provider;
+     std::optional<double> lossless_scaling_target_fps;
+     std::optional<int> lossless_scaling_rtss_limit;
++    /// Pyrovision (N6, pyrovision_link_rate_session.h): what the ANNOUNCE decided for the link-rate
++    /// controller and the pace latch (a Pyrovision key first, before anything else is read)
++    pyrovision_link_rate_session::announce_t pyrovision_link_rate;
+   };
+ 
+   namespace session {
+@@ -260,4 +264,16 @@ namespace stream {
+    * @return The sessions widened now.
+    */
+   int fec_client_adapts_bitrate(const std::string &client_uuid);
++
++  /**
++   * @brief Pyrovision (N6, pyrovision_link_rate_session.h): the client @p client_uuid sets its own
++   *        bitrate (it asked for /bitrate, whatever the result, or for /api/abr/capabilities, after
++   *        the permission check): the link-rate controller is off for its running sessions (the
++   *        ones set_bitrate_for_sessions would change for it), and the controller's own change is
++   *        put back once (takeover_t::take_over: for /bitrate before the client's own value).
++   *        Sessions of Pyrovision clients are left exactly as they are. An empty uuid matches
++   *        nothing, as for 0147's mark; a session not yet running isn't marked.
++   * @return The sessions it was acting on (the active-to-off transitions).
++   */
++  int link_rate_client_takeover(const std::string &client_uuid, pyrovision_link_rate_session::takeover_e kind);
+ }  // namespace stream
+diff --git a/src/video.cpp b/src/video.cpp
+index b03ec2a..ebc7691 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -51,7 +51,9 @@ extern "C" {
+ #include "pyrovision_decoder_nudge.h"
+ #include "pyrovision_gpu_memory.h"
+ #include "pyrovision_link_pacing.h"
++#include "pyrovision_link_rate_session.h"
+ #include "pyrovision_probe_cache.h"
++#include "pyrovision_rate_control.h"
+ #include "pyrovision_vram_check.h"
+ #include "pyrovision_wifi_pacing.h"
+ #include "pyrowave_host.h"
+@@ -4392,6 +4394,34 @@ namespace video {
+   }
+ #endif
+ 
++  /**
++   * Pyrovision (N6, pyrovision_rate_control.h): the session's encoder opened with this rate
++   * control, and does or doesn't change this codec's rate live (the encoder that actually opened,
++   * not the configured one). The stream session reads them; none is published for Pyrovision
++   * clients, PyroWave and the encoder probes (no pyrovision_rate_control). A rebuilt encoder
++   * publishes again.
++   */
++  static void publish_rate_control(const config_t &config, const std::string_view encoder_name, const pyrovision_link_rate::rate_control_e device) {
++    if (!config.pyrovision_rate_control) {
++      return;
++    }
++#if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
++    constexpr bool vaapi_hook = true;
++#else
++    constexpr bool vaapi_hook = false;
++#endif
++    const auto mode = pyrovision_link_rate::rate_control_for(encoder_name, device, config::video.vk.rc_mode);
++    const bool seamless = pyrovision_link_rate_session::seamless(
++      pyrovision_avcodec_rate::seamless_runtime_bitrate_codecs(encoder_name, vaapi_hook), config.videoFormat);
++    // One write for both (encoder_slot_t), so the session never reads a mixed pair
++    const int packed = pyrovision_link_rate::encoder_slot_t::pack(mode, seamless);
++    if (config.pyrovision_rate_control->packed.exchange(packed, std::memory_order_acq_rel) != packed) {
++      BOOST_LOG(info) << "Link rate: the "sv << encoder_name << " encoder's rate control: "sv << pyrovision_link_rate::rate_control_name(mode)
++                      << (pyrovision_link_rate::rate_controlled(mode) ? ""sv : " (the bitrate is never adjusted for it)"sv)
++                      << ", rate changes "sv << (seamless ? "live"sv : "by rebuilding"sv) << " (not wired yet)"sv;
++    }
++  }
++
+   std::unique_ptr<avcodec_encode_session_t> make_avcodec_encode_session(
+     platf::display_t *disp,
+     const encoder_t &encoder,
+@@ -4781,6 +4811,8 @@ namespace video {
+       // Successfully opened the codec
+       break;
+     }
++    // Pyrovision (N6): what the device's init_codec_options chose for the attempt that opened
++    const auto device_rate_control = encode_device->pyrovision_rate_control;
+ 
+     avcodec_frame_t frame {av_frame_alloc()};
+     frame->format = ctx->pix_fmt;
+@@ -4870,6 +4902,7 @@ namespace video {
+       }
+     }
+ #endif
++    publish_rate_control(config, encoder.name, device_rate_control);
+ 
+     return session;
+   }
+@@ -4886,6 +4919,8 @@ namespace video {
+       return nullptr;
+     }
+ 
++    // Pyrovision (N6): native NVENC is always CBR (nvenc_base.cpp)
++    publish_rate_control(client_config, "nvenc"sv, pyrovision_link_rate::rate_control_e::unknown);
+     return std::make_unique<nvenc_encode_session_t>(std::move(encode_device));
+   }
+ 
+diff --git a/src/video.h b/src/video.h
+index 049bd4a..d50780a 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -130,6 +130,10 @@ namespace video {
+     // Pyrovision (pyrovision_fec_cap.h): frames held within full FEC while the link isn't proven
+     // clean; the stream session's sender flips it, the encoder follows. None for PyroWave.
+     std::shared_ptr<pyrovision_fec_cap::encoder_cap_t> pyrovision_fec_cap;
++    // Pyrovision (N6, pyrovision_rate_control.h): where the encoder publishes, as it opens, its
++    // rate control and whether it changes this codec's rate live, for the stream session; none
++    // for Pyrovision clients and PyroWave, nor for the encoder probes
++    std::shared_ptr<pyrovision_link_rate::encoder_slot_t> pyrovision_rate_control;
+   };
+ 
+   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index 579de0a..33301c1 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -834,6 +834,8 @@
+     "vram_check_margin_desc": "MiB added to the free-memory level below which the graphics memory check refuses a stream (negative values refuse later). 0 uses the calibrated level.",
+     "wifi_pacing": "Wi-Fi Pacing",
+     "wifi_pacing_desc": "Adaptive (default): a client on Wi-Fi gets each H.264, HEVC or AV1 frame spread at a pace that starts at its own estimate of its link (or twice the video's rate), slows down at once on loss and speeds up slowly while the link stays clean; keyframes go no faster than that start. The radio's rate and a link the client announces bound it, but it never goes under 1.25 times the video's rate. Fixed: twice the video's rate from the first frame, at most the pace for a link the client announces (never under 1.25 times the video), for comparisons. Off: as before, each frame leaves in one burst unless the client announces a link. Wired clients and PyroWave are not affected.",
++    "link_rate": "Link Rate",
++    "link_rate_desc": "Not active in this release yet: the host reads the choice and records which streams it would apply to, but it doesn't change any bitrate. Once active: Adaptive (default): for a client that doesn't set its own bitrate, H.264, HEVC and AV1 video would be lowered while the network loses frames that error correction can't repair, then raised step by step back to the client's bitrate while the link stays clean; never above it. Only encoders that change rate without a keyframe would be adjusted; if one ever couldn't, the host would stop adjusting that stream and put the client's bitrate back once, with a keyframe. A client that sets its own bitrate keeps it. Observe: the first decision of each episode would be logged and shown in the stats, the bitrate unchanged. Off: the host never changes the bitrate. Pyrovision TV (a stream that announces a Pyrovision attribute: version 0.2.2 always, older versions sometimes) and PyroWave are not affected.",
+     "wlr_capture_mode": "wlr Capture Mode",
+     "wlr_capture_mode_desc": "Auto (default): on an output that refreshes at least 1.5 times as fast as the stream, wlr capture takes each frame when the compositor has a new one, which avoids repeated and missed frames; on a still picture the encoder repeats the last frame at the minimum FPS target. Paced: always ask for a frame on the engine's own clock at the stream's rate, as before. Linux only.",
+     "rtx_hdr_title": "RTX HDR (AI SDR → HDR)",
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 3f71a17..69f4d73 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -970,6 +970,9 @@ sunshine_register_component(NAME test_component_pyrovision_burst_latch TEST_SOUR
+ sunshine_register_component(NAME test_component_pyrovision_link_rate_sim TEST_SOURCE unit/test_pyrovision_link_rate_sim.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp"
+         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_avcodec_rate.cpp")
++# Pyrovision (N6, 0173): which sessions the link-rate controller and the latch act on, the switch, the takeover
++sunshine_register_component(NAME test_component_pyrovision_link_rate_session TEST_SOURCE unit/test_pyrovision_link_rate_session.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_avcodec_rate.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_wlr_capture TEST_SOURCE unit/test_pyrovision_wlr_capture.cpp)
+@@ -1464,6 +1467,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: a wireless client's video paced adaptively from the first frame
+     add_test(NAME regression_wifi_pacing_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_wifi_pacing_wiring.py")
++    # Pyrovision (N6, 0173): who the link-rate controller and the latch act on, never our clients
++    add_test(NAME regression_link_rate_session_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_link_rate_session_wiring.py")
+     # Pyrovision: dscp_tagging turns DSCP tags off on the stream sockets
+     add_test(NAME regression_dscp_tagging
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_dscp_tagging.py")
+diff --git a/tests/unit/test_pyrovision_link_rate_session.cpp b/tests/unit/test_pyrovision_link_rate_session.cpp
+new file mode 100644
+index 0000000..bab9caa
+--- /dev/null
++++ b/tests/unit/test_pyrovision_link_rate_session.cpp
+@@ -0,0 +1,881 @@
++/**
++ * @file tests/unit/test_pyrovision_link_rate_session.cpp
++ * @brief Pyrovision (N6, 0173): which sessions the link-rate controller and the pace latch act on
++ *        (pyrovision_link_rate_session.h), each encoder's rate control (pyrovision_rate_control.h),
++ *        the `link_rate` switch, and the client's takeover.
++ *
++ * The matrix (design §7, "Matrix (0173)") runs every combination of ANNOUNCE keys, codec, encoder
++ * mode, `link_rate`, `wifi_pacing` and the opened encoder's seamless through the ANNOUNCE's own
++ * parsing (parse_route, announced_link_mbps, parse_wireless, 0152's plan(),
++ * seamless_runtime_bitrate_codecs), then, where N6 applies, its history and the client's call, and
++ * checks eligibility() and the final bitrate against an oracle written from the design's §2 and
++ * §4.3-§4.4, not from the code. Only columns that reach different code are columns: a capabilities
++ * call and the three ways /bitrate fails (400, 404, the pacing ceiling) run the same take_over and
++ * leave no client value, so they are one "takeover without a value" column (nvhttp.cpp's order,
++ * which makes a failing /bitrate restore, is the wiring check's).
++ */
++#include "src/pyrovision_avcodec_rate.h"
++#include "src/pyrovision_decoder_nudge.h"
++#include "src/pyrovision_link_pacing.h"
++#include "src/pyrovision_link_rate.h"
++#include "src/pyrovision_link_rate_session.h"
++#include "src/pyrovision_rate_control.h"
++#include "src/pyrovision_wifi_pacing.h"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <gtest/gtest.h>
++#include <iostream>
++#include <map>
++#include <optional>
++#include <set>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <vector>
++
++namespace {
++  namespace s = pyrovision_link_rate_session;
++  namespace lr = pyrovision_link_rate;
++  namespace wp = pyrovision_wifi_pacing;
++  using namespace std::literals;
++
++  // --- The keys ---
++
++  TEST(PyrovisionLinkRateSessionKeys, EveryPinnedKeyIsOurs) {
++    std::set<std::string_view> distinct;
++    for (const auto key : s::KEYS) {
++      EXPECT_TRUE(s::pyrovision_key(key)) << key;
++      EXPECT_TRUE(distinct.insert(key).second) << "listed twice: " << key;
++    }
++  }
++
++  TEST(PyrovisionLinkRateSessionKeys, TheListHoldsEveryKeyTheEngineReads) {
++    // The constants the ANNOUNCE reads (the source scan in regression_link_rate_session_wiring
++    // checks every other pyrovision... attribute in src/ and in the TV's SdpGenerator.c)
++    const std::set<std::string_view> keys(s::KEYS.begin(), s::KEYS.end());
++    EXPECT_TRUE(keys.contains(wp::ROUTE_ATTRIBUTE));
++    EXPECT_TRUE(keys.contains(pyrovision_link_pacing::ANNOUNCE_ATTRIBUTE));
++    EXPECT_TRUE(keys.contains(pyrovision_nudge::ANNOUNCE_ATTRIBUTE));
++    EXPECT_TRUE(keys.contains("x-ss-video[0].pyrovisionClient"sv));
++    EXPECT_EQ(s::KEYS.size(), 4u);
++  }
++
++  TEST(PyrovisionLinkRateSessionKeys, AFutureKeyIsOursWithoutBeingListed) {
++    EXPECT_TRUE(s::pyrovision_key("x-ss-video[0].pyrovisionSomethingNew"));
++    EXPECT_TRUE(s::pyrovision_key("x-ss-general.pyrovisionHello"));
++    EXPECT_TRUE(s::pyrovision_key("x-ss-video[0].PyrovisionRoute"));  // case ignored
++    EXPECT_TRUE(s::pyrovision_key("x-ss-video[0].PYROVISIONROUTE"));
++    EXPECT_TRUE(s::pyrovision_key("pyrovision.route"));
++    EXPECT_TRUE(s::pyrovision_key("x-ss-video[0].pyrovision"));
++  }
++
++  TEST(PyrovisionLinkRateSessionKeys, OtherKeysAreNotOurs) {
++    for (const auto key : {"x-ss-video[0].pyrowaveLinkMbps"sv, "x-ss-video[0].pyrowaveFeatures"sv, "x-rl-video[0].clientWireless"sv,
++                           "x-nv-video[0].clientViewportWd"sv, "x-ss-video[0].pyrovisio"sv, "x-ss-video[0].xpyrovisionRoute"sv,
++                           "x-ml-video.configuredBitrateKbps"sv, ""sv, "."sv, "x-ss-video[0]."sv}) {
++      EXPECT_FALSE(s::pyrovision_key(key)) << key;
++    }
++  }
++
++  TEST(PyrovisionLinkRateSessionKeys, EveryALineCountsWithOrWithoutAValue) {
++    EXPECT_FALSE(s::announces_pyrovision({}));
++    EXPECT_FALSE(s::announces_pyrovision({"v=0", "s=Moonlight", "a=x-nv-video[0].clientViewportWd:1920 ",
++                                          "a=x-ss-video[0].pyrowaveLinkMbps:100", "a=x-rl-video[0].clientWireless:1"}));
++    EXPECT_TRUE(s::announces_pyrovision({"v=0", "a=x-ss-video[0].pyrovisionRoute:wifi,80,433"}));
++    EXPECT_TRUE(s::announces_pyrovision({"a=x-ss-video[0].pyrovisionRoute:banana"}));  // malformed
++    EXPECT_TRUE(s::announces_pyrovision({"a=x-ss-video[0].pyrovisionRoute:"}));  // empty value
++    EXPECT_TRUE(s::announces_pyrovision({"a=x-ss-video[0].pyrovisionClient"}));  // no value: not in args
++    EXPECT_TRUE(s::announces_pyrovision({"a=x-ss-video[0].pyrovisionLinkMbps:0"}));  // out of range
++    // A key elsewhere on a line isn't an attribute name
++    EXPECT_FALSE(s::announces_pyrovision({"s=x-ss-video[0].pyrovisionRoute", "a=x-ss-video[0].other:pyrovisionRoute"}));
++  }
++
++  // --- The switch ---
++
++  TEST(PyrovisionLinkRateSessionMode, ParsedLikeWifiPacingLowercaseOnly) {
++    EXPECT_EQ(s::parse_mode("adaptive"), s::mode_e::adaptive);
++    EXPECT_EQ(s::parse_mode("observe"), s::mode_e::observe);
++    EXPECT_EQ(s::parse_mode("off"), s::mode_e::off);
++    for (const auto text : {"Adaptive"sv, "OFF"sv, "on"sv, "true"sv, "false"sv, "0"sv, ""sv, " off"sv, "fixed"sv}) {
++      EXPECT_EQ(s::parse_mode(text), std::nullopt) << text;
++    }
++    for (const auto mode : {s::mode_e::adaptive, s::mode_e::observe, s::mode_e::off}) {
++      EXPECT_EQ(s::parse_mode(s::mode_name(mode)), mode);
++    }
++    // config.cpp's default (0) is adaptive
++    EXPECT_EQ(s::mode_e(0), s::mode_e::adaptive);
++    EXPECT_EQ(s::announce_t {}.link_rate, s::mode_e::adaptive);
++  }
++
++  // --- Rate control per encoder ---
++
++  /// vaapi.cpp's init_codec_options as release 36 wrote it, as an oracle: the branch it took
++  lr::va_branch_e release_36_vaapi(const bool strict, const bool intel, const bool av1, const bool vbr, const bool cbr) {
++    if (strict || intel || av1) {
++      if (vbr) {
++        return lr::va_branch_e::vbr_frame;
++      } else if (cbr) {
++        return lr::va_branch_e::cbr_frame;
++      } else {
++        return lr::va_branch_e::cqp_frame;
++      }
++    } else if (!(cbr || vbr)) {
++      return lr::va_branch_e::cqp;
++    } else {
++      return lr::va_branch_e::driver_default;
++    }
++  }
++
++  TEST(PyrovisionLinkRateSessionVaapi, TheBranchIsRelease36s) {
++    for (int bits = 0; bits < 32; ++bits) {
++      const bool strict = bits & 1, intel = bits & 2, av1 = bits & 4, vbr = bits & 8, cbr = bits & 16;
++      EXPECT_EQ(lr::vaapi_branch(strict || intel || av1, vbr, cbr), release_36_vaapi(strict, intel, av1, vbr, cbr)) << bits;
++    }
++  }
++
++  TEST(PyrovisionLinkRateSessionVaapi, AnAmdHostsDefaultRateControlLeavesN6On) {
++    // A non-Intel driver, H.264 or HEVC, strict_rc_buffer off: "Using default rate control", FFmpeg's
++    // auto mode (CBR with rc_max_rate == bit_rate, as fields_for sets; VBR without CBR)
++    for (const auto &[vbr, cbr] : {std::pair {true, true}, std::pair {false, true}, std::pair {true, false}}) {
++      const auto branch = lr::vaapi_branch(false, vbr, cbr);
++      ASSERT_EQ(branch, lr::va_branch_e::driver_default);
++      const auto mode = lr::rate_control_for("vaapi", lr::rate_control_of(branch), 2);
++      EXPECT_EQ(mode, lr::rate_control_e::bitrate);
++      for (const int format : {0, 1}) {
++        s::announce_t session;
++        session.seamless = s::seamless(pyrovision_avcodec_rate::seamless_runtime_bitrate_codecs("vaapi", true), format);
++        ASSERT_TRUE(session.seamless);
++        const auto parts = s::eligibility(session, mode, {});
++        EXPECT_EQ(parts.rate, s::rate_e::apply) << parts.rate_reason;
++        EXPECT_TRUE(parts.latch);
++        // ...and the controller itself is on for it
++        lr::stream_t stream;
++        stream.rate_control = mode;
++        const lr::controller_t controller(true, stream, 20, std::chrono::microseconds(16667));
++        EXPECT_EQ(controller.reason(), "healthy"sv);
++      }
++    }
++  }
++
++  TEST(PyrovisionLinkRateSessionVaapi, ConstantQpLeavesN6OffAndTheLatchFollowsWifiPacing) {
++    // A driver with neither CBR nor VBR, with and without a one-frame buffer (Intel, AV1, strict)
++    for (const bool frame_vbv : {false, true}) {
++      const auto branch = lr::vaapi_branch(frame_vbv, false, false);
++      EXPECT_EQ(branch, frame_vbv ? lr::va_branch_e::cqp_frame : lr::va_branch_e::cqp);
++      const auto mode = lr::rate_control_for("vaapi", lr::rate_control_of(branch), 2);
++      EXPECT_EQ(mode, lr::rate_control_e::constant_qp);
++      for (const auto wifi : {wp::mode_e::adaptive, wp::mode_e::fixed, wp::mode_e::off}) {
++        for (const auto link_rate : {s::mode_e::adaptive, s::mode_e::observe, s::mode_e::off}) {
++          s::announce_t session;
++          session.seamless = true;
++          session.wifi_pacing = wifi;
++          session.link_rate = link_rate;
++          const auto parts = s::eligibility(session, mode, {});
++          EXPECT_EQ(parts.rate, s::rate_e::none);
++          EXPECT_EQ(parts.latch, wifi != wp::mode_e::off);
++        }
++      }
++      lr::stream_t stream;
++      stream.rate_control = mode;
++      const lr::controller_t controller(true, stream, 20, std::chrono::microseconds(16667));
++      EXPECT_EQ(controller.reason(), "encoder_not_rate_controlled"sv);
++    }
++  }
++
++  TEST(PyrovisionLinkRateSessionVaapi, ADeviceThatChoseNothingIsUnknown) {
++    // init_codec_options returned early (a profile the driver doesn't encode): nothing published
++    EXPECT_EQ(lr::rate_control_for("vaapi", lr::rate_control_e::unknown, 2), lr::rate_control_e::unknown);
++    EXPECT_FALSE(lr::rate_controlled(lr::rate_control_e::unknown));
++  }
++
++  TEST(PyrovisionLinkRateSessionEncoders, TheSlotKeepsEachOpeningsPair) {
++    // Review B2's L-c: one atomic for both fields
++    using slot = lr::encoder_slot_t;
++    static_assert(slot::not_opened < 0);
++    for (const auto mode : {lr::rate_control_e::unknown, lr::rate_control_e::bitrate, lr::rate_control_e::constant_qp}) {
++      for (const bool seamless : {false, true}) {
++        const int packed = slot::pack(mode, seamless);
++        EXPECT_GE(packed, 0);
++        EXPECT_NE(packed, slot::not_opened);
++        EXPECT_EQ(slot::rate_control_of(packed), mode);
++        EXPECT_EQ(slot::seamless_of(packed), seamless);
++      }
++    }
++    slot published;
++    EXPECT_EQ(published.packed.load(), slot::not_opened);
++    published.packed.store(slot::pack(lr::rate_control_e::constant_qp, false));
++    const int read = published.packed.load();
++    EXPECT_EQ(slot::rate_control_of(read), lr::rate_control_e::constant_qp);
++    EXPECT_FALSE(slot::seamless_of(read));
++  }
++
++  TEST(PyrovisionLinkRateSessionEncoders, EachEncodersRateControl) {
++    const auto unknown = lr::rate_control_e::unknown;
++    for (const auto name : {"nvenc"sv, "nvenc_legacy"sv, "software"sv, "quicksync"sv, "mediafoundation"sv}) {
++      EXPECT_EQ(lr::rate_control_for(name, unknown, 0), lr::rate_control_e::bitrate) << name;
++    }
++    for (const auto name : {"amdvce_experimental"sv, "amdvce_ffmpeg"sv, "videotoolbox"sv, "something_else"sv}) {
++      EXPECT_EQ(lr::rate_control_for(name, lr::rate_control_e::bitrate, 2), unknown) << name;
++    }
++    EXPECT_EQ(lr::rate_control_for("vulkan", unknown, 2), lr::rate_control_e::bitrate);
++    EXPECT_EQ(lr::rate_control_for("vulkan", unknown, 4), lr::rate_control_e::bitrate);
++    EXPECT_EQ(lr::rate_control_for("vulkan", unknown, 1), lr::rate_control_e::constant_qp);
++    EXPECT_EQ(lr::rate_control_for("vulkan", unknown, 0), unknown);
++    EXPECT_EQ(lr::rate_control_for("vaapi", lr::rate_control_e::constant_qp, 2), lr::rate_control_e::constant_qp);
++  }
++
++  // --- Takeover and restore (design §4.3-§4.4) ---
++
++  using s::takeover_e;
++
++  TEST(PyrovisionLinkRateSessionTakeover, NoEventForASessionN6NeverActedOn) {
++    for (const auto kind : {takeover_e::bitrate, takeover_e::capabilities}) {
++      s::takeover_t takeover;
++      const auto result = takeover.take_over(kind, false);
++      EXPECT_FALSE(result.transition);
++      EXPECT_FALSE(result.restore_kbps);
++      EXPECT_TRUE(takeover.taken());
++    }
++  }
++
++  TEST(PyrovisionLinkRateSessionTakeover, NothingIsRestoredWhileNothingAppliesARate) {
++    // 0173: nothing calls note_applied, so an acting controller's takeover restores nothing
++    for (const auto kind : {takeover_e::bitrate, takeover_e::capabilities}) {
++      s::takeover_t takeover;
++      const auto result = takeover.take_over(kind, true);
++      EXPECT_TRUE(result.transition);
++      EXPECT_FALSE(result.restore_kbps);
++    }
++  }
++
++  TEST(PyrovisionLinkRateSessionTakeover, OnceACapabilitiesCallAfterBitrateIsNoTransition) {
++    s::takeover_t takeover;
++    takeover.note_applied(20000);
++    const auto bitrate = takeover.take_over(takeover_e::bitrate, true);
++    EXPECT_TRUE(bitrate.transition);
++    EXPECT_EQ(bitrate.restore_kbps, 20000);
++    const auto capabilities = takeover.take_over(takeover_e::capabilities, false);
++    EXPECT_FALSE(capabilities.transition);
++    EXPECT_FALSE(capabilities.restore_kbps);
++    // ...nor a second /bitrate
++    EXPECT_FALSE(takeover.take_over(takeover_e::bitrate, true).restore_kbps);
++  }
++
++  TEST(PyrovisionLinkRateSessionTakeover, AFailedBitrateRestoresAndOnlyN6sOwnChange) {
++    // The takeover comes before /bitrate reads its argument (nvhttp.cpp, pinned by the wiring
++    // check), so a /bitrate that then fails (400, 404, the pacing ceiling) has already put it back
++    s::takeover_t takeover;
++    takeover.note_applied(20000);  // the client's 20 Mbps, before N6's first change
++    takeover.note_applied(15000);  // a later change: the first value is kept
++    EXPECT_EQ(takeover.take_over(takeover_e::bitrate, true).restore_kbps, 20000);
++  }
++
++  TEST(PyrovisionLinkRateSessionTakeover, NothingIsLeftToRestoreAfterTheTakeover) {
++    // Review B1's L4: the order of the restore and the client's value is nvhttp.cpp's call order
++    // (the wiring check). What this header guarantees is that the restore is handed out once and
++    // nothing stays armed after the takeover, so no restore can come after the client's value
++    for (const bool not_live : {false, true}) {
++      for (const auto kind : {takeover_e::bitrate, takeover_e::capabilities}) {
++        s::takeover_t takeover;
++        takeover.note_applied(20000);
++        if (not_live) {
++          takeover.note_not_live();
++        }
++        (void) takeover.take_over(kind, !not_live);
++        EXPECT_FALSE(takeover.pending_restore_kbps());
++        EXPECT_FALSE(takeover.take_over(takeover_e::capabilities, false).restore_kbps);
++        EXPECT_FALSE(takeover.take_over(takeover_e::bitrate, true).restore_kbps);
++        takeover.note_applied(9000);  // a stray actuation after the takeover (0176 must not make one)
++        EXPECT_FALSE(takeover.pending_restore_kbps()) << "a taken session has no pending restore";
++      }
++    }
++  }
++
++  /// What stream.cpp and nvhttp.cpp do with a takeover's result on a session at @p kbps: the
++  /// restore (if any) inside the takeover, then the client's own value if /bitrate succeeds
++  int after_call(s::takeover_t &takeover, const takeover_e kind, const bool acting, const std::optional<int> client_kbps, int kbps) {
++    if (const auto restore = takeover.take_over(kind, acting).restore_kbps) {
++      kbps = *restore;
++    }
++    return client_kbps.value_or(kbps);
++  }
++
++  TEST(PyrovisionLinkRateSessionTakeover, BitrateAfterANonLiveChangeRestoresBeforeTheClientsValue) {
++    // Coordinator, 2026-11-11: /bitrate puts N6's own change back too (the call may fail), before
++    // the client's value; nothing stays pending to follow that value
++    s::takeover_t takeover;
++    takeover.note_applied(20000);
++    takeover.note_not_live();
++    EXPECT_EQ(takeover.pending_restore_kbps(), 20000);
++    s::announce_t session;
++    session.seamless = true;
++    const auto parts = s::eligibility(session, lr::rate_control_e::bitrate, takeover);
++    EXPECT_EQ(parts.rate, s::rate_e::observe);  // observe only by then: no transition
++    EXPECT_EQ(parts.rate_reason, "encoder"sv);
++    const auto result = takeover.take_over(takeover_e::bitrate, parts.rate == s::rate_e::apply);
++    EXPECT_FALSE(result.transition);
++    EXPECT_EQ(result.restore_kbps, 20000);
++    EXPECT_FALSE(takeover.pending_restore_kbps());
++  }
++
++  TEST(PyrovisionLinkRateSessionTakeover, AFailedBitrateLeavesTheClientsOwnRate) {
++    // nvhttp.cpp's three failures after the takeover (400 for the argument, 404, 400 for the pacing
++    // ceiling) differ only in nvhttp.cpp, after take_over: none sets the client's value, so the
++    // takeover's restore stands (that the takeover comes before all three returns is the wiring
++    // check's). For each N6 history: a live cut, a change that wasn't live, a cut whose encoder was
++    // rebuilt with a rate control that isn't followed (N6 no longer acting)
++    for (const int history : {0, 1, 2}) {
++      s::takeover_t takeover;
++      takeover.note_applied(20000);
++      if (history == 1) {
++        takeover.note_not_live();
++      }
++      const bool acting = history == 0;
++      const int kbps = after_call(takeover, takeover_e::bitrate, acting, std::nullopt, 12000);
++      EXPECT_EQ(kbps, 20000) << "history " << history << ": never left below the client's rate";
++      EXPECT_FALSE(takeover.pending_restore_kbps());
++    }
++  }
++
++  TEST(PyrovisionLinkRateSessionTakeover, AStopWithoutATakeoverLeavesARestorePending) {
++    // Review B2's N1 (coordinator, 2026-11-11): a cut in force, then a re-opened encoder publishes a
++    // rate control that isn't followed (unknown, constant QP) or doesn't change the rate live, and
++    // the client never calls /bitrate or capabilities: the restore is pending (0176 fires it)
++    struct republish_t {
++      const char *what;
++      lr::rate_control_e rate_control;
++      std::optional<bool> seamless;
++    };
++    for (const auto &republish : {republish_t {"unknown", lr::rate_control_e::unknown, true}, republish_t {"constant QP", lr::rate_control_e::constant_qp, true},
++                                  republish_t {"not live", lr::rate_control_e::bitrate, false}}) {
++      s::session_t session;
++      session.announce.seamless = true;
++      EXPECT_EQ(session.refresh(lr::rate_control_e::bitrate, true).rate, s::rate_e::apply);
++      session.takeover.note_applied(20000);  // N6 cut 20 to 12 Mbps
++      EXPECT_FALSE(session.takeover.pending_restore_kbps()) << republish.what << ": nothing pending while it acts";
++      EXPECT_EQ(session.refresh(lr::rate_control_e::bitrate, true).rate, s::rate_e::apply);
++      EXPECT_FALSE(session.takeover.pending_restore_kbps()) << republish.what;
++      const auto now = session.refresh(republish.rate_control, republish.seamless);
++      EXPECT_NE(now.rate, s::rate_e::apply) << republish.what;
++      EXPECT_EQ(session.takeover.pending_restore_kbps(), 20000) << republish.what;
++      // A takeover afterwards serves it once, and nothing stays pending
++      EXPECT_EQ(session.takeover.take_over(takeover_e::capabilities, false).restore_kbps, 20000) << republish.what;
++      EXPECT_FALSE(session.takeover.pending_restore_kbps()) << republish.what;
++    }
++    // No change in force: a stop leaves nothing pending
++    s::session_t idle;
++    idle.announce.seamless = true;
++    idle.refresh(lr::rate_control_e::unknown);
++    EXPECT_FALSE(idle.takeover.pending_restore_kbps());
++  }
++
++  TEST(PyrovisionLinkRateSessionTakeover, ABitrateAfterARebuildEndedN6sActingRestores) {
++    // The encoder rebuilt with a rate control that isn't followed: eligibility none, N6's cut still
++    // in force. /bitrate puts it back, then the client's value comes last
++    s::takeover_t takeover;
++    takeover.note_applied(20000);
++    s::announce_t session;
++    session.seamless = true;
++    const auto parts = s::eligibility(session, lr::rate_control_e::constant_qp, takeover);
++    EXPECT_EQ(parts.rate, s::rate_e::none);
++    s::takeover_t copy = takeover;
++    EXPECT_EQ(copy.take_over(takeover_e::bitrate, false).restore_kbps, 20000);
++    EXPECT_EQ(after_call(takeover, takeover_e::bitrate, false, 15000, 12000), 15000);
++  }
++
++  TEST(PyrovisionLinkRateSessionTakeover, CapabilitiesAfterANonLiveChangeRestoresAtOnce) {
++    // Review B1's M1 (coordinator, 2026-11-11): capabilities sets no rate, so cancelling the
++    // pending restore would leave the session at N6's lowered rate for the rest of the stream
++    s::takeover_t takeover;
++    takeover.note_applied(20000);
++    takeover.note_not_live();
++    const auto result = takeover.take_over(takeover_e::capabilities, false);
++    EXPECT_FALSE(result.transition);
++    EXPECT_EQ(result.restore_kbps, 20000);
++    EXPECT_FALSE(takeover.pending_restore_kbps());
++  }
++
++  TEST(PyrovisionLinkRateSessionTakeover, CapabilitiesRestoresAChangeWhileTheControllerIsNoLongerActing) {
++    // Review B1's M1, second path: a rebuilt encoder republishes a rate control that isn't followed
++    // (unknown, constant QP) while N6's cut is in force: eligibility no longer says apply
++    s::takeover_t takeover;
++    takeover.note_applied(20000);
++    s::announce_t session;
++    session.seamless = true;
++    EXPECT_EQ(s::eligibility(session, lr::rate_control_e::unknown, takeover).rate, s::rate_e::none);
++    const auto result = takeover.take_over(takeover_e::capabilities, false);
++    EXPECT_FALSE(result.transition);
++    EXPECT_EQ(result.restore_kbps, 20000);
++  }
++
++  TEST(PyrovisionLinkRateSessionTakeover, ATakeoverTurnsTheRateOffAndLeavesTheLatch) {
++    s::announce_t session;
++    session.seamless = true;
++    s::takeover_t takeover;
++    EXPECT_EQ(s::eligibility(session, lr::rate_control_e::bitrate, takeover).rate, s::rate_e::apply);
++    takeover.take_over(takeover_e::capabilities, true);
++    const auto parts = s::eligibility(session, lr::rate_control_e::bitrate, takeover);
++    EXPECT_EQ(parts.rate, s::rate_e::none);
++    EXPECT_EQ(parts.rate_reason, "client_controlled"sv);
++    EXPECT_TRUE(parts.latch);
++  }
++
++  TEST(PyrovisionLinkRateSessionTakeover, TheOpenedEncodersSeamlessWins) {
++    // Review B1's L7: the ANNOUNCE guesses from the configured encoder; the one that opened says
++    s::announce_t session;
++    session.seamless = true;
++    EXPECT_EQ(s::eligibility(session, lr::rate_control_e::bitrate, {}, false).rate, s::rate_e::observe);
++    session.seamless = false;
++    EXPECT_EQ(s::eligibility(session, lr::rate_control_e::bitrate, {}, true).rate, s::rate_e::apply);
++    EXPECT_EQ(s::eligibility(session, lr::rate_control_e::bitrate, {}, std::nullopt).rate, s::rate_e::observe);
++  }
++
++  // --- The matrix (design §7) ---
++
++  enum class key_e {
++    none,
++    route_wired,
++    route_wifi,
++    route_mobile,
++    route_other,
++    malformed,
++    link_only,
++    nudge_only,
++    marker,
++    client_wireless,  ///< x-rl-video[0].clientWireless = 1 (Nightjar)
++    pyrowave_link,  ///< pyrowaveLinkMbps on H.264/HEVC/AV1 (0040's alias)
++  };
++  constexpr std::array all_keys {key_e::none, key_e::route_wired, key_e::route_wifi, key_e::route_mobile, key_e::route_other,
++                                 key_e::malformed, key_e::link_only, key_e::nudge_only, key_e::marker, key_e::client_wireless,
++                                 key_e::pyrowave_link};
++
++  std::vector<std::string_view> sdp_lines(const key_e key) {
++    std::vector<std::string_view> lines {"v=0", "s=Client", "a=x-nv-video[0].clientViewportWd:1920 ", "a=x-ml-video.configuredBitrateKbps:40000"};
++    switch (key) {
++      case key_e::none:
++        break;
++      case key_e::route_wired:
++        lines.push_back("a=x-ss-video[0].pyrovisionRoute:wired,600,0,0");
++        break;
++      case key_e::route_wifi:
++        lines.push_back("a=x-ss-video[0].pyrovisionRoute:wifi,80,433,0");
++        break;
++      case key_e::route_mobile:
++        lines.push_back("a=x-ss-video[0].pyrovisionRoute:mobile,30,0,0");
++        break;
++      case key_e::route_other:
++        lines.push_back("a=x-ss-video[0].pyrovisionRoute:other,0,0,0");
++        break;
++      case key_e::malformed:
++        lines.push_back("a=x-ss-video[0].pyrovisionRoute:banana");
++        break;
++      case key_e::link_only:
++        lines.push_back("a=x-ss-video[0].pyrovisionLinkMbps:100");
++        break;
++      case key_e::nudge_only:
++        lines.push_back("a=x-ss-video[0].pyrovisionNudge:1");
++        break;
++      case key_e::marker:
++        lines.push_back("a=x-ss-video[0].pyrovisionClient:1");
++        break;
++      case key_e::client_wireless:
++        lines.push_back("a=x-rl-video[0].clientWireless:1");
++        break;
++      case key_e::pyrowave_link:
++        lines.push_back("a=x-ss-video[0].pyrowaveLinkMbps:100");
++        break;
++    }
++    return lines;
++  }
++
++  /// The client's call, by what reaches different code
++  enum class call_e {
++    none,
++    no_value,  ///< capabilities, or a /bitrate that fails after the takeover (400, 404, the pacing ceiling)
++    value_between,  ///< a successful /bitrate between N6's cut and the ask
++    value_below,  ///< a successful /bitrate below N6's cut (a late restore would go above it)
++  };
++  constexpr std::array all_calls {call_e::none, call_e::no_value, call_e::value_between, call_e::value_below};
++
++  /// What N6 had done before the call (0176's actuator, here through the state it will set)
++  enum class history_e {
++    none,
++    applied,  ///< a live cut in force (note_applied)
++    not_live,  ///< ...then a change that wasn't live: observe only, a restore pending (note_not_live)
++    rebuilt,  ///< a cut in force, then the encoder re-opened with a rate control that isn't followed
++              ///< (session_t::refresh: a restore pending, review B2's N1)
++  };
++
++  /// What the encoder that opened says about changing the rate live (the slot's seamless)
++  enum class opened_e {
++    not_published,  ///< not opened yet (and always for Pyrovision clients and PyroWave: no slot)
++    as_announced,
++    flipped,  ///< the opened encoder isn't the configured one's kind (a fallback)
++  };
++
++  /// An encoder as it opened: its name, what its device chose, Vulkan's rc_mode, and the oracle's
++  /// own answer to "does its output follow the bitrate" (the a5/a7 table, by hand)
++  struct encoder_row_t {
++    std::string_view label;
++    std::string_view name;
++    lr::rate_control_e device;
++    int vk_rc_mode;
++    bool oracle_rate_controlled;
++  };
++
++  const std::vector<encoder_row_t> &all_encoders() {
++    using rc = lr::rate_control_e;
++    const auto va = [](const bool frame_vbv, const bool vbr, const bool cbr) {
++      return lr::rate_control_of(lr::vaapi_branch(frame_vbv, vbr, cbr));
++    };
++    static const std::vector<encoder_row_t> rows {
++      {"nvenc", "nvenc", rc::unknown, 2, true},
++      {"nvenc_legacy", "nvenc_legacy", rc::unknown, 2, true},
++      {"quicksync", "quicksync", rc::unknown, 2, true},
++      {"amdvce_experimental", "amdvce_experimental", rc::unknown, 2, false},
++      {"amdvce_ffmpeg", "amdvce_ffmpeg", rc::unknown, 2, false},
++      {"mediafoundation", "mediafoundation", rc::unknown, 2, true},
++      {"software", "software", rc::unknown, 2, true},
++      {"videotoolbox", "videotoolbox", rc::unknown, 2, false},
++      {"vaapi default (AMD)", "vaapi", va(false, true, true), 2, true},
++      {"vaapi default, VBR only", "vaapi", va(false, true, false), 2, true},
++      {"vaapi VBR one frame (Intel)", "vaapi", va(true, true, true), 2, true},
++      {"vaapi CBR one frame", "vaapi", va(true, false, true), 2, true},
++      {"vaapi CQP", "vaapi", va(false, false, false), 2, false},
++      {"vaapi CQP one frame", "vaapi", va(true, false, false), 2, false},
++      {"vaapi chose nothing", "vaapi", rc::unknown, 2, false},
++      {"vulkan rc_mode 0", "vulkan", rc::unknown, 0, false},
++      {"vulkan rc_mode 1", "vulkan", rc::unknown, 1, false},
++      {"vulkan rc_mode 2", "vulkan", rc::unknown, 2, true},
++      {"vulkan rc_mode 4", "vulkan", rc::unknown, 4, true},
++    };
++    return rows;
++  }
++
++  /**
++   * cmd_announce's own steps (rtsp.cpp) for these lines: the key read first, then the link, Nightjar's
++   * clientWireless, the route, 0152's plan, and N6's record
++   */
++  s::announce_t announce(const std::vector<std::string_view> &lines, const int video_format, const std::string_view encoder,
++                         const s::mode_e link_rate, const wp::mode_e wifi) {
++    s::announce_t result;
++    result.pyrovision_client = s::announces_pyrovision(lines);
++    std::unordered_map<std::string_view, std::string_view> args;
++    for (const auto line : lines) {
++      if (line.substr(0, 2) == "a=") {
++        const auto pos = line.find(':');
++        if (pos != std::string_view::npos) {
++          auto val = line.substr(pos + 1);
++          if (!val.empty() && val.back() == ' ') {
++            val = val.substr(0, val.size() - 1);
++          }
++          args.emplace(line.substr(2, pos - 2), val);
++        }
++      }
++    }
++    const auto attribute = [&args](const std::string_view name) -> std::optional<std::string_view> {
++      const auto it = args.find(name);
++      return it == args.end() ? std::nullopt : std::make_optional(it->second);
++    };
++    const bool pyrowave = video_format == 3;
++    std::uint64_t peer_link_bps = 0;
++    bool client_wireless = false;
++    std::optional<wp::route_t> route;
++    // rtsp.cpp reads the link for every codec (PyroWave's sender keeps its own pacing)
++    if (const auto mbps = pyrovision_link_pacing::announced_link_mbps(attribute(pyrovision_link_pacing::ANNOUNCE_ATTRIBUTE),
++                                                                       attribute(pyrovision_link_pacing::ALIAS_ATTRIBUTE))) {
++      peer_link_bps = std::uint64_t(*mbps) * 1'000'000;
++    }
++    if (const auto wireless = attribute(pyrovision_link_pacing::WIRELESS_ATTRIBUTE)) {
++      if (const auto value = pyrovision_link_pacing::parse_wireless(*wireless)) {
++        client_wireless = *value;
++      }
++    }
++    if (const auto text = attribute(wp::ROUTE_ATTRIBUTE)) {
++      route = wp::parse_route(*text);
++      if (route) {
++        client_wireless = wp::wireless(route->medium);
++      }
++    }
++    const auto plan = wp::plan(route, client_wireless, peer_link_bps, wifi, pyrowave, 36000, 20);
++    result.pyrowave = pyrowave;
++    result.paced = peer_link_bps != 0 || plan.paced;
++    result.seamless = s::seamless(pyrovision_avcodec_rate::seamless_runtime_bitrate_codecs(encoder, true), video_format);
++    result.link_rate = link_rate;
++    result.wifi_pacing = wifi;
++    return result;
++  }
++
++  // --- The oracle: the design's §2 table, row by row, not the code's order ---
++
++  bool oracle_keyed(const key_e key) {
++    switch (key) {
++      case key_e::none:
++      case key_e::client_wireless:
++      case key_e::pyrowave_link:
++        return false;
++      default:
++        return true;
++    }
++  }
++
++  /// §2's encoder list: seamless are nvenc and vaapi (with the hook) for H.264/HEVC/AV1;
++  /// PyroWave takes any rate live (it is excluded by its own row)
++  bool oracle_seamless(const std::string_view encoder, const int video_format) {
++    return video_format == 3 || ((encoder == "nvenc" || encoder == "vaapi") && video_format <= 2);
++  }
++
++  /// §2's paced rows: an announced link (0040, the pyrowaveLinkMbps alias) always; a wireless
++  /// route or clientWireless through 0152's plan while wifi_pacing isn't off (never PyroWave)
++  bool oracle_paced(const key_e key, const wp::mode_e wifi, const int video_format) {
++    switch (key) {
++      case key_e::link_only:
++      case key_e::pyrowave_link:
++        return true;
++      case key_e::route_wifi:
++      case key_e::route_mobile:
++      case key_e::client_wireless:
++        return wifi != wp::mode_e::off && video_format != 3;
++      default:
++        return false;
++    }
++  }
++
++  struct oracle_t {
++    s::rate_e rate;
++    bool latch;
++  };
++
++  /**
++   * Every row of §2's table that matches, each with what it says; the most restrictive wins (none
++   * over observe over apply; any "none" for the latch). Sources: §2's table; 0170's README row (3b,
++   * coordinator) for an encoder whose rate control doesn't follow the bitrate; §2's switches and
++   * §5's "Observe" for observe. The table doesn't say what an encoder that is both not live and not
++   * rate controlled gets: the most-restrictive rule gives none (no controller to observe with),
++   * which is the author's interpretation 4, recorded as a decision in the 0173 README row.
++   */
++  oracle_t oracle(const key_e key, const bool taken, const history_e history, const int video_format,
++                  const encoder_row_t &encoder, const s::mode_e link_rate, const wp::mode_e wifi, const opened_e opened) {
++    // The encoder that opened decides seamless once it has said (review B1's L7)
++    const bool seamless = opened == opened_e::flipped ? !oracle_seamless(encoder.name, video_format) : oracle_seamless(encoder.name, video_format);
++    std::vector<s::rate_e> rate {s::rate_e::apply};
++    bool latch = true;
++    if (oracle_keyed(key)) {  // "Any pyrovision* attribute": none, none
++      rate.push_back(s::rate_e::none);
++      latch = false;
++    }
++    if (video_format == 3) {  // "PyroWave": none, none
++      rate.push_back(s::rate_e::none);
++      latch = false;
++    }
++    if (link_rate == s::mode_e::off) {  // "link_rate = off": none, latch as below
++      rate.push_back(s::rate_e::none);
++    }
++    if (wifi == wp::mode_e::off) {  // "wifi_pacing = off": rate as below, latch none
++      latch = false;
++    }
++    if (oracle_paced(key, wifi, video_format)) {  // "Already paced": rate yes, latch none
++      latch = false;
++    }
++    if (!seamless || history == history_e::not_live) {  // "not seamless, or not live": observe
++      rate.push_back(s::rate_e::observe);
++    }
++    if (taken) {  // "The client takes over": none, latch yes
++      rate.push_back(s::rate_e::none);
++    }
++    if (!encoder.oracle_rate_controlled || history == history_e::rebuilt) {  // 3b: off, latch stays
++      rate.push_back(s::rate_e::none);
++    }
++    if (link_rate == s::mode_e::observe) {
++      rate.push_back(s::rate_e::observe);
++    }
++    return {*std::min_element(rate.begin(), rate.end()), latch};
++  }
++
++  constexpr int ask_kbps = 20000, cut_kbps = 12000;
++
++  std::optional<int> client_value(const call_e call) {
++    switch (call) {
++      case call_e::value_between:
++        return 15000;
++      case call_e::value_below:
++        return 8000;
++      default:
++        return std::nullopt;
++    }
++  }
++
++  /// The rate a session must end at, by §4.3-§4.4 (amended 2026-11-11): a successful /bitrate's
++  /// value, else after a takeover the rate the client asked for; with no call, N6's own state (a
++  /// pending restore, if any, is 0176's to fire: checked separately)
++  int oracle_final_kbps(const call_e call, const history_e history) {
++    if (const auto value = client_value(call)) {
++      return *value;
++    }
++    if (call == call_e::no_value) {
++      return ask_kbps;
++    }
++    return history == history_e::none ? ask_kbps : cut_kbps;
++  }
++
++  TEST(PyrovisionLinkRateSessionMatrix, EveryRowAsTheDesignSays) {
++    std::map<std::string, int> outcomes;
++    int rows = 0;
++    int keyed_rows = 0;
++    int takeover_rows = 0;
++    for (const auto key : all_keys) {
++      const auto lines = sdp_lines(key);
++      for (const int video_format : {0, 1, 2, 3}) {
++        for (const auto &encoder : all_encoders()) {
++          for (const auto link_rate : {s::mode_e::adaptive, s::mode_e::observe, s::mode_e::off}) {
++            for (const auto wifi : {wp::mode_e::adaptive, wp::mode_e::fixed, wp::mode_e::off}) {
++              const auto announced = announce(lines, video_format, encoder.name, link_rate, wifi);
++              for (const auto opened : {opened_e::not_published, opened_e::as_announced, opened_e::flipped}) {
++                // A Pyrovision client's or PyroWave session has no slot: nothing is ever published
++                if (opened != opened_e::not_published && (oracle_keyed(key) || video_format == 3)) {
++                  continue;
++                }
++                const auto opened_seamless = opened == opened_e::not_published ? std::nullopt :
++                                                                                 std::optional<bool> {opened == opened_e::flipped ? !announced.seamless : announced.seamless};
++                const auto mode = lr::rate_control_for(encoder.name, encoder.device, encoder.vk_rc_mode);
++                const bool could_apply = oracle(key, false, history_e::none, video_format, encoder, link_rate, wifi, opened).rate == s::rate_e::apply;
++                for (const auto history : {history_e::none, history_e::applied, history_e::not_live, history_e::rebuilt}) {
++                  // N6 can only have changed the rate where it applied
++                  if (history != history_e::none && !could_apply) {
++                    continue;
++                  }
++                  for (const auto call : all_calls) {
++                    ++rows;
++                    const auto row = [&] {
++                      return "key " + std::to_string(int(key)) + ", codec " + std::to_string(video_format) + ", " + std::string(encoder.label) +
++                             ", link_rate " + std::string(s::mode_name(link_rate)) + ", wifi_pacing " + std::string(wp::mode_name(wifi)) +
++                             ", opened " + std::to_string(int(opened)) + ", history " + std::to_string(int(history)) + ", call " +
++                             std::to_string(int(call));
++                    };
++                    s::session_t session;
++                    session.announce = announced;
++                    int kbps = ask_kbps;
++                    auto mode_now = mode;
++                    if (history != history_e::none) {
++                      ASSERT_EQ(session.refresh(mode, opened_seamless).rate, s::rate_e::apply) << row();
++                      session.takeover.note_applied(kbps);
++                      kbps = cut_kbps;
++                      if (history == history_e::not_live) {
++                        session.takeover.note_not_live();
++                      }
++                      if (history == history_e::rebuilt) {
++                        // The re-opened encoder published a rate control that isn't followed
++                        mode_now = lr::rate_control_e::unknown;
++                        ASSERT_NE(session.refresh(mode_now, opened_seamless).rate, s::rate_e::apply) << row();
++                      }
++                      ASSERT_EQ(session.takeover.pending_restore_kbps().has_value(), history != history_e::applied) << row()
++                        << ": a change in force with N6 no longer acting leaves a restore pending";
++                    }
++                    const auto before = session.eligibility(mode_now, opened_seamless);
++                    // The takeover as stream.cpp makes it: a Pyrovision client's session is skipped
++                    const bool taken = call != call_e::none && !announced.pyrovision_client;
++                    if (taken) {
++                      ++takeover_rows;
++                      const auto kind = call == call_e::no_value ? takeover_e::capabilities : takeover_e::bitrate;
++                      const auto result = session.takeover.take_over(kind, before.rate == s::rate_e::apply);
++                      ASSERT_EQ(result.transition, (history == history_e::none || history == history_e::applied) && could_apply) << row();
++                      ASSERT_EQ(result.restore_kbps.has_value(), history != history_e::none) << row() << ": N6's own change, and only it, is put back";
++                      if (result.restore_kbps) {
++                        kbps = *result.restore_kbps;
++                      }
++                      ASSERT_FALSE(session.takeover.pending_restore_kbps()) << row() << ": nothing can follow the client's value";
++                    }
++                    if (const auto value = client_value(call)) {
++                      kbps = *value;  // set_bitrate_for_sessions, after the takeover
++                    }
++                    const auto parts = session.eligibility(mode_now, opened_seamless);
++                    ASSERT_EQ(announced.pyrovision_client, oracle_keyed(key)) << row();
++                    ASSERT_EQ(lr::rate_controlled(mode), encoder.oracle_rate_controlled) << row();
++                    ASSERT_EQ(announced.paced, oracle_paced(key, wifi, video_format)) << row();
++                    const auto expected = oracle(key, taken, history, video_format, encoder, link_rate, wifi, opened);
++                    if (announced.pyrovision_client) {
++                      ++keyed_rows;
++                      ASSERT_EQ(parts.rate, s::rate_e::none) << row();
++                      ASSERT_FALSE(parts.latch) << row();
++                    }
++                    ASSERT_EQ(parts.latch, expected.latch) << row();
++                    ASSERT_EQ(parts.rate, expected.rate) << row() << " (" << parts.rate_reason << ")";
++                    if (parts.latch) {
++                      ASSERT_TRUE(!announced.paced && wifi != wp::mode_e::off) << row();
++                    }
++                    if (parts.rate == s::rate_e::apply) {
++                      ASSERT_TRUE(opened_seamless.value_or(announced.seamless) && !announced.pyrowave && !session.takeover.taken() &&
++                                  lr::rate_controlled(mode_now))
++                        << row();
++                    }
++                    if (link_rate == s::mode_e::observe) {
++                      ASSERT_NE(parts.rate, s::rate_e::apply) << row();
++                    }
++                    ASSERT_LE(kbps, ask_kbps) << row() << ": never above the client's rate";
++                    if (call != call_e::none) {
++                      const int own = client_value(call).value_or(ask_kbps);
++                      ASSERT_EQ(kbps, own) << row() << ": never above, never left below the rate that applies";
++                    }
++                    ASSERT_EQ(kbps, oracle_final_kbps(call, history)) << row();
++                    ++outcomes["rate " + std::string(s::rate_name(parts.rate)) + " (" + std::string(parts.rate_reason) + ")"];
++                    ++outcomes[std::string("latch ") + (parts.latch ? "on" : "off") + " (" + std::string(parts.latch_reason) + ")"];
++                    ++outcomes["history " + std::to_string(int(history)) + ", call " + std::to_string(int(call))];
++                    ++outcomes["opened " + std::to_string(int(opened))];
++                  }
++                }
++              }
++            }
++          }
++        }
++      }
++    }
++    std::cout << "[ matrix   ] " << rows << " rows (each a distinct input; the four calls reach different code or a different expected rate), " << keyed_rows
++              << " Pyrovision-keyed, " << takeover_rows << " through take_over\n";
++    for (const auto &[outcome, count] : outcomes) {
++      std::cout << "[ matrix   ] " << outcome << ": " << count << '\n';
++    }
++    // Not vacuous: every outcome the table names occurs, and every history and call
++    for (const auto *outcome : {"rate apply (eligible)", "rate observe (encoder)", "rate observe (observe)", "rate none (pyrovision_client)",
++                                "rate none (pyrowave)", "rate none (disabled)", "rate none (client_controlled)",
++                                "rate none (encoder_not_rate_controlled)", "latch on (eligible)", "latch off (pyrovision_client)",
++                                "latch off (pyrowave)", "latch off (wifi_pacing_off)", "latch off (paced)", "opened 1", "opened 2"}) {
++      EXPECT_GT(outcomes[outcome], 0) << outcome;
++    }
++    for (int history = 1; history <= 3; ++history) {
++      for (int call = 0; call <= 3; ++call) {
++        EXPECT_GT(outcomes["history " + std::to_string(history) + ", call " + std::to_string(call)], 0) << history << ' ' << call;
++      }
++    }
++  }
++
++  TEST(PyrovisionLinkRateSessionMatrix, AStockSessionIsRelease35OnlyWithBothSwitchesOff) {
++    s::announce_t session;
++    session.seamless = true;
++    session.link_rate = s::mode_e::off;
++    session.wifi_pacing = wp::mode_e::off;
++    const auto parts = s::eligibility(session, lr::rate_control_e::bitrate, {});
++    EXPECT_EQ(parts.rate, s::rate_e::none);
++    EXPECT_FALSE(parts.latch);
++    session.wifi_pacing = wp::mode_e::adaptive;
++    EXPECT_TRUE(s::eligibility(session, lr::rate_control_e::bitrate, {}).latch);
++    session.wifi_pacing = wp::mode_e::off;
++    session.link_rate = s::mode_e::observe;
++    EXPECT_EQ(s::eligibility(session, lr::rate_control_e::bitrate, {}).rate, s::rate_e::observe);
++  }
++
++  TEST(PyrovisionLinkRateSessionMatrix, AValuelessOrBrokenKeyStillLeavesTheSessionAlone) {
++    for (const auto line : {"a=x-ss-video[0].pyrovisionClient"sv, "a=x-ss-video[0].pyrovisionRoute:"sv,
++                            "a=x-ss-video[0].pyrovisionLinkMbps:999999999"sv, "a=x-ss-video[0].pyrovisionNudge:yes"sv,
++                            "a=x-ss-video[0].pyrovisionFuture:1"sv}) {
++      std::vector<std::string_view> lines {"v=0", line};
++      for (const auto wifi : {wp::mode_e::adaptive, wp::mode_e::fixed}) {
++        const auto session = announce(lines, 1, "vaapi", s::mode_e::adaptive, wifi);
++        const auto parts = s::eligibility(session, lr::rate_control_e::bitrate, {});
++        EXPECT_EQ(parts.rate, s::rate_e::none) << line;
++        EXPECT_FALSE(parts.latch) << line;
++      }
++    }
++  }
++}  // namespace
+diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+new file mode 100644
+index 0000000..d8105c6
+--- /dev/null
++++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+@@ -0,0 +1,330 @@
++#!/usr/bin/env python3
++"""Pyrovision (N6, 0173): who the link-rate controller and the pace latch act on (wiring).
++
++Source checks (cmd_announce, the session's allocation, the /bitrate and capabilities handlers and the
++encoders are not built into a unit test; the rules are tested by
++test_component_pyrovision_link_rate_session):
++- The keys: every pyrovision... ANNOUNCE attribute in the engine's sources and in Pyrovision TV's
++  SdpGenerator.c is pinned in pyrovision_link_rate_session.h's KEYS. The TV's file must be there (the
++  engine is built inside the Pyrovision repository, the PKGBUILD's too): a checkout without tv/ fails
++  (review B1's L2).
++- The ANNOUNCE reads the keys first, from every a= line, before the link, the route and 0152's plan
++  (before the controllers); N6's record is made after the plan and writes only N6's own fields; a
++  Pyrovision client's session logs nothing about N6.
++- The session keeps N6's record under the FEC reports' lock; the encoder publishes its rate control
++  only where the session made a place for it (never for a Pyrovision client, PyroWave or a probe).
++- The takeover: in /bitrate and /api/abr/capabilities after the permission check (beside 0147's
++  mark), before /bitrate reads its argument and sets the client's value, each with its kind; an
++  empty uuid matches nothing (as 0147's mark); it skips a Pyrovision client's session under the
++  sessions' lock only, before the FEC reports' lock or any N6 state; its restore is the only new
++  writer of the bitrate, never writes monitor.bitrate (admission's), logs only when it restored, and
++  nothing arms it yet (no caller of note_applied).
++- VA-API: each branch keeps release 36's options and lines, and publishes what it does with the
++  bitrate (the default branch follows it: N6 on for an AMD host).
++- link_rate: parsed with parse_mode (lowercase adaptive|observe|off), after wifi_pacing in stream_t,
++  on the per-client allowlist, documented in configuration.md and en.json.
++- TV neutrality (differential against release 36, the tree at patch 0172): with 0173's own lines
++  taken out, the ANNOUNCE, the session's allocation, the /bitrate and capabilities handlers, the
++  encoder's open paths are byte for byte release 36's; set_bitrate_for_sessions, 0147's mark, the
++  control loop (ping and round trip) and the video sender (path, 0042, the classifier) are untouched.
++
++RE-PINNING RULE for 0174-0176 (review B1's M4, coordinator 2026-11-11). Each later N6 patch:
++- re-pins only the functions it edits, and never by recomputing a function's hash: it adds its own
++  inserted lines to that function's `without()` list, so the pin still says "release 36's text plus
++  only N6's added lines"; a patch that has to change a release-36 line instead says so in its README
++  row and replaces that pin with semantic checks on the keyed path (e.g. the Pyrovision-client skip
++  comes before every N6 write in the function);
++- leaves every other pin as it is (a pin it didn't need to touch must still pass);
++- has its review check the patch's diff of each re-pinned function against release 36 (patch 0172's
++  tree), not against the previous N6 patch.
++"""
++
++import hashlib
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def block(text, start):
++    """The brace block that opens on the line before start (start is its first statement), up to its
++    matching close; empty when start is missing."""
++    at = text.find(start)
++    if at < 0:
++        return ""
++    opening = text.rfind("{", 0, at)
++    depth = 0
++    for i in range(opening, len(text)):
++        if text[i] == "{":
++            depth += 1
++        elif text[i] == "}":
++            depth -= 1
++            if depth == 0:
++                return text[opening:i + 1]
++    return ""
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++def without(text, snippets, where):
++    """text with each of 0173's snippets taken out once; each must be there exactly once."""
++    for snippet in snippets:
++        count = text.count(snippet)
++        check(count == 1, f"{where}: 0173's lines are there once ({count}): {snippet.strip().splitlines()[0][:80]}")
++        text = text.replace(snippet, "", 1)
++    return text
++
++
++def pinned(text, digest, where):
++    actual = hashlib.sha256(text.encode("utf-8")).hexdigest()
++    check(text != "" and actual == digest, f"{where}: differs from its pin (release 36; alloc re-pinned for 0153) (sha256 {actual}, pinned {digest})")
++
++
++# --- The keys ---
++
++session_h = read("src/pyrovision_link_rate_session.h")
++keys_block = body(session_h, "inline constexpr std::array<std::string_view, 4> KEYS {", "};")
++keys = set(re.findall(r'"([^"]+)"', keys_block))
++check(len(keys) == 4, f"pyrovision_link_rate_session.h: KEYS has the four keys ({sorted(keys)})")
++attribute = re.compile(r'"(?:a=)?(x-[\w-]+(?:\[\d+\])?\.[\w.]*?pyrovision\w*)', re.IGNORECASE)
++found = set()
++for path in sorted((ROOT / "src").rglob("*")):
++    if path.suffix in (".h", ".cpp", ".c", ".mm", ".m") and path.is_file():
++        for name in attribute.findall(path.read_text(encoding="utf-8", errors="replace")):
++            found.add(name)
++            check(name in keys, f"{path.relative_to(ROOT)}: {name} is not in KEYS (pyrovision_link_rate_session.h)")
++check({"x-ss-video[0].pyrovisionRoute", "x-ss-video[0].pyrovisionLinkMbps", "x-ss-video[0].pyrovisionNudge"} <= found,
++      f"the source scan finds the keys the engine reads ({sorted(found)})")
++sdp = ROOT.parents[2] / "tv/app/src/main/jni/moonlight-core/moonlight-common-c/src/SdpGenerator.c"
++if sdp.is_file():
++    tv_keys = set(attribute.findall(sdp.read_text(encoding="utf-8", errors="replace")))
++    check(tv_keys and tv_keys <= keys, f"Pyrovision TV's SdpGenerator.c: every key it sends is in KEYS ({sorted(tv_keys - keys)})")
++else:
++    check(False, f"Pyrovision TV's SdpGenerator.c isn't at {sdp}: the TV's keys can't be checked against KEYS (review B1's L2)")
++
++# --- The ANNOUNCE ---
++
++rtsp = read("src/rtsp.cpp")
++announce = body(rtsp, "bool cmd_announce(", "bool cmd_play(")
++KEY_READ = """    // Pyrovision (N6, pyrovision_link_rate_session.h): a Pyrovision client (any pyrovision... key,
++    // parsed or not, with a value or without) gets neither the link-rate controller nor the pace
++    // latch. Read first, from every a= line, before anything below
++    config.pyrovision_link_rate.pyrovision_client = pyrovision_link_rate_session::announces_pyrovision(lines);
++"""
++n6_record = body(announce, "\n    // Pyrovision (N6, pyrovision_link_rate_session.h): which parts of N6 the session gets.",
++                 "\n    if (config.monitor.videoFormat == 1 && video::active_hevc_mode == 1)")
++key_at = announce.find("pyrovision_link_rate_session::announces_pyrovision(lines)")
++check(key_at >= 0, "rtsp.cpp: the ANNOUNCE reads the keys")
++for later in ("attribute(pyrovision_link_pacing::ANNOUNCE_ATTRIBUTE)", "attribute(pyrovision_wifi_pacing::ROUTE_ATTRIBUTE)",
++              "args.find(pyrovision_nudge::ANNOUNCE_ATTRIBUTE)", "pyrovision_wifi_pacing::plan(", "config.monitor.bitrate = (int) configuredBitrateKbps;"):
++    check(0 <= key_at < announce.find(later), f"rtsp.cpp: the keys are read before {later}")
++check(announce.find("stream::config_t config {};") < key_at, "rtsp.cpp: the keys go into the session's config")
++check(0 <= announce.find("pyrovision_wifi_pacing::plan(") < announce.find(n6_record) if n6_record else False,
++      "rtsp.cpp: N6's record comes after 0152's plan")
++check("link_rate.paced = config.monitor.pyrovision_announced_link_bps != 0 || config.monitor.pyrovision_wifi_pacing;" in n6_record,
++      "rtsp.cpp: paced already = an announced link (alias and TEST ONLY link included) or 0152's plan")
++check("pyrovision_avcodec_rate::seamless_runtime_bitrate_codecs(video::active_encoder_name(), vaapi_hook)" in n6_record,
++      "rtsp.cpp: seamless is /api/abr/capabilities' own list")
++check("pyrovision_link_rate_session::mode_e(config::stream.link_rate)" in n6_record and
++      "pyrovision_wifi_pacing::mode_e(config::stream.wifi_pacing)" in n6_record, "rtsp.cpp: N6 records both switches")
++writes = re.findall(r"^\s*([\w.>\-\[\]]+)\s*=[^=]", n6_record, re.MULTILINE)
++check(writes and all(w.startswith("link_rate.") for w in writes),
++      f"rtsp.cpp: N6's record writes only N6's fields ({writes})")
++check(n6_record != "" and not re.search(r"config\.monitor\.\w+\s*=[^=]", n6_record),
++      "rtsp.cpp: N6's record writes nothing 0040, 0152 or the encoder read")
++log_at = n6_record.find("BOOST_LOG(")
++check(0 <= n6_record.find("if (!link_rate.pyrovision_client && !link_rate.pyrowave) {") < log_at,
++      "rtsp.cpp: a Pyrovision client's (and PyroWave's) session logs nothing about N6")
++pinned(without(announce, [KEY_READ, n6_record], "rtsp.cpp cmd_announce"),
++       "5042bfc83816fd789e0b3a28497370b211671a067e7500d1845c63fb999fda90", "rtsp.cpp cmd_announce")
++
++# --- The session ---
++
++stream = read("src/stream.cpp")
++ALLOC = """      // Pyrovision (N6, pyrovision_link_rate_session.h): what the ANNOUNCE decided, and where the
++      // encoder publishes its rate control as it opens; nothing for a Pyrovision client or PyroWave
++      session->link_rate.announce = config.pyrovision_link_rate;
++      if (!config.pyrovision_link_rate.pyrovision_client && !config.pyrovision_link_rate.pyrowave) {
++        session->config.monitor.pyrovision_rate_control = std::make_shared<pyrovision_link_rate::encoder_slot_t>();
++      }
++"""
++alloc = body(stream, "std::shared_ptr<session_t> alloc(config_t &config, rtsp_stream::launch_session_t &launch_session) {",
++             "session->video.ping_payload = launch_session.av_ping_payload;")
++# (re-pinned for 0153, which holds a wireless route's FEC after 0147's start: its block is the only change)
++pinned(without(alloc, [ALLOC], "stream.cpp alloc"), "2cb7f96b09e50e7d099bc06f82a4555e73eee3b01070358d96fef9d03cd540d6", "stream.cpp alloc")
++encoder_read = body(stream, "static link_rate_encoder_t link_rate_encoder(const session_t &session) {", "\n  }\n")
++check(encoder_read.count("slot->packed.load(std::memory_order_acquire)") == 1 and encoder_read.count(".load(") == 1,
++      "stream.cpp: the opened encoder's rate control and seamless are read in one load, as one pair (review B2's L-c)")
++check(stream.count("pyrovision_rate_control = std::make_shared") == 1, "stream.cpp: one place makes the encoder's rate-control slot")
++fields = body(stream, "    pyrovision_adaptive_fec::controller_t fec_adaptive;", "bool fec_status_rejection_logged")
++check("pyrovision_link_rate_session::session_t link_rate;" in fields, "stream.cpp: N6's record sits with the FEC reports, under their lock")
++
++takeover = body(stream, "int link_rate_client_takeover(const std::string &client_uuid, const pyrovision_link_rate_session::takeover_e kind) {",
++                "std::vector<session_info_t> get_all_session_info()")
++skip_at = takeover.find("if (session->config.pyrovision_link_rate.pyrovision_client) {\n        continue;\n      }")
++check(0 <= skip_at < takeover.find("fec_status_mutex") and skip_at < takeover.find("link_rate_encoder(") and skip_at < takeover.find("->link_rate."),
++      "stream.cpp: the takeover skips a Pyrovision client's session under the sessions' lock only, before the FEC reports' lock and any N6 state")
++check(0 <= takeover.find("if (client_uuid.empty()) {\n      return 0;\n    }") < takeover.find("_sessions.lock()"),
++      "stream.cpp: an empty uuid matches nothing (as 0147's mark), before the sessions' lock")
++check("session->device_uuid != client_uuid" in takeover and "session->video.bitrate_events" in takeover,
++      "stream.cpp: the takeover selects the sessions set_bitrate_for_sessions changes for this client")
++# The call's kind is passed for 0176's log line only: take_over restores alike for both (review B2's L-g)
++check("session->link_rate.eligibility(encoder.rate_control, encoder.seamless)" in takeover,
++      "stream.cpp: the takeover judges acting with the opened encoder's rate control and seamless (review B1's L7, B2's L-a)")
++check(not re.search(r"monitor\.bitrate\s*=[^=]", takeover) and not re.search(r"monitor\.bitrate\s*=[^=]", n6_record),
++      "N6 never writes monitor.bitrate (admission's, design §2): not the restore, not the ANNOUNCE's record")
++check(takeover.count("BOOST_LOG(") == 1 and "      if (result.restore_kbps) {\n        BOOST_LOG(" in takeover,
++      "stream.cpp: the takeover logs only when it restored something (never while inert, review B1's L3)")
++locked = block(takeover, "std::lock_guard fec_lg {session->fec_status_mutex};")
++locked_restore = body(locked, "if (result.restore_kbps) {", "\n        }")
++check(locked.startswith("{\n        std::lock_guard fec_lg {session->fec_status_mutex};") and "take_over(" in locked and
++      "session->video.bitrate_events->raise(*result.restore_kbps);" in locked_restore and
++      "session->pyro_bitrate_kbps.store(*result.restore_kbps" in locked_restore,
++      "stream.cpp: the takeover and its whole restore inside the FEC reports' lock's own block (review B2's L-b)")
++restore = body(takeover, "if (result.restore_kbps) {", "\n        }\n")
++check("session->video.bitrate_events->raise(*result.restore_kbps);" in restore and
++      "session->pyro_bitrate_kbps.store(*result.restore_kbps" in restore, "stream.cpp: the restore puts the recorded value back")
++check(stream.count("bitrate_events->raise(") == 2, "stream.cpp: the bitrate is raised only by /bitrate and the takeover's restore")
++check(stream.count("pyro_bitrate_kbps.store(") == 3, "stream.cpp: pyro_bitrate_kbps written only at alloc, by /bitrate and by the restore")
++noted = [str(p.relative_to(ROOT)) for p in (ROOT / "src").rglob("*") if p.is_file() and p.suffix in (".h", ".cpp") and
++         p.name != "pyrovision_link_rate_session.h" and "note_applied(" in p.read_text(encoding="utf-8", errors="replace")]
++check(not noted, f"0173 is inert: nothing arms the restore (note_applied in {noted})")
++check("note_not_live(" not in stream, "0173 is inert: nothing marks a change not live")
++
++pinned(body(stream, "  int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps) {", "  static const char *state_name("),
++       "8df1f23db363ae520219ee9844e9b89cef99e08640c333997aaac3dcb5a08a99", "stream.cpp set_bitrate_for_sessions")
++pinned(body(stream, "  int fec_client_adapts_bitrate(const std::string &client_uuid) {", "    return widened;\n  }\n"),
++       "d1576ea4258f92d87a405306873bad84b6966136a8dd1f558eb6215c0f0a5346", "stream.cpp fec_client_adapts_bitrate (0147's mark)")
++pinned(body(stream, "  void controlBroadcastThread(control_server_t *server) {", "  void recvThread(broadcast_ctx_t &ctx) {"),
++       "00d6bdf31fe6eb66fb59c5d9c6c32faaf6bc93dbb04603a74d403b17b0b54a29", "stream.cpp controlBroadcastThread (the CONNECT ping, the round trip)")
++pinned(body(stream, "  void videoSendThread(udp::socket &sock, safe::mail_raw_t::queue_t<video::packet_t> packets) {", "  void audioBroadcastThread("),
++       "96131a67b3878f8f22bfeec99ea160fd7ad054aa1823eadd956294d16c508417", "stream.cpp videoSendThread (the path, 0042, the classifier, 0152)")
++
++# --- The takeover's callers ---
++
++nvhttp = read("src/nvhttp.cpp")
++BITRATE = """    // Pyrovision (N6, pyrovision_link_rate_session.h): ... and sets its own bitrate: the link-rate
++    // controller is off for its streams, a rate it applied put back first, so the value below comes
++    // last (a /bitrate that fails still takes over)
++    stream::link_rate_client_takeover(verified_client->uuid, pyrovision_link_rate_session::takeover_e::bitrate);
++"""
++CAPABILITIES = """    // Pyrovision (N6, pyrovision_link_rate_session.h): ... and the link-rate controller is off for
++    // its streams, a change of its own put back at once (no client value follows)
++    stream::link_rate_client_takeover(verified_client->uuid, pyrovision_link_rate_session::takeover_e::capabilities);
++"""
++set_bitrate = body(nvhttp, "void setBitrate(resp_https_t response, req_https_t request) {", "void getAbrCapabilities(")
++order = [set_bitrate.find(s) for s in ("has_client_perm(verified_client, PERM::_allow_view)", "stream::fec_client_adapts_bitrate(",
++                                       "stream::link_rate_client_takeover(", "request->parse_query_string()",
++                                       "stream::set_bitrate_for_sessions(")]
++check(all(i >= 0 for i in order) and order == sorted(order),
++      "nvhttp.cpp: /bitrate: the permission check, 0147's mark, the takeover, then the argument and the client's value")
++capabilities = body(nvhttp, "void getAbrCapabilities(resp_https_t response, req_https_t request) {", "struct pyrowave_probe_state_t {")
++order = [capabilities.find(s) for s in ("has_client_perm(verified_client, PERM::_allow_view)", "stream::fec_client_adapts_bitrate(",
++                                        "stream::link_rate_client_takeover(")]
++check(all(i >= 0 for i in order) and order == sorted(order), "nvhttp.cpp: capabilities: the permission check, 0147's mark, the takeover")
++check(nvhttp.count("stream::link_rate_client_takeover(") == 2, "nvhttp.cpp: the takeover only in /bitrate and capabilities")
++pinned(without(set_bitrate, [BITRATE], "nvhttp.cpp setBitrate"), "361c217345657e97cd3dbb27a3d8a22b3a7f2f0b8d3e28562927dd3956379e2e", "nvhttp.cpp setBitrate")
++pinned(without(capabilities, [CAPABILITIES], "nvhttp.cpp getAbrCapabilities"), "16720aedb5e821b2c2035c2c1ae712dfbf41a57b6666c5f72b6729741b76a941", "nvhttp.cpp getAbrCapabilities")
++
++# --- The encoders ---
++
++video = read("src/video.cpp")
++avcodec = body(video, "  std::unique_ptr<avcodec_encode_session_t> make_avcodec_encode_session(", "  std::unique_ptr<nvenc_encode_session_t> make_nvenc_encode_session(")
++AV_READ = """    // Pyrovision (N6): what the device's init_codec_options chose for the attempt that opened
++    const auto device_rate_control = encode_device->pyrovision_rate_control;
++"""
++AV_PUBLISH = """    publish_rate_control(config, encoder.name, device_rate_control);
++"""
++pinned(without(avcodec, [AV_READ, AV_PUBLISH], "video.cpp make_avcodec_encode_session"), "f6e84dae343be550223a3e00ce8ab5a54effd386e68899884b8d9a65136fa962", "video.cpp make_avcodec_encode_session")
++nvenc = body(video, "  std::unique_ptr<nvenc_encode_session_t> make_nvenc_encode_session(", "  using initialization_cancel_t")
++NV_PUBLISH = """    // Pyrovision (N6): native NVENC is always CBR (nvenc_base.cpp)
++    publish_rate_control(client_config, "nvenc"sv, pyrovision_link_rate::rate_control_e::unknown);
++"""
++pinned(without(nvenc, [NV_PUBLISH], "video.cpp make_nvenc_encode_session"), "f2dbc64f34d157d3dc74510a03bd97af38bb3c4b7cc30b132b6ac302a8f301ef", "video.cpp make_nvenc_encode_session")
++publish = body(video, "static void publish_rate_control(", "\n  }\n")
++check(0 <= publish.find("if (!config.pyrovision_rate_control) {\n      return;\n    }") < publish.find("BOOST_LOG("),
++      "video.cpp: the encoder publishes (and logs) only where the session made a place (none for our clients, PyroWave, probes)")
++check(video.count("publish_rate_control(") == 3, "video.cpp: published by the avcodec and native NVENC open paths")
++check("const int packed = pyrovision_link_rate::encoder_slot_t::pack(mode, seamless);" in publish and
++      publish.count("config.pyrovision_rate_control->packed.exchange(packed, std::memory_order_acq_rel)") == 1 and
++      publish.count(".exchange(") == 1 and
++      "pyrovision_avcodec_rate::seamless_runtime_bitrate_codecs(encoder_name, vaapi_hook), config.videoFormat)" in publish,
++      "video.cpp: the encoder publishes both its rate control and its own seamless (review B1's L7, B2's L-a)")
++
++vaapi = read("src/platform/linux/vaapi.cpp")
++codec_options = body(vaapi, "void init_codec_options(AVCodecContext *ctx, AVDictionary **options) override {", "int set_frame(")
++check("pyrovision_link_rate::vaapi_branch(frame_vbv, (rc_attr.value & VA_RC_VBR) != 0, (rc_attr.value & VA_RC_CBR) != 0)" in codec_options and
++      "pyrovision_rate_control = pyrovision_link_rate::rate_control_of(branch);" in codec_options,
++      "vaapi.cpp: the branch is vaapi_branch's, and what it does with the bitrate is published")
++check("const bool frame_vbv = config::video.vaapi.strict_rc_buffer ||\n                             (vendor && strstr(vendor, \"Intel\")) ||\n"
++      "                             ctx->codec_id == AV_CODEC_ID_AV1;" in codec_options and
++      "if (frame_vbv) {\n        ctx->rc_buffer_size = ctx->bit_rate * ctx->framerate.den / ctx->framerate.num;\n      }" in codec_options,
++      "vaapi.cpp: release 36's one-frame buffer condition and size")
++cases = {
++    "vbr_frame": ['BOOST_LOG(info) << "Using VBR with single frame VBV size"sv;', 'av_dict_set(options, "rc_mode", "VBR", 0);'],
++    "cbr_frame": ['BOOST_LOG(info) << "Using CBR with single frame VBV size"sv;', 'av_dict_set(options, "rc_mode", "CBR", 0);'],
++    "cqp_frame": ['BOOST_LOG(warning) << "Using CQP with single frame VBV size"sv;', 'av_dict_set_int(options, "qp", config::video.qp, 0);'],
++    "cqp": ['BOOST_LOG(warning) << "Using CQP rate control"sv;', 'av_dict_set_int(options, "qp", config::video.qp, 0);'],
++    "driver_default": ['BOOST_LOG(info) << "Using default rate control"sv;'],
++}
++for branch, lines in cases.items():
++    case = body(codec_options, f"case pyrovision_link_rate::va_branch_e::{branch}:", "break;")
++    check(case and all(line in case for line in lines) and case.count(";") == len(lines),
++          f"vaapi.cpp: the {branch} branch keeps release 36's options and line, nothing more")
++switch = body(codec_options, "switch (branch) {", "\n      }\n    }")
++check(switch.count("av_dict_set") == 4 and switch.count('"rc_mode"') == 2 and codec_options.count('"rc_mode"') == 2 and
++      switch.count("case pyrovision_link_rate::va_branch_e::") == 5,
++      "vaapi.cpp: no other option set (the default branch sets no rc_mode: an AMD host's encoder is release 36's)")
++rate_h = read("src/pyrovision_rate_control.h")
++check(re.search(r"case va_branch_e::driver_default:\s*return rate_control_e::bitrate;", rate_h) is not None,
++      "pyrovision_rate_control.h: VA-API's default rate control follows the bitrate (N6 on for an AMD host)")
++common = read("src/platform/common.h")
++check("pyrovision_link_rate::rate_control_e pyrovision_rate_control = pyrovision_link_rate::rate_control_e::unknown;" in
++      body(common, "struct avcodec_encode_device_t: encode_device_t {", "int convert("), "platform/common.h: a device that chooses nothing is unknown")
++
++# --- The switch ---
++
++config_h = read("src/config.h")
++config_fields = re.findall(r"^\s+(?:std::[\w:]+(?:<[^>]*>)?|int|bool)\s+(\w+);", body(config_h, "struct stream_t {", "};"), re.MULTILINE)
++check("link_rate" in config_fields and config_fields.index("link_rate") == config_fields.index("wifi_pacing") + 1,
++      f"config.h: stream_t has link_rate after wifi_pacing (fields {config_fields})")
++config_cpp = read("src/config.cpp")
++initializer = body(config_cpp, "stream_t stream {", "};")
++values = [line.strip() for line in initializer.splitlines()[1:] if line.strip() and not line.strip().startswith("//")]
++check(len(values) == len(config_fields), f"config.cpp: stream_t's initializer has one value per field ({len(values)} for {len(config_fields)})")
++check(any(v.startswith("0,") and "link_rate (pyrovision_link_rate_session::mode_e::adaptive)" in v for v in values),
++      "config.cpp: link_rate defaults to adaptive")
++parse = body(config_cpp, 'string_f(vars, "link_rate", link_rate);', "}\n    }")
++check("pyrovision_link_rate_session::parse_mode(link_rate)" in parse and "stream.link_rate = int(*mode);" in parse,
++      "config.cpp: link_rate is adaptive, observe or off (lowercase, as wifi_pacing)")
++allowed = body(config_cpp, "bool is_allowed_override_key(const std::string_view key) {", "};")
++check('"link_rate",' in allowed, "config.cpp: link_rate is on the per-client allowlist")
++docs = read("docs/configuration.md")
++section = body(docs, "### link_rate", "</table>")
++check("adaptive" in section and "link_rate = off" in section and "adaptive, observe, off" in section and "never above" in section,
++      "docs/configuration.md: link_rate documented, default adaptive, the three choices, never above the client's rate")
++locale = read("src_assets/common/assets/web/public/assets/locale/en.json")
++check('"link_rate":' in locale and '"link_rate_desc":' in locale, "en.json: link_rate named and described")
++# Until 0176 makes the switch act (0176 removes both notes and this check)
++check("**Inactive until a later release:**" in section, "docs/configuration.md: link_rate marked inactive until a later release")
++check('"link_rate_desc": "Not active in this release yet:' in locale, "en.json: link_rate_desc says it isn't active in this release yet")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+-- 
+2.56.0
+

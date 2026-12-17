@@ -1,0 +1,466 @@
+From 5d233539354e1ca5ca5a6d619fedee87b4af694e Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 03 Nov 2026 21:51:27 +0000
+Subject: [PATCH] stream: looking for a session never starts and ends the
+ broadcast
+
+On an idle host broadcast.ref() starts the broadcast and dropping that
+reference ends it. Three callers only look: the reconnect check in
+session::start (0045), request_idr_for_all_sessions and
+set_bitrate_for_sessions. In session::start that started and ended the
+broadcast right before the session's own ref() started it again, and an
+audio thread that hadn't yet fetched its queue by name got a fresh queue
+nobody stopped: end_broadcast's join hung in the RTSP ANNOUNCE handler.
+The client saw "RTSP handshake failure", /cancel answered 503, and with
+per_client the user's monitor stayed dark (Windows test VM, 2026-11-03).
+
+- safe::shared_t::ref_if_running(): a reference only while the object
+  exists; the three look-only callers use it.
+- The broadcast holds its audio queue from start_broadcast until the
+  audio thread is joined and hands it to that thread, so a broadcast
+  ended right after it started (a failed session start) still stops the
+  queue its thread pops.
+- shared_t: _count starts at 0 (only static instances were zeroed), a
+  failed construct destroys what it built, and the object buffer is
+  aligned for its type.
+
+Tests: ThreadSafeSharedTests (ref_if_running never constructs, shares
+and outlives the owner; a model broadcast ended at once still joins its
+thread: times out with the old by-name queue), MailRegistryTests (a held
+queue is the one late threads find), regression_broadcast_look_only
+(source check, comments and strings ignored: the three look-only callers
+use ref_if_running and every other broadcast.ref() is an owner; fails on
+the code before this patch).
+---
+ src/stream.cpp                                |  30 ++--
+ src/thread_safe.h                             |  25 +++-
+ tests/CMakeLists.txt                          |   2 +
+ tests/unit/test_broadcast_look_only.py        |  79 ++++++++++
+ tests/unit/test_thread_safe.cpp               | 139 ++++++++++++++++++
+ .../unit/test_video_pacing_integration.cpp.in |   2 +-
+ 6 files changed, 261 insertions(+), 16 deletions(-)
+ create mode 100644 tests/unit/test_broadcast_look_only.py
+
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 5b0a5e9..466b202 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -600,6 +600,12 @@ namespace stream {
+     std::thread audio_thread;
+     std::thread control_thread;
+ 
++    // Pyrovision: the audio queue the audio thread pops, held from start_broadcast until that
++    // thread is joined. Mail keeps queues only while someone holds them, so a thread that fetched
++    // it by name after end_broadcast let go would get a fresh queue nobody stops, and the join
++    // would hang (a broadcast started and ended at once, e.g. a failed session start).
++    safe::mail_raw_t::queue_t<audio::packet_t> audio_packets;
++
+     asio::io_context io_context;
+ 
+     udp::socket video_sock {io_context};
+@@ -844,7 +850,7 @@ namespace stream {
+   static auto broadcast = safe::make_shared<broadcast_ctx_t>(start_broadcast, end_broadcast);
+ 
+   void request_idr_for_all_sessions() {
+-    auto ref = broadcast.ref();
++    auto ref = broadcast.ref_if_running();
+     if (!ref) {
+       return;
+     }
+@@ -915,7 +921,7 @@ namespace stream {
+     if (bitrate_kbps <= 0) {
+       return 0;
+     }
+-    auto ref = broadcast.ref();
++    auto ref = broadcast.ref_if_running();
+     if (!ref) {
+       return 0;
+     }
+@@ -3258,9 +3264,8 @@ namespace stream {
+     // ending must not end the other sessions' streams.
+   }
+ 
+-  void audioBroadcastThread(udp::socket &sock) {
++  void audioBroadcastThread(udp::socket &sock, safe::mail_raw_t::queue_t<audio::packet_t> packets) {
+     auto shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
+-    auto packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
+ 
+     audio_packet_t audio_packet;
+     fec::rs_t rs {reed_solomon_new(RTPA_DATA_SHARDS, RTPA_FEC_SHARDS)};
+@@ -3375,8 +3380,8 @@ namespace stream {
+     // Reset the packet queues which were stopped in end_broadcast.
+     // If not reset, the broadcast threads will exit immediately when pop() returns null.
+     // Pyrovision: video has no shared queue; each session's sender has its own (videoThread).
+-    auto audio_packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
+-    audio_packets->reset();
++    ctx.audio_packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
++    ctx.audio_packets->reset();
+ 
+     auto address_family = net::af_from_enum_string(config::sunshine.address_family);
+     auto control_port = net::map_port(CONTROL_PORT);
+@@ -3462,7 +3467,7 @@ namespace stream {
+     // After calling stop(), restart() must be called before run() will work again.
+     ctx.io_context.restart();
+ 
+-    ctx.audio_thread = std::thread {audioBroadcastThread, std::ref(ctx.audio_sock)};
++    ctx.audio_thread = std::thread {audioBroadcastThread, std::ref(ctx.audio_sock), ctx.audio_packets};
+     ctx.control_thread = std::thread {controlBroadcastThread, &ctx.control_server};
+ 
+     ctx.recv_thread = std::thread {recvThread, std::ref(ctx)};
+@@ -3475,11 +3480,9 @@ namespace stream {
+ 
+     broadcast_shutdown_event->raise(true);
+ 
+-    auto audio_packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
+-
+     // Minimize delay stopping the audio thread (each session's video sender ended with its
+     // session: every session holds a broadcast reference until its sender is joined)
+-    audio_packets->stop();
++    ctx.audio_packets->stop();
+ 
+     ctx.message_queue_queue->stop();
+     ctx.io_context.stop();
+@@ -3487,8 +3490,6 @@ namespace stream {
+     ctx.video_sock.close();
+     ctx.audio_sock.close();
+ 
+-    audio_packets.reset();
+-
+     BOOST_LOG(debug) << "Waiting for main listening thread to end..."sv;
+     ctx.recv_thread.join();
+     BOOST_LOG(debug) << "Waiting for main audio thread to end..."sv;
+@@ -3496,6 +3497,7 @@ namespace stream {
+     BOOST_LOG(debug) << "Waiting for main control thread to end..."sv;
+     ctx.control_thread.join();
+     BOOST_LOG(debug) << "All broadcasting threads ended"sv;
++    ctx.audio_packets.reset();
+ 
+     broadcast_shutdown_event->reset();
+   }
+@@ -4263,7 +4265,9 @@ namespace stream {
+       // thread removes a session from the list under that lock before it is joined and freed);
+       // between the two locked phases only the shared input context is used.
+       if (!session.pyro_client_uuid.empty()) {
+-        if (auto ref = broadcast.ref()) {
++        // Only look: ref() would start the broadcast here and, when this reference drops, end it
++        // again right before the session's own ref() below starts a new one.
++        if (auto ref = broadcast.ref_if_running()) {
+           std::vector<std::pair<session_t *, std::shared_ptr<input::input_t>>> older;
+           const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+           const auto silence = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(1)).count();
+diff --git a/src/thread_safe.h b/src/thread_safe.h
+index 1e2eb34..8a04ace 100644
+--- a/src/thread_safe.h
++++ b/src/thread_safe.h
+@@ -615,6 +615,9 @@ namespace safe {
+       if (!_count) {
+         new (_object_buf.data()) element_type;
+         if (_construct(*reinterpret_cast<element_type *>(_object_buf.data()))) {
++          // Pyrovision: a failed construct destroys what it built (sockets, queues), as the
++          // next ref() constructs a new object over this one
++          reinterpret_cast<element_type *>(_object_buf.data())->~element_type();
+           return ptr_t {nullptr};
+         }
+       }
+@@ -624,13 +627,31 @@ namespace safe {
+       return ptr_t {this};
+     }
+ 
++    /**
++     * @brief A reference only while the object already exists: never constructs it.
++     * Pyrovision: for callers that only look (is anyone streaming?). With ref() such a look
++     * would start the broadcast on an idle host and end it again when the reference drops.
++     * The last reference may still be this one, so dropping it can run the destructor.
++     */
++    [[nodiscard]] ptr_t ref_if_running() {
++      std::lock_guard lg {_lock};
++
++      if (!_count) {
++        return ptr_t {nullptr};
++      }
++
++      ++_count;
++
++      return ptr_t {this};
++    }
++
+   private:
+     construct_f _construct;
+     destruct_f _destruct;
+ 
+-    std::array<std::uint8_t, sizeof(element_type)> _object_buf;
++    alignas(element_type) std::array<std::uint8_t, sizeof(element_type)> _object_buf;
+ 
+-    std::uint32_t _count;
++    std::uint32_t _count {0};
+     std::mutex _lock;
+   };
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index b142503..7884761 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1440,6 +1440,8 @@ if(Python3_Interpreter_FOUND AND SUNSHINE_TEST_GXX)
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/platform/windows/test_virtual_display_scale_boundary.py")
+     add_test(NAME regression_cancel_after_app_exit
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_cancel_after_app_exit.py")
++    add_test(NAME regression_broadcast_look_only
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_broadcast_look_only.py")
+     add_test(NAME regression_stream_disconnect_lifecycle
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_stream_disconnect_lifecycle.py"
+             --compiler "${SUNSHINE_TEST_GXX}")
+diff --git a/tests/unit/test_broadcast_look_only.py b/tests/unit/test_broadcast_look_only.py
+new file mode 100644
+index 0000000..e0f2860
+--- /dev/null
++++ b/tests/unit/test_broadcast_look_only.py
+@@ -0,0 +1,79 @@
++#!/usr/bin/env python3
++"""Pyrovision: callers that only look at the broadcast never start it (RTSP ANNOUNCE hang).
++
++On an idle host `broadcast.ref()` starts the broadcast and dropping that reference ends it. The
++reconnect check in session::start (patch 0045) did that right before the session's own ref(),
++and an audio thread that hadn't fetched its queue by name yet then waited on a fresh queue
++forever: the ANNOUNCE handler hung in end_broadcast's join (VM report 2026-11-03-0003C).
++"""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++# Comments and string literals blanked, so a token in either counts for nothing
++source = re.sub(
++    r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"',
++    lambda m: " " * len(m[0]),
++    (ROOT / "src" / "stream.cpp").read_text(),
++    flags=re.DOTALL,
++)
++source = re.sub(r"broadcast\s*\.\s*ref\s*\(\s*\)", "broadcast.ref()", source)
++source = re.sub(r"broadcast\s*\.\s*ref_if_running\s*\(\s*\)", "broadcast.ref_if_running()", source)
++failures = []
++
++# Every broadcast.ref() is an owner: the session's own reference, or a session thread that runs
++# only while its session holds one. A new caller that only looks must use ref_if_running().
++OWNERS = ("session.broadcast_ref = broadcast.ref()", "auto ref = broadcast.ref();")
++owner_lines = [line.strip() for line in source.splitlines() if "broadcast.ref()" in line]
++if len(owner_lines) != 3 or not all(any(o in line for o in OWNERS) for line in owner_lines):
++    failures.append("broadcast.ref() outside the session and its threads: " + "; ".join(owner_lines))
++
++
++def function_body(signature):
++    """The body of the definition (a declaration ends in ';' before any '{')."""
++    start = source.find(signature)
++    while start >= 0 and source.find(";", start) < source.find("{", start):
++        start = source.find(signature, start + 1)
++    if start < 0:
++        failures.append(f"missing: {signature}")
++        return ""
++    opening = source.index("{", start)
++    depth = 0
++    for end in range(opening, len(source)):
++        depth += (source[end] == "{") - (source[end] == "}")
++        if depth == 0:
++            return source[opening : end + 1]
++    failures.append(f"unbalanced: {signature}")
++    return ""
++
++
++for signature in ("void request_idr_for_all_sessions()", "int set_bitrate_for_sessions("):
++    body = function_body(signature)
++    if "broadcast.ref()" in body or "broadcast.ref_if_running()" not in body:
++        failures.append(f"{signature}: must look with broadcast.ref_if_running(), not ref()")
++
++start = function_body("int start(session_t &session, const std::string &addr_string)")
++look = start.find("broadcast.ref_if_running()")
++own = start.find("session.broadcast_ref = broadcast.ref()")
++if look < 0 or own < 0 or look > own:
++    failures.append("session::start: the reconnect check must look with ref_if_running() before the session's own ref()")
++if start[: own if own >= 0 else len(start)].count("broadcast.ref()"):
++    failures.append("session::start: no broadcast.ref() before the session takes its own reference")
++
++audio = function_body("void audioBroadcastThread(")
++if re.search(r"mail::man->queue<\s*audio::packet_t\s*>", audio):
++    failures.append("audioBroadcastThread: must pop the queue start_broadcast handed it, not look it up by name")
++end = function_body("void end_broadcast(broadcast_ctx_t &ctx)")
++join = end.find("ctx.audio_thread.join()")
++release = end.find("ctx.audio_packets.reset()")
++if join < 0 or release < 0 or release < join:
++    failures.append("end_broadcast: keep ctx.audio_packets until the audio thread is joined")
++if "ctx.audio_packets->stop()" not in end:
++    failures.append("end_broadcast: must stop the queue the audio thread pops")
++
++if failures:
++    print("\n".join(failures))
++    sys.exit(1)
++print("ok")
+diff --git a/tests/unit/test_thread_safe.cpp b/tests/unit/test_thread_safe.cpp
+index adb8701..f71a7cd 100644
+--- a/tests/unit/test_thread_safe.cpp
++++ b/tests/unit/test_thread_safe.cpp
+@@ -6,6 +6,7 @@
+ #include "src/thread_safe.h"
+ 
+ #include <atomic>
++#include <chrono>
+ #include <future>
+ #include <gtest/gtest.h>
+ #include <thread>
+@@ -551,3 +552,141 @@ TEST(ThreadSafeQueueTests, StopWakesTimedConsumerAndReadinessWaiter) {
+   EXPECT_FALSE(consumer.get());
+   EXPECT_FALSE(waiter.get());
+ }
++
++namespace {
++  struct counted_t {
++    int value = 0;
++  };
++}  // namespace
++
++// Pyrovision: a caller that only looks (is anyone streaming?) must not start the broadcast on
++// an idle host, or end it again when its reference drops.
++TEST(ThreadSafeSharedTests, RefIfRunningNeverConstructs) {
++  int constructed = 0;
++  int destructed = 0;
++  auto shared = safe::make_shared<counted_t>(
++    [&](counted_t &) {
++      ++constructed;
++      return 0;
++    },
++    [&](counted_t &) {
++      ++destructed;
++    }
++  );
++
++  {
++    auto look = shared.ref_if_running();
++    EXPECT_FALSE(look);
++  }
++  EXPECT_EQ(constructed, 0);
++  EXPECT_EQ(destructed, 0);
++}
++
++TEST(ThreadSafeSharedTests, RefIfRunningSharesTheLiveObject) {
++  int constructed = 0;
++  int destructed = 0;
++  auto shared = safe::make_shared<counted_t>(
++    [&](counted_t &) {
++      ++constructed;
++      return 0;
++    },
++    [&](counted_t &) {
++      ++destructed;
++    }
++  );
++
++  auto owner = shared.ref();
++  ASSERT_TRUE(owner);
++  owner->value = 7;
++  {
++    auto look = shared.ref_if_running();
++    ASSERT_TRUE(look);
++    EXPECT_EQ(look->value, 7);
++  }
++  // dropping the look leaves the owner's object alive
++  EXPECT_EQ(constructed, 1);
++  EXPECT_EQ(destructed, 0);
++
++  // the look can outlive the owner; the last one to drop destructs, once
++  auto look = shared.ref_if_running();
++  owner = {};
++  EXPECT_EQ(destructed, 0);
++  look = {};
++  EXPECT_EQ(destructed, 1);
++
++  // and nothing is running again
++  EXPECT_FALSE(shared.ref_if_running());
++  EXPECT_EQ(constructed, 1);
++}
++
++// Pyrovision: why the broadcast holds its audio queue. Mail keeps a queue only while someone
++// holds it, so a thread that looks it up by name after the starter let go of it gets a new queue
++// that the stop never reaches.
++TEST(MailRegistryTests, AQueueHeldByItsOwnerIsTheOneLateThreadsFind) {
++  auto mail = std::make_shared<safe::mail_raw_t>();
++  auto held = mail->queue<int>("pyro_test_queue");
++  held->stop();
++  auto late = mail->queue<int>("pyro_test_queue");
++  EXPECT_EQ(late.get(), held.get());
++  EXPECT_FALSE(late->running());
++
++  held.reset();
++  late.reset();
++  auto fresh = mail->queue<int>("pyro_test_queue");
++  EXPECT_TRUE(fresh->running());
++}
++
++namespace {
++  // A model of the broadcast: construct starts a thread that pops a queue, destruct stops the
++  // queue and joins. The thread waits on a latch first, standing in for a thread that hasn't
++  // reached its first pop() when the broadcast ends right after it started.
++  struct model_broadcast_t {
++    std::thread thread;
++    safe::mail_raw_t::queue_t<int> packets;
++  };
++
++  std::shared_ptr<safe::mail_raw_t> model_mail;
++  std::shared_future<void> model_latch;
++
++  int model_start(model_broadcast_t &ctx) {
++    ctx.packets = model_mail->queue<int>("model_packets");
++    ctx.packets->reset();
++    ctx.thread = std::thread {[packets = ctx.packets]() {
++      model_latch.wait();
++      while (packets->pop()) {
++      }
++    }};
++    return 0;
++  }
++
++  void model_end(model_broadcast_t &ctx) {
++    ctx.packets->stop();
++    ctx.thread.join();
++    ctx.packets.reset();
++  }
++}  // namespace
++
++// Pyrovision (patch 0051): a broadcast ended right after it started still ends, because the
++// thread pops the queue the broadcast holds and stops. Before 0051 the thread looked the queue
++// up by name after end had let go of it, got a fresh one and the join never returned.
++TEST(ThreadSafeSharedTests, ABroadcastEndedAtOnceStillJoinsItsThread) {
++  using namespace std::chrono_literals;
++  model_mail = std::make_shared<safe::mail_raw_t>();
++  std::promise<void> latch;
++  model_latch = latch.get_future().share();
++  static auto shared = safe::make_shared<model_broadcast_t>(model_start, model_end);
++
++  std::promise<void> ended;
++  auto ended_future = ended.get_future();
++  // a detached thread, so a regression fails the test instead of hanging it
++  std::thread {[&ended]() {
++    {
++      auto look = shared.ref();  // starts the model broadcast and, dropped, ends it
++    }
++    ended.set_value();
++  }}.detach();
++  std::this_thread::sleep_for(50ms);
++  latch.set_value();  // the thread reaches pop() only after end has stopped the queue
++  ASSERT_EQ(ended_future.wait_for(5s), std::future_status::ready);
++  EXPECT_FALSE(shared.ref_if_running());
++}
+diff --git a/tests/unit/test_video_pacing_integration.cpp.in b/tests/unit/test_video_pacing_integration.cpp.in
+index f170165..f562a4f 100644
+--- a/tests/unit/test_video_pacing_integration.cpp.in
++++ b/tests/unit/test_video_pacing_integration.cpp.in
+@@ -56,7 +56,7 @@ struct Sessions {
+ };
+ struct control_server_t { Sessions _sessions; };
+ struct Broadcast { control_server_t control_server; };
+-struct { std::shared_ptr<Broadcast> value; auto ref() { return value; } } broadcast;
++struct { std::shared_ptr<Broadcast> value; auto ref() { return value; } auto ref_if_running() { return value; } } broadcast;
+ namespace session { void stop(session_t &) {} }
+ #if UPDATED_SOURCE
+ using stream::video_pacing_reservation_t;
+-- 
+2.56.0
+

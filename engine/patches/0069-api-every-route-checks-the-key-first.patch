@@ -1,0 +1,49 @@
+From 4da06e30e53bf2551188df584cc427b11ee206c9 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 14:55:11 +0000
+Subject: [PATCH 69/70] api: every route checks the key first
+
+Several handlers checked the request's content type before the key
+(closeApp, updateClient, unpair, savePin, restart, patchConfig,
+switchDisplay, cancelPairing, registerPyrovisionClient), so without the key
+POST /api/clients/update answered 400 while an unknown route answered 401
+(0063): a way to tell which routes exist. register_api_route, which every
+route goes through, now checks the key before the handler runs; the
+blocking routes' own check is gone (it runs first anyway).
+---
+ src/confighttp.cpp | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 1d241b3..c0f9265 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -1608,14 +1608,20 @@ namespace confighttp {
+       if (!pyrovision_control_key::pattern_allowed(pattern, method)) {
+         return;
+       }
+-      server.resource[pattern][method] = handler;
+-    };
+-    auto register_blocking_api_route = [&](const char *pattern, const char *method, const auto &handler, thread_pool_util::ThreadPool *route_pool = nullptr) {
+-      auto *worker_pool = route_pool ? route_pool : &blocking_route_pool;
+-      register_api_route(pattern, method, [worker_pool, handler](resp_https_t response, req_https_t request) {
++      // The key before anything else, for every route: without it each answers 401, as an
++      // unknown route does (0063), not a 400 about its body first. The handlers' own checks
++      // after this one find it valid.
++      server.resource[pattern][method] = [handler](resp_https_t response, req_https_t request) {
+         if (!authenticate(response, request)) {
+           return;
+         }
++        handler(std::move(response), std::move(request));
++      };
++    };
++    auto register_blocking_api_route = [&](const char *pattern, const char *method, const auto &handler, thread_pool_util::ThreadPool *route_pool = nullptr) {
++      auto *worker_pool = route_pool ? route_pool : &blocking_route_pool;
++      // register_api_route checks the key before this runs
++      register_api_route(pattern, method, [worker_pool, handler](resp_https_t response, req_https_t request) {
+         worker_pool->push([handler, response = std::move(response), request = std::move(request)]() mutable {
+           try {
+             handler(response, request);
+-- 
+2.56.0
+

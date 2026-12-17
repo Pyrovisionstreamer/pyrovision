@@ -1,0 +1,3869 @@
+From 17d4b7189521c3292e1ea3ad38ab3fdc6e47af88 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 17:00:00 +0000
+Subject: [PATCH] Windows setup and uninstall: the step 4 screens
+
+Builds the setup EXE's and the uninstaller's screens from the approved boards
+(docs/design/Installer.dc.html, Uninstall.dc.html) on PyrovisionTheme's tokens.
+The install logic (InstallerRunner, the MSI, the CLI, --help) is unchanged: the
+window only calls it. One page at a time, in a title bar / body / footer frame
+(.su-bar, .su-body, .su-foot), with our buttons, check boxes, focus ring and mark.
+
+Setup
+- Welcome (no install yet): mark, "Install Pyrovision", size and approval rows,
+  "Driver options" link (the display driver and its fallback, the gamepad driver,
+  DualSense USB/IP: the old sections, same InstallerDriverSelections wiring).
+  No install-folder row (always Program Files\Pyrovision). Cancel / Next.
+- Licence: two cards. The app's (closed source) takes the tick and enables
+  Install; the streaming service's (GPL 3.0) has Read licence and Get source.
+  Read licence opens the text in this window. The accepted app licence's SHA-256
+  is kept in HKCU\Software\Pyrovision\Setup, so an update skips this page unless
+  the licence changed. build_bootstrapper.ps1 embeds the app's LICENSE as
+  AppLicense.txt (-AppLicensePath, default PYROVISION_HOST_DIR\LICENSE).
+- Update (Pyrovision installed): installed and new version cards, Update,
+  Reinstall or Downgrade; Uninstall stays on the left, as before.
+- Progress: the bar and the step list (Checked Windows, the app, the streaming
+  service, the display driver when chosen, the firewall, Starting Pyrovision),
+  moved on by reading (only reading) the elevated install's MSI log in %TEMP%.
+  No Cancel: Windows Installer finishes or rolls back by itself.
+- Done: green badge, the next step on the TV, "Open Pyrovision now" (starting the
+  app again brings its window up). Warnings: a note and Save report; a 3010: a
+  restart note and Restart now.
+- Error: what happened, what to do, the code; Save report (the existing support
+  report), Try again, Close; "Nothing changed on this PC" when nothing started
+  or a first install rolled back. The other-host refusal (same text as the MSI)
+  and "restart first" use this page.
+
+Uninstall
+- Confirm: "Uninstall Pyrovision?", "Keep my pairings and settings" (checked by
+  default; unchecked passes FACTORYRESET=1 through RunInteractiveUninstall, as
+  the old "Factory reset" box did) with its help line, Driver options (remove
+  the display and gamepad drivers: now on by default, as a plain msiexec /x;
+  the MSI removes only drivers this product added). Focus on Cancel.
+- Progress: the same frame, steps in reverse, "Almost done" on the last.
+- Done: what stayed (or that devices pair again), Close.
+- Restart: the amber note, Later (focused) / Restart now.
+- Not installed: "Pyrovision isn't installed", Close.
+
+Also: the UI harnesses (test_layout.ps1, tests/install_success_regression.cs)
+follow the pages; test_layout.ps1 renders every page to a PNG (-OutputDir).
+
+---
+ cmake/targets/windows.cmake                   |    8 +-
+ .../windows/bootstrapper/PyrovisionTheme.cs   |   75 +-
+ .../bootstrapper/VibeshineInstaller.cs        | 2932 +++++++++++------
+ .../bootstrapper/build_bootstrapper.ps1       |   18 +
+ .../windows/bootstrapper/test_layout.ps1      |  217 +-
+ .../tests/install_success_regression.cs       |   32 +-
+ 6 files changed, 2114 insertions(+), 1168 deletions(-)
+
+diff --git a/cmake/targets/windows.cmake b/cmake/targets/windows.cmake
+index b948a0c..0547754 100644
+--- a/cmake/targets/windows.cmake
++++ b/cmake/targets/windows.cmake
+@@ -119,6 +119,12 @@ add_custom_target(package_msi
+ 
+ # This target never signs: it always builds an unsigned installer. Release
+ # signing is done exclusively through SignPath origin verification in CI
++# Pyrovision: the setup's licence page shows the app's licence, from the built app's folder
++set(PYROVISION_APP_LICENCE_ARGS "")
++if(PYROVISION_HOST_DIR)
++    set(PYROVISION_APP_LICENCE_ARGS -AppLicensePath "${PYROVISION_HOST_DIR}/LICENSE")
++endif()
++
+ # (.github/workflows/ci-windows.yml, docs/signpath/), which invokes
+ # build_bootstrapper.ps1 directly with the already-signed MSI. A runner-local
+ # signature could never satisfy origin verification anyway.
+@@ -126,7 +132,7 @@ set(SUNSHINE_BOOTSTRAPPER_SIGNPATH_ARGS -DisableSignPath)
+ 
+ # Build custom elevated installer EXE that wraps the generated MSI
+ add_custom_target(package_installer
+-    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/packaging/windows/bootstrapper/build_bootstrapper.ps1" -BuildDir "${CMAKE_BINARY_DIR}" -MsiPath "${CMAKE_BINARY_DIR}/cpack_artifacts/${SUNSHINE_PACKAGE_FILE_NAME}.msi" -ProductName "${PYROVISION_INSTALL_NAME}" -CompanyName "${SUNSHINE_PUBLISHER_NAME}" ${SUNSHINE_BOOTSTRAPPER_SIGNPATH_ARGS}
++    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/packaging/windows/bootstrapper/build_bootstrapper.ps1" -BuildDir "${CMAKE_BINARY_DIR}" -MsiPath "${CMAKE_BINARY_DIR}/cpack_artifacts/${SUNSHINE_PACKAGE_FILE_NAME}.msi" -ProductName "${PYROVISION_INSTALL_NAME}" -CompanyName "${SUNSHINE_PUBLISHER_NAME}" ${PYROVISION_APP_LICENCE_ARGS} ${SUNSHINE_BOOTSTRAPPER_SIGNPATH_ARGS}
+     DEPENDS package_msi
+     COMMENT "Building custom installer executable"
+ )
+diff --git a/packaging/windows/bootstrapper/PyrovisionTheme.cs b/packaging/windows/bootstrapper/PyrovisionTheme.cs
+index c685ec5..e4b2240 100644
+--- a/packaging/windows/bootstrapper/PyrovisionTheme.cs
++++ b/packaging/windows/bootstrapper/PyrovisionTheme.cs
+@@ -68,11 +68,23 @@ namespace VibepolloInstaller {
+     public static readonly Color Amber = Hex("#FFC46B");
+     public static readonly Color Red = Hex("#FF6B7A");
+     public static readonly Color Scrim = Hex("#8C0F0B11");
++    public static readonly Color EdgeSoft = Hex("#2A2230");
++    public static readonly Color TextFaint = Hex("#9A8F9E");
++    public static readonly Color TextDisabled = Hex("#6F6474");
++    public static readonly Color Mint = Hex("#8FF0D2");
++    public static readonly Color PeachEdge = Hex("#5A3E33");
++    public static readonly Color GreenEdge = Hex("#2F5A42");
++    public static readonly Color AmberEdge = Hex("#5E4A26");
++    public static readonly Color RedEdge = Hex("#63303A");
++    // Status tints behind a status colour (badges and notes in Installer.dc.html / Uninstall.dc.html)
++    public static readonly Color GreenTint = Hex("#15241C");
++    public static readonly Color AmberTint = Hex("#241D12");
++    public static readonly Color RedTint = Hex("#261519");
+ 
+     // Ground
+     public static readonly Brush WindowBackground = Solid(Night);
+     public static readonly Brush TitleBarBackground = Solid(Night);
+-    public static readonly Brush TitleBarBorder = Solid(EdgeMid);
++    public static readonly Brush TitleBarBorder = Solid(EdgeSoft);
+     public static readonly Brush TitleBarText = Solid(Text);
+     public static readonly Brush TitleButtonHoverBackground = Solid(PanelRaised);
+     public static readonly Brush TitleCloseHoverBackground = Solid(Red);
+@@ -88,6 +100,52 @@ namespace VibepolloInstaller {
+     public static readonly Brush DialogBackground = Solid(Panel);
+     public static readonly Brush DialogBorder = Solid(EdgeHover);
+ 
++    // Setup pages (docs/design/Installer.dc.html, Uninstall.dc.html): body on charcoal, title bar
++    // and footer on night with a soft edge, cards on panel dim.
++    public static readonly Brush PageBackground = Solid(Charcoal);
++    public static readonly Brush TitleBarCaption = Solid(TextMuted);
++    public static readonly Brush TitleBarGlyph = Solid(TextSoft);
++    public static readonly Brush FooterBackground = Solid(Night);
++    public static readonly Brush FooterBorder = Solid(EdgeSoft);
++    public static readonly Brush WindowBorder = Solid(Edge);
++    public static readonly Brush PageCardBackground = Solid(PanelDim);
++    public static readonly Brush PageCardBorder = Solid(EdgeMid);
++    public static readonly Brush TagBorder = Solid(Edge);
++    public static readonly Brush TagText = Solid(TextSoft);
++    public static readonly Brush OpenSourceTagBorder = Solid(GreenEdge);
++    public static readonly Brush OpenSourceTagText = Solid(Mint);
++    public static readonly Brush VersionNewBorder = Solid(PeachEdge);
++    public static readonly Brush VersionNewText = Solid(Peach);
++    public static readonly Brush MarkFlame = Solid(Bubblegum);
++    public static readonly Brush MarkLens = Solid(Peach);
++    public static readonly Brush MarkGlint = Solid(Text);
++    public static readonly Brush IconStroke = Solid(TextSoft);
++    public static readonly Brush FocusRing = Solid(Bubblegum);
++    public static readonly Brush LinkText = Solid(Peach);
++    public static readonly Brush SuccessBadgeBackground = Solid(GreenTint);
++    public static readonly Brush SuccessBadgeBorder = Solid(GreenEdge);
++    public static readonly Brush SuccessGlyph = Solid(Green);
++    public static readonly Brush DangerBadgeBackground = Solid(RedTint);
++    public static readonly Brush DangerBadgeBorder = Solid(RedEdge);
++    public static readonly Brush DangerGlyph = Solid(Red);
++    public static readonly Brush WarningNoteBackground = Solid(AmberTint);
++    public static readonly Brush WarningNoteBorder = Solid(AmberEdge);
++    public static readonly Brush WarningGlyph = Solid(Amber);
++    public static readonly Brush SuccessNoteBackground = Solid(GreenTint);
++    public static readonly Brush SuccessNoteBorder = Solid(GreenEdge);
++    // Progress steps: done (green check on a green tint), now (peach arc on a mid edge), to do
++    // (a disabled-colour ring: never text).
++    public static readonly Brush StepDoneBackground = Solid(GreenTint);
++    public static readonly Brush StepDoneEdge = Solid(Green);
++    public static readonly Brush StepNowTrack = Solid(EdgeMid);
++    public static readonly Brush StepNowArc = Solid(Peach);
++    public static readonly Brush StepTodoEdge = Solid(TextDisabled);
++    // Check boxes and radio buttons: a sink well with a hover edge; on = bubblegum, dark mark.
++    public static readonly Brush ToggleBackground = Solid(Sink);
++    public static readonly Brush ToggleBorder = Solid(EdgeHover);
++    public static readonly Brush ToggleOnBackground = Solid(Bubblegum);
++    public static readonly Brush ToggleMark = Solid(OnAccent);
++
+     // Text
+     public static readonly Brush TextPrimary = Solid(Text);
+     public static readonly Brush TextSecondary = Solid(TextSoft);
+@@ -114,10 +172,19 @@ namespace VibepolloInstaller {
+     public static readonly Brush DangerText = Solid(OnAccent);
+     public static readonly Brush DangerHoverBackground = Solid(Red);
+     public static readonly Brush DangerHoverBorder = Solid(Text);
++    // Setup pages: primary is the peach-to-bubblegum gradient with dark text; disabled primary
++    // is a raised panel with faint text; "danger" is red text on a normal button.
++    public static readonly Brush PrimaryGradient = Gradient(Peach, Bubblegum);
++    public static readonly Brush PrimaryDisabledBackground = Solid(PanelRaised);
++    public static readonly Brush PrimaryDisabledBorder = Solid(Edge);
++    public static readonly Brush PrimaryDisabledText = Solid(TextFaint);
++    public static readonly Brush ButtonHoverBackground = Solid(PanelRaised);
++    public static readonly Brush DangerOutlineText = Solid(Red);
+ 
+     // Progress
+     public static readonly Brush ProgressFill = Solid(Peach);
+     public static readonly Brush ProgressTrack = Solid(Sink);
++    public static readonly Brush ProgressGradient = Gradient(Peach, Bubblegum);
+ 
+     // Status line
+     public static readonly Brush StatusNormal = Solid(Text);
+@@ -195,6 +262,12 @@ namespace VibepolloInstaller {
+       return Color.FromArgb((byte)(argb >> 24), (byte)(argb >> 16), (byte)(argb >> 8), (byte)argb);
+     }
+ 
++    private static Brush Gradient(Color start, Color end) {
++      var brush = new LinearGradientBrush(start, end, new Point(0, 0.5), new Point(1, 0.5));
++      brush.Freeze();
++      return brush;
++    }
++
+     private static Brush Solid(Color color) {
+       var brush = new SolidColorBrush(color);
+       brush.Freeze();
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index 6fe25b6..6bb3f2c 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -144,32 +144,112 @@ namespace VibepolloInstaller {
+     }
+   }
+ 
++  // Pyrovision (step 4): the setup and uninstall screens of docs/design/Installer.dc.html and
++  // Uninstall.dc.html. One window, one page at a time: welcome (or update) › licence › progress
++  // › done or error; uninstall: confirm › progress › done. The install logic is InstallerRunner's,
++  // unchanged; the pages only call it. Colours, the font and the focus ring are PyrovisionTheme's.
+   internal sealed class InstallerWindow : Window {
++    private enum SetupPage {
++      Welcome,
++      Licence,
++      Upgrade,
++      Progress,
++      Done,
++      Error,
++      UninstallConfirm,
++      UninstallDone,
++      NotInstalled
++    }
++
++    private enum ButtonKind {
++      Primary,
++      Secondary,
++      Danger,
++      Small,
++      Link
++    }
++
++    // One line of the progress list: its words while waiting or running and when done, and the
++    // MSI log actions that mean it has started.
++    private sealed class ProgressStep {
++      public string Now;
++      public string Done;
++      public string[] Markers;
++      public Grid Dot;
++      public TextBlock Label;
++    }
++
++    private struct UninstallOptions {
++      public bool RemoveVirtualDisplayDriver;
++      public bool RemoveVirtualGamepadDriver;
++      public bool FactoryResetAppData;
++    }
++
+     private readonly InstallerArguments _arguments;
+-    private readonly Border _installSection;
+-    private readonly Border _installVirtualDisplaySection;
+-    private readonly Border _installVirtualGamepadSection;
+-    private readonly Border _installUsbIpTransportSection;
+-    private readonly TextBlock _installLocationTitleText;
+-    private readonly TextBlock _installLocationHintText;
+-    private readonly Grid _installPathGrid;
+-    private readonly TextBox _installPathTextBox;
+-    private readonly ComboBox _virtualDisplayDriverComboBox;
++    private readonly InstallerDriverSelections _driverSelections;
++    private readonly Version _bundleVersion;
++    private readonly InstallerRunner.InstalledProductInfo _installedProduct;
++    private InstallerRunner.PayloadMsiInfo _payloadMsiInfo;
++    private readonly string _licenseText;
++    private readonly string _appLicenseText;
++    private readonly string _preferredInstallDirectory;
++    private readonly bool _useSudoVdaSelectedInConfig;
++    private readonly bool _showInstallVirtualGamepadOption;
++    private readonly bool _showInstallUsbIpTransportOption;
++    private readonly bool _uninstallUiRequested;
++
++    // Driver options (setup: Welcome or Update › Driver options), kept across pages.
++    private readonly StackPanel _driverOptionsPanel;
++    private readonly CheckBox _virtualDisplayDriverCheckBox;
++    private readonly RadioButton _standardDisplayDriverRadio;
++    private readonly RadioButton _fallbackDisplayDriverRadio;
+     private readonly CheckBox _virtualGamepadDriverCheckBox;
+     private readonly CheckBox _usbIpTransportCheckBox;
+-    private readonly CheckBox _virtualDisplayDriverCheckBox;
+-    private readonly InstallerDriverSelections _driverSelections;
+-    private readonly TextBlock _statusText;
+-    private readonly TextBlock _statusDetailText;
+-    private readonly ProgressBar _progressBar;
+-    private readonly Button _browseButton;
+-    private readonly Button _continueButton;
+-    private readonly Button _uninstallButton;
+-    private readonly Button _licenseButton;
+-    private readonly Button _closeButton;
++
++    // Uninstall: Keep my pairings and settings (unchecked = FACTORYRESET=1), and the driver
++    // choices behind Uninstall › Driver options.
++    private readonly CheckBox _keepSettingsCheckBox;
++    private readonly TextBlock _keepSettingsHelpText;
++    private readonly StackPanel _uninstallOptionsPanel;
++    private readonly CheckBox _removeDisplayDriverCheckBox;
++    private readonly CheckBox _removeGamepadDriverCheckBox;
++
++    private readonly CheckBox _acceptLicenceCheckBox;
++    private readonly CheckBox _openNowCheckBox;
++
++    // Frame: title bar, the page body (scrolls when the window is small), the footer.
+     private readonly Button _titleCloseButton;
++    private readonly ScrollViewer _bodyScroll;
++    private readonly StackPanel _footerLeft;
++    private readonly StackPanel _footerRight;
++    private SetupPage _page;
++    private string _pageTitle = string.Empty;
++    private string _pageMessage = string.Empty;
++    private Control _pageFocus;
++    private Button _installPrimaryButton;
++    private bool _licenceFromUpgrade;
++    private UninstallOptions _lastUninstallOptions;
++    private InstallerResult _lastResult;
++    private string _lastFailureDetail;
++    private bool _lastOperationWasUninstall;
++
++    // Progress page
++    private readonly List<ProgressStep> _progressSteps = new List<ProgressStep>();
++    private ColumnDefinition _progressDoneColumn;
++    private ColumnDefinition _progressLeftColumn;
++    private TextBlock _progressFooterText;
++    private int _progressIndex;
++    private DispatcherTimer _progressTimer;
++    private DateTime _progressStartUtc;
++    private string _progressLogPattern;
++    private string _progressLogPath;
++    private long _progressLogOffset;
++    private Encoding _progressLogEncoding;
++    private string _progressLogTail = string.Empty;
++    private bool _progressPollBusy;
++
++    // Overlay: a dialog centred in this window (licence text, driver options, low disk space).
+     private readonly Grid _overlayGrid;
+-    private readonly Border _overlayAccentBar;
+     private readonly TextBlock _overlayTitleText;
+     private readonly TextBlock _overlayMessageText;
+     private readonly TextBlock _overlayHintText;
+@@ -183,21 +263,7 @@ namespace VibepolloInstaller {
+     private int _overlayAutoCloseTotalSeconds;
+     private DateTime _overlayAutoCloseDeadlineUtc;
+     private bool _isBusy;
+-    private readonly bool _uninstallUiRequested;
+-    private readonly Brush _statusNormalBrush = PyrovisionTheme.StatusNormal;
+-    private readonly Brush _statusBusyBrush = PyrovisionTheme.StatusBusy;
+-    private readonly Brush _statusSuccessBrush = PyrovisionTheme.StatusSuccess;
+-    private readonly Brush _statusWarningBrush = PyrovisionTheme.StatusWarning;
+-    private readonly Brush _statusErrorBrush = PyrovisionTheme.StatusError;
+-    private readonly Version _bundleVersion;
+-    private readonly InstallerRunner.InstalledProductInfo _installedProduct;
+-    private InstallerRunner.PayloadMsiInfo _payloadMsiInfo;
+-    private readonly string _licenseText;
+-    private readonly string _preferredInstallDirectory;
+-    private readonly bool _useSudoVdaSelectedInConfig;
+-    private readonly bool _showInstallVirtualDisplayOption;
+-    private readonly bool _showInstallVirtualGamepadOption;
+-    private readonly bool _showInstallUsbIpTransportOption;
++
+     private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+     private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+     private const uint SWP_NOMOVE = 0x0002;
+@@ -205,6 +271,20 @@ namespace VibepolloInstaller {
+     private const uint SWP_NOACTIVATE = 0x0010;
+     private const int SW_RESTORE = 9;
+ 
++    // The app's own licence (closed source), embedded by build_bootstrapper.ps1 from the app's
++    // LICENSE; License.txt is the streaming service's GPL.
++    private const string AppLicenseResourceName = "AppLicense.txt";
++    // Which app licence this account accepted, so an update skips the licence page unless the
++    // licence changed (Installer.dc.html, Upgrade).
++    private const string SetupStateKey = @"Software\Pyrovision\Setup";
++    private const string AcceptedLicenceValue = "AcceptedAppLicence";
++    // The streaming service's source (GPL-3.0 section 6(d)). The public source place is an open
++    // item before the first public release (docs/release.md, GPL checklist, item 4).
++    private const string SourceOfferUrl = "https://github.com/Pyrovisionstreamer/pyrovision-testers/releases";
++
++    private static readonly Style FocusRingStyle = CreateFocusRingStyle(14, 5);
++    private static readonly Style ToggleFocusRingStyle = CreateFocusRingStyle(8, 4);
++
+     public int ProcessExitCode { get; private set; }
+ 
+     public InstallerWindow(InstallerArguments arguments) {
+@@ -212,6 +292,8 @@ namespace VibepolloInstaller {
+       _driverSelections = InstallerDriverSelectionStore.Load();
+       _bundleVersion = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0, 0);
+       _licenseText = LoadEmbeddedLicenseText();
++      _appLicenseText = LoadEmbeddedText(AppLicenseResourceName,
++        "This test build has no copy of the app's licence. Pyrovision installs it in licenses\\pyrovision.");
+       _installedProduct = InstallerRunner.GetInstalledVibepolloProduct();
+       // Read the payload metadata before the UI chooses its version text and
+       // install button label.  MsiOpenPackageEx uses ignore-machine-state below
+@@ -221,45 +303,43 @@ namespace VibepolloInstaller {
+       _preferredInstallDirectory = ResolvePreferredInstallDirectory();
+       _useSudoVdaSelectedInConfig = IsSudoVdaSelectedInConfiguration(_preferredInstallDirectory);
+       _uninstallUiRequested = BuildFlavor.IsUninstallOnly || arguments.UninstallUiRequested;
+-      var showInstallLocation = !BuildFlavor.IsUninstallOnly && _installedProduct == null;
+-      _showInstallVirtualDisplayOption = !BuildFlavor.IsUninstallOnly;
+       _showInstallVirtualGamepadOption = !BuildFlavor.IsUninstallOnly
+         && _payloadMsiInfo != null
+         && _payloadMsiInfo.HasBundledVirtualGamepadDriver;
+       _showInstallUsbIpTransportOption = !BuildFlavor.IsUninstallOnly
+         && _payloadMsiInfo != null
+         && _payloadMsiInfo.HasBundledUsbIpTransport;
+-      var showInstallOptions = showInstallLocation
+-        || _showInstallVirtualDisplayOption
+-        || _showInstallVirtualGamepadOption
+-        || _showInstallUsbIpTransportOption;
+-      var useCompactUpdateLayout = !BuildFlavor.IsUninstallOnly && _installedProduct != null && !showInstallOptions;
+-      var displayVersion = GetTargetVersionText();
+-      Title = (BuildFlavor.IsUninstallOnly ? "Pyrovision Uninstaller v" : "Pyrovision Setup v") + displayVersion;
++
++      Title = "Pyrovision setup " + GetTargetVersionText();
+       // WorkArea and WPF window dimensions are both device-independent units.
+       // Keep the initial window on screen even with a large display scale.
+       var workArea = SystemParameters.WorkArea;
+-      Width = Math.Min(720, workArea.Width);
+-      Height = Math.Min(showInstallOptions ? 640 : useCompactUpdateLayout ? 430 : 500, workArea.Height);
++      Width = Math.Min(600, workArea.Width);
++      Height = Math.Min(540, workArea.Height);
+       MinWidth = Math.Min(480, workArea.Width);
+-      MinHeight = Math.Min(320, workArea.Height);
++      MinHeight = Math.Min(400, workArea.Height);
+       WindowStartupLocation = WindowStartupLocation.CenterScreen;
+       ResizeMode = ResizeMode.CanResizeWithGrip;
+       WindowStyle = WindowStyle.None;
+       AllowsTransparency = false;
+-      Background = CreateBackgroundBrush();
++      Background = PyrovisionTheme.WindowBackground;
++      BorderBrush = PyrovisionTheme.WindowBorder;
++      BorderThickness = new Thickness(1);
+       FontFamily = PyrovisionTheme.FontFamily;
++      Foreground = PyrovisionTheme.TextPrimary;
+       UseLayoutRounding = true;
+ 
+       var root = new Grid {
+-        Background = PyrovisionTheme.WindowBackground
++        Background = PyrovisionTheme.PageBackground
+       };
+       root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+       root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
++      root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+       Content = root;
+ 
++      // Title bar (.su-bar): the mark, "Pyrovision setup", minimise and close.
+       var titleBar = new Border {
+-        Height = 36,
++        Height = 40,
+         Background = PyrovisionTheme.TitleBarBackground,
+         BorderBrush = PyrovisionTheme.TitleBarBorder,
+         BorderThickness = new Thickness(0, 0, 0, 1)
+@@ -269,113 +349,111 @@ namespace VibepolloInstaller {
+       root.Children.Add(titleBar);
+ 
+       var titleGrid = new Grid();
++      titleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+       titleGrid.ColumnDefinitions.Add(new ColumnDefinition());
+       titleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+       titleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+       titleBar.Child = titleGrid;
+ 
++      var titleMark = CreateMark(18, 2.6, false);
++      titleMark.Margin = new Thickness(14, 0, 10, 0);
++      titleMark.VerticalAlignment = VerticalAlignment.Center;
++      titleGrid.Children.Add(titleMark);
++
+       var titleBarText = new TextBlock {
+-        Text = Title,
+-        Foreground = PyrovisionTheme.TitleBarText,
+-        FontSize = 12,
+-        Margin = new Thickness(14, 0, 0, 0),
++        Text = "Pyrovision setup",
++        Foreground = PyrovisionTheme.TitleBarCaption,
++        FontSize = 13,
+         VerticalAlignment = VerticalAlignment.Center
+       };
++      Grid.SetColumn(titleBarText, 1);
+       titleGrid.Children.Add(titleBarText);
+ 
+-      var titleMinimizeButton = new Button {
+-        Content = "−",
+-        Width = 42,
+-        Height = 28,
+-        Margin = new Thickness(0, 4, 0, 4),
+-        Background = Brushes.Transparent,
+-        Foreground = PyrovisionTheme.TitleBarText,
+-        BorderBrush = Brushes.Transparent,
+-        BorderThickness = new Thickness(0),
+-        FontSize = 16,
+-        ToolTip = "Minimize"
+-      };
++      var titleMinimizeButton = CreateTitleButton(Geometry.Parse("M6,12 L18,12"), "Minimize");
++      titleMinimizeButton.Margin = new Thickness(0, 6, 2, 6);
+       titleMinimizeButton.MouseEnter += TitleMinimizeMouseEnter;
+       titleMinimizeButton.MouseLeave += TitleButtonMouseLeave;
+       titleMinimizeButton.Click += MinimizeClicked;
+-      ApplyFlatButtonTemplate(titleMinimizeButton, 4);
+-      Grid.SetColumn(titleMinimizeButton, 1);
++      Grid.SetColumn(titleMinimizeButton, 2);
+       titleGrid.Children.Add(titleMinimizeButton);
+ 
+-      _titleCloseButton = new Button {
+-        Content = "✕",
+-        Width = 42,
+-        Height = 28,
+-        Margin = new Thickness(2, 4, 8, 4),
+-        Background = Brushes.Transparent,
+-        Foreground = PyrovisionTheme.TitleBarText,
+-        BorderBrush = Brushes.Transparent,
+-        BorderThickness = new Thickness(0),
+-        FontSize = 12,
+-        ToolTip = "Close"
+-      };
++      _titleCloseButton = CreateTitleButton(Geometry.Parse("M6,6 L18,18 M18,6 L6,18"), "Close");
++      _titleCloseButton.Margin = new Thickness(0, 6, 8, 6);
+       _titleCloseButton.MouseEnter += TitleCloseMouseEnter;
+       _titleCloseButton.MouseLeave += TitleButtonMouseLeave;
+       _titleCloseButton.Click += (sender, eventArgs) => Close();
+-      ApplyFlatButtonTemplate(_titleCloseButton, 4);
+-      Grid.SetColumn(_titleCloseButton, 2);
++      Grid.SetColumn(_titleCloseButton, 3);
+       titleGrid.Children.Add(_titleCloseButton);
+ 
+-      var card = new Border {
+-        CornerRadius = new CornerRadius(18),
+-        Margin = new Thickness(12, 10, 12, 12),
+-        Padding = new Thickness(12),
+-        Background = PyrovisionTheme.CardBackground,
+-        BorderBrush = PyrovisionTheme.CardBorder,
+-        BorderThickness = new Thickness(1.2),
+-        VerticalAlignment = VerticalAlignment.Stretch
++      // Body: one page at a time. Only the body scrolls; the footer always keeps its height.
++      _bodyScroll = new ScrollViewer {
++        VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
++        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
++        Focusable = false
+       };
+-      Grid.SetRow(card, 1);
+-      root.Children.Add(card);
++      Grid.SetRow(_bodyScroll, 1);
++      root.Children.Add(_bodyScroll);
+ 
++      // Footer (.su-foot): actions on the right; Close, Uninstall, Save report or a short note
++      // on the left.
++      var footer = new Border {
++        Background = PyrovisionTheme.FooterBackground,
++        BorderBrush = PyrovisionTheme.FooterBorder,
++        BorderThickness = new Thickness(0, 1, 0, 0),
++        Padding = new Thickness(20, 14, 20, 14),
++        MinHeight = 69
++      };
++      Grid.SetRow(footer, 2);
++      root.Children.Add(footer);
++      var footerDock = new DockPanel { LastChildFill = true };
++      footer.Child = footerDock;
++      _footerLeft = new StackPanel {
++        Orientation = Orientation.Horizontal,
++        VerticalAlignment = VerticalAlignment.Center
++      };
++      DockPanel.SetDock(_footerLeft, Dock.Left);
++      footerDock.Children.Add(_footerLeft);
++      _footerRight = new StackPanel {
++        Orientation = Orientation.Horizontal,
++        HorizontalAlignment = HorizontalAlignment.Right,
++        VerticalAlignment = VerticalAlignment.Center
++      };
++      footerDock.Children.Add(_footerRight);
++
++      // Overlay: a dialog centred in this window (Dialog.dc.html). The "During a stream" rule
++      // (pop-ups top right) is about the streamed picture; setup draws nothing there.
+       _overlayGrid = new Grid {
+         Background = PyrovisionTheme.OverlayScrim,
+         Visibility = Visibility.Collapsed
+       };
+       Panel.SetZIndex(_overlayGrid, 50);
+-      Grid.SetRowSpan(_overlayGrid, 2);
++      Grid.SetRowSpan(_overlayGrid, 3);
+       root.Children.Add(_overlayGrid);
+ 
+       var overlayCard = new Border {
+-        CornerRadius = new CornerRadius(16),
+-        Padding = new Thickness(20),
++        CornerRadius = new CornerRadius(20),
++        Padding = new Thickness(22, 20, 22, 18),
+         Background = PyrovisionTheme.DialogBackground,
+         BorderBrush = PyrovisionTheme.DialogBorder,
+-        BorderThickness = new Thickness(1.2),
++        BorderThickness = new Thickness(1),
+         HorizontalAlignment = HorizontalAlignment.Stretch,
+         VerticalAlignment = VerticalAlignment.Center,
+-        Margin = new Thickness(16),
+-        MaxWidth = 540,
+-        MaxHeight = 390
++        Margin = new Thickness(20),
++        MaxWidth = 520
+       };
+       _overlayGrid.Children.Add(overlayCard);
+ 
+       var overlayLayout = new Grid();
+-      overlayLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+       overlayLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+       overlayLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+       overlayCard.Child = overlayLayout;
+ 
+-      _overlayAccentBar = new Border {
+-        Height = 4,
+-        CornerRadius = new CornerRadius(3),
+-        Margin = new Thickness(0, 0, 0, 14),
+-        Background = PyrovisionTheme.PrimaryBackground
+-      };
+-      Grid.SetRow(_overlayAccentBar, 0);
+-      overlayLayout.Children.Add(_overlayAccentBar);
+-
+       var overlayBodyScroll = new ScrollViewer {
+         VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+         HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+-        Margin = new Thickness(0, 0, 0, 12)
++        Margin = new Thickness(0, 0, 0, 14),
++        Focusable = false
+       };
+-      Grid.SetRow(overlayBodyScroll, 1);
+       overlayLayout.Children.Add(overlayBodyScroll);
+ 
+       var overlayStack = new StackPanel {
+@@ -384,25 +462,25 @@ namespace VibepolloInstaller {
+       overlayBodyScroll.Content = overlayStack;
+ 
+       _overlayTitleText = new TextBlock {
+-        FontSize = 17,
++        FontSize = 18,
+         FontWeight = FontWeights.SemiBold,
+         Foreground = PyrovisionTheme.TextPrimary,
+-        Margin = new Thickness(0, 0, 0, 10),
++        Margin = new Thickness(0, 0, 0, 8),
+         TextWrapping = TextWrapping.Wrap
+       };
+       overlayStack.Children.Add(_overlayTitleText);
+ 
+       _overlayMessageText = new TextBlock {
+-        FontSize = 13,
++        FontSize = 15,
+         Foreground = PyrovisionTheme.TextSecondary,
+         Margin = new Thickness(0, 0, 0, 10),
+-        LineHeight = 19,
++        LineHeight = 21,
+         TextWrapping = TextWrapping.Wrap
+       };
+       overlayStack.Children.Add(_overlayMessageText);
+ 
+       _overlayHintText = new TextBlock {
+-        FontSize = 12,
++        FontSize = 13,
+         Foreground = PyrovisionTheme.TextHint,
+         Margin = new Thickness(0, 0, 0, 8),
+         Visibility = Visibility.Collapsed,
+@@ -424,527 +502,1133 @@ namespace VibepolloInstaller {
+       overlayStack.Children.Add(_overlayAutoCloseProgressBar);
+ 
+       _overlayContentHost = new StackPanel {
+-        Orientation = Orientation.Vertical,
+-        Margin = new Thickness(0, 0, 0, 12)
++        Orientation = Orientation.Vertical
+       };
+       overlayStack.Children.Add(_overlayContentHost);
+ 
+-      var overlayButtons = new Grid {
+-        Margin = new Thickness(0, 6, 0, 0)
+-      };
+-      overlayButtons.ColumnDefinitions.Add(new ColumnDefinition());
+-      overlayButtons.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+-      overlayButtons.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+-      Grid.SetRow(overlayButtons, 2);
+-      overlayLayout.Children.Add(overlayButtons);
+-
+-      _overlaySecondaryButton = new Button {
+-        Content = "Cancel",
+-        Height = 38,
+-        MinWidth = 96,
+-        Margin = new Thickness(0, 0, 10, 0),
+-        Padding = new Thickness(16, 0, 16, 0),
+-        FontWeight = FontWeights.SemiBold,
+-        Background = PyrovisionTheme.ButtonBackground,
+-        Foreground = PyrovisionTheme.ButtonText,
+-        BorderBrush = PyrovisionTheme.ButtonBorder
+-      };
+-      _overlaySecondaryButton.Click += (sender, eventArgs) => ResolveOverlay("secondary");
+-      ApplyFlatButtonTemplate(_overlaySecondaryButton, 8);
+-      Grid.SetColumn(_overlaySecondaryButton, 1);
+-      overlayButtons.Children.Add(_overlaySecondaryButton);
+-
+-      _overlayPrimaryButton = new Button {
+-        Content = "OK",
+-        Height = 38,
+-        MinWidth = 108,
+-        Padding = new Thickness(16, 0, 16, 0),
+-        FontWeight = FontWeights.SemiBold,
+-        Background = PyrovisionTheme.PrimaryBackground,
+-        Foreground = PyrovisionTheme.PrimaryText,
+-        BorderBrush = PyrovisionTheme.PrimaryBorder
+-      };
+-      _overlayPrimaryButton.Click += (sender, eventArgs) => ResolveOverlay("primary");
+-      ApplyFlatButtonTemplate(_overlayPrimaryButton, 8);
+-      Grid.SetColumn(_overlayPrimaryButton, 2);
+-      overlayButtons.Children.Add(_overlayPrimaryButton);
+-
+-      var cardGrid = new Grid();
+-      cardGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+-      cardGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+-      card.Child = cardGrid;
+-
+-      // Only the body scrolls. The actions always receive their full height.
+-      var contentScroll = new ScrollViewer {
+-        VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+-        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+-        Padding = new Thickness(0, 0, 8, 0)
+-      };
+-      Grid.SetRow(contentScroll, 0);
+-      cardGrid.Children.Add(contentScroll);
+-      var contentStack = new StackPanel {
+-        Orientation = Orientation.Vertical
+-      };
+-      contentScroll.Content = contentStack;
+-
+-      _installSection = new Border {
+-        CornerRadius = new CornerRadius(10),
+-        Padding = new Thickness(16),
+-        Margin = new Thickness(0, 0, 0, 10),
+-        Background = PyrovisionTheme.SectionBackground,
+-        BorderBrush = PyrovisionTheme.SectionBorder,
+-        BorderThickness = new Thickness(1)
+-      };
+-      contentStack.Children.Add(_installSection);
+-
+-      var installStack = new StackPanel {
+-        Orientation = Orientation.Vertical
+-      };
+-      _installSection.Child = installStack;
+-
+-      _installLocationTitleText = new TextBlock {
+-        Text = "Install Location",
+-        FontSize = 14,
+-        FontWeight = FontWeights.SemiBold,
+-        Foreground = PyrovisionTheme.TextPrimary,
+-        Margin = new Thickness(0, 0, 0, 4)
+-      };
+-      installStack.Children.Add(_installLocationTitleText);
+-
+-      _installLocationHintText = new TextBlock {
+-        Text = "Choose where Pyrovision will be installed. The default is recommended.",
+-        FontSize = 12.5,
+-        Foreground = PyrovisionTheme.TextSecondary,
+-        Margin = new Thickness(0, 0, 0, 10),
+-        TextWrapping = TextWrapping.Wrap
+-      };
+-      installStack.Children.Add(_installLocationHintText);
+-
+-      _installPathGrid = new Grid();
+-      _installPathGrid.ColumnDefinitions.Add(new ColumnDefinition());
+-      _installPathGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+-      installStack.Children.Add(_installPathGrid);
+-
+-      _installPathTextBox = new TextBox {
+-        FontSize = 13,
+-        Height = 36,
+-        Padding = new Thickness(10, 6, 10, 6),
+-        VerticalContentAlignment = VerticalAlignment.Center,
+-        Text = _preferredInstallDirectory,
+-        Background = PyrovisionTheme.InputBackground,
+-        Foreground = PyrovisionTheme.InputText,
+-        BorderBrush = PyrovisionTheme.InputBorder,
+-        CaretBrush = PyrovisionTheme.InputCaret,
+-        ToolTip = "Used when installing or updating Pyrovision"
+-      };
+-      _installPathGrid.Children.Add(_installPathTextBox);
+-
+-      _browseButton = new Button {
+-        Content = "_Browse...",
+-        Margin = new Thickness(10, 0, 0, 0),
+-        MinWidth = 104,
+-        Height = 36,
+-        Padding = new Thickness(16, 0, 16, 0),
+-        FontWeight = FontWeights.SemiBold,
+-        Background = PyrovisionTheme.ButtonBackground,
+-        Foreground = PyrovisionTheme.ButtonText,
+-        BorderBrush = PyrovisionTheme.ButtonBorder,
+-        ToolTip = "Choose a different install location"
+-      };
+-      _browseButton.Click += BrowseClicked;
+-      ApplyFlatButtonTemplate(_browseButton, 7);
+-      Grid.SetColumn(_browseButton, 1);
+-      _installPathGrid.Children.Add(_browseButton);
+-
+-      var virtualDisplayDriverLabel = new TextBlock {
+-        Text = "Virtual display driver",
+-        FontSize = 13,
+-        FontWeight = FontWeights.SemiBold,
+-        Foreground = PyrovisionTheme.TextPrimary,
+-        Margin = new Thickness(0, 0, 0, 6)
+-      };
+-
+-      _virtualDisplayDriverCheckBox = new CheckBox {
+-        Content = "Install or update the virtual display driver",
+-        IsChecked = _driverSelections.DisplayEnabled,
+-        Foreground = PyrovisionTheme.TextPrimary,
+-        Margin = new Thickness(0, 0, 0, 8)
+-      };
+-      _virtualDisplayDriverCheckBox.Checked += (sender, e) => _driverSelections.SelectDisplay(true);
+-      _virtualDisplayDriverCheckBox.Unchecked += (sender, e) => _driverSelections.SelectDisplay(false);
+-
+-      _virtualDisplayDriverComboBox = new ComboBox {
+-        FontSize = 13,
+-        MinHeight = 32,
+-        MaxWidth = 340,
+-        HorizontalAlignment = HorizontalAlignment.Left,
+-        VerticalContentAlignment = VerticalAlignment.Center,
+-        Margin = new Thickness(0, 0, 0, 8),
+-        ToolTip = "Choose which bundled virtual display driver Pyrovision uses. The Sunshine Virtual Display Driver is the recommended default."
+-      };
+-      _virtualDisplayDriverComboBox.Items.Add(new ComboBoxItem {
+-        Content = "Sunshine Virtual Display Driver (recommended)"
+-      });
+-      _virtualDisplayDriverComboBox.Items.Add(new ComboBoxItem {
+-        Content = "SudoVDA (legacy)"
+-      });
+-      _virtualDisplayDriverComboBox.SelectedIndex = _useSudoVdaSelectedInConfig ? 1 : 0;
+-
+-      var installVirtualDisplayHintText = new TextBlock {
+-        Text = "The Sunshine Virtual Display Driver is installed and selected by default for virtual displays. Pick SudoVDA (fallback) only if the Sunshine driver does not work on this PC.",
+-        FontSize = 12,
+-        Foreground = PyrovisionTheme.TextHint,
+-        TextWrapping = TextWrapping.Wrap
+-      };
+-
+-      var tipsSection = new Border {
+-        CornerRadius = new CornerRadius(10),
+-        Padding = new Thickness(16),
+-        Margin = new Thickness(0, 0, 0, 10),
+-        Background = PyrovisionTheme.InfoBackground,
+-        BorderBrush = PyrovisionTheme.InfoBorder,
+-        BorderThickness = new Thickness(1)
+-      };
+-      contentStack.Children.Add(tipsSection);
+-
+-      var tipsStack = new StackPanel {
+-        Orientation = Orientation.Vertical
+-      };
+-      tipsSection.Child = tipsStack;
+-
+-      tipsStack.Children.Add(new TextBlock {
+-        Text = "Quick Tips",
+-        FontSize = 14,
+-        FontWeight = FontWeights.SemiBold,
+-        Foreground = PyrovisionTheme.TextPrimary,
+-        Margin = new Thickness(0, 0, 0, 4)
+-      });
+-
+-      tipsStack.Children.Add(new TextBlock {
+-        Text = "You can install or upgrade Pyrovision while actively streaming. Optional driver changes may require a Windows restart. "
+-          + "After you click Install or Upgrade, the current streaming session will end, then you can usually "
+-          + "start streaming again after about 1–2 minutes without issues.",
+-        FontSize = 12.5,
+-        Foreground = PyrovisionTheme.TextSecondary,
+-        Margin = new Thickness(0, 0, 0, 10),
+-        TextWrapping = TextWrapping.Wrap
+-      });
+-
+-      var sshDetails = new Expander {
+-        Header = "Install from SSH",
+-        Foreground = PyrovisionTheme.TextSecondary,
+-        FontSize = 12.5
+-      };
+-      tipsStack.Children.Add(sshDetails);
+-      var sshStack = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };
+-      sshDetails.Content = sshStack;
+-      sshStack.Children.Add(new TextBlock {
+-        Text = "Run in an elevated shell on this host:",
+-        FontSize = 13,
+-        Foreground = PyrovisionTheme.TextSecondary,
+-        Margin = new Thickness(0, 0, 0, 6),
+-        TextWrapping = TextWrapping.Wrap
+-      });
+-
+-      sshStack.Children.Add(new TextBox {
+-        Text = "PyrovisionSetup.exe /qn /norestart",
+-        IsReadOnly = true,
+-        FontFamily = PyrovisionTheme.MonoFontFamily,
+-        FontSize = 12.5,
+-        Margin = new Thickness(0, 0, 0, 8),
+-        Padding = new Thickness(10, 8, 10, 8),
+-        Background = PyrovisionTheme.InputBackground,
+-        Foreground = PyrovisionTheme.InputText,
+-        BorderBrush = PyrovisionTheme.ReadOnlyFieldBorder,
+-        CaretBrush = PyrovisionTheme.InputCaret
+-      });
+-
+-      _installVirtualDisplaySection = new Border {
+-        CornerRadius = new CornerRadius(10),
+-        Padding = new Thickness(16),
+-        Margin = new Thickness(0, 0, 0, 10),
+-        Background = PyrovisionTheme.SectionBackground,
+-        BorderBrush = PyrovisionTheme.SectionBorder,
+-        BorderThickness = new Thickness(1)
+-      };
+-      contentStack.Children.Add(_installVirtualDisplaySection);
+-
+-      var driverStack = new StackPanel {
+-        Orientation = Orientation.Vertical
+-      };
+-      _installVirtualDisplaySection.Child = driverStack;
+-      driverStack.Children.Add(virtualDisplayDriverLabel);
+-      driverStack.Children.Add(_virtualDisplayDriverCheckBox);
+-      driverStack.Children.Add(_virtualDisplayDriverComboBox);
+-      driverStack.Children.Add(installVirtualDisplayHintText);
+-
+-      _installVirtualGamepadSection = new Border {
+-        CornerRadius = new CornerRadius(10),
+-        Padding = new Thickness(16),
+-        Margin = new Thickness(0, 0, 0, 10),
+-        Background = PyrovisionTheme.SectionBackground,
+-        BorderBrush = PyrovisionTheme.SectionBorder,
+-        BorderThickness = new Thickness(1)
+-      };
+-      contentStack.Children.Add(_installVirtualGamepadSection);
+-
+-      var gamepadStack = new StackPanel {
+-        Orientation = Orientation.Vertical
+-      };
+-      _installVirtualGamepadSection.Child = gamepadStack;
+-      gamepadStack.Children.Add(new TextBlock {
+-        Text = "Virtual gamepad driver",
+-        FontSize = 13,
+-        FontWeight = FontWeights.SemiBold,
+-        Foreground = PyrovisionTheme.TextPrimary,
+-        Margin = new Thickness(0, 0, 0, 6)
+-      });
+-      _virtualGamepadDriverCheckBox = new CheckBox {
+-        Content = "Install the virtual gamepad driver",
+-        FontSize = 13,
+-        Foreground = PyrovisionTheme.TextPrimary,
+-        IsChecked = _driverSelections.GamepadEnabled,
+-        Margin = new Thickness(0, 0, 0, 6),
+-        ToolTip = "Installs the bundled user-mode virtual gamepad driver."
+-      };
+-      _virtualGamepadDriverCheckBox.Checked += (sender, e) => _driverSelections.SelectGamepad(true);
+-      _virtualGamepadDriverCheckBox.Unchecked += (sender, e) => _driverSelections.SelectGamepad(false);
+-      gamepadStack.Children.Add(_virtualGamepadDriverCheckBox);
+-      gamepadStack.Children.Add(new TextBlock {
+-        Text = "Enable this to install or update the bundled virtual gamepad driver.",
+-        FontSize = 12,
+-        Foreground = PyrovisionTheme.TextHint,
+-        TextWrapping = TextWrapping.Wrap
+-      });
+-
+-      if (_payloadMsiInfo != null && _payloadMsiInfo.HasLocalGamepadCertificate) {
+-        gamepadStack.Children.Add(new TextBlock {
+-          Text = "Installing a missing or newer beta gamepad driver also adds persistent machine-wide trust for its verified bundled signing certificate. Equal or newer installed drivers remain unchanged. Windows security enforcement stays enabled.",
+-          FontSize = 11,
+-          Foreground = PyrovisionTheme.TextHint,
+-          TextWrapping = TextWrapping.Wrap
+-        });
+-      }
+-      _installUsbIpTransportSection = new Border {
+-        CornerRadius = new CornerRadius(10),
+-        Padding = new Thickness(16),
+-        Margin = new Thickness(0, 0, 0, 10),
+-        Background = PyrovisionTheme.SectionBackground,
+-        BorderBrush = PyrovisionTheme.SectionBorder,
+-        BorderThickness = new Thickness(1)
+-      };
+-      contentStack.Children.Add(_installUsbIpTransportSection);
+-      var usbIpStack = new StackPanel {
+-        Orientation = Orientation.Vertical
+-      };
+-      _installUsbIpTransportSection.Child = usbIpStack;
+-      usbIpStack.Children.Add(new TextBlock {
+-        Text = "DualSense USB audio and haptics",
+-        FontSize = 13,
+-        FontWeight = FontWeights.SemiBold,
+-        Foreground = PyrovisionTheme.TextPrimary,
+-        Margin = new Thickness(0, 0, 0, 6)
+-      });
+-      _usbIpTransportCheckBox = new CheckBox {
+-        Content = new TextBlock {
+-          Text = "Install signed USB/IP driver for DualSense waveform haptics",
+-          TextWrapping = TextWrapping.Wrap
+-        },
+-        FontSize = 13,
+-        Foreground = PyrovisionTheme.TextPrimary,
+-        IsChecked = _arguments.InstallUsbIpTransportRequested,
+-        Margin = new Thickness(0, 0, 0, 6),
+-        ToolTip = "Optional Microsoft-signed USB/IP transport for controller audio and waveform haptics."
+-      };
+-      usbIpStack.Children.Add(_usbIpTransportCheckBox);
+-      usbIpStack.Children.Add(new TextBlock {
+-        Text = "Presents the streamed controller to Windows games as a wired USB DualSense with an audio endpoint for waveform haptics. Requires a compatible Moonlight client. "
+-          + "Installs the Microsoft-signed usbip-win2 driver; Windows may require a restart. "
+-          + "USB devices may briefly reconnect during installation. "
+-          + "This shared driver remains installed when Pyrovision is uninstalled.",
+-        FontSize = 12,
+-        Foreground = PyrovisionTheme.TextHint,
+-        TextWrapping = TextWrapping.Wrap
+-      });
+-
+-      var divider = new System.Windows.Shapes.Rectangle {
+-        Height = 1,
+-        Fill = PyrovisionTheme.Divider,
+-        Margin = new Thickness(0, 0, 0, 10)
+-      };
+-
+-      var statusCard = new Border {
+-        CornerRadius = new CornerRadius(10),
+-        Padding = new Thickness(14, 10, 14, 10),
+-        Margin = new Thickness(0, 0, 0, 10),
+-        Background = PyrovisionTheme.InfoBackground,
+-        BorderBrush = PyrovisionTheme.InfoBorder,
+-        BorderThickness = new Thickness(1)
+-      };
+-      statusCard.Visibility = Visibility.Collapsed;
+-      contentStack.Children.Add(statusCard);
+-
+-      var statusStack = new StackPanel {
+-        Orientation = Orientation.Vertical
+-      };
+-      statusCard.Child = statusStack;
+-
+-      statusStack.Children.Add(new TextBlock {
+-        Text = "STATUS",
+-        FontSize = 11,
+-        FontWeight = FontWeights.SemiBold,
+-        Foreground = PyrovisionTheme.TextHint,
+-        Margin = new Thickness(0, 0, 0, 2)
+-      });
+-
+-      _statusText = new TextBlock {
+-        FontSize = 14,
+-        FontWeight = FontWeights.SemiBold,
+-        Foreground = _statusNormalBrush,
+-        Margin = new Thickness(0, 0, 0, 2),
+-        TextWrapping = TextWrapping.Wrap
+-      };
+-      statusStack.Children.Add(_statusText);
+-
+-      _statusDetailText = new TextBlock {
+-        FontSize = 12.5,
+-        Foreground = PyrovisionTheme.TextSecondary,
+-        TextWrapping = TextWrapping.Wrap
+-      };
+-      statusStack.Children.Add(_statusDetailText);
+-
+-      var footerGrid = new Grid {
+-        Margin = new Thickness(0, 8, 0, 0)
+-      };
+-      footerGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+-      footerGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+-      footerGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+-      Grid.SetRow(footerGrid, 1);
+-      cardGrid.Children.Add(footerGrid);
+-      footerGrid.Children.Add(divider);
+-
+-      _progressBar = new ProgressBar {
+-        Height = 4,
+-        IsIndeterminate = true,
+-        Visibility = Visibility.Collapsed,
+-        Foreground = PyrovisionTheme.ProgressFill,
+-        Margin = new Thickness(8, 4, 8, 8)
+-      };
+-      Grid.SetRow(_progressBar, 1);
+-      footerGrid.Children.Add(_progressBar);
+-
+-      var buttonRow = new WrapPanel {
++      var overlayButtons = new StackPanel {
++        Orientation = Orientation.Horizontal,
+         HorizontalAlignment = HorizontalAlignment.Right
+       };
+-      Grid.SetRow(buttonRow, 2);
+-      footerGrid.Children.Add(buttonRow);
++      Grid.SetRow(overlayButtons, 1);
++      overlayLayout.Children.Add(overlayButtons);
+ 
+-      _continueButton = new Button {
+-        Content = "Next",
+-        Height = 40,
+-        MinWidth = 136,
+-        Margin = new Thickness(8, 4, 0, 0),
+-        Padding = new Thickness(16, 0, 16, 0),
+-        FontWeight = FontWeights.SemiBold,
+-        Background = PyrovisionTheme.PrimaryBackground,
+-        Foreground = PyrovisionTheme.PrimaryText,
+-        BorderBrush = PyrovisionTheme.PrimaryBorder,
+-        BorderThickness = new Thickness(1.5),
+-        IsDefault = true,
+-        ToolTip = "Run the selected action"
+-      };
+-      _continueButton.MouseEnter += ContinueButtonMouseEnter;
+-      _continueButton.MouseLeave += ContinueButtonMouseLeave;
+-      _continueButton.Click += ContinueClicked;
+-      ApplyFlatButtonTemplate(_continueButton, 8);
+-      buttonRow.Children.Add(_continueButton);
++      _overlaySecondaryButton = MakeButton("Cancel", ButtonKind.Secondary, (sender, eventArgs) => ResolveOverlay("secondary"));
++      _overlaySecondaryButton.Margin = new Thickness(0, 0, 10, 0);
++      overlayButtons.Children.Add(_overlaySecondaryButton);
+ 
+-      _uninstallButton = new Button {
+-        Content = "Uninstall Pyrovision",
+-        Height = 40,
+-        MinWidth = 152,
+-        Margin = new Thickness(8, 4, 0, 0),
+-        Padding = new Thickness(16, 0, 16, 0),
+-        FontWeight = FontWeights.SemiBold,
+-        Background = PyrovisionTheme.DangerBackground,
+-        Foreground = PyrovisionTheme.DangerText,
+-        BorderBrush = PyrovisionTheme.DangerBorder,
+-        BorderThickness = new Thickness(1.5),
+-        Visibility = Visibility.Visible
+-      };
+-      _uninstallButton.MouseEnter += UninstallButtonMouseEnter;
+-      _uninstallButton.MouseLeave += UninstallButtonMouseLeave;
+-      _uninstallButton.Click += UninstallNowClicked;
+-      ApplyFlatButtonTemplate(_uninstallButton, 8);
+-      buttonRow.Children.Add(_uninstallButton);
++      _overlayPrimaryButton = MakeButton("OK", ButtonKind.Primary, (sender, eventArgs) => ResolveOverlay("primary"));
++      overlayButtons.Children.Add(_overlayPrimaryButton);
+ 
+-      _licenseButton = new Button {
+-        Content = "_License",
+-        Height = 40,
+-        MinWidth = 102,
+-        Margin = new Thickness(8, 4, 0, 0),
+-        Padding = new Thickness(16, 0, 16, 0),
+-        FontWeight = FontWeights.SemiBold,
+-        Background = PyrovisionTheme.ButtonBackground,
+-        Foreground = PyrovisionTheme.ButtonText,
+-        BorderBrush = PyrovisionTheme.ButtonBorder,
+-        ToolTip = "View software license"
+-      };
+-      _licenseButton.Click += LicenseClicked;
+-      ApplyFlatButtonTemplate(_licenseButton, 8);
+-      buttonRow.Children.Add(_licenseButton);
++      // Licence page: only the app's licence takes a tick (Installer.dc.html, Licence).
++      _acceptLicenceCheckBox = MakeCheckBox("I accept the Pyrovision licence", false);
++      _acceptLicenceCheckBox.Checked += (sender, e) => UpdateInstallButtonState();
++      _acceptLicenceCheckBox.Unchecked += (sender, e) => UpdateInstallButtonState();
+ 
+-      _closeButton = new Button {
+-        Content = "Cl_ose",
+-        Height = 40,
+-        MinWidth = 102,
+-        Margin = new Thickness(8, 4, 0, 0),
+-        Padding = new Thickness(16, 0, 16, 0),
+-        FontWeight = FontWeights.SemiBold,
+-        Background = PyrovisionTheme.ButtonBackground,
+-        Foreground = PyrovisionTheme.ButtonText,
+-        BorderBrush = PyrovisionTheme.ButtonBorder,
+-        IsCancel = true,
+-        ToolTip = "Close this installer window"
+-      };
+-      _closeButton.Click += (sender, eventArgs) => Close();
+-      ApplyFlatButtonTemplate(_closeButton, 8);
+-      buttonRow.Children.Add(_closeButton);
++      // Done page
++      _openNowCheckBox = MakeCheckBox("Open Pyrovision now", true);
+ 
+-      _continueButton.Content = BuildFlavor.IsUninstallOnly ? "Uninstall Pyrovision" : BuildInstallButtonLabel();
+-      if (_uninstallUiRequested && _installedProduct == null) {
+-        SetStatus(
+-          "Pyrovision is not installed.",
+-          BuildFlavor.IsUninstallOnly
+-            ? "No uninstall action is required."
+-            : "Uninstall is unavailable. Choose Install Pyrovision to continue.",
+-          _statusNormalBrush);
+-      } else {
+-        SetStatus("Ready.", string.Empty, _statusNormalBrush);
++      // Driver choices, as before (the display driver and its fallback, the gamepad driver,
++      // DualSense USB), behind Welcome or Update › Driver options.
++      _driverOptionsPanel = new StackPanel { Orientation = Orientation.Vertical };
++
++      _virtualDisplayDriverCheckBox = MakeCheckBox("Add or update the display driver", _driverSelections.DisplayEnabled);
++      _virtualDisplayDriverCheckBox.Checked += (sender, e) => _driverSelections.SelectDisplay(true);
++      _virtualDisplayDriverCheckBox.Unchecked += (sender, e) => _driverSelections.SelectDisplay(false);
++      _virtualDisplayDriverCheckBox.Checked += (sender, e) => UpdateDriverOptionsState();
++      _virtualDisplayDriverCheckBox.Unchecked += (sender, e) => UpdateDriverOptionsState();
++      _standardDisplayDriverRadio = MakeRadioButton("Standard driver (recommended)", !_useSudoVdaSelectedInConfig);
++      _fallbackDisplayDriverRadio = MakeRadioButton("Fallback driver", _useSudoVdaSelectedInConfig);
++      _standardDisplayDriverRadio.Margin = new Thickness(30, 10, 0, 0);
++      _fallbackDisplayDriverRadio.Margin = new Thickness(30, 8, 0, 0);
++      var displaySection = MakeOptionSection("Display driver", true);
++      displaySection.Children.Add(_virtualDisplayDriverCheckBox);
++      displaySection.Children.Add(_standardDisplayDriverRadio);
++      displaySection.Children.Add(_fallbackDisplayDriverRadio);
++      displaySection.Children.Add(MakeOptionHint(
++        "Gives each device a display at its own size. Pick the fallback only if the standard driver doesn't work on this PC."));
++      _driverOptionsPanel.Children.Add(displaySection);
++
++      _virtualGamepadDriverCheckBox = MakeCheckBox("Add the gamepad driver", _driverSelections.GamepadEnabled);
++      _virtualGamepadDriverCheckBox.Checked += (sender, e) => _driverSelections.SelectGamepad(true);
++      _virtualGamepadDriverCheckBox.Unchecked += (sender, e) => _driverSelections.SelectGamepad(false);
++      if (_showInstallVirtualGamepadOption) {
++        var gamepadSection = MakeOptionSection("Gamepad driver", false);
++        gamepadSection.Children.Add(_virtualGamepadDriverCheckBox);
++        gamepadSection.Children.Add(MakeOptionHint("Lets a device's controller play as a gamepad on this PC."));
++        if (_payloadMsiInfo != null && _payloadMsiInfo.HasLocalGamepadCertificate) {
++          gamepadSection.Children.Add(MakeOptionHint(
++            "Adding a missing or newer test version of this driver also makes the whole PC trust its signing certificate, for good. "
++            + "An installed driver of the same or a newer version stays as it is. Windows security stays on."));
++        }
++        _driverOptionsPanel.Children.Add(gamepadSection);
+       }
+-      UpdateActionUiState();
++
++      _usbIpTransportCheckBox = MakeCheckBox("Add the USB/IP driver", _arguments.InstallUsbIpTransportRequested);
++      if (_showInstallUsbIpTransportOption) {
++        var usbIpSection = MakeOptionSection("DualSense haptics", false);
++        usbIpSection.Children.Add(_usbIpTransportCheckBox);
++        usbIpSection.Children.Add(MakeOptionHint(
++          "For a device app that supports it: games see its DualSense as a wired one, with haptics. "
++          + "Adds Microsoft-signed usbip-win2, which stays after Pyrovision is uninstalled. "
++          + "USB devices may reconnect, and Windows may need a restart."));
++        _driverOptionsPanel.Children.Add(usbIpSection);
++      }
++
++      // Uninstall: keep pairings and settings (on by default; off = FACTORYRESET=1).
++      _keepSettingsCheckBox = MakeCheckBox("Keep my pairings and settings", true);
++      _keepSettingsHelpText = new TextBlock {
++        FontSize = 14,
++        LineHeight = 20,
++        Foreground = PyrovisionTheme.TextHint,
++        TextWrapping = TextWrapping.Wrap,
++        Margin = new Thickness(30, 6, 0, 0)
++      };
++      _keepSettingsCheckBox.Checked += (sender, e) => UpdateKeepSettingsHelp();
++      _keepSettingsCheckBox.Unchecked += (sender, e) => UpdateKeepSettingsHelp();
++      UpdateKeepSettingsHelp();
++
++      // The board: uninstall removes what it installed, the display driver included (a plain
++      // msiexec /x does too). Only drivers this product added go: the MSI checks ownership.
++      _uninstallOptionsPanel = new StackPanel { Orientation = Orientation.Vertical };
++      _removeDisplayDriverCheckBox = MakeCheckBox("Remove the display driver", true);
++      _removeGamepadDriverCheckBox = MakeCheckBox("Remove the gamepad driver", true);
++      _removeGamepadDriverCheckBox.Margin = new Thickness(0, 10, 0, 0);
++      var removeSection = MakeOptionSection("Drivers", true);
++      removeSection.Children.Add(_removeDisplayDriverCheckBox);
++      removeSection.Children.Add(_removeGamepadDriverCheckBox);
++      removeSection.Children.Add(MakeOptionHint(
++        "Only drivers Pyrovision added are removed. The USB/IP driver for DualSense stays: other programs may use it."));
++      _uninstallOptionsPanel.Children.Add(removeSection);
++
++      UpdateDriverOptionsState();
++      ShowStartPage();
+       Loaded += InstallerWindowLoaded;
+     }
+ 
+-    private static Brush CreateBackgroundBrush() {
+-      var brush = new LinearGradientBrush();
+-      brush.StartPoint = new Point(0, 0);
+-      brush.EndPoint = new Point(1, 1);
+-      brush.GradientStops.Add(new GradientStop(PyrovisionTheme.Night, 0.0));
+-      brush.GradientStops.Add(new GradientStop(PyrovisionTheme.Charcoal, 0.42));
+-      brush.GradientStops.Add(new GradientStop(PyrovisionTheme.Charcoal, 1.0));
+-      return brush;
++    private void ShowStartPage() {
++      if (_uninstallUiRequested) {
++        if (_installedProduct == null) {
++          ShowNotInstalledPage();
++        } else {
++          ShowUninstallConfirmPage();
++        }
++      } else if (_installedProduct != null) {
++        ShowUpgradePage();
++      } else {
++        ShowWelcomePage();
++      }
+     }
+ 
+-    private static void ApplyFlatButtonTemplate(Button button, double cornerRadius) {
++    // ---- Pages --------------------------------------------------------------------------
++
++    private StackPanel BeginPage(SetupPage page) {
++      _page = page;
++      _pageTitle = string.Empty;
++      _pageMessage = string.Empty;
++      _pageFocus = null;
++      _installPrimaryButton = null;
++      _footerLeft.Children.Clear();
++      _footerRight.Children.Clear();
++      var body = new StackPanel {
++        Orientation = Orientation.Vertical,
++        Margin = new Thickness(30, 26, 30, 18)
++      };
++      _bodyScroll.Content = body;
++      _bodyScroll.ScrollToTop();
++      return body;
++    }
++
++    private void EndPage(string title, string message, Control focus) {
++      _pageTitle = title ?? string.Empty;
++      _pageMessage = message ?? string.Empty;
++      _pageFocus = focus;
++      if (IsLoaded) {
++        Dispatcher.BeginInvoke(new Action(FocusDefaultActionControl), DispatcherPriority.Input);
++      }
++    }
++
++    private void ShowWelcomePage() {
++      var body = BeginPage(SetupPage.Welcome);
++      body.Children.Add(CreateMark(56, 1.8, true));
++      body.Children.Add(WithGap(MakeTitleBlock("Install Pyrovision",
++        "Stream games and apps from this PC to your TV, phone or another PC."), 16));
++      var facts = new StackPanel { Orientation = Orientation.Vertical };
++      facts.Children.Add(MakeIconRow(DriveIconGeometry(), "Needs about 450 MB"));
++      facts.Children.Add(WithGap(MakeIconRow(ShieldIconGeometry(), "Windows asks for approval once"), 8));
++      body.Children.Add(WithGap(facts, 16));
++      // No folder choice (always Program Files\Pyrovision), so the board's "Install to" row
++      // isn't shown; the driver choices are behind this link.
++      body.Children.Add(MakeOptionsLink(async (sender, e) => await ShowDriverOptionsAsync()));
++
++      AddFooterButton(_footerRight, MakeCancelButton("Cancel", (sender, e) => Close()));
++      var next = MakeButton("Next", ButtonKind.Primary, (sender, e) => ShowLicencePage(false));
++      next.IsDefault = true;
++      AddFooterButton(_footerRight, next);
++      EndPage("Install Pyrovision", string.Empty, next);
++    }
++
++    private void ShowLicencePage(bool fromUpgrade) {
++      _licenceFromUpgrade = fromUpgrade;
++      var body = BeginPage(SetupPage.Licence);
++      body.Margin = new Thickness(30, 20, 30, 18);
++      body.Children.Add(MakeTitleBlock("Two licences",
++        "Pyrovision is two programs that install together. Each has its own licence."));
++
++      var appCard = MakeCard();
++      appCard.Margin = new Thickness(0, 12, 0, 0);
++      var appStack = (StackPanel)appCard.Child;
++      appStack.Children.Add(MakeCardHeader("Pyrovision app", MakeTag("Closed source", false)));
++      appStack.Children.Add(MakeCardText(
++        "The window, tray and pairing. For your own PCs only: don't copy, share or resell it."));
++      var acceptRow = new DockPanel { LastChildFill = false, Margin = new Thickness(0, 6, 0, 0) };
++      var readAppLicence = MakeButton("Read licence", ButtonKind.Link,
++        async (sender, e) => await ShowLicenseDialogAsync("Pyrovision app licence", _appLicenseText));
++      DockPanel.SetDock(readAppLicence, Dock.Right);
++      acceptRow.Children.Add(readAppLicence);
++      Detach(_acceptLicenceCheckBox);
++      _acceptLicenceCheckBox.VerticalAlignment = VerticalAlignment.Center;
++      _acceptLicenceCheckBox.Margin = new Thickness(0, 0, 8, 0);
++      DockPanel.SetDock(_acceptLicenceCheckBox, Dock.Left);
++      acceptRow.Children.Add(_acceptLicenceCheckBox);
++      appStack.Children.Add(acceptRow);
++      body.Children.Add(appCard);
++
++      var gplCard = MakeCard();
++      gplCard.Margin = new Thickness(0, 12, 0, 0);
++      var gplStack = (StackPanel)gplCard.Child;
++      gplStack.Children.Add(MakeCardHeader("Streaming service", MakeTag("Open source · GPL 3.0", true)));
++      gplStack.Children.Add(MakeCardText(
++        "Sends the picture and sound. Free software you may use, study, share and change, with nothing to accept."));
++      var gplLinks = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(-4, 2, 0, 0) };
++      gplLinks.Children.Add(MakeButton("Read licence", ButtonKind.Link,
++        async (sender, e) => await ShowLicenseDialogAsync("Streaming service licence", _licenseText)));
++      var source = MakeButton("Get source", ButtonKind.Link, (sender, e) => OpenExternalUrl(SourceOfferUrl));
++      source.ToolTip = SourceOfferUrl;
++      source.Margin = new Thickness(4, 0, 0, 0);
++      gplLinks.Children.Add(source);
++      gplStack.Children.Add(gplLinks);
++      body.Children.Add(gplCard);
++
++      AddFooterButton(_footerRight, MakeCancelButton("Back", (sender, e) => {
++        if (_licenceFromUpgrade) {
++          ShowUpgradePage();
++        } else {
++          ShowWelcomePage();
++        }
++      }));
++      var install = MakeButton(fromUpgrade ? BuildInstallButtonLabel() : "Install", ButtonKind.Primary,
++        async (sender, e) => await StartInstallAsync());
++      install.IsDefault = true;
++      AddFooterButton(_footerRight, install);
++      _installPrimaryButton = install;
++      UpdateInstallButtonState();
++      // Focus on the tick: Install stays off until it's ticked.
++      EndPage("Two licences", string.Empty, _acceptLicenceCheckBox);
++    }
++
++    private void ShowUpgradePage() {
++      var body = BeginPage(SetupPage.Upgrade);
++      var kind = GetInstallActionKind();
++      var title = kind == InstallActionKind.Upgrade ? "Update Pyrovision"
++        : kind == InstallActionKind.Downgrade ? "Install an older Pyrovision"
++        : "Reinstall Pyrovision";
++      body.Children.Add(MakeTitle(title));
++
++      var versions = new Grid { Margin = new Thickness(0, 18, 0, 0) };
++      versions.ColumnDefinitions.Add(new ColumnDefinition());
++      versions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
++      versions.ColumnDefinitions.Add(new ColumnDefinition());
++      versions.Children.Add(MakeVersionCard("Installed", GetInstalledVersionText(), false));
++      var arrow = CreateIcon(Geometry.Parse("M5,12 L19,12 M13,6 L19,12 L13,18"), PyrovisionTheme.TextHint, 22, 2);
++      arrow.Margin = new Thickness(12, 0, 12, 0);
++      arrow.VerticalAlignment = VerticalAlignment.Center;
++      Grid.SetColumn(arrow, 1);
++      versions.Children.Add(arrow);
++      var setupCard = MakeVersionCard("This setup", GetTargetVersionText(), true);
++      Grid.SetColumn(setupCard, 2);
++      versions.Children.Add(setupCard);
++      body.Children.Add(versions);
++
++      var help = kind == InstallActionKind.Downgrade
++        ? "Your pairings, apps and settings stay. An older version may not read settings a newer one saved."
++        : "Pyrovision becomes one app with one entry in Windows Apps. Your pairings, apps and settings stay.";
++      body.Children.Add(WithGap(MakeHelp(help), 18));
++      body.Children.Add(MakeOptionsLink(async (sender, e) => await ShowDriverOptionsAsync()));
++
++      // Uninstalling stays reachable from setup, as before (and from Windows Apps › Pyrovision).
++      AddFooterButton(_footerLeft, MakeButton("Uninstall", ButtonKind.Danger, (sender, e) => ShowUninstallConfirmPage()), 0);
++      AddFooterButton(_footerRight, MakeCancelButton("Cancel", (sender, e) => Close()));
++      var go = MakeButton(LicenceNeedsAcceptance() ? "Next" : BuildInstallButtonLabel(), ButtonKind.Primary,
++        async (sender, e) => {
++          if (LicenceNeedsAcceptance()) {
++            ShowLicencePage(true);
++          } else {
++            await StartInstallAsync();
++          }
++        });
++      go.IsDefault = true;
++      AddFooterButton(_footerRight, go);
++      EndPage(title, help, go);
++    }
++
++    private void ShowProgressPage(bool uninstall) {
++      var body = BeginPage(SetupPage.Progress);
++      var title = uninstall ? "Uninstalling Pyrovision…" : "Installing Pyrovision…";
++      body.Children.Add(MakeTitle(title));
++
++      var track = new Border {
++        Height = 8,
++        CornerRadius = new CornerRadius(4),
++        Background = PyrovisionTheme.ProgressTrack,
++        Margin = new Thickness(0, 18, 0, 0),
++        ClipToBounds = true
++      };
++      var trackGrid = new Grid();
++      _progressDoneColumn = new ColumnDefinition { Width = new GridLength(0, GridUnitType.Star) };
++      _progressLeftColumn = new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) };
++      trackGrid.ColumnDefinitions.Add(_progressDoneColumn);
++      trackGrid.ColumnDefinitions.Add(_progressLeftColumn);
++      trackGrid.Children.Add(new Border {
++        CornerRadius = new CornerRadius(4),
++        Background = PyrovisionTheme.ProgressGradient
++      });
++      track.Child = trackGrid;
++      System.Windows.Automation.AutomationProperties.SetName(track, title);
++      body.Children.Add(track);
++      if (!uninstall) {
++        // The board's "About 1 minute left": setup can't know the time left, so a typical one.
++        body.Children.Add(new TextBlock {
++          FontSize = 13,
++          Foreground = PyrovisionTheme.TextHint,
++          Margin = new Thickness(0, 8, 0, 0),
++          Text = "Usually takes about a minute"
++        });
++      }
++
++      _progressSteps.Clear();
++      if (uninstall) {
++        AddProgressStep("Ending the stream", "Ended the stream", "StopSvcQuietImmediate", "KillProcsQuietImmediate");
++        AddProgressStep("Removing the firewall rules", "Removed the firewall rules", "PvFirewallRemove", "SetPvFirewallRemove");
++        if (_lastUninstallOptions.RemoveVirtualDisplayDriver) {
++          AddProgressStep("Removing the display driver", "Removed the display driver",
++            "UninstallVirtualDisplayDriver", "SetUninstallVirtualDisplayDriver", "UninstallSudovda", "SetUninstallSudovda");
++        }
++        AddProgressStep("Removing the app", "Removed the app", "RemoveFiles", "PvAppUninstall", "SetPvAppUninstall");
++      } else {
++        // "Checked Windows" covers the WebView2 check and the approval prompt; the MSI log
++        // appearing means it's done (Installer.dc.html, Progress).
++        AddProgressStep("Checking Windows", "Checked Windows");
++        AddProgressStep("Installing the app", "Installed the app", "CostInitialize", "InstallValidate", "InstallFiles");
++        AddProgressStep("Installing the streaming service", "Installed the streaming service",
++          "InstallServices", "SetPvMoveEngineState", "PvMoveEngineState", "SetRunInstallerMigrations", "RunInstallerMigrations");
++        if (_virtualDisplayDriverCheckBox.IsChecked == true) {
++          AddProgressStep("Adding the display driver", "Added the display driver",
++            "SetInstallVirtualDisplayDriver", "InstallVirtualDisplayDriver", "SetInstallSudovda", "InstallSudovda");
++        }
++        AddProgressStep("Letting devices through the firewall", "Let devices through the firewall", "SetPvFirewall", "PvFirewall");
++        AddProgressStep("Starting Pyrovision", "Started Pyrovision", "SetStartSvcQuiet", "StartSvcQuiet", "StartServices", "InstallFinalize");
++      }
++      var list = new StackPanel { Orientation = Orientation.Vertical, Margin = new Thickness(0, 18, 0, 0) };
++      for (var i = 0; i < _progressSteps.Count; i++) {
++        list.Children.Add(BuildProgressRow(_progressSteps[i], i == 0 ? 0 : 10));
++      }
++      body.Children.Add(list);
++
++      // No Cancel: Windows Installer finishes or rolls back by itself, and a button that can't
++      // stop it would be a dead one (Uninstall.dc.html, Progress).
++      _progressFooterText = new TextBlock {
++        FontSize = 13,
++        Foreground = PyrovisionTheme.TextHint,
++        VerticalAlignment = VerticalAlignment.Center
++      };
++      _footerLeft.Children.Add(_progressFooterText);
++      SetProgressIndex(0);
++      EndPage(title, string.Empty, null);
++    }
++
++    private void AddProgressStep(string now, string done, params string[] markers) {
++      _progressSteps.Add(new ProgressStep { Now = now, Done = done, Markers = markers });
++    }
++
++    private UIElement BuildProgressRow(ProgressStep step, double gap) {
++      var row = new StackPanel {
++        Orientation = Orientation.Horizontal,
++        Margin = new Thickness(0, gap, 0, 0)
++      };
++      step.Dot = new Grid { Width = 20, Height = 20, VerticalAlignment = VerticalAlignment.Center };
++      step.Label = new TextBlock {
++        FontSize = 15,
++        Margin = new Thickness(12, 0, 0, 0),
++        VerticalAlignment = VerticalAlignment.Center,
++        TextWrapping = TextWrapping.Wrap
++      };
++      row.Children.Add(step.Dot);
++      row.Children.Add(step.Label);
++      return row;
++    }
++
++    // Steps before index are done, the one at index runs, the rest wait. Never goes back.
++    private void SetProgressIndex(int index) {
++      if (_progressSteps.Count == 0) {
++        return;
++      }
++      index = Math.Max(0, Math.Min(index, _progressSteps.Count - 1));
++      _progressIndex = index;
++      for (var i = 0; i < _progressSteps.Count; i++) {
++        var step = _progressSteps[i];
++        step.Dot.Children.Clear();
++        if (i < index) {
++          step.Dot.Children.Add(new System.Windows.Shapes.Ellipse {
++            Fill = PyrovisionTheme.StepDoneBackground,
++            Stroke = PyrovisionTheme.StepDoneEdge,
++            StrokeThickness = 1.5
++          });
++          step.Dot.Children.Add(CreateIcon(CheckGeometry(), PyrovisionTheme.StepDoneEdge, 11, 3.5));
++          step.Label.Text = step.Done;
++          step.Label.Foreground = PyrovisionTheme.TextSecondary;
++          step.Label.FontWeight = FontWeights.Normal;
++        } else if (i == index) {
++          step.Dot.Children.Add(CreateSpinner());
++          step.Label.Text = step.Now + "…";
++          step.Label.Foreground = PyrovisionTheme.TextPrimary;
++          step.Label.FontWeight = FontWeights.Medium;
++        } else {
++          step.Dot.Children.Add(new System.Windows.Shapes.Ellipse {
++            Stroke = PyrovisionTheme.StepTodoEdge,
++            StrokeThickness = 1.5
++          });
++          step.Label.Text = step.Now;
++          step.Label.Foreground = PyrovisionTheme.TextSecondary;
++          step.Label.FontWeight = FontWeights.Normal;
++        }
++      }
++      var fraction = (index + 0.5) / _progressSteps.Count;
++      _progressDoneColumn.Width = new GridLength(fraction, GridUnitType.Star);
++      _progressLeftColumn.Width = new GridLength(1 - fraction, GridUnitType.Star);
++      if (_progressFooterText != null) {
++        _progressFooterText.Text = index == _progressSteps.Count - 1 ? "Almost done" : string.Empty;
++      }
++    }
++
++    private void ShowDonePage(InstallerResult result) {
++      var body = BeginPage(SetupPage.Done);
++      body.Children.Add(MakeBadge(true, CheckGeometry(), 28, 2.5));
++      var fresh = _installedProduct == null;
++      var help = fresh
++        ? "Open Pyrovision on your TV and choose Pair a PC. Approve it on this PC when the codes match."
++        : "Your devices connect as before.";
++      body.Children.Add(WithGap(MakeTitleBlock("Pyrovision is ready", help), 18));
++      if (fresh) {
++        // The next step is on the TV, in the same words as the Devices page.
++        var tvCard = new Border {
++          CornerRadius = new CornerRadius(16),
++          Background = PyrovisionTheme.PageCardBackground,
++          BorderBrush = PyrovisionTheme.PageCardBorder,
++          BorderThickness = new Thickness(1),
++          Padding = new Thickness(16, 14, 16, 14),
++          Margin = new Thickness(0, 18, 0, 0)
++        };
++        var tvRow = new DockPanel();
++        var tvIcon = CreateIcon(TvIconGeometry(), PyrovisionTheme.IconStroke, 40, 1.6);
++        tvIcon.Margin = new Thickness(0, 0, 14, 0);
++        tvRow.Children.Add(tvIcon);
++        var path = new TextBlock {
++          FontSize = 14,
++          Foreground = PyrovisionTheme.TextHint,
++          VerticalAlignment = VerticalAlignment.Center,
++          TextWrapping = TextWrapping.Wrap
++        };
++        path.Inlines.Add(new Run("On the TV: "));
++        path.Inlines.Add(new Run("Pyrovision") { Foreground = PyrovisionTheme.TextPrimary, FontWeight = FontWeights.SemiBold });
++        path.Inlines.Add(new Run(" › "));
++        path.Inlines.Add(new Run("Pair a PC") { Foreground = PyrovisionTheme.TextPrimary, FontWeight = FontWeights.SemiBold });
++        tvRow.Children.Add(path);
++        tvCard.Child = tvRow;
++        body.Children.Add(tvCard);
++      }
++
++      var warning = result != null && result.PartiallySucceeded;
++      var restart = result != null && result.ExitCode == 3010;
++      var message = help;
++      if (warning) {
++        message = "Some drivers didn't install. Save the report and send it to us.";
++        body.Children.Add(WithGap(MakeNote(false, message, null), 18));
++      }
++      if (restart) {
++        var restartText = "Restart the PC to finish adding the display driver.";
++        message = warning ? message : restartText;
++        body.Children.Add(WithGap(MakeNote(false, restartText, RestartIconGeometry()), warning ? 10 : 18));
++      }
++      if (result != null && !string.IsNullOrWhiteSpace(result.UserDetail)) {
++        body.Children.Add(WithGap(MakeDetail(result.UserDetail), 10));
++      }
++      Detach(_openNowCheckBox);
++      _openNowCheckBox.Margin = new Thickness(0, 22, 0, 0);
++      body.Children.Add(_openNowCheckBox);
++
++      if (warning) {
++        var warningDetail = BuildComponentFailureDetail(result.ComponentFailures);
++        if (!string.IsNullOrWhiteSpace(result.UserDetail)) {
++          warningDetail += "\n" + result.UserDetail;
++        }
++        AddFooterButton(_footerLeft, MakeButton("Save report", ButtonKind.Secondary,
++          async (sender, e) => await SaveInstallWarningSupportBundleAsync(warningDetail, result)), 0);
++      }
++      if (restart) {
++        AddFooterButton(_footerRight, MakeButton("Restart now", ButtonKind.Secondary, (sender, e) => RestartNow()));
++      }
++      var done = MakeButton("Done", ButtonKind.Primary, (sender, e) => {
++        if (_openNowCheckBox.IsChecked == true) {
++          // The install already started the app; starting it again brings its window up.
++          InstallerRunner.StartAppForSignedInUser(InstallerRunner.DefaultInstallDirectory);
++        }
++        Close();
++      });
++      done.IsDefault = true;
++      AddFooterButton(_footerRight, done);
++      EndPage("Pyrovision is ready", message, done);
++    }
++
++    // What happened, then what to do; a code ends the sentence and the details go into the
++    // report (voice.md, Errors). nothingChanged: it never started, or a first install rolled back.
++    private void ShowErrorPage(string title, string message, bool nothingChanged, bool canRetry, bool canSaveReport,
++      string primaryText, Action primaryAction) {
++      var body = BeginPage(SetupPage.Error);
++      body.Children.Add(MakeBadge(false, Geometry.Parse("M12,7 L12,13 M12,17 L12.01,17"), 28, 2.5));
++      var titleBlock = MakeTitleBlock(title, message);
++      ((TextBlock)titleBlock.Children[1]).Foreground = PyrovisionTheme.TextPrimary;
++      body.Children.Add(WithGap(titleBlock, 18));
++      if (nothingChanged) {
++        body.Children.Add(WithGap(MakeNote(true, "Nothing changed on this PC", CheckGeometry()), 18));
++      }
++
++      var close = MakeCancelButton("Close", (sender, e) => Close());
++      AddFooterButton(_footerLeft, close, 0);
++      if (canSaveReport) {
++        AddFooterButton(_footerRight, MakeButton("Save report", ButtonKind.Secondary,
++          async (sender, e) => await SaveInstallFailureSupportBundleAsync(_lastFailureDetail ?? message, _lastResult)));
++      }
++      Button primary = null;
++      if (!string.IsNullOrEmpty(primaryText) && primaryAction != null) {
++        primary = MakeButton(primaryText, ButtonKind.Primary, (sender, e) => primaryAction());
++      } else if (canRetry) {
++        primary = MakeButton("Try again", ButtonKind.Primary, async (sender, e) => {
++          if (_lastOperationWasUninstall) {
++            await RunUninstallAsync(_lastUninstallOptions);
++          } else {
++            await StartInstallAsync();
++          }
++        });
++      }
++      if (primary != null) {
++        primary.IsDefault = true;
++        AddFooterButton(_footerRight, primary);
++      }
++      EndPage(title, message, primary ?? close);
++    }
++
++    private void ShowUninstallConfirmPage() {
++      var body = BeginPage(SetupPage.UninstallConfirm);
++      body.Children.Add(MakeBadge(false,
++        Geometry.Parse("M4,7 L20,7 M10,11 L10,17 M14,11 L14,17 M6,7 L7,20 L17,20 L18,7 M9,7 L9,4 L15,4 L15,7"), 26, 2));
++      var summary = _removeDisplayDriverCheckBox.IsChecked == true
++        ? "Removes the app, the streaming service and the display driver from this PC."
++        : "Removes the app and the streaming service from this PC.";
++      body.Children.Add(WithGap(MakeTitleBlock("Uninstall Pyrovision?", summary), 18));
++      var card = MakeCard();
++      card.Margin = new Thickness(0, 18, 0, 0);
++      var stack = (StackPanel)card.Child;
++      Detach(_keepSettingsCheckBox);
++      Detach(_keepSettingsHelpText);
++      _keepSettingsCheckBox.Margin = new Thickness(0);
++      stack.Children.Add(_keepSettingsCheckBox);
++      stack.Children.Add(_keepSettingsHelpText);
++      body.Children.Add(card);
++      body.Children.Add(MakeOptionsLink(async (sender, e) => {
++        await ShowUninstallOptionsAsync();
++        if (_page == SetupPage.UninstallConfirm) {
++          ShowUninstallConfirmPage();
++        }
++      }));
++
++      // Focus starts on Cancel, as for every destructive action.
++      var cancel = MakeCancelButton("Cancel", (sender, e) => {
++        if (!_uninstallUiRequested && _installedProduct != null) {
++          ShowUpgradePage();
++        } else {
++          Close();
++        }
++      });
++      AddFooterButton(_footerRight, cancel);
++      AddFooterButton(_footerRight, MakeButton("Uninstall", ButtonKind.Danger, async (sender, e) => await RunUninstallFlow()));
++      EndPage("Uninstall Pyrovision?", summary, cancel);
++    }
++
++    private void ShowUninstallDonePage(InstallerResult result) {
++      var body = BeginPage(SetupPage.UninstallDone);
++      body.Children.Add(MakeBadge(true, CheckGeometry(), 28, 2.5));
++      var help = _lastUninstallOptions.FactoryResetAppData
++        ? "Every device will need to pair again."
++        : "Your pairings and settings are kept for a reinstall.";
++      body.Children.Add(WithGap(MakeTitleBlock("Pyrovision is uninstalled", help), 18));
++      var restart = result != null && result.ExitCode == 3010;
++      var restartText = "Restart the PC to finish removing the display driver.";
++      if (restart) {
++        body.Children.Add(WithGap(MakeNote(false, restartText, RestartIconGeometry()), 18));
++      }
++      if (result != null && !string.IsNullOrWhiteSpace(result.UserDetail)) {
++        body.Children.Add(WithGap(MakeDetail(result.UserDetail), 10));
++      }
++      // The board's "Remove them" (a second chance to remove the kept settings) would need an
++      // elevated removal after the product is gone, which setup doesn't have: not offered.
++      if (restart) {
++        // Focus starts on Later: a restart closes everything else that's open.
++        var later = MakeCancelButton("Later", (sender, e) => Close());
++        AddFooterButton(_footerRight, later);
++        AddFooterButton(_footerRight, MakeButton("Restart now", ButtonKind.Primary, (sender, e) => RestartNow()));
++        EndPage("Pyrovision is uninstalled", restartText, later);
++      } else {
++        var close = MakeButton("Close", ButtonKind.Primary, (sender, e) => Close());
++        close.IsDefault = true;
++        close.IsCancel = true;
++        AddFooterButton(_footerRight, close);
++        EndPage("Pyrovision is uninstalled", help, close);
++      }
++    }
++
++    private void ShowNotInstalledPage() {
++      var body = BeginPage(SetupPage.NotInstalled);
++      body.Children.Add(CreateMark(56, 1.8, true));
++      body.Children.Add(WithGap(MakeTitleBlock("Pyrovision isn't installed", "There's nothing to remove on this PC."), 16));
++      var close = MakeButton("Close", ButtonKind.Primary, (sender, e) => Close());
++      close.IsDefault = true;
++      close.IsCancel = true;
++      AddFooterButton(_footerRight, close);
++      EndPage("Pyrovision isn't installed", "There's nothing to remove on this PC.", close);
++    }
++
++    // ---- Flow ---------------------------------------------------------------------------
++
++    private async Task StartInstallAsync() {
++      if (_isBusy) {
++        return;
++      }
++      if (_page == SetupPage.Licence) {
++        if (_acceptLicenceCheckBox.IsChecked != true) {
++          return;
++        }
++        RememberLicenceAccepted();
++      }
++      await RunInstallFlow();
++    }
++
++    private async Task RunInstallFlow() {
++      _lastOperationWasUninstall = false;
++      _lastResult = null;
++      _lastFailureDetail = null;
++      string selectedPath = null;
++      string installPathFailureDetail = null;
++      try {
++        // Pyrovision: always Program Files\Pyrovision (owner decision, review of step 4): no
++        // custom folder, which could have a parent its users can write
++        selectedPath = NormalizeInstallPath(InstallerRunner.DefaultInstallDirectory);
++      } catch (Exception ex) {
++        installPathFailureDetail = BuildFailureDetail(ex.Message);
++      }
++      if (!string.IsNullOrWhiteSpace(installPathFailureDetail)) {
++        _lastFailureDetail = installPathFailureDetail;
++        ShowErrorPage("Setup couldn't finish", "Program Files isn't usable on this PC. Save the report and send it to us.",
++          true, false, true, null, null);
++        return;
++      }
++
++      // Pyrovision: another Sunshine-family host is never uninstalled, migrated or replaced.
++      // Refuse before anything changes, naming the host and how to remove it.
++      var otherStreamHost = InstallerRunner.FindOtherInstalledStreamHost();
++      if (otherStreamHost != null) {
++        var refusal = InstallerRunner.BuildOtherStreamHostMessage(otherStreamHost);
++        ShowErrorPage(otherStreamHost + " is installed", refusal, true, false, false,
++          "Open Settings", () => OpenExternalUrl(InstallerRunner.InstalledAppsSettingsUri));
++        return;
++      }
++
++      // Warn about low disk space but allow the user to proceed
++      var spaceWarning = CheckDiskSpace(selectedPath);
++      if (spaceWarning != null) {
++        var proceed = await ShowOverlayConfirmAsync("Low disk space", spaceWarning, "Install anyway", "Cancel", false);
++        if (!proceed) {
++          return;
++        }
++      }
++
++      await RunOperationAsync(async () => {
++        var installVirtualDisplayDriver = ShouldInstallVirtualDisplayDriver();
++        var installVirtualGamepadDriver = ShouldInstallVirtualGamepadDriver();
++        var installUsbIpTransport = ShouldInstallUsbIpTransport();
++        _arguments.InstallDisplayDriversRequested = _virtualDisplayDriverCheckBox.IsChecked == true;
++        InstallerRunner.ApplySelectedGamepadTrust(_arguments, _payloadMsiInfo, installVirtualGamepadDriver);
++        return await Task.Run(() => InstallerRunner.RunInteractiveInstall(
++          _arguments,
++          selectedPath,
++          installVirtualDisplayDriver,
++          installVirtualGamepadDriver,
++          installUsbIpTransport,
++          false));
++      }, "Install", "Installing Pyrovision…", "Pyrovision is ready");
++    }
++
++    private bool ShouldInstallVirtualDisplayDriver() {
++      return _fallbackDisplayDriverRadio.IsChecked != true;
++    }
++
++    private bool ShouldInstallVirtualGamepadDriver() {
++      return _showInstallVirtualGamepadOption && _virtualGamepadDriverCheckBox.IsChecked == true;
++    }
++
++    private bool ShouldInstallUsbIpTransport() {
++      return _showInstallUsbIpTransportOption && _usbIpTransportCheckBox.IsChecked == true;
++    }
++
++    private async Task RunUninstallFlow() {
++      if (_installedProduct == null) {
++        ShowNotInstalledPage();
++        return;
++      }
++      await RunUninstallAsync(new UninstallOptions {
++        RemoveVirtualDisplayDriver = _removeDisplayDriverCheckBox.IsChecked == true,
++        RemoveVirtualGamepadDriver = _removeGamepadDriverCheckBox.IsChecked == true,
++        // Keep my pairings and settings unchecked: FACTORYRESET=1 (UninstallInstalledProducts).
++        FactoryResetAppData = _keepSettingsCheckBox.IsChecked != true
++      });
++    }
++
++    private async Task RunUninstallAsync(UninstallOptions uninstallOptions) {
++      if (_isBusy) {
++        return;
++      }
++      _lastOperationWasUninstall = true;
++      _lastUninstallOptions = uninstallOptions;
++      _lastResult = null;
++      _lastFailureDetail = null;
++      await RunOperationAsync(
++        () => Task.Run(() => InstallerRunner.RunInteractiveUninstall(
++          _arguments,
++          uninstallOptions.FactoryResetAppData,
++          uninstallOptions.RemoveVirtualDisplayDriver,
++          removeVirtualGamepadDriver: uninstallOptions.RemoveVirtualGamepadDriver)),
++        "Uninstall",
++        "Uninstalling Pyrovision…",
++        "Pyrovision is uninstalled");
++    }
++
++    // Runs the install or uninstall with the progress page up, then shows where it ended:
++    // done, done with a restart, nothing to remove, or the error page. ProcessExitCode is set as
++    // before (0 on success, the result's code otherwise).
++    private async Task RunOperationAsync(Func<Task<InstallerResult>> actionFactory, string actionLabel, string inProgressText, string successText) {
++      var uninstall = string.Equals(actionLabel, "Uninstall", StringComparison.OrdinalIgnoreCase);
++      _lastOperationWasUninstall = uninstall;
++      SetBusyState(true);
++      ShowProgressPage(uninstall);
++      StartProgressWatch(uninstall);
++      InstallerResult result = null;
++      Exception failure = null;
++      try {
++        result = await actionFactory();
++      } catch (Exception ex) {
++        failure = ex;
++      } finally {
++        StopProgressWatch();
++        SetBusyState(false);
++      }
++
++      if (failure != null || result == null) {
++        ProcessExitCode = 1;
++        _lastFailureDetail = BuildFailureDetail(failure == null ? null : failure.Message);
++        _lastResult = new InstallerResult {
++          Operation = uninstall ? InstallerOperation.Uninstall : InstallerOperation.Install,
++          ExitCode = 1,
++          Message = _lastFailureDetail
++        };
++        ShowErrorPage(uninstall ? "Uninstall couldn't finish" : "Setup couldn't finish",
++          "Setup stopped unexpectedly. Save the report and send it to us.", false, true, true, null, null);
++        return;
++      }
++
++      _lastResult = result;
++      if (result.InstallDeferredForRestart) {
++        ProcessExitCode = result.ExitCode;
++        _lastFailureDetail = string.IsNullOrWhiteSpace(result.Message)
++          ? "Windows must restart before Pyrovision can be installed."
++          : result.Message;
++        if (!string.IsNullOrWhiteSpace(result.UserDetail)) {
++          _lastFailureDetail += "\n" + result.UserDetail;
++        }
++        ShowErrorPage("Setup couldn't finish", "Restart the PC, then run setup again.", false, false, true,
++          "Restart now", RestartNow);
++        return;
++      }
++      if (result.Succeeded) {
++        ProcessExitCode = 0;
++        if (uninstall) {
++          ShowUninstallDonePage(result);
++        } else {
++          ShowDonePage(result);
++        }
++        return;
++      }
++
++      if (uninstall && result.ExitCode == 1605) {
++        ProcessExitCode = 0;
++        ShowNotInstalledPage();
++        return;
++      }
++
++      ProcessExitCode = result.ExitCode;
++      _lastFailureDetail = BuildFailureDetail(result.Message);
++      var started = result.ExitCode != 1223 && result.ExitCode != 1618 && result.ExitCode != 1602;
++      ShowErrorPage(
++        uninstall ? "Uninstall couldn't finish" : "Setup couldn't finish",
++        DescribeFailure(result.ExitCode, uninstall),
++        !uninstall && (!started || _installedProduct == null),
++        true,
++        true,
++        null,
++        null);
++    }
++
++    // The error line for an exit code (voice.md: what happened, what to do, then the code).
++    private static string DescribeFailure(int exitCode, bool uninstall) {
++      switch (exitCode) {
++        case 1618:
++          return "Windows is installing something else. Wait until it's done, then try again (code 1618).";
++        case 1223:
++          return "Windows didn't get approval. Try again and choose Yes (code 1223).";
++        case 1602:
++          return "Windows Installer was stopped. Try again when you're ready (code 1602).";
++        default:
++          return (uninstall ? "Pyrovision couldn't be removed." : "Pyrovision couldn't be installed.")
++            + " Save the report and send it to us (code " + exitCode + ").";
++      }
++    }
++
++    // ---- Progress from the MSI log --------------------------------------------------------
++    // The install runs in an elevated copy of this EXE; its MSI log (vibeshine_install_*.log or
++    // vibeshine_uninstall_remove_*.log in %TEMP%) is read here, only read, to move the step list
++    // on. When it can't be read (another account approved the prompt, so another %TEMP%), the
++    // list stays on its first step until the result comes.
++
++    private readonly HashSet<string> _progressSeenMarkers = new HashSet<string>(StringComparer.Ordinal);
++
++    private void StartProgressWatch(bool uninstall) {
++      StopProgressWatch();
++      _progressStartUtc = DateTime.UtcNow.AddSeconds(-2);
++      _progressLogPattern = uninstall ? "vibeshine_uninstall_*.log" : "vibeshine_install_*.log";
++      _progressLogPath = null;
++      _progressLogOffset = 0;
++      _progressLogEncoding = null;
++      _progressLogTail = string.Empty;
++      _progressSeenMarkers.Clear();
++      _progressTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
++      _progressTimer.Tick += ProgressTimerTick;
++      _progressTimer.Start();
++    }
++
++    private void StopProgressWatch() {
++      if (_progressTimer == null) {
++        return;
++      }
++      _progressTimer.Stop();
++      _progressTimer.Tick -= ProgressTimerTick;
++      _progressTimer = null;
++    }
++
++    private async void ProgressTimerTick(object sender, EventArgs e) {
++      if (_progressPollBusy || _progressTimer == null) {
++        return;
++      }
++      _progressPollBusy = true;
++      try {
++        var reached = await Task.Run(() => PollProgressLog());
++        if (_progressTimer != null && _page == SetupPage.Progress && reached > _progressIndex) {
++          SetProgressIndex(reached);
++        }
++      } catch {
++      } finally {
++        _progressPollBusy = false;
++      }
++    }
++
++    private int PollProgressLog() {
++      var newest = FindProgressLog();
++      if (newest == null) {
++        return 0;
++      }
++      if (!string.Equals(newest, _progressLogPath, StringComparison.OrdinalIgnoreCase)) {
++        _progressLogPath = newest;
++        _progressLogOffset = 0;
++        _progressLogEncoding = null;
++        _progressLogTail = string.Empty;
++      }
++      using (var stream = new FileStream(_progressLogPath, FileMode.Open, FileAccess.Read,
++        FileShare.ReadWrite | FileShare.Delete)) {
++        if (stream.Length > _progressLogOffset) {
++          stream.Seek(_progressLogOffset, SeekOrigin.Begin);
++          var buffer = new byte[Math.Min(stream.Length - _progressLogOffset, 4L * 1024 * 1024)];
++          var read = stream.Read(buffer, 0, buffer.Length);
++          var start = 0;
++          if (_progressLogEncoding == null) {
++            if (read >= 2 && buffer[0] == 0xFF && buffer[1] == 0xFE) {
++              _progressLogEncoding = Encoding.Unicode;
++              start = 2;
++            } else if (read >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF) {
++              _progressLogEncoding = Encoding.UTF8;
++              start = 3;
++            } else if (read >= 2 && buffer[1] == 0) {
++              _progressLogEncoding = Encoding.Unicode;
++            } else {
++              _progressLogEncoding = Encoding.Default;
++            }
++          }
++          var usable = read - start;
++          if (_progressLogEncoding == Encoding.Unicode) {
++            usable -= usable % 2;
++          }
++          if (usable > 0) {
++            var text = _progressLogTail + _progressLogEncoding.GetString(buffer, start, usable);
++            foreach (var step in _progressSteps) {
++              foreach (var marker in step.Markers) {
++                if (text.IndexOf("Name=" + marker + ",", StringComparison.Ordinal) >= 0
++                  || text.IndexOf(": " + marker + ".", StringComparison.Ordinal) >= 0) {
++                  _progressSeenMarkers.Add(marker);
++                }
++              }
++            }
++            _progressLogTail = text.Length > 256 ? text.Substring(text.Length - 256) : text;
++          }
++          _progressLogOffset += start + Math.Max(usable, 0);
++        }
++      }
++      // A log means Windows approved and Windows Installer started: the first step is done.
++      var reached = _lastOperationWasUninstall ? 0 : 1;
++      for (var i = 0; i < _progressSteps.Count; i++) {
++        foreach (var marker in _progressSteps[i].Markers) {
++          if (_progressSeenMarkers.Contains(marker)) {
++            reached = Math.Max(reached, i);
++          }
++        }
++      }
++      return reached;
++    }
++
++    private string FindProgressLog() {
++      try {
++        var temp = Path.GetTempPath();
++        string newest = null;
++        var newestTime = DateTime.MinValue;
++        foreach (var path in Directory.GetFiles(temp, _progressLogPattern, SearchOption.TopDirectoryOnly)) {
++          var name = Path.GetFileName(path) ?? string.Empty;
++          // Setup's own removal of an earlier install writes *_remove_* logs: not this step list.
++          if (!_lastOperationWasUninstall && name.IndexOf("_remove", StringComparison.OrdinalIgnoreCase) >= 0) {
++            continue;
++          }
++          var written = File.GetLastWriteTimeUtc(path);
++          if (written >= _progressStartUtc && written > newestTime) {
++            newest = path;
++            newestTime = written;
++          }
++        }
++        return newest;
++      } catch {
++        return null;
++      }
++    }
++
++    // ---- State ----------------------------------------------------------------------------
++
++    private void SetBusyState(bool busy) {
++      _isBusy = busy;
++      _titleCloseButton.IsEnabled = !busy;
++      _titleCloseButton.Opacity = busy ? 0.6 : 1.0;
++      UpdateInstallButtonState();
++      UpdateDriverOptionsState();
++    }
++
++    private void UpdateKeepSettingsHelp() {
++      _keepSettingsHelpText.Text = _keepSettingsCheckBox.IsChecked == true
++        ? "Reinstall later and your devices connect without pairing again."
++        : "Every device will need to pair again.";
++    }
++
++    private void UpdateInstallButtonState() {
++      if (_installPrimaryButton != null) {
++        _installPrimaryButton.IsEnabled = !_isBusy && _acceptLicenceCheckBox.IsChecked == true;
++      }
++    }
++
++    private void UpdateDriverOptionsState() {
++      var displayOn = !_isBusy && _virtualDisplayDriverCheckBox.IsChecked == true;
++      _standardDisplayDriverRadio.IsEnabled = displayOn;
++      _fallbackDisplayDriverRadio.IsEnabled = displayOn;
++      _virtualDisplayDriverCheckBox.IsEnabled = !_isBusy;
++      _virtualGamepadDriverCheckBox.IsEnabled = !_isBusy && _showInstallVirtualGamepadOption;
++      _usbIpTransportCheckBox.IsEnabled = !_isBusy && _showInstallUsbIpTransportOption;
++    }
++
++    private async Task ShowDriverOptionsAsync() {
++      await ShowOverlayAsync(
++        "Driver options",
++        "Pyrovision adds these drivers. Change them only if one doesn't work on this PC.",
++        "Done",
++        string.Empty,
++        false,
++        content => content.Children.Add(_driverOptionsPanel),
++        0);
++    }
++
++    private async Task ShowUninstallOptionsAsync() {
++      await ShowOverlayAsync(
++        "Driver options",
++        "Uninstall removes the drivers Pyrovision added. Keep one only if another program needs it.",
++        "Done",
++        string.Empty,
++        false,
++        content => content.Children.Add(_uninstallOptionsPanel),
++        0);
++    }
++
++    private string GetInstalledVersionText() {
++      if (_installedProduct == null || _installedProduct.Version == null) {
++        return "Earlier version";
++      }
++      var version = _installedProduct.Version;
++      return version.Build >= 0 ? version.ToString(3) : version.ToString();
++    }
++
++    private void RestartNow() {
++      try {
++        var shutdown = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "shutdown.exe");
++        Process.Start(new ProcessStartInfo(shutdown, "/r /t 0") {
++          UseShellExecute = false,
++          CreateNoWindow = true
++        });
++      } catch {
++        return;
++      }
++      Close();
++    }
++
++    // The app's licence was accepted before, by this account, for this exact text: an update
++    // skips the licence page unless the text changed.
++    private bool LicenceNeedsAcceptance() {
++      try {
++        using (var key = Registry.CurrentUser.OpenSubKey(SetupStateKey)) {
++          var accepted = key == null ? null : key.GetValue(AcceptedLicenceValue) as string;
++          return !string.Equals(accepted, AppLicenceFingerprint(), StringComparison.OrdinalIgnoreCase);
++        }
++      } catch {
++        return true;
++      }
++    }
++
++    private void RememberLicenceAccepted() {
++      try {
++        using (var key = Registry.CurrentUser.CreateSubKey(SetupStateKey)) {
++          if (key != null) {
++            key.SetValue(AcceptedLicenceValue, AppLicenceFingerprint(), RegistryValueKind.String);
++          }
++        }
++      } catch {
++      }
++    }
++
++    private string AppLicenceFingerprint() {
++      using (var sha = SHA256.Create()) {
++        var hash = sha.ComputeHash(Encoding.UTF8.GetBytes(_appLicenseText ?? string.Empty));
++        return BitConverter.ToString(hash).Replace("-", string.Empty);
++      }
++    }
++
++    // ---- Building blocks (Installer.dc.html classes in brackets) ----------------------------
++
++    // Focus (.pv-btn:focus-visible): a 3 px bubblegum ring outside the control, keyboard only.
++    private static Style CreateFocusRingStyle(double radius, double offset) {
++      var ring = new FrameworkElementFactory(typeof(Border));
++      ring.SetValue(Border.BorderBrushProperty, PyrovisionTheme.FocusRing);
++      ring.SetValue(Border.BorderThicknessProperty, new Thickness(3));
++      ring.SetValue(Border.CornerRadiusProperty, new CornerRadius(radius));
++      ring.SetValue(FrameworkElement.MarginProperty, new Thickness(-offset));
++      ring.SetValue(UIElement.SnapsToDevicePixelsProperty, true);
++      var template = new ControlTemplate(typeof(Control)) { VisualTree = ring };
++      var style = new Style(typeof(Control));
++      style.Setters.Add(new Setter(Control.TemplateProperty, template));
++      style.Seal();
++      return style;
++    }
++
++    // Buttons (.pv-btn, .primary, .danger, .small, .link).
++    private static Button MakeButton(string text, ButtonKind kind, RoutedEventHandler click) {
++      var button = new Button {
++        Content = text,
++        FontSize = 15,
++        FontWeight = FontWeights.SemiBold,
++        Padding = new Thickness(18, 0, 18, 0),
++        MinHeight = 40,
++        MinWidth = 88,
++        HorizontalContentAlignment = HorizontalAlignment.Center,
++        VerticalContentAlignment = VerticalAlignment.Center,
++        Background = PyrovisionTheme.ButtonBackground,
++        Foreground = PyrovisionTheme.ButtonText,
++        BorderBrush = PyrovisionTheme.ButtonBorder,
++        BorderThickness = new Thickness(1)
++      };
++      double radius = 12;
++      Brush hover = PyrovisionTheme.ButtonHoverBackground;
++      var disabledLook = false;
++      switch (kind) {
++        case ButtonKind.Primary:
++          button.Background = PyrovisionTheme.PrimaryGradient;
++          button.Foreground = PyrovisionTheme.PrimaryText;
++          button.BorderThickness = new Thickness(0);
++          hover = null;
++          disabledLook = true;
++          break;
++        case ButtonKind.Danger:
++          button.Foreground = PyrovisionTheme.DangerOutlineText;
++          break;
++        case ButtonKind.Small:
++          button.FontSize = 13;
++          button.Padding = new Thickness(12, 0, 12, 0);
++          button.MinHeight = 30;
++          button.MinWidth = 0;
++          radius = 10;
++          break;
++        case ButtonKind.Link:
++          button.Background = Brushes.Transparent;
++          button.BorderThickness = new Thickness(0);
++          button.Foreground = PyrovisionTheme.LinkText;
++          button.FontSize = 14;
++          button.FontWeight = FontWeights.Medium;
++          button.Padding = new Thickness(4, 6, 4, 6);
++          button.MinHeight = 0;
++          button.MinWidth = 0;
++          radius = 8;
++          hover = null;
++          break;
++      }
++      button.Template = CreateButtonTemplate(radius, hover, disabledLook, kind == ButtonKind.Link);
+       button.OverridesDefaultStyle = true;
+-      button.Template = CreateFlatButtonTemplate(cornerRadius);
+-      button.FocusVisualStyle = null;
++      button.FocusVisualStyle = FocusRingStyle;
+       button.Cursor = Cursors.Hand;
++      if (click != null) {
++        button.Click += click;
++      }
++      return button;
+     }
+ 
+-    private static ControlTemplate CreateFlatButtonTemplate(double cornerRadius) {
++    private static ControlTemplate CreateButtonTemplate(double cornerRadius, Brush hoverBackground, bool primaryDisabledLook, bool fadeOnHover) {
+       var border = new FrameworkElementFactory(typeof(Border));
++      border.Name = "Bd";
+       border.SetValue(Border.CornerRadiusProperty, new CornerRadius(cornerRadius));
+       border.SetValue(Border.SnapsToDevicePixelsProperty, true);
+       border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+@@ -965,6 +1649,17 @@ namespace VibepolloInstaller {
+       var template = new ControlTemplate(typeof(Button));
+       template.VisualTree = border;
+ 
++      if (hoverBackground != null) {
++        var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
++        hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, hoverBackground, "Bd"));
++        template.Triggers.Add(hoverTrigger);
++      }
++      if (fadeOnHover) {
++        var fadeTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
++        fadeTrigger.Setters.Add(new Setter(UIElement.OpacityProperty, 0.85));
++        template.Triggers.Add(fadeTrigger);
++      }
++
+       var pressedTrigger = new Trigger {
+         Property = Button.IsPressedProperty,
+         Value = true
+@@ -976,12 +1671,464 @@ namespace VibepolloInstaller {
+         Property = UIElement.IsEnabledProperty,
+         Value = false
+       };
+-      disabledTrigger.Setters.Add(new Setter(UIElement.OpacityProperty, 0.58));
++      if (primaryDisabledLook) {
++        // .pv-btn.primary:disabled: a raised panel with an edge and faint text.
++        disabledTrigger.Setters.Add(new Setter(Border.BackgroundProperty, PyrovisionTheme.PrimaryDisabledBackground, "Bd"));
++        disabledTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, PyrovisionTheme.PrimaryDisabledBorder, "Bd"));
++        disabledTrigger.Setters.Add(new Setter(Border.BorderThicknessProperty, new Thickness(1), "Bd"));
++        disabledTrigger.Setters.Add(new Setter(Control.ForegroundProperty, PyrovisionTheme.PrimaryDisabledText));
++      } else {
++        disabledTrigger.Setters.Add(new Setter(UIElement.OpacityProperty, 0.58));
++      }
+       template.Triggers.Add(disabledTrigger);
+-
+       return template;
+     }
+ 
++    private static Button MakeCancelButton(string text, RoutedEventHandler click) {
++      var button = MakeButton(text, ButtonKind.Secondary, click);
++      button.IsCancel = true;
++      return button;
++    }
++
++    private static void AddFooterButton(StackPanel row, Button button) {
++      AddFooterButton(row, button, 10);
++    }
++
++    private static void AddFooterButton(StackPanel row, Button button, double gap) {
++      button.Margin = new Thickness(row.Children.Count == 0 ? 0 : gap, 0, 0, 0);
++      row.Children.Add(button);
++    }
++
++    private static Button CreateTitleButton(Geometry glyph, string toolTip) {
++      var button = new Button {
++        Content = CreateIcon(glyph, PyrovisionTheme.TitleBarGlyph, 14, 2),
++        Width = 32,
++        Height = 28,
++        Background = Brushes.Transparent,
++        Foreground = PyrovisionTheme.TitleBarGlyph,
++        BorderBrush = Brushes.Transparent,
++        BorderThickness = new Thickness(0),
++        ToolTip = toolTip,
++        IsTabStop = false,
++        HorizontalContentAlignment = HorizontalAlignment.Center,
++        VerticalContentAlignment = VerticalAlignment.Center
++      };
++      System.Windows.Automation.AutomationProperties.SetName(button, toolTip);
++      button.Template = CreateButtonTemplate(8, null, false, false);
++      button.OverridesDefaultStyle = true;
++      button.FocusVisualStyle = null;
++      return button;
++    }
++
++    // Check box and radio button (.su-chk, .su-box): a 20 px sink well with a hover-edge border;
++    // when on, it fills bubblegum with a dark tick (a dot for a radio button).
++    private static CheckBox MakeCheckBox(string text, bool isChecked) {
++      var box = new CheckBox {
++        IsChecked = isChecked,
++        Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap },
++        FontSize = 15,
++        Foreground = PyrovisionTheme.TextPrimary,
++        Cursor = Cursors.Hand,
++        FocusVisualStyle = ToggleFocusRingStyle,
++        HorizontalAlignment = HorizontalAlignment.Left
++      };
++      box.Template = CreateToggleTemplate(typeof(CheckBox), false);
++      box.OverridesDefaultStyle = true;
++      return box;
++    }
++
++    private static RadioButton MakeRadioButton(string text, bool isChecked) {
++      var radio = new RadioButton {
++        IsChecked = isChecked,
++        GroupName = "PyrovisionDisplayDriver",
++        Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap },
++        FontSize = 15,
++        Foreground = PyrovisionTheme.TextPrimary,
++        Cursor = Cursors.Hand,
++        FocusVisualStyle = ToggleFocusRingStyle,
++        HorizontalAlignment = HorizontalAlignment.Left
++      };
++      radio.Template = CreateToggleTemplate(typeof(RadioButton), true);
++      radio.OverridesDefaultStyle = true;
++      return radio;
++    }
++
++    private static ControlTemplate CreateToggleTemplate(Type type, bool round) {
++      var dock = new FrameworkElementFactory(typeof(DockPanel));
++      dock.SetValue(Panel.BackgroundProperty, Brushes.Transparent);
++      dock.SetValue(DockPanel.LastChildFillProperty, true);
++
++      var box = new FrameworkElementFactory(typeof(Border));
++      box.Name = "Box";
++      box.SetValue(DockPanel.DockProperty, Dock.Left);
++      box.SetValue(FrameworkElement.WidthProperty, 20.0);
++      box.SetValue(FrameworkElement.HeightProperty, 20.0);
++      box.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Top);
++      box.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 1, 10, 0));
++      box.SetValue(Border.CornerRadiusProperty, new CornerRadius(round ? 10 : 6));
++      box.SetValue(Border.BorderThicknessProperty, new Thickness(1.5));
++      box.SetValue(Border.BackgroundProperty, PyrovisionTheme.ToggleBackground);
++      box.SetValue(Border.BorderBrushProperty, PyrovisionTheme.ToggleBorder);
++
++      FrameworkElementFactory mark;
++      if (round) {
++        mark = new FrameworkElementFactory(typeof(System.Windows.Shapes.Ellipse));
++        mark.SetValue(FrameworkElement.WidthProperty, 8.0);
++        mark.SetValue(FrameworkElement.HeightProperty, 8.0);
++        mark.SetValue(System.Windows.Shapes.Shape.FillProperty, PyrovisionTheme.ToggleMark);
++      } else {
++        // The board's 13 px tick (its 24-unit path at 0.54), centred in the 17 px inner box.
++        mark = new FrameworkElementFactory(typeof(System.Windows.Shapes.Path));
++        mark.SetValue(System.Windows.Shapes.Path.DataProperty, Geometry.Parse("M4.7,8.5 L7.4,11.2 L12.3,5.8"));
++        mark.SetValue(System.Windows.Shapes.Shape.StrokeProperty, PyrovisionTheme.ToggleMark);
++        mark.SetValue(System.Windows.Shapes.Shape.StrokeThicknessProperty, 1.9);
++        mark.SetValue(System.Windows.Shapes.Shape.StrokeStartLineCapProperty, PenLineCap.Round);
++        mark.SetValue(System.Windows.Shapes.Shape.StrokeEndLineCapProperty, PenLineCap.Round);
++        mark.SetValue(System.Windows.Shapes.Shape.StrokeLineJoinProperty, PenLineJoin.Round);
++      }
++      mark.Name = "Mark";
++      mark.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
++      mark.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
++      mark.SetValue(UIElement.VisibilityProperty, Visibility.Collapsed);
++      box.AppendChild(mark);
++      dock.AppendChild(box);
++
++      var content = new FrameworkElementFactory(typeof(ContentPresenter));
++      content.SetValue(ContentPresenter.RecognizesAccessKeyProperty, true);
++      content.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
++      content.SetValue(ContentPresenter.ContentProperty, new TemplateBindingExtension(ContentControl.ContentProperty));
++      dock.AppendChild(content);
++
++      var template = new ControlTemplate(type) { VisualTree = dock };
++      var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
++      hoverTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, PyrovisionTheme.ToggleOnBackground, "Box"));
++      template.Triggers.Add(hoverTrigger);
++      var checkedTrigger = new Trigger { Property = System.Windows.Controls.Primitives.ToggleButton.IsCheckedProperty, Value = true };
++      checkedTrigger.Setters.Add(new Setter(Border.BackgroundProperty, PyrovisionTheme.ToggleOnBackground, "Box"));
++      checkedTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, PyrovisionTheme.ToggleOnBackground, "Box"));
++      checkedTrigger.Setters.Add(new Setter(UIElement.VisibilityProperty, Visibility.Visible, "Mark"));
++      template.Triggers.Add(checkedTrigger);
++      var disabledTrigger = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
++      disabledTrigger.Setters.Add(new Setter(UIElement.OpacityProperty, 0.58));
++      template.Triggers.Add(disabledTrigger);
++      return template;
++    }
++
++    // Text (.su-title 24/600, .su-help 15 soft, hints 13-14 muted).
++    private static TextBlock MakeTitle(string text) {
++      return new TextBlock {
++        Text = text,
++        FontSize = 24,
++        FontWeight = FontWeights.SemiBold,
++        Foreground = PyrovisionTheme.TextPrimary,
++        TextWrapping = TextWrapping.Wrap
++      };
++    }
++
++    private static TextBlock MakeHelp(string text) {
++      return new TextBlock {
++        Text = text,
++        FontSize = 15,
++        LineHeight = 22,
++        Foreground = PyrovisionTheme.TextSecondary,
++        TextWrapping = TextWrapping.Wrap
++      };
++    }
++
++    private static StackPanel MakeTitleBlock(string title, string help) {
++      var block = new StackPanel { Orientation = Orientation.Vertical };
++      block.Children.Add(MakeTitle(title));
++      var helpText = MakeHelp(help);
++      helpText.Margin = new Thickness(0, 6, 0, 0);
++      block.Children.Add(helpText);
++      return block;
++    }
++
++    private static TextBlock MakeDetail(string text) {
++      return new TextBlock {
++        Text = text,
++        FontSize = 13,
++        Foreground = PyrovisionTheme.TextHint,
++        TextWrapping = TextWrapping.Wrap
++      };
++    }
++
++    private static FrameworkElement WithGap(FrameworkElement element, double gap) {
++      var margin = element.Margin;
++      element.Margin = new Thickness(margin.Left, gap, margin.Right, margin.Bottom);
++      return element;
++    }
++
++    private static void Detach(FrameworkElement element) {
++      var panel = element.Parent as Panel;
++      if (panel != null) {
++        panel.Children.Remove(element);
++      }
++    }
++
++    // .su-row: an icon and a fact.
++    private static FrameworkElement MakeIconRow(Geometry icon, string text) {
++      var row = new StackPanel { Orientation = Orientation.Horizontal };
++      var glyph = CreateIcon(icon, PyrovisionTheme.TextSecondary, 18, 2);
++      glyph.Margin = new Thickness(0, 0, 10, 0);
++      glyph.VerticalAlignment = VerticalAlignment.Center;
++      row.Children.Add(glyph);
++      row.Children.Add(new TextBlock {
++        Text = text,
++        FontSize = 15,
++        Foreground = PyrovisionTheme.TextSecondary,
++        VerticalAlignment = VerticalAlignment.Center
++      });
++      return row;
++    }
++
++    private static Button MakeOptionsLink(RoutedEventHandler click) {
++      var link = MakeButton("Driver options", ButtonKind.Link, click);
++      link.HorizontalAlignment = HorizontalAlignment.Left;
++      link.Margin = new Thickness(-4, 12, 0, 0);
++      return link;
++    }
++
++    // .su-card: panel dim, mid edge, 16 px corners.
++    private static Border MakeCard() {
++      return new Border {
++        CornerRadius = new CornerRadius(16),
++        Background = PyrovisionTheme.PageCardBackground,
++        BorderBrush = PyrovisionTheme.PageCardBorder,
++        BorderThickness = new Thickness(1),
++        Padding = new Thickness(16, 12, 16, 12),
++        Child = new StackPanel { Orientation = Orientation.Vertical }
++      };
++    }
++
++    private static UIElement MakeCardHeader(string name, UIElement tag) {
++      var header = new DockPanel { LastChildFill = true };
++      DockPanel.SetDock(tag, Dock.Right);
++      header.Children.Add(tag);
++      header.Children.Add(new TextBlock {
++        Text = name,
++        FontSize = 16,
++        FontWeight = FontWeights.SemiBold,
++        Foreground = PyrovisionTheme.TextPrimary,
++        VerticalAlignment = VerticalAlignment.Center,
++        TextWrapping = TextWrapping.Wrap,
++        Margin = new Thickness(0, 0, 8, 0)
++      });
++      return header;
++    }
++
++    private static TextBlock MakeCardText(string text) {
++      return new TextBlock {
++        Text = text,
++        FontSize = 14,
++        LineHeight = 20,
++        Foreground = PyrovisionTheme.TextSecondary,
++        TextWrapping = TextWrapping.Wrap,
++        Margin = new Thickness(0, 6, 0, 0)
++      };
++    }
++
++    // .su-tag: a pill; mint on a green edge for the open-source one.
++    private static UIElement MakeTag(string text, bool openSource) {
++      return new Border {
++        CornerRadius = new CornerRadius(999),
++        BorderThickness = new Thickness(1),
++        BorderBrush = openSource ? PyrovisionTheme.OpenSourceTagBorder : PyrovisionTheme.TagBorder,
++        Padding = new Thickness(10, 3, 10, 3),
++        VerticalAlignment = VerticalAlignment.Center,
++        Child = new TextBlock {
++          Text = text,
++          FontSize = 12,
++          FontWeight = FontWeights.SemiBold,
++          Foreground = openSource ? PyrovisionTheme.OpenSourceTagText : PyrovisionTheme.TagText
++        }
++      };
++    }
++
++    private static FrameworkElement MakeVersionCard(string label, string version, bool isNew) {
++      var stack = new StackPanel { Orientation = Orientation.Vertical };
++      stack.Children.Add(new TextBlock { Text = label, FontSize = 13, Foreground = PyrovisionTheme.TextHint });
++      stack.Children.Add(new TextBlock {
++        Text = version,
++        FontSize = 18,
++        FontWeight = FontWeights.SemiBold,
++        Foreground = isNew ? PyrovisionTheme.VersionNewText : PyrovisionTheme.TextPrimary,
++        Margin = new Thickness(0, 2, 0, 0),
++        TextTrimming = TextTrimming.CharacterEllipsis
++      });
++      return new Border {
++        CornerRadius = new CornerRadius(14),
++        Background = PyrovisionTheme.PageCardBackground,
++        BorderBrush = isNew ? PyrovisionTheme.VersionNewBorder : PyrovisionTheme.PageCardBorder,
++        BorderThickness = new Thickness(1),
++        Padding = new Thickness(14, 10, 14, 10),
++        Child = stack
++      };
++    }
++
++    // The 56 px status badge: green check on a green tint, or a red glyph on a red tint.
++    private static FrameworkElement MakeBadge(bool success, Geometry glyph, double size, double stroke) {
++      var badge = new Border {
++        Width = 56,
++        Height = 56,
++        CornerRadius = new CornerRadius(18),
++        BorderThickness = new Thickness(1),
++        Background = success ? PyrovisionTheme.SuccessBadgeBackground : PyrovisionTheme.DangerBadgeBackground,
++        BorderBrush = success ? PyrovisionTheme.SuccessBadgeBorder : PyrovisionTheme.DangerBadgeBorder,
++        HorizontalAlignment = HorizontalAlignment.Left
++      };
++      var icon = CreateIcon(glyph, success ? PyrovisionTheme.SuccessGlyph : PyrovisionTheme.DangerGlyph, size, stroke);
++      icon.HorizontalAlignment = HorizontalAlignment.Center;
++      icon.VerticalAlignment = VerticalAlignment.Center;
++      badge.Child = icon;
++      return badge;
++    }
++
++    // .su-note: amber (heads-up) or green (reassurance), an icon and one line.
++    private static FrameworkElement MakeNote(bool green, string text, Geometry glyph) {
++      var row = new DockPanel { LastChildFill = true };
++      var icon = CreateIcon(glyph ?? TvIconGeometry(), green ? PyrovisionTheme.SuccessGlyph : PyrovisionTheme.WarningGlyph, 18, green ? 2.5 : 2);
++      icon.Margin = new Thickness(0, 1, 10, 0);
++      icon.VerticalAlignment = VerticalAlignment.Top;
++      DockPanel.SetDock(icon, Dock.Left);
++      row.Children.Add(icon);
++      row.Children.Add(new TextBlock {
++        Text = text,
++        FontSize = 14,
++        LineHeight = 20,
++        Foreground = PyrovisionTheme.TextPrimary,
++        TextWrapping = TextWrapping.Wrap
++      });
++      return new Border {
++        CornerRadius = new CornerRadius(14),
++        Padding = new Thickness(14, 12, 14, 12),
++        BorderThickness = new Thickness(1),
++        Background = green ? PyrovisionTheme.SuccessNoteBackground : PyrovisionTheme.WarningNoteBackground,
++        BorderBrush = green ? PyrovisionTheme.SuccessNoteBorder : PyrovisionTheme.WarningNoteBorder,
++        Child = row
++      };
++    }
++
++    // A section of the driver-options dialog.
++    private static StackPanel MakeOptionSection(string title, bool first) {
++      var section = new StackPanel {
++        Orientation = Orientation.Vertical,
++        Margin = new Thickness(0, first ? 4 : 18, 0, 0)
++      };
++      section.Children.Add(new TextBlock {
++        Text = title,
++        FontSize = 15,
++        FontWeight = FontWeights.SemiBold,
++        Foreground = PyrovisionTheme.TextPrimary,
++        Margin = new Thickness(0, 0, 0, 8)
++      });
++      return section;
++    }
++
++    private static TextBlock MakeOptionHint(string text) {
++      return new TextBlock {
++        Text = text,
++        FontSize = 13,
++        LineHeight = 19,
++        Foreground = PyrovisionTheme.TextHint,
++        TextWrapping = TextWrapping.Wrap,
++        Margin = new Thickness(0, 8, 0, 0)
++      };
++    }
++
++    // The mark: a flame (bubblegum) with a goggle lens (peach), drawn on a 34-unit box as in the
++    // boards; the 56 px one on Welcome adds the lens glint.
++    private static FrameworkElement CreateMark(double size, double flameStroke, bool glint) {
++      var canvas = new Canvas { Width = 34, Height = 34 };
++      canvas.Children.Add(new System.Windows.Shapes.Path {
++        Data = Geometry.Parse("M17,3 C19,8 25,11 25,18 A8,8 0 0 1 9,18 C9,14 11,12 12,10 C13,13 14,14 15,14 C15,10 14,7 17,3 Z"),
++        Stroke = PyrovisionTheme.MarkFlame,
++        StrokeThickness = flameStroke,
++        StrokeLineJoin = PenLineJoin.Round
++      });
++      canvas.Children.Add(new System.Windows.Shapes.Path {
++        Data = new EllipseGeometry(new Point(17, 19.5), 4.2, 3.4),
++        Stroke = PyrovisionTheme.MarkLens,
++        StrokeThickness = glint ? 1.6 : 2.4
++      });
++      if (glint) {
++        canvas.Children.Add(new System.Windows.Shapes.Path {
++          Data = new EllipseGeometry(new Point(18.4, 18.6), 0.9, 0.9),
++          Fill = PyrovisionTheme.MarkGlint
++        });
++      }
++      return new Viewbox {
++        Width = size,
++        Height = size,
++        Child = canvas,
++        HorizontalAlignment = HorizontalAlignment.Left
++      };
++    }
++
++    // An icon on the 24-unit grid (ui-guidelines.md: round strokes, no fills).
++    private static FrameworkElement CreateIcon(Geometry geometry, Brush stroke, double size, double strokeWidth) {
++      var canvas = new Canvas { Width = 24, Height = 24 };
++      canvas.Children.Add(new System.Windows.Shapes.Path {
++        Data = geometry,
++        Stroke = stroke,
++        StrokeThickness = strokeWidth,
++        StrokeStartLineCap = PenLineCap.Round,
++        StrokeEndLineCap = PenLineCap.Round,
++        StrokeLineJoin = PenLineJoin.Round
++      });
++      return new Viewbox { Width = size, Height = size, Child = canvas };
++    }
++
++    // .su-dot.now: a mid-edge ring with a peach arc that turns (still when Windows' animations
++    // are off).
++    private static FrameworkElement CreateSpinner() {
++      var grid = new Grid { Width = 20, Height = 20 };
++      grid.Children.Add(new System.Windows.Shapes.Ellipse {
++        Stroke = PyrovisionTheme.StepNowTrack,
++        StrokeThickness = 2.5
++      });
++      var arc = new System.Windows.Shapes.Path {
++        Data = Geometry.Parse("M3.81,3.81 A8.75,8.75 0 0 1 16.19,3.81"),
++        Stroke = PyrovisionTheme.StepNowArc,
++        StrokeThickness = 2.5,
++        StrokeStartLineCap = PenLineCap.Round,
++        StrokeEndLineCap = PenLineCap.Round,
++        Width = 20,
++        Height = 20,
++        RenderTransformOrigin = new Point(0.5, 0.5)
++      };
++      var rotate = new RotateTransform(0);
++      arc.RenderTransform = rotate;
++      grid.Children.Add(arc);
++      if (SystemParameters.ClientAreaAnimation) {
++        rotate.BeginAnimation(RotateTransform.AngleProperty, new System.Windows.Media.Animation.DoubleAnimation(0, 360,
++          new Duration(TimeSpan.FromSeconds(0.9))) { RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever });
++      }
++      return grid;
++    }
++
++    private static Geometry CheckGeometry() {
++      return Geometry.Parse("M5,12 L10,17 L19,7");
++    }
++
++    private static Geometry DriveIconGeometry() {
++      return Geometry.Parse("M6,5 L18,5 A3,3 0 0 1 21,8 L21,16 A3,3 0 0 1 18,19 L6,19 A3,3 0 0 1 3,16 L3,8 A3,3 0 0 1 6,5 Z M7,15 L11,15");
++    }
++
++    private static Geometry ShieldIconGeometry() {
++      return Geometry.Parse("M12,3 L19,6 L19,11 C19,15.5 16,19 12,21 C8,19 5,15.5 5,11 L5,6 Z");
++    }
++
++    private static Geometry TvIconGeometry() {
++      return Geometry.Parse("M4,5 L20,5 A2,2 0 0 1 22,7 L22,16 A2,2 0 0 1 20,18 L4,18 A2,2 0 0 1 2,16 L2,7 A2,2 0 0 1 4,5 Z M7,21 L17,21");
++    }
++
++    private static Geometry RestartIconGeometry() {
++      return Geometry.Parse("M20,12 A8,8 0 1 1 17.7,6.3 M20,4 L20,9 L15,9");
++    }
++
++    // ---- Window plumbing ----------------------------------------------------------------
++
+     private void TitleBarMouseLeftButtonDown(object sender, MouseButtonEventArgs e) {
+       if (e.ChangedButton == MouseButton.Left) {
+         DragMove();
+@@ -999,7 +2146,6 @@ namespace VibepolloInstaller {
+         BringWindowToFront();
+         FocusDefaultActionControl();
+       }), DispatcherPriority.ContextIdle);
+-
+     }
+ 
+     protected override void OnSourceInitialized(EventArgs e) {
+@@ -1013,14 +2159,14 @@ namespace VibepolloInstaller {
+       );
+     }
+ 
++    // Enter is the page's primary action (IsDefault) and Esc its Cancel, Back or Close
++    // (IsCancel); focus starts where the board says (Cancel on destructive pages).
+     private void FocusDefaultActionControl() {
+-      if (_installSection.Visibility == Visibility.Visible) {
+-        _installPathTextBox.Focus();
+-        _installPathTextBox.SelectAll();
+-      } else if (BuildFlavor.IsUninstallOnly && _uninstallButton.Visibility == Visibility.Visible) {
+-        _uninstallButton.Focus();
+-      } else {
+-        _continueButton.Focus();
++      if (_overlayGrid.Visibility == Visibility.Visible) {
++        return;
++      }
++      if (_pageFocus != null && _pageFocus.IsVisible && _pageFocus.IsEnabled) {
++        _pageFocus.Focus();
+       }
+     }
+ 
+@@ -1046,6 +2192,7 @@ namespace VibepolloInstaller {
+ 
+     protected override void OnClosed(EventArgs e) {
+       StopOverlayAutoClose();
++      StopProgressWatch();
+       base.OnClosed(e);
+     }
+ 
+@@ -1082,7 +2229,7 @@ namespace VibepolloInstaller {
+ 
+     private void TitleCloseMouseEnter(object sender, MouseEventArgs e) {
+       _titleCloseButton.Background = PyrovisionTheme.TitleCloseHoverBackground;
+-      _titleCloseButton.Foreground = PyrovisionTheme.TitleCloseHoverText;
++      SetTitleGlyph(_titleCloseButton, PyrovisionTheme.TitleCloseHoverText);
+     }
+ 
+     private void TitleButtonMouseLeave(object sender, MouseEventArgs e) {
+@@ -1091,244 +2238,19 @@ namespace VibepolloInstaller {
+         return;
+       }
+       button.Background = Brushes.Transparent;
+-      button.Foreground = PyrovisionTheme.TitleBarText;
++      SetTitleGlyph(button, PyrovisionTheme.TitleBarGlyph);
+     }
+ 
+-    private void ContinueButtonMouseEnter(object sender, MouseEventArgs e) {
+-      _continueButton.Background = PyrovisionTheme.PrimaryHoverBackground;
+-      _continueButton.BorderBrush = PyrovisionTheme.PrimaryHoverBorder;
+-    }
+-
+-    private void ContinueButtonMouseLeave(object sender, MouseEventArgs e) {
+-      _continueButton.Background = PyrovisionTheme.PrimaryBackground;
+-      _continueButton.BorderBrush = PyrovisionTheme.PrimaryBorder;
+-    }
+-
+-    private void UninstallButtonMouseEnter(object sender, MouseEventArgs e) {
+-      _uninstallButton.Background = PyrovisionTheme.DangerHoverBackground;
+-      _uninstallButton.BorderBrush = PyrovisionTheme.DangerHoverBorder;
+-    }
+-
+-    private void UninstallButtonMouseLeave(object sender, MouseEventArgs e) {
+-      _uninstallButton.Background = PyrovisionTheme.DangerBackground;
+-      _uninstallButton.BorderBrush = PyrovisionTheme.DangerBorder;
+-    }
+-
+-    private void BrowseClicked(object sender, RoutedEventArgs e) {
+-      var currentPath = _installPathTextBox.Text;
+-      if (string.IsNullOrWhiteSpace(currentPath)) {
+-        currentPath = _preferredInstallDirectory;
+-      }
+-
+-      var selectedPath = ModernFolderPicker.TryPickFolder(this, "Select the Pyrovision install folder", currentPath);
+-      if (!string.IsNullOrWhiteSpace(selectedPath)) {
+-        _installPathTextBox.Text = selectedPath;
+-      }
+-    }
+-
+-    private async void ContinueClicked(object sender, RoutedEventArgs e) {
+-      if (BuildFlavor.IsUninstallOnly) {
+-        await RunUninstallFlow();
++    private static void SetTitleGlyph(Button button, Brush brush) {
++      var viewbox = button.Content as Viewbox;
++      var canvas = viewbox == null ? null : viewbox.Child as Canvas;
++      if (canvas == null) {
+         return;
+       }
+-      await RunInstallFlow();
+-    }
+-
+-    private async void UninstallNowClicked(object sender, RoutedEventArgs e) {
+-      if (_installedProduct == null) {
+-        SetStatus("Uninstall not started.", "No Pyrovision installation was found on this PC.", _statusNormalBrush);
+-        await ShowOverlayInfoAsync("Nothing to uninstall", "Pyrovision is not currently installed on this PC.");
+-        return;
+-      }
+-
+-      await RunUninstallFlow();
+-    }
+-
+-    private async void LicenseClicked(object sender, RoutedEventArgs e) {
+-      await ShowLicenseDialogAsync();
+-    }
+-
+-    private async Task RunInstallFlow() {
+-      string selectedPath = null;
+-      string installPathFailureDetail = null;
+-      try {
+-        // Pyrovision: always Program Files\Pyrovision (owner decision, review of step 4): no
+-        // custom folder, which could have a parent its users can write
+-        selectedPath = NormalizeInstallPath(InstallerRunner.DefaultInstallDirectory);
+-      } catch (Exception ex) {
+-        installPathFailureDetail = BuildFailureDetail(ex.Message);
+-      }
+-      if (!string.IsNullOrWhiteSpace(installPathFailureDetail)) {
+-        SetStatus("Install not started.", installPathFailureDetail, _statusErrorBrush);
+-        await ShowOverlayInfoAsync("Installer error", installPathFailureDetail);
+-        return;
+-      }
+-      _installPathTextBox.Text = selectedPath;
+-
+-      // Pyrovision: another Sunshine-family host is never uninstalled, migrated or replaced.
+-      // Refuse before anything changes, naming the host and how to remove it.
+-      var otherStreamHost = InstallerRunner.FindOtherInstalledStreamHost();
+-      if (otherStreamHost != null) {
+-        var refusal = InstallerRunner.BuildOtherStreamHostMessage(otherStreamHost);
+-        SetStatus("Install not started.", refusal, _statusErrorBrush);
+-        if (await ShowOverlayConfirmAsync(otherStreamHost + " is installed", refusal, "Open Installed apps", "Close", false)) {
+-          OpenExternalUrl(InstallerRunner.InstalledAppsSettingsUri);
+-        }
+-        return;
+-      }
+-
+-      // Warn about low disk space but allow the user to proceed
+-      var spaceWarning = CheckDiskSpace(selectedPath);
+-      if (spaceWarning != null) {
+-        var proceed = await ShowOverlayConfirmAsync("Low disk space", spaceWarning + "\n\nContinue anyway?", "Continue", "Cancel", false);
+-        if (!proceed) {
+-          SetStatus("Install not started.", "Choose a drive with more free space.", _statusNormalBrush);
+-          return;
+-        }
+-      }
+-
+-      await RunOperationAsync(async () => {
+-        var installVirtualDisplayDriver = ShouldInstallVirtualDisplayDriver();
+-        var installVirtualGamepadDriver = ShouldInstallVirtualGamepadDriver();
+-        var installUsbIpTransport = ShouldInstallUsbIpTransport();
+-        _arguments.InstallDisplayDriversRequested = _virtualDisplayDriverCheckBox.IsChecked == true;
+-        InstallerRunner.ApplySelectedGamepadTrust(_arguments, _payloadMsiInfo, installVirtualGamepadDriver);
+-        return await Task.Run(() => InstallerRunner.RunInteractiveInstall(
+-          _arguments,
+-          selectedPath,
+-          installVirtualDisplayDriver,
+-          installVirtualGamepadDriver,
+-          installUsbIpTransport,
+-          false));
+-      }, "Install", "Installing or updating Pyrovision...", "Pyrovision installation completed.");
+-    }
+-
+-    private bool ShouldInstallVirtualDisplayDriver() {
+-      return _virtualDisplayDriverComboBox.SelectedIndex != 1;
+-    }
+-
+-    private bool ShouldInstallVirtualGamepadDriver() {
+-      return _showInstallVirtualGamepadOption && _virtualGamepadDriverCheckBox.IsChecked == true;
+-    }
+-
+-    private bool ShouldInstallUsbIpTransport() {
+-      return _showInstallUsbIpTransportOption && _usbIpTransportCheckBox.IsChecked == true;
+-    }
+-
+-    private async Task RunUninstallFlow() {
+-      if (_installedProduct == null) {
+-        SetStatus("Uninstall not started.", "No Pyrovision installation was found on this PC.", _statusNormalBrush);
+-        await ShowOverlayInfoAsync("Nothing to uninstall", "Pyrovision is not currently installed on this PC.");
+-        return;
+-      }
+-
+-      var uninstallOptions = await ShowOverlayUninstallOptionsAsync();
+-      if (uninstallOptions == null) {
+-        SetStatus("Uninstall canceled.", "No changes were made.", _statusNormalBrush);
+-        return;
+-      }
+-
+-      await RunOperationAsync(
+-        () => Task.Run(() => InstallerRunner.RunInteractiveUninstall(
+-          _arguments,
+-          uninstallOptions.Value.FactoryResetAppData,
+-          uninstallOptions.Value.RemoveVirtualDisplayDriver,
+-          removeVirtualGamepadDriver: uninstallOptions.Value.RemoveVirtualGamepadDriver)),
+-        "Uninstall",
+-        "Removing Pyrovision...",
+-        "Pyrovision uninstall completed.");
+-    }
+-
+-    private async Task RunOperationAsync(Func<Task<InstallerResult>> actionFactory, string actionLabel, string inProgressText, string successText) {
+-      SetBusyState(true);
+-      SetStatus(inProgressText, "This can take a minute. Admin approval is requested only after the operation starts.", _statusBusyBrush);
+-      string exceptionFailureDetail = null;
+-      try {
+-        var result = await actionFactory();
+-        if (result.InstallDeferredForRestart) {
+-          ProcessExitCode = result.ExitCode;
+-          var detail = string.IsNullOrWhiteSpace(result.Message)
+-            ? "Windows must restart before Pyrovision can be installed."
+-            : result.Message;
+-          if (!string.IsNullOrWhiteSpace(result.UserDetail)) {
+-            detail += "\n" + result.UserDetail;
+-          }
+-          SetStatus("Restart required before installation can continue.", detail, _statusWarningBrush);
+-          await ShowOverlayInfoAsync("Restart required", _statusText.Text);
+-          Close();
+-          return;
+-        }
+-        if (result.Succeeded) {
+-          ProcessExitCode = 0;
+-          if (result.Operation == InstallerOperation.Install && result.PartiallySucceeded) {
+-            var warningDetail = BuildComponentFailureDetail(result.ComponentFailures);
+-            if (!string.IsNullOrWhiteSpace(result.UserDetail)) {
+-              warningDetail += "\n" + result.UserDetail;
+-            }
+-            SetStatus("Pyrovision installation completed with warnings.", warningDetail, _statusWarningBrush);
+-            await ShowInstallPartialSuccessDialogAsync(result);
+-            Close();
+-            return;
+-          }
+-          var detail = result.ExitCode == 3010
+-            ? "The operation completed and Windows restart is required."
+-            : "All selected changes were applied successfully.";
+-          if (!string.IsNullOrWhiteSpace(result.UserDetail)) {
+-            detail += "\n" + result.UserDetail;
+-          }
+-          SetStatus(successText, detail, _statusSuccessBrush);
+-          await ShowOverlayInfoAsync("Complete", _statusText.Text);
+-          Close();
+-          return;
+-        }
+-
+-        if (result.ExitCode == 1223) {
+-          ProcessExitCode = result.ExitCode;
+-          SetStatus(
+-            actionLabel + " cancelled.",
+-            "No changes were made because the elevation prompt was cancelled.",
+-            _statusNormalBrush);
+-          return;
+-        }
+-
+-        if (result.Operation == InstallerOperation.Uninstall && result.ExitCode == 1605) {
+-          ProcessExitCode = 0;
+-          SetStatus(
+-            "Pyrovision is not installed.",
+-            "Nothing needed to be removed.",
+-            _statusNormalBrush);
+-          await ShowOverlayInfoAsync("Nothing to uninstall", "Pyrovision is not currently installed on this PC.");
+-          return;
+-        }
+-
+-        ProcessExitCode = result.ExitCode;
+-        var failureDetail = BuildFailureDetail(result.Message);
+-        SetStatus(actionLabel + " failed.", failureDetail, _statusErrorBrush);
+-        if (result.Operation == InstallerOperation.Install) {
+-          await ShowInstallFailureSupportDialogAsync(failureDetail, result);
+-        } else {
+-          await ShowOverlayInfoAsync("Installer error", failureDetail);
+-        }
+-      } catch (Exception ex) {
+-        ProcessExitCode = 1;
+-        exceptionFailureDetail = BuildFailureDetail(ex.Message);
+-        SetStatus(actionLabel + " failed.", exceptionFailureDetail, _statusErrorBrush);
+-      } finally {
+-        SetBusyState(false);
+-      }
+-
+-      if (!string.IsNullOrWhiteSpace(exceptionFailureDetail)) {
+-        var failedOperation = string.Equals(actionLabel, "Install", StringComparison.OrdinalIgnoreCase)
+-          ? InstallerOperation.Install
+-          : InstallerOperation.Uninstall;
+-        if (failedOperation == InstallerOperation.Install) {
+-          await ShowInstallFailureSupportDialogAsync(exceptionFailureDetail, new InstallerResult {
+-            Operation = InstallerOperation.Install,
+-            ExitCode = 1,
+-            Message = exceptionFailureDetail
+-          });
+-        } else {
+-          await ShowOverlayInfoAsync("Installer error", exceptionFailureDetail);
++      foreach (var child in canvas.Children) {
++        var shape = child as System.Windows.Shapes.Shape;
++        if (shape != null) {
++          shape.Stroke = brush;
+         }
+       }
+     }
+@@ -1388,8 +2310,8 @@ namespace VibepolloInstaller {
+         var driveInfo = new DriveInfo(root);
+         if (driveInfo.IsReady && driveInfo.AvailableFreeSpace < MinimumBytesRequired) {
+           var availableMb = driveInfo.AvailableFreeSpace / (1024 * 1024);
+-          return "Warning: Drive " + root.TrimEnd('\\') + " has only " + availableMb + " MB free. "
+-            + "At least 500 MB is recommended. The installation may fail if there is not enough space.";
++          return "Drive " + root.TrimEnd('\\') + " has " + availableMb + " MB free. "
++            + "Pyrovision needs about 500 MB, so it may not install.";
+         }
+       } catch {
+         // Non-fatal — skip the check if drive info is unavailable
+@@ -1469,13 +2391,13 @@ namespace VibepolloInstaller {
+     private string BuildInstallButtonLabel() {
+       switch (GetInstallActionKind()) {
+         case InstallActionKind.Install:
+-          return "Install Pyrovision";
++          return "Install";
+         case InstallActionKind.Upgrade:
+-          return "Upgrade Pyrovision";
++          return "Update";
+         case InstallActionKind.Downgrade:
+-          return "Downgrade Pyrovision";
++          return "Downgrade";
+         default:
+-          return "Reinstall Pyrovision";
++          return "Reinstall";
+       }
+     }
+ 
+@@ -1502,37 +2424,37 @@ namespace VibepolloInstaller {
+       return InstallerRunner.IsSudoVdaSelectedInConfiguration(installDirectory);
+     }
+ 
+-    private async Task ShowLicenseDialogAsync() {
+-      var maxTextHeight = ActualHeight - 320;
+-      if (maxTextHeight < 140) {
+-        maxTextHeight = 140;
++    // "Read licence" opens the full text in this window (Installer.dc.html, Licence).
++    private async Task ShowLicenseDialogAsync(string title, string text) {
++      var textHeight = ActualHeight - 300;
++      if (double.IsNaN(textHeight) || textHeight < 140) {
++        textHeight = 140;
+       }
+-      if (maxTextHeight > 230) {
+-        maxTextHeight = 230;
++      if (textHeight > 260) {
++        textHeight = 260;
+       }
+ 
+       await ShowOverlayAsync(
+-        "License",
+-        "Pyrovision software license terms:",
++        title,
++        string.Empty,
+         "Close",
+         string.Empty,
+-        PyrovisionTheme.PrimaryBackground,
+-        PyrovisionTheme.PrimaryBorder,
+         false,
+         content => {
+           var licenseTextBox = new TextBox {
+-            Text = _licenseText,
++            Text = text,
+             IsReadOnly = true,
+             AcceptsReturn = true,
+             TextWrapping = TextWrapping.Wrap,
+             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+-            MinHeight = maxTextHeight,
+-            MaxHeight = maxTextHeight,
++            MinHeight = textHeight,
++            MaxHeight = textHeight,
++            FontSize = 13,
+             Background = PyrovisionTheme.InputBackground,
+             Foreground = PyrovisionTheme.InputText,
+             BorderBrush = PyrovisionTheme.ReadOnlyFieldBorder,
+-            Margin = new Thickness(0, 0, 0, 4),
++            CaretBrush = PyrovisionTheme.InputCaret,
+             Padding = new Thickness(12)
+           };
+           content.Children.Add(licenseTextBox);
+@@ -1541,10 +2463,13 @@ namespace VibepolloInstaller {
+     }
+ 
+     private static string LoadEmbeddedLicenseText() {
+-      const string fallbackText = "License text is unavailable in this installer build.";
++      return LoadEmbeddedText("License.txt", "This test build has no copy of the licence. It's the GNU GPL 3.0: https://www.gnu.org/licenses/gpl-3.0.txt");
++    }
++
++    private static string LoadEmbeddedText(string resourceName, string fallbackText) {
+       try {
+         var assembly = Assembly.GetExecutingAssembly();
+-        using (var stream = assembly.GetManifestResourceStream("License.txt")) {
++        using (var stream = assembly.GetManifestResourceStream(resourceName)) {
+           if (stream == null) {
+             return fallbackText;
+           }
+@@ -1562,59 +2487,6 @@ namespace VibepolloInstaller {
+       }
+     }
+ 
+-    private void SetBusyState(bool busy) {
+-      _isBusy = busy;
+-      UpdateActionUiState();
+-      _continueButton.IsEnabled = !busy;
+-      _uninstallButton.IsEnabled = !busy && _installedProduct != null;
+-      _licenseButton.IsEnabled = !busy;
+-      _closeButton.IsEnabled = !busy;
+-      _titleCloseButton.IsEnabled = !busy;
+-      _titleCloseButton.Opacity = busy ? 0.6 : 1.0;
+-      _progressBar.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+-    }
+-
+-    private void UpdateActionUiState() {
+-      if (BuildFlavor.IsUninstallOnly) {
+-        var allowUninstall = !_isBusy && _installedProduct != null;
+-        _installPathTextBox.IsEnabled = false;
+-        _virtualDisplayDriverComboBox.IsEnabled = false;
+-        _virtualGamepadDriverCheckBox.IsEnabled = false;
+-        _usbIpTransportCheckBox.IsEnabled = false;
+-        _virtualDisplayDriverCheckBox.IsEnabled = false;
+-        _browseButton.IsEnabled = false;
+-        _installSection.Visibility = Visibility.Collapsed;
+-        _installVirtualDisplaySection.Visibility = Visibility.Collapsed;
+-        _installVirtualGamepadSection.Visibility = Visibility.Collapsed;
+-        _installUsbIpTransportSection.Visibility = Visibility.Collapsed;
+-        _continueButton.Visibility = Visibility.Collapsed;
+-        _uninstallButton.Visibility = Visibility.Visible;
+-        _uninstallButton.IsEnabled = allowUninstall;
+-        return;
+-      }
+-
+-      var allowInstallInputs = !_isBusy;
+-      var hasInstalledProduct = _installedProduct != null;
+-      var showInstallLocation = !hasInstalledProduct;
+-      // Pyrovision: no folder choice (always Program Files\Pyrovision)
+-      _installLocationTitleText.Visibility = Visibility.Collapsed;
+-      _installLocationHintText.Visibility = Visibility.Collapsed;
+-      _installPathGrid.Visibility = Visibility.Collapsed;
+-      _installPathTextBox.IsEnabled = false;
+-      _virtualDisplayDriverComboBox.IsEnabled = allowInstallInputs && _showInstallVirtualDisplayOption;
+-      _virtualGamepadDriverCheckBox.IsEnabled = allowInstallInputs && _showInstallVirtualGamepadOption;
+-      _usbIpTransportCheckBox.IsEnabled = allowInstallInputs && _showInstallUsbIpTransportOption;
+-      _virtualDisplayDriverCheckBox.IsEnabled = allowInstallInputs && _showInstallVirtualDisplayOption;
+-      _browseButton.IsEnabled = false;
+-      _installSection.Visibility = showInstallLocation ? Visibility.Visible : Visibility.Collapsed;
+-      _installVirtualDisplaySection.Visibility = _showInstallVirtualDisplayOption ? Visibility.Visible : Visibility.Collapsed;
+-      _installVirtualGamepadSection.Visibility = _showInstallVirtualGamepadOption ? Visibility.Visible : Visibility.Collapsed;
+-      _installUsbIpTransportSection.Visibility = _showInstallUsbIpTransportOption ? Visibility.Visible : Visibility.Collapsed;
+-      _uninstallButton.Visibility = hasInstalledProduct ? Visibility.Visible : Visibility.Collapsed;
+-      _continueButton.Visibility = Visibility.Visible;
+-      _continueButton.Content = BuildInstallButtonLabel();
+-    }
+-
+     private void ResolveOverlay(string result) {
+       StopOverlayAutoClose();
+       var tcs = _overlayTcs;
+@@ -1624,6 +2496,7 @@ namespace VibepolloInstaller {
+       _overlayGrid.Visibility = Visibility.Collapsed;
+       _overlayTcs = null;
+       tcs.TrySetResult(result);
++      Dispatcher.BeginInvoke(new Action(FocusDefaultActionControl), DispatcherPriority.Input);
+     }
+ 
+     private Task<string> ShowOverlayAsync(
+@@ -1631,8 +2504,6 @@ namespace VibepolloInstaller {
+       string message,
+       string primaryText,
+       string secondaryText,
+-      Brush primaryBackground,
+-      Brush primaryBorder,
+       bool showSecondary,
+       Action<StackPanel> buildContent,
+       int autoCloseSeconds) {
+@@ -1643,15 +2514,14 @@ namespace VibepolloInstaller {
+ 
+       _overlayTitleText.Text = title ?? string.Empty;
+       _overlayMessageText.Text = message ?? string.Empty;
+-      _overlayAccentBar.Background = primaryBackground ?? PyrovisionTheme.PrimaryBackground;
++      _overlayMessageText.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
+       _overlayContentHost.Children.Clear();
+       if (buildContent != null) {
+         buildContent(_overlayContentHost);
+       }
+ 
+       _overlayPrimaryButton.Content = primaryText ?? "OK";
+-      _overlayPrimaryButton.Background = primaryBackground ?? PyrovisionTheme.PrimaryBackground;
+-      _overlayPrimaryButton.BorderBrush = primaryBorder ?? PyrovisionTheme.PrimaryBorder;
++      _overlayPrimaryButton.Background = PyrovisionTheme.PrimaryGradient;
+ 
+       _overlaySecondaryButton.Content = secondaryText ?? "Cancel";
+       _overlaySecondaryButton.Visibility = showSecondary ? Visibility.Visible : Visibility.Collapsed;
+@@ -1730,18 +2600,16 @@ namespace VibepolloInstaller {
+         return true;
+       }
+ 
+-      _overlayHintText.Text = "This message closes automatically in " + displaySeconds + " seconds.";
++      _overlayHintText.Text = "Closes in " + displaySeconds + " s";
+       return false;
+     }
+ 
+     private async Task<bool> ShowOverlayConfirmAsync(string title, string message, string confirmText, string cancelText, bool destructive) {
+-      var primaryBg = destructive
+-        ? PyrovisionTheme.DangerBackground
+-        : PyrovisionTheme.PrimaryBackground;
+-      var primaryBorder = destructive
+-        ? PyrovisionTheme.DangerBorder
+-        : PyrovisionTheme.PrimaryBorder;
+-      var result = await ShowOverlayAsync(title, message, confirmText, cancelText, primaryBg, primaryBorder, true, null, 0);
++      var task = ShowOverlayAsync(title, message, confirmText, cancelText, true, null, 0);
++      if (destructive) {
++        _overlayPrimaryButton.Background = PyrovisionTheme.DangerBackground;
++      }
++      var result = await task;
+       return string.Equals(result, "primary", StringComparison.OrdinalIgnoreCase);
+     }
+ 
+@@ -1751,120 +2619,15 @@ namespace VibepolloInstaller {
+         message,
+         "OK",
+         string.Empty,
+-        PyrovisionTheme.PrimaryBackground,
+-        PyrovisionTheme.PrimaryBorder,
+         false,
+         null,
+         5);
+     }
+ 
+-    private struct UninstallOptions {
+-      public bool RemoveVirtualDisplayDriver;
+-      public bool RemoveVirtualGamepadDriver;
+-      public bool FactoryResetAppData;
+-    }
+-
+-    private async Task<UninstallOptions?> ShowOverlayUninstallOptionsAsync() {
+-      var removeDriverCheckBox = new CheckBox {
+-        Content = "Remove virtual display driver",
+-        FontSize = 13,
+-        Foreground = PyrovisionTheme.TextPrimary,
+-        Margin = new Thickness(0, 0, 0, 8),
+-        IsChecked = false
+-      };
+-      var removeGamepadDriverCheckBox = new CheckBox {
+-        Content = "Also remove the virtual gamepad driver package",
+-        FontSize = 13,
+-        Foreground = PyrovisionTheme.TextPrimary,
+-        Margin = new Thickness(0, 0, 0, 8),
+-        IsChecked = false
+-      };
+-      var deleteFolderCheckBox = new CheckBox {
+-        Content = "Factory reset (deletes Pyrovision settings, preserves user-added files)",
+-        FontSize = 13,
+-        Foreground = PyrovisionTheme.TextPrimary,
+-        Margin = new Thickness(0, 0, 0, 0),
+-        IsChecked = false
+-      };
+-
+-      var message = "Choose what to remove during uninstall.\n\n"
+-        + "Uninstall always removes the Pyrovision service, firewall rules, and MSI-installed program files. "
+-        + "Files you added after installation are preserved. "
+-        + "The optional shared usbip-win2 driver remains installed for other applications.";
+-
+-      var result = await ShowOverlayAsync(
+-        "Uninstall Pyrovision",
+-        message,
+-        "Uninstall",
+-        "Cancel",
+-        PyrovisionTheme.DangerBackground,
+-        PyrovisionTheme.DangerBorder,
+-        true,
+-        content => {
+-          content.Children.Add(removeDriverCheckBox);
+-          content.Children.Add(removeGamepadDriverCheckBox);
+-          content.Children.Add(deleteFolderCheckBox);
+-        },
+-        0);
+-
+-      if (!string.Equals(result, "primary", StringComparison.OrdinalIgnoreCase)) {
+-        return null;
+-      }
+-
+-      return new UninstallOptions {
+-        RemoveVirtualDisplayDriver = removeDriverCheckBox.IsChecked == true,
+-        RemoveVirtualGamepadDriver = removeGamepadDriverCheckBox.IsChecked == true,
+-        FactoryResetAppData = deleteFolderCheckBox.IsChecked == true
+-      };
+-    }
+-
+-    private async Task ShowInstallFailureSupportDialogAsync(string failureDetail, InstallerResult installResult) {
+-      var decision = await ShowOverlayAsync(
+-        "Install failed",
+-        failureDetail + "\n\nSave logs now, then attach them to a Pyrovision tester report.",
+-        "Save logs",
+-        "Not now",
+-        PyrovisionTheme.PrimaryBackground,
+-        PyrovisionTheme.PrimaryBorder,
+-        true,
+-        content => {
+-          content.Children.Add(BuildSupportLinksTextBlock());
+-        },
+-        0);
+-
+-      if (!string.Equals(decision, "primary", StringComparison.OrdinalIgnoreCase)) {
+-        return;
+-      }
+-
+-      await SaveInstallFailureSupportBundleAsync(failureDetail, installResult);
+-    }
+-
+-    private async Task ShowInstallPartialSuccessDialogAsync(InstallerResult installResult) {
+-      var warningDetail = BuildComponentFailureDetail(installResult == null ? null : installResult.ComponentFailures);
+-      var decision = await ShowOverlayAsync(
+-        "Install completed with warnings",
+-        warningDetail + "\n\nSave logs now, then attach them to a Pyrovision tester report.",
+-        "Save logs",
+-        "Not now",
+-        PyrovisionTheme.PrimaryBackground,
+-        PyrovisionTheme.PrimaryBorder,
+-        true,
+-        content => {
+-          content.Children.Add(BuildSupportLinksTextBlock());
+-        },
+-        0);
+-
+-      if (!string.Equals(decision, "primary", StringComparison.OrdinalIgnoreCase)) {
+-        return;
+-      }
+-
+-      await SaveInstallWarningSupportBundleAsync(warningDetail, installResult);
+-    }
+-
+     private async Task SaveInstallFailureSupportBundleAsync(string failureDetail, InstallerResult installResult) {
+       var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+       var saveDialog = new SaveFileDialog {
+-        Title = "Save support logs",
++        Title = "Save report",
+         Filter = "Log report (*.txt)|*.txt",
+         DefaultExt = ".txt",
+         AddExtension = true,
+@@ -1887,22 +2650,24 @@ namespace VibepolloInstaller {
+       }
+ 
+       if (!string.IsNullOrWhiteSpace(error)) {
+-        SetStatus("Could not save support logs.", error, _statusErrorBrush);
+-        await ShowOverlayInfoAsync("Could not save logs", error);
++        await ShowOverlayInfoAsync("Report not saved", error);
+         return;
+       }
+ 
+-      var nextStep = "Attach this file to a Pyrovision tester report: " + SupportReportUrl;
+-      SetStatus("Support logs saved.", outputPath, _statusSuccessBrush);
+-      await ShowOverlayInfoAsync(
+-        "Logs saved",
+-        "Saved support logs to:\n" + outputPath + "\n\n" + nextStep);
++      if (await ShowOverlayConfirmAsync(
++        "Report saved",
++        "Saved to " + outputPath + ". Send it with a tester report.",
++        "Open form",
++        "Close",
++        false)) {
++        OpenExternalUrl(SupportReportUrl);
++      }
+     }
+ 
+     private async Task SaveInstallWarningSupportBundleAsync(string warningDetail, InstallerResult installResult) {
+       var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+       var saveDialog = new SaveFileDialog {
+-        Title = "Save support logs",
++        Title = "Save report",
+         Filter = "Log report (*.txt)|*.txt",
+         DefaultExt = ".txt",
+         AddExtension = true,
+@@ -1925,16 +2690,18 @@ namespace VibepolloInstaller {
+       }
+ 
+       if (!string.IsNullOrWhiteSpace(error)) {
+-        SetStatus("Could not save support logs.", error, _statusErrorBrush);
+-        await ShowOverlayInfoAsync("Could not save logs", error);
++        await ShowOverlayInfoAsync("Report not saved", error);
+         return;
+       }
+ 
+-      var nextStep = "Attach this file to a Pyrovision tester report: " + SupportReportUrl;
+-      SetStatus("Support logs saved.", outputPath, _statusSuccessBrush);
+-      await ShowOverlayInfoAsync(
+-        "Logs saved",
+-        "Saved support logs to:\n" + outputPath + "\n\n" + nextStep);
++      if (await ShowOverlayConfirmAsync(
++        "Report saved",
++        "Saved to " + outputPath + ". Send it with a tester report.",
++        "Open form",
++        "Close",
++        false)) {
++        OpenExternalUrl(SupportReportUrl);
++      }
+     }
+ 
+     private void WriteInstallFailureSupportReport(string outputPath, string failureDetail, InstallerResult installResult) {
+@@ -2083,25 +2850,6 @@ namespace VibepolloInstaller {
+       return string.Join(Environment.NewLine, lines);
+     }
+ 
+-    private TextBlock BuildSupportLinksTextBlock() {
+-      var block = new TextBlock {
+-        FontSize = 12,
+-        Foreground = PyrovisionTheme.TextSecondary,
+-        Margin = new Thickness(0, 0, 0, 8),
+-        TextWrapping = TextWrapping.Wrap
+-      };
+-
+-      block.Inlines.Add(new Run("Send it with a "));
+-      var reportLink = new Hyperlink(new Run("Pyrovision tester report")) {
+-        NavigateUri = new Uri(SupportReportUrl)
+-      };
+-      reportLink.Click += (sender, args) => OpenExternalUrl(SupportReportUrl);
+-      block.Inlines.Add(reportLink);
+-      block.Inlines.Add(new Run("."));
+-
+-      return block;
+-    }
+-
+     // Pyrovision: support reports go to the testers' report form (host/app core/src/report.rs),
+     // not to upstream's issue tracker or Discord.
+     private const string SupportReportUrl = "https://github.com/Pyrovisionstreamer/pyrovision-tester-reports/issues/new";
+@@ -2119,12 +2867,6 @@ namespace VibepolloInstaller {
+       } catch {
+       }
+     }
+-
+-    private void SetStatus(string headline, string detail, Brush headlineBrush) {
+-      _statusText.Text = headline;
+-      _statusText.Foreground = headlineBrush;
+-      _statusDetailText.Text = detail ?? string.Empty;
+-    }
+   }
+ 
+   internal enum InstallerOperation {
+diff --git a/packaging/windows/bootstrapper/build_bootstrapper.ps1 b/packaging/windows/bootstrapper/build_bootstrapper.ps1
+index 32712a4..b124448 100644
+--- a/packaging/windows/bootstrapper/build_bootstrapper.ps1
++++ b/packaging/windows/bootstrapper/build_bootstrapper.ps1
+@@ -9,6 +9,10 @@ param(
+     [string]$ProductName = "Vibepollo",
+     [string]$CompanyName = "Nonary",
+     [switch]$UninstallOnly,
++    # Pyrovision: the app's licence (closed source), shown on the setup's licence page next to
++    # the streaming service's GPL. Default: LICENSE in $env:PYROVISION_HOST_DIR (the folder the
++    # MSI build takes the app from).
++    [string]$AppLicensePath = "",
+     [switch]$SignWithSignPath,
+     [switch]$DisableSignPath,
+     [switch]$SkipSignPathIfNoToken,
+@@ -233,6 +237,17 @@ if ($fontFiles.Count -ne 3) {
+     throw "Expected outfit_regular.ttf, outfit_medium.ttf and outfit_semibold.ttf in $fontDir"
+ }
+ $licensePath = Resolve-PathStrict (Join-Path $repoRoot "LICENSE")
++if ([string]::IsNullOrWhiteSpace($AppLicensePath) -and -not [string]::IsNullOrWhiteSpace($env:PYROVISION_HOST_DIR)) {
++    $AppLicensePath = Join-Path $env:PYROVISION_HOST_DIR "LICENSE"
++}
++if (-not $UninstallOnly) {
++    if (-not [string]::IsNullOrWhiteSpace($AppLicensePath) -and (Test-Path -LiteralPath $AppLicensePath)) {
++        $AppLicensePath = Resolve-PathStrict $AppLicensePath
++    } else {
++        Write-Warning "No app licence (-AppLicensePath or PYROVISION_HOST_DIR\LICENSE): the licence page says this build has none."
++        $AppLicensePath = ""
++    }
++}
+ $cscPath = Resolve-CscPath
+ $frameworkRoot = Resolve-PathStrict "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319"
+ $wpfRoot = Resolve-PathStrict (Join-Path $frameworkRoot "WPF")
+@@ -363,6 +378,9 @@ if ($UninstallOnly) {
+     $args += "/define:UNINSTALL_ONLY"
+ } else {
+     $args += "/resource:$MsiPath,Payload.msi"
++    if (-not [string]::IsNullOrWhiteSpace($AppLicensePath)) {
++        $args += "/resource:$AppLicensePath,AppLicense.txt"
++    }
+ }
+ 
+ foreach ($reference in $references) {
+diff --git a/packaging/windows/bootstrapper/test_layout.ps1 b/packaging/windows/bootstrapper/test_layout.ps1
+index e5c1ade..2b88e9d 100644
+--- a/packaging/windows/bootstrapper/test_layout.ps1
++++ b/packaging/windows/bootstrapper/test_layout.ps1
+@@ -1,75 +1,183 @@
+ #Requires -Version 5.1
+-# Compile and measure the real WPF layout without showing a window or installing anything.
++# Compile and measure the real WPF layout of every setup and uninstall page without showing a
++# window or installing anything; each page is saved as a PNG (to -OutputDir, or the test folder).
++param([string]$OutputDir = '')
+ $ErrorActionPreference = 'Stop'
+ $testDir = Join-Path ([IO.Path]::GetTempPath()) ('vibeshine-layout-' + [Guid]::NewGuid())
+ [void][IO.Directory]::CreateDirectory($testDir)
+ $harness = Join-Path $testDir 'LayoutTest.cs'
+ @'
+ using System;
++using System.Collections.Generic;
++using System.IO;
+ using System.Reflection;
++using System.Threading.Tasks;
+ using System.Windows;
+ using System.Windows.Controls;
+ using System.Windows.Media;
++using System.Windows.Media.Imaging;
+ using VibepolloInstaller;
+ 
++// Every setup and uninstall page (docs/design/Installer.dc.html, Uninstall.dc.html), laid out at
++// the default size and the smallest: footer actions whole and at least 40 px, the body reachable
++// by scrolling. Each page is also saved as a PNG at the default size, for review.
+ internal static class LayoutTest {
+-  static T Field<T>(InstallerWindow window, string name) {
+-    return (T)typeof(InstallerWindow).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic).GetValue(window);
+-  }
+-  static T Find<T>(DependencyObject parent) where T : DependencyObject {
+-    if (parent is T) return (T)parent;
+-    for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); ++i) {
+-      var found = Find<T>(VisualTreeHelper.GetChild(parent, i));
+-      if (found != null) return found;
++  static readonly BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic;
++
++  static object Call(InstallerWindow window, string method, params object[] args) {
++    foreach (var candidate in typeof(InstallerWindow).GetMethods(Instance)) {
++      if (candidate.Name == method && candidate.GetParameters().Length == args.Length) {
++        return candidate.Invoke(window, args);
++      }
+     }
+-    return null;
++    throw new Exception("No method " + method);
+   }
+-  [STAThread]
+-  static int Main() {
+-    var window = new InstallerWindow(new InstallerArguments());
+-    var root = (Grid)window.Content;
+-    // Measure independently of the current desktop's resolution and DPI.
+-    window.Content = null;
+-    root.Measure(new Size(720, 640));
+-    root.Arrange(new Rect(0, 0, 720, 640));
+-    root.UpdateLayout();
+-    var scroll = Find<ScrollViewer>(root);
+-    int checks = 0;
+-    foreach (bool options in new[] { false, true }) {
+-      foreach (string name in new[] { "_installSection", "_installVirtualDisplaySection", "_installVirtualGamepadSection", "_installUsbIpTransportSection" })
+-        Field<Border>(window, name).Visibility = options ? Visibility.Visible : Visibility.Collapsed;
+-      foreach (bool expanded in new[] { false, true }) {
+-        Find<Expander>(root).IsExpanded = expanded;
+-        foreach (bool busy in new[] { false, true }) {
+-          Field<ProgressBar>(window, "_progressBar").Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+-          foreach (var size in new[] { new Size(720, 700), new Size(720, 640), new Size(640, 360), new Size(480, 320) }) {
+-            foreach (string name in new[] { "_continueButton", "_uninstallButton", "_licenseButton", "_closeButton" })
+-              Field<Button>(window, name).Visibility = Visibility.Visible;
+-            root.Measure(size);
+-            root.Arrange(new Rect(size));
+-            root.UpdateLayout();
+-            foreach (string name in new[] { "_continueButton", "_uninstallButton", "_licenseButton", "_closeButton" }) {
+-              var button = Field<Button>(window, name);
+-              for (var parent = VisualTreeHelper.GetParent(button); parent != null; parent = VisualTreeHelper.GetParent(parent)) {
+-                var element = parent as FrameworkElement;
+-                if (element == null) continue;
+-                var bounds = button.TransformToAncestor(element).TransformBounds(new Rect(button.RenderSize));
+-                if (button.ActualHeight < 40 || bounds.Left < -0.1 || bounds.Top < -0.1 || bounds.Right > element.ActualWidth + 0.1 || bounds.Bottom > element.ActualHeight + 0.1)
+-                  throw new Exception(name + " clipped at " + size + " by " + element.GetType().Name);
+-              }
+-            }
+-            if (options && expanded && size.Height == 320 && scroll.ScrollableHeight <= 0)
+-              throw new Exception("Overflowing options must be scrollable.");
+-            scroll.ScrollToEnd();
+-            root.UpdateLayout();
+-            if (Math.Abs(scroll.VerticalOffset - scroll.ScrollableHeight) > 0.1)
+-              throw new Exception("Cannot reach the bottom of the options.");
+-            ++checks;
+-          }
++
++  static T Field<T>(InstallerWindow window, string name) {
++    return (T)typeof(InstallerWindow).GetField(name, Instance).GetValue(window);
++  }
++
++  static InstallerResult Result(int exitCode, bool warning, string detail) {
++    var result = new InstallerResult();
++    result.Operation = InstallerOperation.Install;
++    result.ExitCode = exitCode;
++    result.Message = "Fixture result";
++    result.UserDetail = detail;
++    result.ComponentFailures = new List<string>();
++    if (warning) {
++      result.ComponentFailures.Add("Virtual gamepad driver: fixture warning");
++    }
++    return result;
++  }
++
++  static readonly string[] Pages = {
++    "setup-1-welcome", "setup-2-licence", "setup-2b-licence-accepted", "setup-2c-licence-text",
++    "setup-1b-driver-options", "setup-3-progress", "setup-4-done", "setup-4b-done-warning-restart",
++    "setup-5-error-1618", "setup-5b-error-other-host", "setup-5c-error-restart-first", "setup-6-upgrade",
++    "uninstall-1-confirm", "uninstall-1b-confirm-reset", "uninstall-1c-driver-options", "uninstall-2-progress",
++    "uninstall-3-done", "uninstall-4-done-restart", "uninstall-5-not-installed"
++  };
++
++  static void Nothing() {
++  }
++
++  static void Show(InstallerWindow window, string page) {
++    if (page == "setup-1-welcome") Call(window, "ShowWelcomePage");
++    else if (page == "setup-1b-driver-options") {
++      Call(window, "ShowWelcomePage");
++      Call(window, "ShowDriverOptionsAsync");
++    }
++    else if (page == "setup-2-licence") Call(window, "ShowLicencePage", false);
++    else if (page == "setup-2b-licence-accepted") {
++      Call(window, "ShowLicencePage", false);
++      Field<CheckBox>(window, "_acceptLicenceCheckBox").IsChecked = true;
++    }
++    else if (page == "setup-2c-licence-text") {
++      Call(window, "ShowLicencePage", false);
++      Call(window, "ShowLicenseDialogAsync", "Streaming service licence", Field<string>(window, "_licenseText"));
++    }
++    else if (page == "setup-3-progress") {
++      Call(window, "ShowProgressPage", false);
++      Call(window, "SetProgressIndex", 2);
++    }
++    else if (page == "setup-4-done") Call(window, "ShowDonePage", Result(0, false, null));
++    else if (page == "setup-4b-done-warning-restart") Call(window, "ShowDonePage", Result(3010, true, null));
++    else if (page == "setup-5-error-1618") Call(window, "ShowErrorPage", "Setup couldn't finish",
++      "Windows is installing something else. Wait until it's done, then try again (code 1618).", true, true, true, null, null);
++    else if (page == "setup-5b-error-other-host") Call(window, "ShowErrorPage", "Sunshine is installed",
++      InstallerRunner.BuildOtherStreamHostMessage("Sunshine"), true, false, false, "Open Settings", new Action(Nothing));
++    else if (page == "setup-5c-error-restart-first") Call(window, "ShowErrorPage", "Setup couldn't finish",
++      "Restart the PC, then run setup again.", false, false, true, "Restart now", new Action(Nothing));
++    else if (page == "setup-6-upgrade") Call(window, "ShowUpgradePage");
++    else if (page == "uninstall-1-confirm") Call(window, "ShowUninstallConfirmPage");
++    else if (page == "uninstall-1b-confirm-reset") {
++      Call(window, "ShowUninstallConfirmPage");
++      Field<CheckBox>(window, "_keepSettingsCheckBox").IsChecked = false;
++    }
++    else if (page == "uninstall-1c-driver-options") {
++      Call(window, "ShowUninstallConfirmPage");
++      Call(window, "ShowUninstallOptionsAsync");
++    }
++    else if (page == "uninstall-2-progress") {
++      Call(window, "ShowProgressPage", true);
++      Call(window, "SetProgressIndex", 2);
++    }
++    else if (page == "uninstall-3-done") Call(window, "ShowUninstallDonePage", Result(0, false, null));
++    else if (page == "uninstall-4-done-restart") Call(window, "ShowUninstallDonePage", Result(3010, false, null));
++    else if (page == "uninstall-5-not-installed") Call(window, "ShowNotInstalledPage");
++    else throw new Exception("Unknown page " + page);
++  }
++
++  static void CheckFooter(InstallerWindow window, string page, Size size) {
++    var buttons = new List<Button>();
++    var rows = new[] { Field<StackPanel>(window, "_footerLeft"), Field<StackPanel>(window, "_footerRight") };
++    foreach (var row in rows) {
++      foreach (var child in row.Children) {
++        var button = child as Button;
++        if (button != null) {
++          buttons.Add(button);
+         }
+       }
+     }
+-    Console.WriteLine("Passed " + checks + " WPF layout cases: actions fully visible and content reachable.");
++    foreach (var button in buttons) {
++      for (var parent = VisualTreeHelper.GetParent(button); parent != null; parent = VisualTreeHelper.GetParent(parent)) {
++        var element = parent as FrameworkElement;
++        if (element == null) {
++          continue;
++        }
++        var bounds = button.TransformToAncestor(element).TransformBounds(new Rect(button.RenderSize));
++        var clipped = bounds.Left < -0.1 || bounds.Top < -0.1
++          || bounds.Right > element.ActualWidth + 0.1 || bounds.Bottom > element.ActualHeight + 0.1;
++        if (button.ActualHeight < 40 || clipped) {
++          throw new Exception(page + ": " + button.Content + " clipped at " + size + " by " + element.GetType().Name);
++        }
++      }
++    }
++  }
++
++  static void Save(FrameworkElement root, string path, Size size) {
++    var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32);
++    bitmap.Render(root);
++    var encoder = new PngBitmapEncoder();
++    encoder.Frames.Add(BitmapFrame.Create(bitmap));
++    using (var stream = File.Create(path)) {
++      encoder.Save(stream);
++    }
++  }
++
++  [STAThread]
++  static int Main(string[] args) {
++    var output = args.Length > 0 ? args[0] : Directory.GetCurrentDirectory();
++    Directory.CreateDirectory(output);
++    var sizes = new[] { new Size(600, 540), new Size(480, 400) };
++    var checks = 0;
++    foreach (var page in Pages) {
++      foreach (var size in sizes) {
++        var window = new InstallerWindow(new InstallerArguments());
++        Show(window, page);
++        var root = (Grid)window.Content;
++        // Measure independently of the current desktop's resolution and DPI.
++        window.Content = null;
++        root.Measure(size);
++        root.Arrange(new Rect(size));
++        root.UpdateLayout();
++        CheckFooter(window, page, size);
++        var scroll = Field<ScrollViewer>(window, "_bodyScroll");
++        scroll.ScrollToEnd();
++        root.UpdateLayout();
++        if (Math.Abs(scroll.VerticalOffset - scroll.ScrollableHeight) > 0.1) {
++          throw new Exception(page + ": cannot reach the bottom of the page at " + size);
++        }
++        scroll.ScrollToTop();
++        root.UpdateLayout();
++        if (size.Width == 600) {
++          Save(root, Path.Combine(output, page + ".png"), size);
++        }
++        window.Close();
++        ++checks;
++      }
++    }
++    Console.WriteLine("Passed " + checks + " WPF layout cases; page pictures in " + output);
+     return 0;
+   }
+ }
+@@ -87,5 +195,6 @@ $compilerArgs += (Join-Path $PSScriptRoot 'PyrovisionTheme.cs')
+ $compilerArgs += $harness
+ & "$framework/csc.exe" @compilerArgs
+ if ($LASTEXITCODE -ne 0) { throw 'Layout test compilation failed.' }
+-& "$testDir/LayoutTest.exe"
++if ([string]::IsNullOrWhiteSpace($OutputDir)) { $OutputDir = Join-Path $testDir 'pages' }
++& "$testDir/LayoutTest.exe" $OutputDir
+ if ($LASTEXITCODE -ne 0) { throw 'Layout test failed.' }
+diff --git a/packaging/windows/bootstrapper/tests/install_success_regression.cs b/packaging/windows/bootstrapper/tests/install_success_regression.cs
+index afcad64..95ad8eb 100644
+--- a/packaging/windows/bootstrapper/tests/install_success_regression.cs
++++ b/packaging/windows/bootstrapper/tests/install_success_regression.cs
+@@ -34,26 +34,24 @@ internal static class InstallSuccessRegression {
+     var window = new InstallerWindow(new InstallerArguments());
+     Func<Task<InstallerResult>> action = () => Task.FromResult(result);
+     var operation = (Task)typeof(InstallerWindow).GetMethod("RunOperationAsync", PrivateInstance)
+-      .Invoke(window, new object[] { action, "Install", "Installing fixture...", typeof(InstallerWindow).Namespace.Replace("Installer", "") + " installation completed." });
+-    Check(Field<TextBlock>(window, "_overlayTitleText").Text == title, name + ": final dialog title");
+-    var message = Field<TextBlock>(window, "_overlayMessageText").Text;
+-    Check(message.Contains("Save logs") == (warning || !result.Succeeded), name + ": support report prompt");
++      .Invoke(window, new object[] { action, "Install", "Installing fixture...", "Fixture complete" });
++    // The operation ends on a page (done or error), not a dialog: nothing to answer.
++    operation.GetAwaiter().GetResult();
++    Check(Field<string>(window, "_pageTitle") == title, name + ": final page title " + Field<string>(window, "_pageTitle"));
++    var message = Field<string>(window, "_pageMessage");
++    Check(message.Contains("Save the report") == (warning || !result.Succeeded), name + ": support report prompt");
+     if (result.Succeeded && !warning) {
+-      Check(Field<TextBlock>(window, "_statusText").Foreground == Field<Brush>(window, "_statusSuccessBrush"), name + ": green success");
+-      Check(Field<TextBlock>(window, "_statusDetailText").Text.Contains("restart is required") == reboot, name + ": reboot detail");
+-      Check(!message.Contains("failed") && !message.Contains("warnings"), name + ": no alarming message");
+-      Check(Field<Button>(window, "_overlaySecondaryButton").Visibility == Visibility.Collapsed, name + ": no report action");
++      Check(message.Contains("Restart the PC") == reboot, name + ": reboot note");
++      Check(!message.Contains("couldn't") && !message.Contains("didn't"), name + ": no alarming message");
+     }
+-    // Render the actual production completion controls without showing a window.
++    // Render the actual production completion page without showing a window.
+     var root = (Grid)window.Content;
+     window.Content = null;
+-    root.Measure(new Size(720, 700)); root.Arrange(new Rect(0, 0, 720, 700)); root.UpdateLayout();
+-    var bitmap = new RenderTargetBitmap(720, 700, 96, 96, PixelFormats.Pbgra32);
++    root.Measure(new Size(600, 540)); root.Arrange(new Rect(0, 0, 600, 540)); root.UpdateLayout();
++    var bitmap = new RenderTargetBitmap(600, 540, 96, 96, PixelFormats.Pbgra32);
+     bitmap.Render(root);
+     var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+     using (var stream = File.Create(Path.Combine(directory, name + ".png"))) encoder.Save(stream);
+-    typeof(InstallerWindow).GetMethod("ResolveOverlay", PrivateInstance).Invoke(window, new object[] { "secondary" });
+-    operation.GetAwaiter().GetResult();
+     Check(window.ProcessExitCode == (result.Succeeded ? 0 : exitCode), name + ": UI exit code");
+     window.Close();
+     Console.WriteLine(name + ": " + title + ", exit " + exitCode + ", " + result.ComponentFailures.Count + " component diagnostics");
+@@ -69,17 +67,17 @@ internal static class InstallSuccessRegression {
+     foreach (var name in new[] { "shared-unavailable", "shared-ready", "new-ready" }) {
+       var path = Path.Combine(directory, name + ".log");
+       Check(Failures(path).Count == 0 && !Reboot(path), name + ": clean success classification");
+-      Finish(directory, name, 0, path, "Complete", false, false);
++      Finish(directory, name, 0, path, "Pyrovision is ready", false, false);
+     }
+     foreach (var name in new[] { "new-not-ready", "new-reboot" }) {
+       var path = Path.Combine(directory, name + ".log");
+       Check(Failures(path).Count == 0 && Reboot(path), name + ": reboot remains success");
+-      Finish(directory, name, 3010, path, "Complete", false, true);
++      Finish(directory, name, 3010, path, "Pyrovision is ready", false, true);
+     }
+     var failure = Path.Combine(directory, "staging-failed.log");
+     Check(Failures(failure).Count > 0, "USB/IP staging error must remain visible");
+-    Finish(directory, "optional-failure", 0, failure, "Install completed with warnings", true, false);
+-    Finish(directory, "msi-failure", 1603, Path.Combine(directory, "new-ready.log"), "Install failed", false, false);
++    Finish(directory, "optional-failure", 0, failure, "Pyrovision is ready", true, false);
++    Finish(directory, "msi-failure", 1603, Path.Combine(directory, "new-ready.log"), "Setup couldn't finish", false, false);
+     foreach (var marker in new[] { "VIRTUAL_DISPLAY_DRIVER_WARNING", "VIRTUAL_GAMEPAD_DRIVER_WARNING", "CustomAction InstallUsbIpTransport returned actual error code 1603" }) {
+       var path = Path.Combine(directory, "required-failure.log");
+       File.WriteAllText(path, marker);
+-- 
+2.56.0
+

@@ -1,0 +1,435 @@
+From 466f426fbe8f7815c75be87a4ef78f5ec3bb0295 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 02 Nov 2026 04:10:39 +0000
+Subject: [PATCH] stream, audio: a client that left cleanly gets a short audio
+ grace
+
+Pyrovision. Review of 0046 (2026-11-01).
+
+A Pyrovision TV reconnects on its own for a bitrate, codec or size change, a PyroWave or AV1
+fallback, or an unplugged TV, each with Moonlight's LiStopConnection: a clean ENet disconnect.
+0046 counted that as a deliberate end, so the desk's speakers played the game for the 1-3 s
+until the TV was back. Ends are now three kinds (src/pyrovision_session_end.h):
+- deliberate (no grace, the desk's output at once): an explicit end on the PC's side, marked
+  before the stop (stream::session::mark_explicit_end): terminate_sessions (a Quit that ends
+  the app, /api/apps/close, engine stop), disconnect_client (/api/clients/disconnect, a Quit
+  that only leaves), nvhttp's stop_session, an app that terminated; or the host's graceful or
+  error stop.
+- client_left (5 s): a clean disconnect or the client's termination packet, nothing explicit.
+  The TV's Quit sends /cancel right after its LiStopConnection (Game.quitSession), which ends
+  the app or leaves: an explicit end that releases the retained audio at once (app
+  termination or the disconnect), so a Quit still gets the desk's sound back at once.
+- dropped (15 s): a silent client (0046) or one replaced by its own reconnect.
+request_stop classifies with them; the audio release reads the session's kind
+(pyrovision_session_end::audio_grace).
+
+Also: the desk-sink temp file is closed and checked, and removed when writing or renaming
+fails (L3); the startup pactl calls run under `timeout 3` (L4).
+
+Review notes L1, L5, L6, L7 (round 6): noted, no change.
+
+test_component_pyrovision_session_end: the classification table (clean disconnect, the
+client's termination, explicit ends, the host's graceful stop, drops first) and the grace per
+kind. test_stream_disconnect_lifecycle's fixture gets the header and mark_explicit_end.
+Loopback: a client killed and reconnecting 2 s later takes its pad over (input749); killed
+and not reconnecting: "went silent ... a network drop". The audio paths are not exercised by
+the loopback (the test instance doesn't move the default sink).
+
+---
+ cmake/compile_definitions/common.cmake        |  1 +
+ src/audio.cpp                                 | 31 ++++++-----
+ src/audio.h                                   | 10 ++--
+ src/nvhttp.cpp                                |  1 +
+ src/pyrovision_session_end.h                  | 52 +++++++++++++++++++
+ src/rtsp.cpp                                  |  6 +++
+ src/stream.cpp                                | 13 ++++-
+ src/stream.h                                  |  2 +
+ tests/CMakeLists.txt                          |  1 +
+ tests/unit/test_pyrovision_session_end.cpp    | 40 ++++++++++++++
+ .../unit/test_stream_disconnect_lifecycle.py  | 20 +++++--
+ 11 files changed, 153 insertions(+), 24 deletions(-)
+ create mode 100644 src/pyrovision_session_end.h
+ create mode 100644 tests/unit/test_pyrovision_session_end.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index cec2c3e..d07b6d6 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -146,6 +146,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_link_pacing.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_idr_limiter.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_input_grace.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_session_end.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/audio.cpp b/src/audio.cpp
+index df90e6e..0be6b63 100644
+--- a/src/audio.cpp
++++ b/src/audio.cpp
+@@ -66,14 +66,17 @@ namespace audio {
+     std::filesystem::create_directories(desk_sink_file().parent_path(), ec);
+     auto temp = desk_sink_file();
+     temp += ".tmp";
+-    {
+-      std::ofstream out {temp, std::ios::trunc};
+-      out << sink << '\n';
+-      if (!out) {
+-        return;
+-      }
++    std::ofstream out {temp, std::ios::trunc};
++    out << sink << '\n';
++    out.close();
++    if (!out) {
++      std::filesystem::remove(temp, ec);
++      return;
+     }
+     std::filesystem::rename(temp, desk_sink_file(), ec);
++    if (ec) {
++      std::filesystem::remove(temp, ec);
++    }
+   }
+ 
+   static void forget_desk_sink() {
+@@ -152,9 +155,11 @@ namespace audio {
+ 
+   bool retain_audio_control(audio_ctx_t &ctx) {
+ #ifdef __linux__
+-    // 0045/0046: the session ended on purpose (its own end, published by its stop): the desk's
+-    // output comes back now, no grace
+-    if (releasing_end == audio::end_e::deliberate) {
++    // 0045-0047: the session's own end (published by its stop) sets the grace: none for a
++    // deliberate end (the desk's output now), 5 s for a client that left cleanly (the TV's own
++    // reconnects), 15 s for a drop
++    const auto grace = pyrovision_session_end::audio_grace(releasing_end);
++    if (grace.count() == 0) {
+       return false;
+     }
+     // 0045 (L6): a newer generation before the retention, so an older timer can't take it
+@@ -181,7 +186,7 @@ namespace audio {
+           restore_after_grace(generation);
+         });
+       },
+-                            pyrovision_input_grace::grace);
++                            grace);
+ #endif
+       return true;
+     }
+@@ -571,7 +576,7 @@ namespace audio {
+       }
+       std::getline(in, target);
+     }
+-    const auto current = pactl_line("pactl get-default-sink 2>/dev/null");
++    const auto current = pactl_line("timeout 3 pactl get-default-sink 2>/dev/null");
+     if (current.rfind("sink-sunshine", 0) != 0) {
+       forget_desk_sink();  // the desk has its own output: nothing left over
+       return;
+@@ -581,7 +586,7 @@ namespace audio {
+     }
+     if (target.empty()) {
+       // the first sink that isn't one of ours
+-      target = pactl_line("pactl list short sinks 2>/dev/null | awk '$2 !~ /^sink-sunshine/ {print $2; exit}'");
++      target = pactl_line("timeout 3 pactl list short sinks 2>/dev/null | awk '$2 !~ /^sink-sunshine/ {print $2; exit}'");
+     }
+     if (target.empty() || target.find_first_of("'\"\\$`;|&<>") != std::string::npos) {
+       BOOST_LOG(warning) << "The desk's default output is still the stream's ["sv << current << "], and no output to restore was found"sv;
+@@ -589,7 +594,7 @@ namespace audio {
+     }
+     BOOST_LOG(warning) << "The desk's default output is still the stream's ["sv << current
+                        << "] (this engine ended mid-stream): restoring ["sv << target << "]"sv;
+-    const auto command = "pactl set-default-sink '" + target + "' 2>/dev/null";
++    const auto command = "timeout 3 pactl set-default-sink '" + target + "' 2>/dev/null";
+     if (std::system(command.c_str()) == 0) {
+       forget_desk_sink();
+     }
+diff --git a/src/audio.h b/src/audio.h
+index 9d25835..b4cd2b7 100644
+--- a/src/audio.h
++++ b/src/audio.h
+@@ -10,6 +10,7 @@
+ #include "utility.h"
+ 
+ #include <atomic>
++#include "pyrovision_session_end.h"
+ #include <bitset>
+ 
+ namespace audio {
+@@ -41,12 +42,9 @@ namespace audio {
+ 
+   extern opus_stream_config_t stream_configs[MAX_STREAM_CONFIG];
+ 
+-  /// Pyrovision (0046): how a session ended, for its audio (stream.cpp session_t::pyro_end)
+-  enum class end_e : int {
+-    unknown = 0,
+-    deliberate = 1,  ///< a quit, End stream, the Host's Quit, /cancel: the desk's output at once
+-    dropped = 2,  ///< a network drop: the stream sink is kept for the reconnect grace
+-  };
++  /// Pyrovision (0046, 0047): how a session ended, for its audio (stream.cpp session_t::pyro_end;
++  /// pyrovision_session_end.h: deliberate, client_left, dropped)
++  using end_e = pyrovision_session_end::kind_e;
+ 
+   struct config_t {
+     enum flags_e : int {
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index abb9f88..91e2cd0 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -7257,6 +7257,7 @@ namespace nvhttp {
+   }
+ 
+   void stop_session(stream::session_t &session, bool graceful) {
++    stream::session::mark_explicit_end(session);  // Pyrovision (0047)
+     if (graceful) {
+       stream::session::graceful_stop(session);
+     } else {
+diff --git a/src/pyrovision_session_end.h b/src/pyrovision_session_end.h
+new file mode 100644
+index 0000000..e4ee7b9
+--- /dev/null
++++ b/src/pyrovision_session_end.h
+@@ -0,0 +1,52 @@
++/**
++ * @file src/pyrovision_session_end.h
++ * @brief Pyrovision: how a session ended, and how long the stream's audio sink outlives it.
++ *
++ * - deliberate: ended on purpose on the PC's side: the client's Quit (/cancel, which ends the
++ *   app), the Host's Quit (/api/apps/close), /api/clients/disconnect, an app that terminated,
++ *   the engine stopping. The desk's output comes back at once.
++ * - client_left: the client closed its connection cleanly (Moonlight's LiStopConnection: an
++ *   ENet disconnect while it was still talking). A Pyrovision TV does that for every reconnect
++ *   of its own (a bitrate, codec or size change, an unplugged TV): a short grace, so the desk's
++ *   speakers don't play the game for the 1-3 s until it is back. Its Quit follows with
++ *   /cancel, which restores at once.
++ * - dropped: the client went silent (a ping timeout, an ENet disconnect after a silence) or
++ *   was replaced by its own reconnect: the full reconnect grace.
++ */
++#pragma once
++
++#include <chrono>
++
++namespace pyrovision_session_end {
++  enum class kind_e : int {
++    unknown = 0,
++    deliberate = 1,
++    dropped = 2,
++    client_left = 3,
++  };
++
++  /**
++   * @param dropped the session went silent or was replaced by its own reconnect
++   * @param explicit_end an explicit end on the PC's side (see above) marked the session
++   * @param host_stop the stop's reason is the host's graceful or error stop
++   */
++  inline kind_e classify(bool dropped, bool explicit_end, bool host_stop) {
++    if (dropped) return kind_e::dropped;
++    if (explicit_end || host_stop) return kind_e::deliberate;
++    return kind_e::client_left;
++  }
++
++  /// How long the stream sink stays the default after the last session ended this way
++  inline std::chrono::seconds audio_grace(kind_e kind) {
++    switch (kind) {
++      case kind_e::deliberate:
++        return std::chrono::seconds(0);
++      case kind_e::client_left:
++        return std::chrono::seconds(5);
++      case kind_e::dropped:
++      case kind_e::unknown:
++      default:
++        return std::chrono::seconds(15);
++    }
++  }
++}  // namespace pyrovision_session_end
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index 093b661..15d48b6 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -1191,6 +1191,10 @@ namespace rtsp_stream {
+ 
+       // Stop and join outside the lock
+       for (auto &slot : to_cleanup) {
++        if (all) {
++          // Pyrovision (0047): terminate_sessions: a Quit that ends the app, /api/apps/close, engine stop
++          stream::session::mark_explicit_end(*slot);
++        }
+         stream::session::stop(*slot);
+         stream::session::join(*slot);
+       }
+@@ -1302,6 +1306,7 @@ namespace rtsp_stream {
+ 
+       for (auto &slot : to_cleanup) {
+         stream::session::mark_client_disconnected(*slot);
++        stream::session::mark_explicit_end(*slot);  // Pyrovision (0047): /api/clients/disconnect, a Quit's leave
+         if (graceful) {
+           stream::session::graceful_stop(*slot);
+         } else {
+@@ -1380,6 +1385,7 @@ namespace rtsp_stream {
+       set_vulkan_hdr_layer_streaming_active(vulkan_hdr_layer_active);
+ #endif
+       for (auto &session : to_cleanup) {
++        stream::session::mark_explicit_end(*session);  // Pyrovision (0047): a remote role disconnect
+         stream::session::stop(*session);
+         stream::session::join(*session, lifecycle_lock_held);
+       }
+diff --git a/src/stream.cpp b/src/stream.cpp
+index fff7c41..c2fb8e7 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -652,6 +652,8 @@ namespace stream {
+     /// Pyrovision (0046): how this session ended, published by the stop that owns the reason
+     /// (request_stop) before its media threads see the shutdown: audio::end_e
+     std::atomic_int pyro_end {0};
++    /// Pyrovision (0047): an explicit end on the PC's side marked it (mark_explicit_end)
++    std::atomic_bool pyro_explicit {false};
+     /// Pyrovision (0046): when the control stream last heard from the client (steady ns, 0 = never)
+     std::atomic<std::int64_t> pyro_last_heard_ns {0};
+ 
+@@ -2073,6 +2075,7 @@ namespace stream {
+             if (game_session_requires_shutdown) {
+               BOOST_LOG(info) << "Stopping game control session because the app terminated."sv;
+               send_termination(session);
++              session::mark_explicit_end(*session);  // Pyrovision (0047): the desk's audio at once
+               session::stop(*session);
+               has_game_session_pending_or_draining = true;
+               ++pos;
+@@ -3992,6 +3995,10 @@ namespace stream {
+       return session.remote_role == role && (!generation || session.remote_role_generation == *generation);
+     }
+ 
++    void mark_explicit_end(session_t &session) {
++      session.pyro_explicit.store(true, std::memory_order_release);
++    }
++
+     void mark_client_disconnected(session_t &session) {
+       session.client_disconnected.store(true, std::memory_order_release);
+     }
+@@ -4011,8 +4018,10 @@ namespace stream {
+       // particular, a later user request must not relabel a transport failure.
+       // Pyrovision (0046): so does this session's end for its audio (read by its capture thread
+       // when it lets the audio go): a drop keeps the grace, anything else is a deliberate end.
+-      session.pyro_end.store(static_cast<int>(session.pyro_dropped.load(std::memory_order_acquire) ? audio::end_e::dropped :
+-                                                                                                     audio::end_e::deliberate),
++      session.pyro_end.store(static_cast<int>(pyrovision_session_end::classify(
++                               session.pyro_dropped.load(std::memory_order_acquire),
++                               session.pyro_explicit.load(std::memory_order_acquire),
++                               reason == stop_reason_e::graceful || reason == stop_reason_e::error)),
+                              std::memory_order_release);
+       input::reset(session.input);
+       session.shutdown_event->raise(true);
+diff --git a/src/stream.h b/src/stream.h
+index 0ecc094..26a038d 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -133,6 +133,8 @@ namespace stream {
+     bool update_device_info(session_t &session, const std::string &name, const crypto::PERM &newPerm);
+     bool remote_role_match(const session_t &session, remote_session::role_e role, std::optional<std::uint64_t> generation = std::nullopt);
+     void mark_client_disconnected(session_t &session);
++    /// Pyrovision (0047): an explicit end on the PC's side (pyrovision_session_end.h), before its stop
++    void mark_explicit_end(session_t &session);
+     int start(session_t &session, const std::string &addr_string);
+     void stop(session_t &session);
+     void graceful_stop(session_t &session);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 453fc1a..232c559 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -945,6 +945,7 @@ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOUR
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_idr_limiter TEST_SOURCE unit/test_pyrovision_idr_limiter.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
++sunshine_register_component(NAME test_component_pyrovision_session_end TEST_SOURCE unit/test_pyrovision_session_end.cpp)
+ # A real hook child (sh) and waitid: Linux
+ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     sunshine_register_component(NAME test_component_pyrovision_session_hook TEST_SOURCE unit/test_pyrovision_session_hook.cpp
+diff --git a/tests/unit/test_pyrovision_session_end.cpp b/tests/unit/test_pyrovision_session_end.cpp
+new file mode 100644
+index 0000000..4712786
+--- /dev/null
++++ b/tests/unit/test_pyrovision_session_end.cpp
+@@ -0,0 +1,40 @@
++/**
++ * @file tests/unit/test_pyrovision_session_end.cpp
++ * @brief Pyrovision 0047: how a session ended, and the audio grace each end gets.
++ */
++#include "src/pyrovision_session_end.h"
++
++#include <gtest/gtest.h>
++
++namespace {
++  namespace e = pyrovision_session_end;
++  using std::chrono::seconds;
++}  // namespace
++
++TEST(PyrovisionSessionEnd, TheClassificationTable) {
++  // dropped, explicit, host stop -> kind
++  struct row_t {
++    bool dropped, explicit_end, host_stop;
++    e::kind_e kind;
++    const char *what;
++  } rows[] = {
++    {false, false, false, e::kind_e::client_left, "a clean ENet disconnect (the TV's own reconnect)"},
++    {false, false, false, e::kind_e::client_left, "the client's termination packet"},
++    {false, true, false, e::kind_e::deliberate, "/cancel ends the app, /api/apps/close, engine stop"},
++    {false, false, true, e::kind_e::deliberate, "/api/clients/disconnect (graceful), an error stop"},
++    {false, true, true, e::kind_e::deliberate, "explicit and graceful"},
++    {true, false, false, e::kind_e::dropped, "a ping timeout, a disconnect after a silence"},
++    {true, true, false, e::kind_e::dropped, "replaced by its own reconnect, then the app closed"},
++    {true, false, true, e::kind_e::dropped, "dropped first: the first reason wins"},
++  };
++  for (const auto &r : rows) {
++    EXPECT_EQ(e::classify(r.dropped, r.explicit_end, r.host_stop), r.kind) << r.what;
++  }
++}
++
++TEST(PyrovisionSessionEnd, EachEndsAudioGrace) {
++  EXPECT_EQ(e::audio_grace(e::kind_e::deliberate), seconds(0));  // the desk's output at once
++  EXPECT_EQ(e::audio_grace(e::kind_e::client_left), seconds(5));
++  EXPECT_EQ(e::audio_grace(e::kind_e::dropped), seconds(15));
++  EXPECT_EQ(e::audio_grace(e::kind_e::unknown), seconds(15));
++}
+diff --git a/tests/unit/test_stream_disconnect_lifecycle.py b/tests/unit/test_stream_disconnect_lifecycle.py
+index a36c8e8..7c24d36 100644
+--- a/tests/unit/test_stream_disconnect_lifecycle.py
++++ b/tests/unit/test_stream_disconnect_lifecycle.py
+@@ -51,13 +51,26 @@ def program(root, revision=None):
+     pause += "    ++pause_continued;\n  }"
+     termination_setup = stream[stream.index("    std::uint32_t termination_reason ="):
+                                stream.index("    auto send_termination =")]
++    # Pyrovision 0047: every explicit end marks the session before stopping it (the audio grace
++    # reads the mark): clear() (terminate_sessions), disconnect_client and nvhttp's stop_session
++    if "void mark_explicit_end(" in stream:
++        def marks_before_stop(source, signature):
++            body = block(source, signature)
++            mark = body.find("mark_explicit_end(")
++            stop = body.find("stream::session::stop(")
++            assert mark >= 0 and stop >= 0 and mark < stop, signature + ": mark_explicit_end must come before the stop"
++        marks_before_stop(rtsp, "void clear(bool all = true, bool preserve_pending_launch = false)")
++        marks_before_stop(rtsp, "client_disconnect_result_t disconnect_client(")
++        marks_before_stop(nvhttp, "void stop_session(stream::session_t &session, bool graceful)")
+     snippets = {
+         "STATE": block(header, "enum class state_e : int") + ";",
+         "REASON": (block(stream, "enum class stop_reason_e") + ";" if "enum class stop_reason_e" in stream else "")
+                   # Pyrovision 0046: request_stop publishes the session's end for its audio
+-                  + ("\n  namespace audio { enum class end_e : int { unknown, deliberate, dropped }; }" if "audio::end_e" in stream else ""),
++                  + ("\n" + "\n".join(line for line in read("src/pyrovision_session_end.h").splitlines() if not line.startswith("#"))
++                     + "\n  namespace audio { using end_e = pyrovision_session_end::kind_e; }" if "pyrovision_session_end::" in stream else ""),
+         "REASON_FIELD": ("std::atomic<stop_reason_e> stop_reason {stop_reason_e::none};" if "enum class stop_reason_e" in stream else "")
+-                        + (" std::atomic_bool pyro_dropped {false}; std::atomic_int pyro_end {0};" if "pyro_end" in stream else ""),
++                        + (" std::atomic_bool pyro_dropped {false}; std::atomic_int pyro_end {0};" if "pyro_end" in stream else "")
++                        + (" std::atomic_bool pyro_explicit {false};" if "pyro_explicit" in stream else ""),
+         "REQUEST_STOP": block(stream, "static void request_stop(session_t &session,") if "static void request_stop(" in stream else "",
+         "WIRE_HEADER": block(stream, "struct control_header_v2") + ";",
+         "WIRE_TERMINATION": block(stream, "struct control_terminate_t") + ";",
+@@ -66,7 +79,8 @@ def program(root, revision=None):
+         "PACKET_TYPES": block(stream, "static const short packetTypes[] =") + ";",
+         "SEND_METHOD": block(stream, "int send(const std::string_view &payload, net::peer_t peer, bool haptics = false)"),
+         "FLUSH_METHOD": block(stream, "void flush()"),
+-        "STOP": block(stream, "void stop(session_t &session)"),
++        "STOP": block(stream, "void stop(session_t &session)")
++                + ("\n" + block(stream, "void mark_explicit_end(session_t &session)") if "void mark_explicit_end(" in stream else ""),
+         "GRACEFUL_STOP": block(stream, "void graceful_stop(session_t &session)"),
+         "UPDATE_DEVICE": block(stream, "bool update_device_info(session_t &session,"),
+         "SEND_TERMINATION": termination_setup + block(stream, "auto send_termination =") + ";",
+-- 
+2.56.0
+

@@ -1,0 +1,1028 @@
+From f87d923fe364c8ceb7287cc0aa7aa26309ee7615 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 02 Nov 2026 02:28:29 +0000
+Subject: [PATCH] input: a reconnecting client keeps its virtual gamepads,
+ touch and pen devices
+
+Pyrovision. A Pyrovision TV reconnects for a picture change, a dropped network or a quit and
+start; each reconnect unplugged its virtual gamepads (and touch/pen devices) and plugged new
+ones, so a game saw a controller disconnect and often a new player. The stream sink was also
+given back at once (0017), so a reconnect switched the PC's default output twice.
+
+Now a paired client's devices outlive its disconnect by a grace of 15 s, keyed by its uuid
+(session device_uuid, the paired client's):
+- At disconnect everything held is released at once, as before (keys, mouse buttons, every
+  gamepad button and stick, CANCEL_ALL for touch and pen); then, instead of freeing them, the
+  gamepads and the touch/pen devices are parked (pyrovision_input_grace::registry_t). A
+  parked pad's feedback (rumble, LED, triggers, haptics) is dropped while parked.
+- The same client's next session within the grace (input::alloc with its uuid) adopts them:
+  the same uinput devices and gamepad ids, its feedback pointed at the new session's queue
+  (the LED colour and motion-sensor requests sent again); a controller arrival for the same
+  controller number and kind keeps the device, another kind gets a new one.
+- After the grace the devices are freed as before; a parking replaced by a newer one is freed
+  then, and an old timer never frees a newer parking (generations). Engine shutdown frees all.
+- Linux (inputtino) only for gamepads: their callbacks now raise through a feedback slot the
+  adopting session takes over (platf::rebind_gamepad_feedback). Windows (the old controller driver, DualSense
+  USB/IP) and macOS report gamepads_survive_reconnect() false and free the pads as before;
+  touch/pen devices are kept everywhere.
+- Audio (Linux): 0017's "never retain" becomes upstream's retention (the app runs) with a
+  15 s expiry: a reconnect within it reclaims the stream sink without switching the default
+  back and forth; after it the host's output is restored (audio_lifecycle_state
+  take_for_restore, generation-guarded like the pads).
+WebRTC and clients without a uuid are unchanged.
+
+test_component_pyrovision_input_grace: adoption within the grace returns the same device
+ids and context, another client gets nothing, after the grace nothing is adopted and the
+timer frees it, an old timer never frees a newer parking, parking again hands back the older
+one, shutdown takes all, a different controller kind gets a new device, the audio generation.
+test_delayed_mouse_release's fixture gets a park_client_devices stub (no uuid: upstream path).
+
+Loopback (test instance, pvclient PVCLIENT_GAMEPAD=1: an Xbox pad's arrival, A pressed and
+released; sessions of 6 s ended cleanly; /proc/bus/input/devices read only): session 1's pad
+input663, still there after it ended; session 2 started 3.0 s later used the same input663;
+20 s after session 2 ended no pad was left; session 3 got a new input666, removed 15 s after
+it ended. Engine log: "Keeping client ...'s 1 gamepad(s) and touch/pen devices for 15 s",
+"reconnected within the grace: reusing ...", "didn't reconnect: removing ...". The audio grace
+is not exercised by the loopback (the test instance does not move the default sink, and the
+test does not change the desktop's audio).
+
+---
+ cmake/compile_definitions/common.cmake        |   1 +
+ src/audio.cpp                                 |  42 ++++-
+ src/audio_lifecycle_state.h                   |  17 ++
+ src/input.cpp                                 | 163 ++++++++++++++++--
+ src/input.h                                   |   7 +-
+ src/platform/common.h                         |   7 +
+ src/platform/linux/input/inputtino.cpp        |   9 +
+ src/platform/linux/input/inputtino_common.h   |  39 +++++
+ .../linux/input/inputtino_gamepad.cpp         |  61 +++++--
+ src/platform/linux/input/inputtino_gamepad.h  |   3 +
+ src/platform/macos/input.cpp                  |   7 +
+ src/platform/windows/input.cpp                |   9 +
+ src/pyrovision_input_grace.h                  | 142 +++++++++++++++
+ src/stream.cpp                                |   2 +-
+ tests/CMakeLists.txt                          |   1 +
+ tests/input/test_delayed_mouse_release.py     |   2 +
+ tests/unit/test_pyrovision_input_grace.cpp    | 106 ++++++++++++
+ 17 files changed, 576 insertions(+), 42 deletions(-)
+ create mode 100644 src/pyrovision_input_grace.h
+ create mode 100644 tests/unit/test_pyrovision_input_grace.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 995178d..cec2c3e 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -145,6 +145,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_probe_cache.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_link_pacing.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_idr_limiter.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_input_grace.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/audio.cpp b/src/audio.cpp
+index f3d47af..d0406ec 100644
+--- a/src/audio.cpp
++++ b/src/audio.cpp
+@@ -19,6 +19,7 @@
+ #include "logging.h"
+ #include "platform/common.h"
+ #include "process.h"
++#include "pyrovision_input_grace.h"
+ #include "thread_safe.h"
+ #include "utility.h"
+ #include "webrtc_stream.h"
+@@ -53,15 +54,35 @@ namespace audio {
+     ctx.control->reset_default_device(sink);
+   }
+ 
+-  bool retain_audio_control(audio_ctx_t &ctx) {
+ #ifdef __linux__
+-    // Pyrovision: always give the host its own output back when the last client leaves.
+-    // Retaining keeps the virtual sink as the default for as long as the app runs, and
+-    // Pyrovision's Desktop app never ends, so the PC stayed silent after every stream.
+-    // Once the user switched back to their speakers, a reconnect reclaimed the retained
+-    // control without setting the default again and the stream carried silence.
+-    return false;
++  // Pyrovision (0044): the stream sink stays the default for the reconnect grace after the
++  // last client leaves, then the host gets its own output back (0017's rule, delayed).
++  // 0017 restored at once: retaining it for as long as the app runs left the PC silent after
++  // every stream (Pyrovision's Desktop app never ends), and a reconnect after the user switched
++  // back to their speakers reclaimed the control without setting the default again.
++  static pyrovision_input_grace::generation_t audio_grace;
++
++  static void restore_after_grace(std::uint64_t generation) {
++    if (!audio_grace.current(generation)) {
++      return;  // reclaimed and retained again since: that retention has its own grace
++    }
++    auto retained = audio_state.take_for_restore();
++    if (!retained) {
++      return;  // reclaimed by a reconnect, or released by the app's end
++    }
++    audio_ctx_t ctx;
++    ctx.control = std::move(retained->control);
++    ctx.sink = std::move(retained->sink);
++    ctx.restore_sink = retained->restore_sink;
++    auto restore_completion = util::fail_guard([&]() {
++      audio_state.complete_terminal_restore();
++    });
++    BOOST_LOG(info) << "No client reconnected: restoring the host's audio output."sv;
++    restore_audio_control(ctx);
++  }
+ #endif
++
++  bool retain_audio_control(audio_ctx_t &ctx) {
+     if (lifecycle::final_owner_release_action(
+           ctx.restore_sink,
+           proc::proc.current_app_id() > 0,
+@@ -76,6 +97,13 @@ namespace audio {
+       ctx.restore_sink,
+     };
+     if (audio_state.retain(value, proc::proc.current_app_id() > 0)) {
++#ifdef __linux__
++      const auto generation = audio_grace.next();
++      task_pool.pushDelayed([generation]() {
++        restore_after_grace(generation);
++      },
++                            pyrovision_input_grace::grace);
++#endif
+       return true;
+     }
+ 
+diff --git a/src/audio_lifecycle_state.h b/src/audio_lifecycle_state.h
+index 5e042d7..52719cb 100644
+--- a/src/audio_lifecycle_state.h
++++ b/src/audio_lifecycle_state.h
+@@ -65,6 +65,23 @@ namespace audio::lifecycle {
+       return true;
+     }
+ 
++    /**
++     * @brief Pyrovision (0044): claim retained ownership for a restore that is not terminal (a
++     *        reconnect grace ended); complete it with complete_terminal_restore().
++     * @return The retained value, or nothing when none is retained or a restore runs already.
++     */
++    std::optional<T> take_for_restore() {
++      std::scoped_lock lock {_mutex};
++      if (_restore_in_progress || !_retained) {
++        return std::nullopt;
++      }
++
++      _restore_in_progress = true;
++      std::optional<T> value {std::move(*_retained)};
++      _retained.reset();
++      return value;
++    }
++
+     /**
+      * @brief Atomically enter terminal state and claim retained ownership.
+      * @return The retained value, if this call owns terminal restoration.
+diff --git a/src/input.cpp b/src/input.cpp
+index 67c3813..b05ad33 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -14,6 +14,8 @@ extern "C" {
+ #include <chrono>
+ #include <cmath>
+ #include <list>
++#include <optional>
++#include <string>
+ #include <thread>
+ #include <unordered_map>
+ 
+@@ -27,6 +29,7 @@ extern "C" {
+ #include "logging.h"
+ #include "mouse_input.h"
+ #include "platform/common.h"
++#include "pyrovision_input_grace.h"
+ #include "thread_pool.h"
+ #include "utility.h"
+ 
+@@ -172,6 +175,11 @@ namespace input {
+ 
+     int id;
+ 
++    // Pyrovision (0044): what the client's arrival said, so a reconnect that announces the same
++    // controller keeps the parked device
++    std::uint8_t type = 0;
++    std::uint16_t capabilities = 0;
++
+     // When emulating the HOME button, we may need to artificially release the back button.
+     // Afterwards, the gamepad state on sunshine won't match the state on Moonlight.
+     // To prevent Sunshine from sending erroneous input data to the active application,
+@@ -203,11 +211,12 @@ namespace input {
+ 
+     input_t(
+       safe::mail_raw_t::event_t<input::touch_port_t> touch_port_event,
+-      platf::feedback_queue_t feedback_queue
++      platf::feedback_queue_t feedback_queue,
++      std::unique_ptr<platf::client_input_t> adopted_context = {}
+     ):
+         shortcutFlags {},
+         gamepads(MAX_GAMEPADS),
+-        client_context {platf::allocate_client_input_context(platf_input)},
++        client_context {adopted_context ? std::move(adopted_context) : platf::allocate_client_input_context(platf_input)},
+         touch_port_event {std::move(touch_port_event)},
+         feedback_queue {std::move(feedback_queue)},
+         input_queue_task_scheduled {false},
+@@ -229,6 +238,8 @@ namespace input {
+     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_event;
+     platf::feedback_queue_t feedback_queue;
+     bool persist_gamepads = false;
++    /// Pyrovision (0044): the paired client's uuid; empty = no grace for its devices
++    std::string client_uuid;
+ 
+     std::list<std::vector<uint8_t>> input_queue;
+     std::mutex input_queue_lock;
+@@ -1073,8 +1084,17 @@ namespace input {
+     }
+ 
+     if (input->gamepads[packet->controllerNumber].id >= 0) {
+-      BOOST_LOG(warning) << "ControllerNumber already allocated ["sv << packet->controllerNumber << ']';
+-      return;
++      auto &existing = input->gamepads[packet->controllerNumber];
++      // Pyrovision (0044): a device adopted from this client's last session serves the same
++      // controller as it is; another kind of controller gets a new device
++      if (!pyrovision_input_grace::same_kind({packet->controllerNumber, existing.id, existing.type, existing.capabilities},
++                                            packet->type, util::endian::little(packet->capabilities))) {
++        BOOST_LOG(info) << "Controller "sv << (int) packet->controllerNumber << " is another kind now: new device"sv;
++        reset_gamepad(existing);
++      } else {
++        BOOST_LOG(debug) << "ControllerNumber already allocated ["sv << packet->controllerNumber << ']';
++        return;
++      }
+     }
+ 
+     platf::gamepad_arrival_t arrival {
+@@ -1096,6 +1116,8 @@ namespace input {
+     }
+ 
+     input->gamepads[packet->controllerNumber].id = id;
++    input->gamepads[packet->controllerNumber].type = packet->type;
++    input->gamepads[packet->controllerNumber].capabilities = util::endian::little(packet->capabilities);
+   }
+ 
+   /**
+@@ -1936,6 +1958,81 @@ namespace input {
+   }
+ #endif
+ 
++  // Pyrovision (0044): disconnected clients' devices, waiting for the same client to come back
++  using parked_registry_t = pyrovision_input_grace::registry_t<std::unique_ptr<platf::client_input_t>>;
++  static parked_registry_t parked_inputs;
++
++  /** Frees parked devices (input worker): the grace ended, or they were replaced. */
++  static void free_parked(pyrovision_input_grace::parked_t<std::unique_ptr<platf::client_input_t>> &parked) {
++    for (const auto &pad : parked.pads) {
++      free_gamepad(platf_input, pad.id);
++    }
++    parked.pads.clear();
++    parked.context.reset();
++  }
++
++  /**
++   * Pyrovision (0044): parks a paired client's gamepads (where the platform can hand them to a
++   * new session; others are freed) and touch/pen devices for the grace, with every button,
++   * stick and touch released first. False, doing nothing, for a client without a uuid.
++   * Input worker only.
++   */
++  static bool park_client_devices(input_t &input) {
++    if (input.client_uuid.empty()) {
++      return false;
++    }
++    const bool park_pads = platf::gamepads_survive_reconnect();
++    std::vector<pyrovision_input_grace::pad_t> parked_pads;
++    for (std::size_t i = 0; i < input.gamepads.size(); ++i) {
++      auto &gamepad = input.gamepads[i];
++      if (park_pads && gamepad.id >= 0) {
++        if (gamepad.back_timeout_id) {
++          task_pool.cancel(gamepad.back_timeout_id);
++          gamepad.back_timeout_id = nullptr;
++        }
++        platf::gamepad_update(platf_input, gamepad.id, platf::gamepad_state_t {});
++        platf::rebind_gamepad_feedback(platf_input, gamepad.id, nullptr);
++        parked_pads.push_back({static_cast<int>(i), gamepad.id, gamepad.type, gamepad.capabilities});
++        gamepad.id = -1;  // the parking owns it now
++        gamepad.gamepad_state = {};
++        gamepad.back_button_state = button_state_e::NONE;
++      } else {
++        reset_gamepad(gamepad);
++      }
++    }
++    std::unique_ptr<platf::client_input_t> parked_context;
++    if (input.client_context) {
++      platf::touch_input_t touch {};
++      touch.eventType = LI_TOUCH_EVENT_CANCEL_ALL;
++      platf::touch_update(input.client_context.get(), {}, touch);
++      platf::pen_input_t pen {};
++      pen.eventType = LI_TOUCH_EVENT_CANCEL_ALL;
++      platf::pen_update(input.client_context.get(), {}, pen);
++      parked_context = std::move(input.client_context);
++    }
++    if (parked_pads.empty() && !parked_context) {
++      return true;
++    }
++    const auto pads = parked_pads.size();
++    auto [generation, older] = parked_inputs.park(input.client_uuid, std::move(parked_pads), std::move(parked_context),
++                                                  pyrovision_input_grace::clock::now());
++    if (older) {
++      free_parked(*older);
++    }
++    BOOST_LOG(info) << "Keeping client "sv << input.client_uuid << "'s "sv << pads << " gamepad(s) and touch/pen devices for "sv
++                    << std::chrono::duration_cast<std::chrono::seconds>(pyrovision_input_grace::grace).count()
++                    << " s in case it reconnects"sv;
++    task_pool.pushDelayed([uuid = input.client_uuid, generation]() {
++      if (auto expired = parked_inputs.expire(uuid, generation)) {
++        BOOST_LOG(info) << "Client "sv << uuid << " didn't reconnect: removing its "sv << expired->pads.size()
++                        << " gamepad(s) and touch/pen devices"sv;
++        free_parked(*expired);
++      }
++    },
++                          pyrovision_input_grace::grace);
++    return true;
++  }
++
+   void reset(std::shared_ptr<input_t> &input) {
+     if (!input) {
+       return;
+@@ -1968,19 +2065,23 @@ namespace input {
+       }
+       input->keys.clear();
+       input->shortcutFlags = 0;
+-      for (auto &gamepad : input->gamepads) {
+-        reset_gamepad(gamepad);
+-      }
+-      if (input->client_context) {
+-        platf::touch_input_t touch {};
+-        touch.eventType = LI_TOUCH_EVENT_CANCEL_ALL;
+-        platf::touch_update(input->client_context.get(), {}, touch);
+-        platf::pen_input_t pen {};
+-        pen.eventType = LI_TOUCH_EVENT_CANCEL_ALL;
+-        platf::pen_update(input->client_context.get(), {}, pen);
+-        // Destroy per-client devices and cancel backend repeat timers on the
+-        // same worker, even if transport callbacks still retain input_t.
+-        input->client_context.reset();
++      // Pyrovision (0044): a paired client's devices wait for it (park_client_devices); others
++      // are released and freed as upstream does
++      if (!park_client_devices(*input)) {
++        for (auto &gamepad : input->gamepads) {
++          reset_gamepad(gamepad);
++        }
++        if (input->client_context) {
++          platf::touch_input_t touch {};
++          touch.eventType = LI_TOUCH_EVENT_CANCEL_ALL;
++          platf::touch_update(input->client_context.get(), {}, touch);
++          platf::pen_input_t pen {};
++          pen.eventType = LI_TOUCH_EVENT_CANCEL_ALL;
++          platf::pen_update(input->client_context.get(), {}, pen);
++          // Destroy per-client devices and cancel backend repeat timers on the
++          // same worker, even if transport callbacks still retain input_t.
++          input->client_context.reset();
++        }
+       }
+       input->accumulated_vscroll_delta = 0;
+       input->accumulated_hscroll_delta = 0;
+@@ -1991,6 +2092,9 @@ namespace input {
+   class deinit_t: public platf::deinit_t {
+   public:
+     ~deinit_t() override {
++      for (auto &parked : parked_inputs.take_all()) {
++        free_parked(parked);
++      }
+       mouse_controller.reset();
+       mouse_backend.reset();
+       platf_input.reset();
+@@ -2016,12 +2120,33 @@ namespace input {
+     return true;
+   }
+ 
+-  std::shared_ptr<input_t> alloc(safe::mail_t mail, bool persist_gamepads) {
++  std::shared_ptr<input_t> alloc(safe::mail_t mail, bool persist_gamepads, const std::string &client_uuid) {
++    // Pyrovision (0044): the same client back within the grace takes its parked devices
++    std::optional<pyrovision_input_grace::parked_t<std::unique_ptr<platf::client_input_t>>> parked;
++    if (!client_uuid.empty()) {
++      parked = parked_inputs.adopt(client_uuid, pyrovision_input_grace::clock::now());
++    }
+     auto input = std::make_shared<input_t>(
+       mail->event<input::touch_port_t>(mail::touch_port),
+-      mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback)
++      mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback),
++      parked ? std::move(parked->context) : std::unique_ptr<platf::client_input_t> {}
+     );
+     input->persist_gamepads = persist_gamepads;
++    input->client_uuid = client_uuid;
++    if (parked) {
++      for (const auto &pad : parked->pads) {
++        if (pad.controller < 0 || pad.controller >= static_cast<int>(input->gamepads.size())) {
++          continue;
++        }
++        auto &gamepad = input->gamepads[pad.controller];
++        gamepad.id = pad.id;
++        gamepad.type = pad.type;
++        gamepad.capabilities = pad.capabilities;
++        platf::rebind_gamepad_feedback(platf_input, pad.id, input->feedback_queue);
++      }
++      BOOST_LOG(info) << "Client "sv << client_uuid << " reconnected within the grace: reusing its "sv << parked->pads.size()
++                      << " gamepad(s) and touch/pen devices"sv;
++    }
+ 
+     // Workaround to ensure new frames will be captured when a client connects
+     task_pool.pushDelayed([]() {
+diff --git a/src/input.h b/src/input.h
+index 7e8dc13..f88a873 100644
+--- a/src/input.h
++++ b/src/input.h
+@@ -35,7 +35,12 @@ namespace input {
+ 
+   bool probe_gamepads();
+ 
+-  std::shared_ptr<input_t> alloc(safe::mail_t mail, bool persist_gamepads = false);
++  /**
++   * @param client_uuid the paired client's uuid: Pyrovision parks its virtual devices for a short
++   *        grace after a disconnect (pyrovision_input_grace.h) and a session of the same client
++   *        adopts them; empty = none of that (WebRTC, tests)
++   */
++  std::shared_ptr<input_t> alloc(safe::mail_t mail, bool persist_gamepads = false, const std::string &client_uuid = {});
+ 
+   struct touch_port_t: public platf::touch_port_t {
+     int env_width;
+diff --git a/src/platform/common.h b/src/platform/common.h
+index 22dac73..7802a5f 100644
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -1038,6 +1038,13 @@ namespace platf {
+    */
+   int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue);
+   void free_gamepad(input_t &input, int nr);
++  /**
++   * Pyrovision (0044): whether this platform's virtual gamepads can be handed to a new session
++   * of the same client (rebind_gamepad_feedback works), so a reconnect keeps them.
++   */
++  bool gamepads_survive_reconnect();
++  /** Points gamepad @p nr's rumble/LED/haptics feedback at another session's queue (null: drop it). */
++  void rebind_gamepad_feedback(input_t &input, int nr, feedback_queue_t feedback_queue);
+ 
+   /**
+    * @brief Get the supported platform capabilities to advertise to the client.
+diff --git a/src/platform/linux/input/inputtino.cpp b/src/platform/linux/input/inputtino.cpp
+index 091cc62..b34abd5 100644
+--- a/src/platform/linux/input/inputtino.cpp
++++ b/src/platform/linux/input/inputtino.cpp
+@@ -89,6 +89,15 @@ namespace platf {
+     platf::gamepad::free(raw, nr);
+   }
+ 
++  bool gamepads_survive_reconnect() {
++    return true;
++  }
++
++  void rebind_gamepad_feedback(input_t &input, int nr, feedback_queue_t feedback_queue) {
++    auto raw = (input_raw_t *) input.get();
++    platf::gamepad::rebind_feedback(raw, nr, std::move(feedback_queue));
++  }
++
+   void gamepad_update(input_t &input, int nr, const gamepad_state_t &gamepad_state) {
+     auto raw = (input_raw_t *) input.get();
+     platf::gamepad::update(raw, nr, gamepad_state);
+diff --git a/src/platform/linux/input/inputtino_common.h b/src/platform/linux/input/inputtino_common.h
+index e8d3e3e..e84299f 100644
+--- a/src/platform/linux/input/inputtino_common.h
++++ b/src/platform/linux/input/inputtino_common.h
+@@ -6,6 +6,7 @@
+ 
+ // lib includes
+ #include <boost/locale.hpp>
++#include <mutex>
+ #include <inputtino/input.hpp>
+ #include <libevdev/libevdev.h>
+ 
+@@ -42,10 +43,48 @@ namespace platf {
+ 
+   using joypads_t = std::variant<inputtino::XboxOneJoypad, inputtino::SwitchJoypad, gamepad::ds4_joypad_t, inputtino::PS5Joypad>;
+ 
++  /**
++   * Pyrovision (0044): where a gamepad's feedback (rumble, LED, triggers, haptics) goes: the
++   * session's queue, swapped when a reconnecting client's session adopts the device, empty
++   * while it is parked.
++   */
++  struct feedback_slot_t {
++    explicit feedback_slot_t(feedback_queue_t queue):
++        queue {std::move(queue)} {
++    }
++
++    void raise(const gamepad_feedback_msg_t &msg) {
++      std::lock_guard lg {mutex};
++      if (queue) {
++        queue->raise(msg);
++      }
++    }
++
++    void try_raise(gamepad_feedback_msg_t &&msg) {
++      std::lock_guard lg {mutex};
++      if (queue) {
++        queue->try_raise(std::move(msg));
++      }
++    }
++
++    void set(feedback_queue_t next) {
++      std::lock_guard lg {mutex};
++      queue = std::move(next);
++    }
++
++    std::mutex mutex;
++    feedback_queue_t queue;
++  };
++
+   struct joypad_state {
+     std::unique_ptr<joypads_t> joypad;
+     gamepad_feedback_msg_t last_rumble;
+     gamepad_feedback_msg_t last_rgb_led;
++    std::shared_ptr<feedback_slot_t> feedback;
++    /// The client's controller number (feedback messages carry it)
++    int client_index = 0;
++    /// A PlayStation pad whose motion sensors the client must be asked to start
++    bool motion = false;
+   };
+ 
+   struct input_raw_t {
+diff --git a/src/platform/linux/input/inputtino_gamepad.cpp b/src/platform/linux/input/inputtino_gamepad.cpp
+index d0253f4..f2d18c4 100644
+--- a/src/platform/linux/input/inputtino_gamepad.cpp
++++ b/src/platform/linux/input/inputtino_gamepad.cpp
+@@ -125,14 +125,18 @@ namespace platf::gamepad {
+     }
+ 
+     auto gamepad = std::make_shared<joypad_state>(joypad_state {});
+-    auto on_rumble_fn = [feedback_queue, idx = id.clientRelativeIndex, gamepad](int low_freq, int high_freq) {
++    // Pyrovision (0044): feedback goes through a slot a reconnecting session can take over
++    auto slot = std::make_shared<feedback_slot_t>(feedback_queue);
++    gamepad->feedback = slot;
++    gamepad->client_index = id.clientRelativeIndex;
++    auto on_rumble_fn = [slot, idx = id.clientRelativeIndex, gamepad](int low_freq, int high_freq) {
+       // Don't resend duplicate rumble data
+       if (gamepad->last_rumble.type == platf::gamepad_feedback_e::rumble && gamepad->last_rumble.data.rumble.lowfreq == low_freq && gamepad->last_rumble.data.rumble.highfreq == high_freq) {
+         return;
+       }
+ 
+       gamepad_feedback_msg_t msg = gamepad_feedback_msg_t::make_rumble(idx, low_freq, high_freq);
+-      feedback_queue->raise(msg);
++      slot->raise(msg);
+       gamepad->last_rumble = msg;
+     };
+ 
+@@ -169,17 +173,18 @@ namespace platf::gamepad {
+           if (ds4) {
+             // Match the neutral resting orientation used by the Windows DS4 path.
+             (*ds4).set_motion(ds4_joypad_t::motion_type_e::acceleration, 0.0f, 9.80665f, 0.0f);
++            gamepad->motion = true;
+             (*ds4).set_on_rumble(on_rumble_fn);
+-            (*ds4).set_on_led([feedback_queue, idx = id.clientRelativeIndex, gamepad](int r, int g, int b) {
++            (*ds4).set_on_led([slot, idx = id.clientRelativeIndex, gamepad](int r, int g, int b) {
+               if (gamepad->last_rgb_led.type == platf::gamepad_feedback_e::set_rgb_led && gamepad->last_rgb_led.data.rgb_led.r == r && gamepad->last_rgb_led.data.rgb_led.g == g && gamepad->last_rgb_led.data.rgb_led.b == b) {
+                 return;
+               }
+               auto msg = gamepad_feedback_msg_t::make_rgb_led(idx, r, g, b);
+-              feedback_queue->raise(msg);
++              slot->raise(msg);
+               gamepad->last_rgb_led = msg;
+             });
+-            feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_ACCEL, 100));
+-            feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_GYRO, 100));
++            slot->raise(gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_ACCEL, 100));
++            slot->raise(gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_GYRO, 100));
+             gamepad->joypad = std::make_unique<joypads_t>(std::move(*ds4));
+             raw->gamepads[id.globalIndex] = std::move(gamepad);
+             return 0;
+@@ -194,7 +199,7 @@ namespace platf::gamepad {
+             (*ds5).set_on_rumble(on_rumble_fn);
+             if (metadata.capabilities & LI_CCAP_HAPTICS_PCM) {
+               auto packetizer = std::make_shared<ds5_haptics_packetizer>();
+-              (*ds5).set_on_haptics([feedback_queue, idx = id.clientRelativeIndex, packetizer](const unsigned char *pcm, std::size_t bytes) {
++              (*ds5).set_on_haptics([slot, idx = id.clientRelativeIndex, packetizer](const unsigned char *pcm, std::size_t bytes) {
+                 packetizer->push(pcm, bytes, [&](std::uint32_t sequence, const auto &samples) {
+                   gamepad_feedback_msg_t msg {};
+                   msg.type = gamepad_feedback_e::haptics_pcm;
+@@ -203,28 +208,29 @@ namespace platf::gamepad {
+                   msg.data.haptics.samples = samples;
+                   // PCM may be dropped under load; never purge queued trigger,
+                   // LED, or stop-rumble messages to make room for audio.
+-                  feedback_queue->try_raise(std::move(msg));
++                  slot->try_raise(std::move(msg));
+                 });
+               });
+             }
+-            (*ds5).set_on_led([feedback_queue, idx = id.clientRelativeIndex, gamepad](int r, int g, int b) {
++            (*ds5).set_on_led([slot, idx = id.clientRelativeIndex, gamepad](int r, int g, int b) {
+               // Don't resend duplicate LED data
+               if (gamepad->last_rgb_led.type == platf::gamepad_feedback_e::set_rgb_led && gamepad->last_rgb_led.data.rgb_led.r == r && gamepad->last_rgb_led.data.rgb_led.g == g && gamepad->last_rgb_led.data.rgb_led.b == b) {
+                 return;
+               }
+ 
+               auto msg = gamepad_feedback_msg_t::make_rgb_led(idx, r, g, b);
+-              feedback_queue->raise(msg);
++              slot->raise(msg);
+               gamepad->last_rgb_led = msg;
+             });
+ 
+-            (*ds5).set_on_trigger_effect([feedback_queue, idx = id.clientRelativeIndex](const inputtino::PS5Joypad::TriggerEffect &trigger_effect) {
+-              feedback_queue->raise(gamepad_feedback_msg_t::make_adaptive_triggers(idx, trigger_effect.event_flags, trigger_effect.type_left, trigger_effect.type_right, trigger_effect.left, trigger_effect.right));
++            (*ds5).set_on_trigger_effect([slot, idx = id.clientRelativeIndex](const inputtino::PS5Joypad::TriggerEffect &trigger_effect) {
++              slot->raise(gamepad_feedback_msg_t::make_adaptive_triggers(idx, trigger_effect.event_flags, trigger_effect.type_left, trigger_effect.type_right, trigger_effect.left, trigger_effect.right));
+             });
+ 
++            gamepad->motion = true;
+             // Activate the motion sensors
+-            feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_ACCEL, 100));
+-            feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_GYRO, 100));
++            slot->raise(gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_ACCEL, 100));
++            slot->raise(gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_GYRO, 100));
+ 
+             gamepad->joypad = std::make_unique<joypads_t>(std::move(*ds5));
+             raw->gamepads[id.globalIndex] = std::move(gamepad);
+@@ -238,6 +244,33 @@ namespace platf::gamepad {
+     return -1;
+   }
+ 
++  void rebind_feedback(input_raw_t *raw, int nr, feedback_queue_t feedback_queue) {
++    if (nr < 0 || nr >= static_cast<int>(raw->gamepads.size())) {
++      return;
++    }
++    auto gamepad = raw->gamepads[nr];
++    if (!gamepad || !gamepad->feedback) {
++      return;
++    }
++    const bool attach = static_cast<bool>(feedback_queue);
++    gamepad->feedback->set(std::move(feedback_queue));
++    if (!attach) {
++      return;
++    }
++    // The new session's client knows nothing yet: the LED colour and the motion sensors again
++    if (gamepad->last_rgb_led.type == platf::gamepad_feedback_e::set_rgb_led) {
++      auto led = gamepad->last_rgb_led;
++      led.id = gamepad->client_index;
++      gamepad->feedback->raise(led);
++    }
++    if (gamepad->motion) {
++      gamepad->feedback->raise(gamepad_feedback_msg_t::make_motion_event_state(gamepad->client_index, LI_MOTION_TYPE_ACCEL, 100));
++      gamepad->feedback->raise(gamepad_feedback_msg_t::make_motion_event_state(gamepad->client_index, LI_MOTION_TYPE_GYRO, 100));
++    }
++    // a rumble the old session started is not repeated: the next one from the game is sent
++    gamepad->last_rumble = {};
++  }
++
+   void free(input_raw_t *raw, int nr) {
+     // This will call the destructor which in turn will stop the background threads for rumble and LED (and ultimately remove the joypad device)
+     raw->gamepads[nr]->joypad.reset();
+diff --git a/src/platform/linux/input/inputtino_gamepad.h b/src/platform/linux/input/inputtino_gamepad.h
+index 21ba028..b3109b4 100644
+--- a/src/platform/linux/input/inputtino_gamepad.h
++++ b/src/platform/linux/input/inputtino_gamepad.h
+@@ -28,6 +28,9 @@ namespace platf::gamepad {
+ 
+   void free(input_raw_t *raw, int nr);
+ 
++  /// Pyrovision (0044): gamepad nr's feedback to another session's queue (null: dropped while parked)
++  void rebind_feedback(input_raw_t *raw, int nr, feedback_queue_t feedback_queue);
++
+   void update(input_raw_t *raw, int nr, const gamepad_state_t &gamepad_state);
+ 
+   void touch(input_raw_t *raw, const gamepad_touch_t &touch);
+diff --git a/src/platform/macos/input.cpp b/src/platform/macos/input.cpp
+index 509564e..c40e4ec 100644
+--- a/src/platform/macos/input.cpp
++++ b/src/platform/macos/input.cpp
+@@ -352,6 +352,13 @@ const KeyCodeMap kKeyCodesMap[] = {
+     BOOST_LOG(info) << "free_gamepad: Gamepad not yet implemented for MacOS."sv;
+   }
+ 
++  bool gamepads_survive_reconnect() {
++    return false;
++  }
++
++  void rebind_gamepad_feedback(input_t &, int, feedback_queue_t) {
++  }
++
+   void gamepad_update(input_t &input, int nr, const gamepad_state_t &gamepad_state) {
+     BOOST_LOG(info) << "gamepad: Gamepad not yet implemented for MacOS."sv;
+   }
+diff --git a/src/platform/windows/input.cpp b/src/platform/windows/input.cpp
+index 7f36290..002dcbd 100644
+--- a/src/platform/windows/input.cpp
++++ b/src/platform/windows/input.cpp
+@@ -1405,6 +1405,15 @@ namespace platf {
+     return result;
+   }
+ 
++  // Pyrovision (0044): the old controller driver and the DualSense USB/IP backend keep their feedback target at
++  // allocation; a reconnect gets new devices on Windows as before.
++  bool gamepads_survive_reconnect() {
++    return false;
++  }
++
++  void rebind_gamepad_feedback(input_t &, int, feedback_queue_t) {
++  }
++
+   void free_gamepad(input_t &input, int nr) {
+     auto raw = (input_raw_t *) input.get();
+ 
+diff --git a/src/pyrovision_input_grace.h b/src/pyrovision_input_grace.h
+new file mode 100644
+index 0000000..97086d9
+--- /dev/null
++++ b/src/pyrovision_input_grace.h
+@@ -0,0 +1,142 @@
++/**
++ * @file src/pyrovision_input_grace.h
++ * @brief Pyrovision: a client's virtual devices outlive a short disconnect.
++ *
++ * A Pyrovision TV reconnects for a bitrate step, a mode change or a dropped network. Each
++ * reconnect used to unplug its virtual gamepads (and touch/pen devices) and plug new ones: a
++ * game saw a controller disconnect and, often, a new player. Now a disconnecting client's
++ * devices are parked for `grace`, keyed by its uuid (the paired client's), with every held
++ * button already released; the same client's next session within the grace adopts them (the
++ * same device nodes), and after it they are freed as before.
++ *
++ * The registry keeps the bookkeeping only; input.cpp owns the devices. Thread-safe (the
++ * RTSP thread adopts, the input worker parks and expires).
++ */
++#pragma once
++
++#include <chrono>
++#include <cstdint>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace pyrovision_input_grace {
++  using namespace std::chrono_literals;
++  using clock = std::chrono::steady_clock;
++
++  /// How long a disconnected client's devices wait for it
++  inline constexpr clock::duration grace = 15s;
++
++  /// One parked gamepad: the client's controller number, the device's global id, and what the
++  /// client said it was (a reconnect announcing another kind gets a new device)
++  struct pad_t {
++    int controller = -1;
++    int id = -1;
++    std::uint8_t type = 0;
++    std::uint16_t capabilities = 0;
++  };
++
++  template<class Context>
++  struct parked_t {
++    std::vector<pad_t> pads;
++    Context context {};
++    std::uint64_t generation = 0;
++    clock::time_point until {};
++  };
++
++  template<class Context>
++  class registry_t {
++  public:
++    /**
++     * Parks a client's devices until @p now + grace. Returns this parking's generation (for
++     * expire()) and, when the client already had devices parked (a disconnect that left a
++     * parking behind before), that older parking, which the caller frees now.
++     */
++    std::pair<std::uint64_t, std::optional<parked_t<Context>>> park(const std::string &uuid, std::vector<pad_t> pads,
++                                                                    Context context, clock::time_point now) {
++      std::lock_guard lg {mutex_};
++      std::optional<parked_t<Context>> older;
++      if (auto it = parked_.find(uuid); it != parked_.end()) {
++        older = std::move(it->second);
++        parked_.erase(it);
++      }
++      const auto generation = next_generation_++;
++      parked_.emplace(uuid, parked_t<Context> {std::move(pads), std::move(context), generation, now + grace});
++      return {generation, std::move(older)};
++    }
++
++    /**
++     * The client is back: its parked devices, if any are still within the grace (an expired
++     * parking stays for expire() to free). Removes them from the registry.
++     */
++    std::optional<parked_t<Context>> adopt(const std::string &uuid, clock::time_point now) {
++      std::lock_guard lg {mutex_};
++      auto it = parked_.find(uuid);
++      if (it == parked_.end() || now >= it->second.until) {
++        return std::nullopt;
++      }
++      auto value = std::move(it->second);
++      parked_.erase(it);
++      return value;
++    }
++
++    /** The grace of parking @p generation ended: its devices, unless adopted or replaced meanwhile. */
++    std::optional<parked_t<Context>> expire(const std::string &uuid, std::uint64_t generation) {
++      std::lock_guard lg {mutex_};
++      auto it = parked_.find(uuid);
++      if (it == parked_.end() || it->second.generation != generation) {
++        return std::nullopt;
++      }
++      auto value = std::move(it->second);
++      parked_.erase(it);
++      return value;
++    }
++
++    /** Everything parked (engine shutdown) */
++    std::vector<parked_t<Context>> take_all() {
++      std::lock_guard lg {mutex_};
++      std::vector<parked_t<Context>> all;
++      for (auto &[uuid, value] : parked_) {
++        all.push_back(std::move(value));
++      }
++      parked_.clear();
++      return all;
++    }
++
++    std::size_t size() const {
++      std::lock_guard lg {mutex_};
++      return parked_.size();
++    }
++
++  private:
++    mutable std::mutex mutex_;
++    std::map<std::string, parked_t<Context>> parked_;
++    std::uint64_t next_generation_ = 1;
++  };
++
++  /** Whether a parked pad serves a reconnecting client's controller arrival as it is */
++  inline bool same_kind(const pad_t &parked, std::uint8_t type, std::uint16_t capabilities) {
++    return parked.type == type && parked.capabilities == capabilities;
++  }
++
++  /** A generation counter for things that only expire if nothing newer replaced them (audio) */
++  class generation_t {
++  public:
++    std::uint64_t next() {
++      std::lock_guard lg {mutex_};
++      return ++current_;
++    }
++
++    bool current(std::uint64_t generation) const {
++      std::lock_guard lg {mutex_};
++      return generation == current_;
++    }
++
++  private:
++    mutable std::mutex mutex_;
++    std::uint64_t current_ = 0;
++  };
++}  // namespace pyrovision_input_grace
+diff --git a/src/stream.cpp b/src/stream.cpp
+index f5912d6..a40e7b9 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -4213,7 +4213,7 @@ namespace stream {
+     }
+ 
+     int start(session_t &session, const std::string &addr_string) {
+-      session.input = input::alloc(session.mail, session.config.gcpersist);
++      session.input = input::alloc(session.mail, session.config.gcpersist, session.device_uuid);
+ 
+       session.broadcast_ref = broadcast.ref();
+       if (!session.broadcast_ref) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index ba68eb0..453fc1a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -944,6 +944,7 @@ sunshine_register_component(NAME test_component_pyrovision_dmabuf_modifiers TEST
+ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOURCE unit/test_pyrovision_link_pacing.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_idr_limiter TEST_SOURCE unit/test_pyrovision_idr_limiter.cpp)
++sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
+ # A real hook child (sh) and waitid: Linux
+ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     sunshine_register_component(NAME test_component_pyrovision_session_hook TEST_SOURCE unit/test_pyrovision_session_hook.cpp
+diff --git a/tests/input/test_delayed_mouse_release.py b/tests/input/test_delayed_mouse_release.py
+index 15877c5..8b03e0b 100644
+--- a/tests/input/test_delayed_mouse_release.py
++++ b/tests/input/test_delayed_mouse_release.py
+@@ -148,6 +148,8 @@ struct input_t {
+   std::mutex input_queue_lock;
+   std::list<int> input_queue;
+ };
++// Pyrovision 0044: reset() parks a paired client's devices first; these fixtures have none
++bool park_client_devices(input_t &) { return false; }
+ std::array<std::uint8_t, BUTTON_X2 + 1> mouse_press {};
+ std::array<input_t *, BUTTON_X2 + 1> mouse_press_owner {};
+ worker_t::task_id_t key_press_repeat_id {};
+diff --git a/tests/unit/test_pyrovision_input_grace.cpp b/tests/unit/test_pyrovision_input_grace.cpp
+new file mode 100644
+index 0000000..46cea2d
+--- /dev/null
++++ b/tests/unit/test_pyrovision_input_grace.cpp
+@@ -0,0 +1,106 @@
++/**
++ * @file tests/unit/test_pyrovision_input_grace.cpp
++ * @brief Pyrovision 0044: a client's virtual devices outlive a short disconnect.
++ */
++#include "src/pyrovision_input_grace.h"
++
++#include <gtest/gtest.h>
++#include <memory>
++
++namespace {
++  using namespace std::chrono_literals;
++  namespace g = pyrovision_input_grace;
++  using context_t = std::unique_ptr<int>;  // stands in for the touch/pen devices
++  using registry_t = g::registry_t<context_t>;
++
++  const g::clock::time_point t0 {};
++
++  std::vector<g::pad_t> xbox_pad() {
++    return {{0, 3, 0x01, 0x0003}};
++  }
++}  // namespace
++
++TEST(PyrovisionInputGrace, TheSameClientWithinTheGraceAdoptsTheSameDevices) {
++  registry_t r;
++  auto [generation, older] = r.park("tv-uuid", xbox_pad(), std::make_unique<int>(42), t0);
++  EXPECT_FALSE(older.has_value());
++  EXPECT_EQ(r.size(), 1u);
++  auto adopted = r.adopt("tv-uuid", t0 + 14s);
++  ASSERT_TRUE(adopted.has_value());
++  ASSERT_EQ(adopted->pads.size(), 1u);
++  EXPECT_EQ(adopted->pads[0].id, 3);  // the same device, not a new one
++  EXPECT_EQ(adopted->pads[0].controller, 0);
++  ASSERT_TRUE(adopted->context);
++  EXPECT_EQ(*adopted->context, 42);
++  EXPECT_EQ(r.size(), 0u);
++  // the grace timer then finds nothing to free
++  EXPECT_FALSE(r.expire("tv-uuid", generation).has_value());
++}
++
++TEST(PyrovisionInputGrace, AnotherClientGetsNothing) {
++  registry_t r;
++  r.park("tv-uuid", xbox_pad(), nullptr, t0);
++  EXPECT_FALSE(r.adopt("phone-uuid", t0 + 1s).has_value());
++  EXPECT_EQ(r.size(), 1u);
++}
++
++TEST(PyrovisionInputGrace, AfterTheGraceTheDevicesAreFreed) {
++  registry_t r;
++  auto [generation, older] = r.park("tv-uuid", xbox_pad(), nullptr, t0);
++  // too late to adopt: the client gets new devices
++  EXPECT_FALSE(r.adopt("tv-uuid", t0 + g::grace).has_value());
++  auto expired = r.expire("tv-uuid", generation);
++  ASSERT_TRUE(expired.has_value());
++  EXPECT_EQ(expired->pads.size(), 1u);
++  EXPECT_EQ(r.size(), 0u);
++}
++
++TEST(PyrovisionInputGrace, AnOldTimerNeverFreesANewerParking) {
++  registry_t r;
++  auto first = r.park("tv-uuid", xbox_pad(), nullptr, t0).first;
++  // reconnected, then left again 10 s later: a new parking for the same devices
++  auto adopted = r.adopt("tv-uuid", t0 + 5s);
++  ASSERT_TRUE(adopted.has_value());
++  auto second = r.park("tv-uuid", std::move(adopted->pads), nullptr, t0 + 10s).first;
++  EXPECT_NE(first, second);
++  EXPECT_FALSE(r.expire("tv-uuid", first).has_value());  // the first grace ends: nothing freed
++  EXPECT_EQ(r.size(), 1u);
++  EXPECT_TRUE(r.adopt("tv-uuid", t0 + 20s).has_value());  // within the second grace
++}
++
++TEST(PyrovisionInputGrace, ParkingAgainHandsBackTheOlderParkingToFree) {
++  registry_t r;
++  r.park("tv-uuid", xbox_pad(), std::make_unique<int>(1), t0);
++  auto [generation, older] = r.park("tv-uuid", {{1, 5, 0x02, 0}}, std::make_unique<int>(2), t0 + 1s);
++  ASSERT_TRUE(older.has_value());
++  EXPECT_EQ(older->pads[0].id, 3);
++  EXPECT_EQ(*older->context, 1);
++  auto adopted = r.adopt("tv-uuid", t0 + 2s);
++  ASSERT_TRUE(adopted.has_value());
++  EXPECT_EQ(adopted->pads[0].id, 5);
++}
++
++TEST(PyrovisionInputGrace, ShutdownTakesEverything) {
++  registry_t r;
++  r.park("a", xbox_pad(), nullptr, t0);
++  r.park("b", xbox_pad(), nullptr, t0);
++  EXPECT_EQ(r.take_all().size(), 2u);
++  EXPECT_EQ(r.size(), 0u);
++}
++
++TEST(PyrovisionInputGrace, ADifferentControllerKindGetsANewDevice) {
++  const g::pad_t parked {0, 3, 0x01, 0x0003};
++  EXPECT_TRUE(g::same_kind(parked, 0x01, 0x0003));
++  EXPECT_FALSE(g::same_kind(parked, 0x02, 0x0003));  // an Xbox pad then a PlayStation pad
++  EXPECT_FALSE(g::same_kind(parked, 0x01, 0x0007));  // now with a touchpad
++}
++
++TEST(PyrovisionInputGrace, AudioRestoresOnlyForTheLatestRetention) {
++  g::generation_t audio;
++  const auto first = audio.next();
++  EXPECT_TRUE(audio.current(first));
++  const auto second = audio.next();  // reclaimed and retained again
++  EXPECT_FALSE(audio.current(first));
++  EXPECT_TRUE(audio.current(second));
++  EXPECT_EQ(g::grace, std::chrono::seconds(15));
++}
+-- 
+2.56.0
+

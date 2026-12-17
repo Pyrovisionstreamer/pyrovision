@@ -1,0 +1,713 @@
+From 2489da5fd9678d500a56e7a854e2983ea31d5993 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 01 Dec 2026 23:50:19 +0000
+Subject: [PATCH] linux: a GNOME screen that only blanked streams again; a
+ probe without capture says so
+
+Patch 0236 refused /launch and /resume with 412 "The PC is locked" whenever
+org.gnome.ScreenSaver.GetActive was true. GNOME Shell's shield is also up for a screen that only
+blanked after the idle delay with the lock off (js/ui/screenShield.js, _onStatusChanged and
+activate; gnome-shell 48.7 and 51.0), so a PC set to never lock refused every stream after
+10 minutes idle (P1.12 B1). Shell sets logind's LockedHint only when it locks (_setLocked).
+
+- The refusal now needs both: GetActive true and LockedHint true for the user's graphical
+  session (org.freedesktop.login1 user/self Display, then the session's LockedHint; system bus,
+  1 s each, no auto-start, asked only when the shield is up). When logind does not answer, the
+  stream goes on as before 0236. A blank-but-unlocked refusal is logged at info.
+- The portal's CreateSession log tells a lock from a blanked shield when it answers 2. 0240's
+  re-ask still waits for the shield to drop (GetActive), the question that marked the refusal,
+  so a refused portal is asked again once, not every 2 s while a blanked shield stays up.
+- The engine does not wake the screen itself: org.gnome.ScreenSaver.SetActive(false) ends the
+  shield through the unlock dialog's finish(), so a lock that came between the check and the
+  call would be lifted without a password. Shell ends a blank (unlocked) shield on the stream's
+  first input.
+- The encoder probe remembers whether it opened a display. When it gave up without one (no
+  capture yet: the portal still waits for its permission), it logs "Pyrovision: no video encoder
+  was tested because the engine couldn't capture the screen: ..." instead of the 0196 line
+  about hardware encoders, which stays for a probe that tested encoders (P1.12 B3). Not on
+  Windows: its probe opens a synthetic D3D display, never the screen, and that display fails
+  only without a usable GPU (no hardware adapter, a named adapter gone, D3D11CreateDevice
+  failing), so Windows keeps the 0196 line.
+- The D-Bus readers live in desktop_lock_dbus.h; test_component_linux_desktop_lock_dbus serves
+  stand-ins for GNOME Shell and logind on a private bus (blank: allowed; locked: refused; no
+  logind, no graphical session, not GNOME: allowed).
+---
+ src/platform/linux/desktop_lock_dbus.h        |  89 ++++++++
+ src/platform/linux/desktop_lock_policy.h      |  24 +-
+ src/platform/linux/misc.cpp                   |   3 +-
+ src/platform/linux/portalgrab.cpp             |  48 ++--
+ src/video.cpp                                 |  22 +-
+ tests/CMakeLists.txt                          |   3 +
+ .../platform/linux/test_desktop_lock_dbus.cpp | 215 ++++++++++++++++++
+ .../linux/test_desktop_lock_policy.cpp        |  20 +-
+ tests/unit/test_pyrovision_desktop_lock.py    |  23 +-
+ tests/unit/test_pyrovision_hardware_only.py   |  20 ++
+ tests/unit/test_pyrovision_portal_token.py    |   2 +-
+ 11 files changed, 439 insertions(+), 30 deletions(-)
+ create mode 100644 src/platform/linux/desktop_lock_dbus.h
+ create mode 100644 tests/unit/platform/linux/test_desktop_lock_dbus.cpp
+
+diff --git a/src/platform/linux/desktop_lock_dbus.h b/src/platform/linux/desktop_lock_dbus.h
+new file mode 100644
+index 0000000..696818f
+--- /dev/null
++++ b/src/platform/linux/desktop_lock_dbus.h
+@@ -0,0 +1,89 @@
++/**
++ * @file src/platform/linux/desktop_lock_dbus.h
++ * @brief Pyrovision 0242: the two D-Bus answers behind GNOME's lock decision
++ * (desktop_lock_policy.h).
++ *
++ * org.gnome.ScreenSaver.GetActive is true while GNOME Shell's shield is up: a locked screen,
++ * but also a screen that only blanked after the idle delay with the lock off (js/ui/screenShield.js,
++ * _onStatusChanged and activate; gnome-shell 48.7 and 51.0). Shell sets logind's LockedHint only
++ * when it locks (screenShield.js, _setLocked), so the two together tell a lock from a blank.
++ *
++ * Both readers take the bus, so a test can serve them from a private one
++ * (test_component_linux_desktop_lock_dbus).
++ */
++#pragma once
++
++#include <gio/gio.h>
++#include <optional>
++
++namespace desktop_lock {
++  /**
++   * @brief org.gnome.ScreenSaver.GetActive within 1 s, no auto-start (only a running GNOME
++   * Shell answers); empty when nothing answered.
++   */
++  inline std::optional<bool> read_lock_screen_active(GDBusConnection *session_bus) {
++    if (!session_bus) {
++      return std::nullopt;
++    }
++    g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
++      session_bus, "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver", "GetActive", nullptr,
++      G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, nullptr, nullptr
++    );
++    if (!reply) {
++      return std::nullopt;
++    }
++    gboolean active = FALSE;
++    g_variant_get(reply, "(b)", &active);
++    return active != FALSE;
++  }
++
++  /**
++   * @brief One D-Bus property of a logind object within 1 s; null when nothing answered.
++   */
++  inline GVariant *read_login1_property(GDBusConnection *system_bus, const char *path, const char *interface, const char *name, const GVariantType *type) {
++    g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
++      system_bus, "org.freedesktop.login1", path, "org.freedesktop.DBus.Properties", "Get",
++      g_variant_new("(ss)", interface, name), G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, nullptr, nullptr
++    );
++    if (!reply) {
++      return nullptr;
++    }
++    GVariant *value = nullptr;
++    g_variant_get(reply, "(v)", &value);
++    if (!g_variant_is_of_type(value, type)) {
++      g_variant_unref(value);
++      return nullptr;
++    }
++    return value;
++  }
++
++  /**
++   * @brief logind's LockedHint of the caller's user's graphical session: the user (user/self,
++   * from the caller's credentials, so a systemd user service works too) names it in its
++   * Display property. Empty when logind does not answer or the user has no graphical session.
++   */
++  inline std::optional<bool> read_session_locked_hint(GDBusConnection *system_bus) {
++    if (!system_bus) {
++      return std::nullopt;
++    }
++    g_autoptr(GVariant) display = read_login1_property(
++      system_bus, "/org/freedesktop/login1/user/self", "org.freedesktop.login1.User", "Display", G_VARIANT_TYPE("(so)")
++    );
++    if (!display) {
++      return std::nullopt;
++    }
++    const char *session_path = nullptr;
++    g_variant_get(display, "(&s&o)", nullptr, &session_path);
++    // "/" when the user has no graphical session
++    if (!session_path || g_strcmp0(session_path, "/") == 0) {
++      return std::nullopt;
++    }
++    g_autoptr(GVariant) locked = read_login1_property(
++      system_bus, session_path, "org.freedesktop.login1.Session", "LockedHint", G_VARIANT_TYPE_BOOLEAN
++    );
++    if (!locked) {
++      return std::nullopt;
++    }
++    return g_variant_get_boolean(locked) != FALSE;
++  }
++}  // namespace desktop_lock
+diff --git a/src/platform/linux/desktop_lock_policy.h b/src/platform/linux/desktop_lock_policy.h
+index 9a9522d..7ffc6fc 100644
+--- a/src/platform/linux/desktop_lock_policy.h
++++ b/src/platform/linux/desktop_lock_policy.h
+@@ -13,6 +13,10 @@
+  * and the lock screen pushes the session mode that inhibits capture (js/ui/screenShield.js,
+  * activate).
+  *
++ * Pyrovision 0242: GetActive is also true for a screen that only blanked after the idle delay
++ * with the lock off, and GNOME still streams then. Shell sets logind's LockedHint only when it
++ * locks (screenShield.js, _setLocked), so a refusal needs both (desktop_lock_dbus.h).
++ *
+  * /launch and /resume then refuse with their own status, so a client can say "Unlock the PC
+  * to stream" instead of a generic capture failure.
+  */
+@@ -49,9 +53,13 @@ namespace desktop_lock {
+    * @param portal_capture The stream's capture is the portal's (portal_is_capture).
+    * @param lock_screen_active GNOME's answer to org.gnome.ScreenSaver.GetActive; empty when
+    *        nothing answered (not GNOME, or no session bus): the stream goes on as before.
++   * @param session_locked logind's LockedHint for the user's graphical session (0242): true only
++   *        when GNOME locked, not when it only blanked. Empty when logind did not answer: the
++   *        stream goes on as before 0236 (a generic failure if it was locked, never a refused
++   *        stream on a PC that is not).
+    */
+-  inline constexpr bool refuse(bool portal_capture, std::optional<bool> lock_screen_active) {
+-    return portal_capture && lock_screen_active.value_or(false);
++  inline constexpr bool refuse(bool portal_capture, std::optional<bool> lock_screen_active, std::optional<bool> session_locked) {
++    return portal_capture && lock_screen_active.value_or(false) && session_locked.value_or(false);
+   }
+ }  // namespace desktop_lock
+ 
+@@ -68,4 +76,16 @@ namespace platf {
+    * empty when nothing answered (portalgrab.cpp, built with the portal capture only).
+    */
+   std::optional<bool> gnome_lock_screen_active();
++
++  /**
++   * @brief Pyrovision 0242: logind's LockedHint for the user's graphical session on the system
++   * bus, within 1 s each call; empty when nothing answered (portalgrab.cpp, desktop_lock_dbus.h).
++   */
++  std::optional<bool> session_locked_hint();
++
++  /**
++   * @brief Pyrovision 0242: GNOME's shield is up and logind says the session is locked, so
++   * GNOME refuses capture until someone unlocks it; false for a screen that only blanked.
++   */
++  bool gnome_screen_locked();
+ }  // namespace platf
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+index 085e339..e0abdca 100644
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -1357,7 +1357,8 @@ namespace platf {
+     if (!desktop_lock::portal_is_capture(portal_source, before, private_output)) {
+       return false;
+     }
+-    return desktop_lock::refuse(true, gnome_lock_screen_active());
++    // Pyrovision 0242: a lock, not a screen that only blanked (portalgrab.cpp)
++    return gnome_screen_locked();
+ #else
+     (void) private_output;
+     return false;
+diff --git a/src/platform/linux/portalgrab.cpp b/src/platform/linux/portalgrab.cpp
+index c858e32..aef117e 100644
+--- a/src/platform/linux/portalgrab.cpp
++++ b/src/platform/linux/portalgrab.cpp
+@@ -13,6 +13,7 @@
+ #include <unistd.h>
+ 
+ // local includes
++#include "desktop_lock_dbus.h"
+ #include "desktop_lock_policy.h"
+ #include "pipewire.cpp"
+ #include "portal_token_policy.h"
+@@ -536,9 +537,15 @@ namespace portal {
+           refused_inhibited = true;
+         }
+         if (response_code == 2 && platf::gnome_lock_screen_active().value_or(false)) {
+-          // Pyrovision 0240: remembered, so the request is made again after the unlock
++          // Pyrovision 0240: remembered, so the request is made again after the unlock (0242: its
++          // wait follows the shield too, the question asked here, so it waits for the shield to drop)
+           refused_for_lock = true;
+-          BOOST_LOG(error) << "[portalgrab] GNOME's screen is locked: it shares no screen until someone unlocks it at the PC (Session creation inhibited)"sv;
++          // Pyrovision 0242: the shield is also up on a screen that only blanked (lock off)
++          if (platf::session_locked_hint().value_or(false)) {
++            BOOST_LOG(error) << "[portalgrab] GNOME's screen is locked: it shares no screen until someone unlocks it at the PC (Session creation inhibited)"sv;
++          } else {
++            BOOST_LOG(error) << "[portalgrab] GNOME's screen shield is up (the screen blanked) but the session is not locked"sv;
++          }
+         }
+         return -1;
+       }
+@@ -1091,22 +1098,29 @@ namespace portal {
+ 
+ namespace platf {
+   std::optional<bool> gnome_lock_screen_active() {
+-    g_autoptr(GError) err = nullptr;
+-    g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+-    if (!bus) {
+-      return std::nullopt;
+-    }
++    g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+     // No auto-start: only a running GNOME Shell answers
+-    g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
+-      bus, "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver", "GetActive", nullptr,
+-      G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, nullptr, &err
+-    );
+-    if (!reply) {
+-      return std::nullopt;
++    return desktop_lock::read_lock_screen_active(bus);
++  }
++
++  std::optional<bool> session_locked_hint() {
++    g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, nullptr, nullptr);
++    return desktop_lock::read_session_locked_hint(bus);
++  }
++
++  bool gnome_screen_locked() {
++    const auto shield = gnome_lock_screen_active();
++    // logind only when the shield is up: one session-bus call for every other desktop
++    if (!shield.value_or(false)) {
++      return false;
+     }
+-    gboolean active = FALSE;
+-    g_variant_get(reply, "(b)", &active);
+-    return active != FALSE;
++    const auto locked = session_locked_hint();
++    if (desktop_lock::refuse(true, shield, locked)) {
++      return true;
++    }
++    BOOST_LOG(info) << "GNOME's screen shield is up but the session is not locked ("sv
++                    << (locked ? "LockedHint false"sv : "logind did not answer"sv) << "): the stream goes on"sv;
++    return false;
+   }
+ 
+   std::shared_ptr<display_t> portal_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
+@@ -1200,6 +1214,8 @@ namespace platf {
+     // Asks org.gnome.ScreenSaver.GetActive every second, the question /launch's lock check asks
+     // (0236), so the two agree on "locked"; a poll needs no signal subscription and main loop on
+     // this thread, and costs one call a second only while the screen is locked.
++    // 0242: still the shield alone, the question that set refused_for_lock, so the portal is asked
++    // again once the shield drops; /launch's 412 also needs logind's LockedHint.
+     bool wait_for_unlock(const std::stop_token &stop) {
+       BOOST_LOG(info) << "[portalgrab] GNOME's screen is locked: asking the portal again once someone unlocks it at the PC"sv;
+       while (gnome_lock_screen_active().value_or(false)) {
+diff --git a/src/video.cpp b/src/video.cpp
+index 1f609ef..c37480e 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -7927,6 +7927,9 @@ namespace video {
+   }
+ 
+   static thread_local std::shared_ptr<platf::display_t> cached_probe_display;
++  // Pyrovision 0242: whether this probe opened a display at all; without one no encoder was
++  // tested (no capture yet: the portal still waits for its permission, or nothing to capture)
++  static thread_local bool probe_opened_display = false;
+   static thread_local platf::mem_type_e cached_display_type = platf::mem_type_e::system;
+ #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
+   static thread_local bool cached_display_is_native_nvenc_probe = false;
+@@ -8038,6 +8041,7 @@ namespace video {
+       clear_capabilities();
+       return false;
+     }
++    probe_opened_display = true;
+     const auto initial_probe_adapter = disp->capture_adapter_id();
+     if (required_adapter && (!initial_probe_adapter || *initial_probe_adapter != *required_adapter)) {
+       clear_capabilities();
+@@ -8434,6 +8438,7 @@ namespace video {
+ 
+     // Clear any cached display from previous probes to ensure fresh start
+     cached_probe_display.reset();
++    probe_opened_display = false;
+ 
+     auto adjust_encoder_constraints = [&](encoder_t *encoder) {
+       // If we can't satisfy both the encoder and codec requirement, prefer the encoder over codec support
+@@ -8570,8 +8575,21 @@ namespace video {
+       } else {
+         BOOST_LOG(fatal) << "Please check the GPU driver and configured encoder."sv;
+       }
+-      // Pyrovision: one stable line the Host's health check looks for (host/app/core/src/health.rs)
+-      BOOST_LOG(fatal) << "Pyrovision: no hardware video encoder works on this PC, and the engine has no software encoder: H.264, HEVC and AV1 streams can't start"sv;
++      // Pyrovision: one stable line the Host's health check looks for (host/app/core/src/health.rs).
++      // 0242: when no probe opened a display, no encoder was tested: the capture is the cause.
++      // Not on Windows: its probe opens a synthetic D3D display, never the screen, and that display
++      // fails only without a usable GPU (no hardware adapter, a named one gone, D3D11CreateDevice
++      // failing on a broken driver), which the hardware-encoder line names
++#ifdef _WIN32
++      const bool probe_never_captured = false;
++#else
++      const bool probe_never_captured = !probe_opened_display;
++#endif
++      if (probe_never_captured) {
++        BOOST_LOG(fatal) << "Pyrovision: no video encoder was tested because the engine couldn't capture the screen: H.264, HEVC and AV1 streams can't start until it can"sv;
++      } else {
++        BOOST_LOG(fatal) << "Pyrovision: no hardware video encoder works on this PC, and the engine has no software encoder: H.264, HEVC and AV1 streams can't start"sv;
++      }
+       return fail_probe();
+     }
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 5ee2d53..00233b1 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1129,6 +1129,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SUNSHINE_TEST_ENABLE_COMPONENT)
+     pkg_check_modules(TEST_GIO REQUIRED IMPORTED_TARGET gio-2.0 gio-unix-2.0)
+     sunshine_register_component(NAME test_component_linux_display_helper_process TEST_SOURCE unit/platform/linux/test_display_helper_process.cpp
+         LINK_LIBRARIES PkgConfig::TEST_GIO Threads::Threads)
++    # Pyrovision (0242): GNOME's lock decision from stand-ins for GNOME Shell and logind on a private bus
++    sunshine_register_component(NAME test_component_linux_desktop_lock_dbus TEST_SOURCE unit/platform/linux/test_desktop_lock_dbus.cpp
++        LINK_LIBRARIES PkgConfig::TEST_GIO Threads::Threads)
+     target_include_directories(test_linux_session_exec_policy PRIVATE "${LIBCAP_INCLUDE_DIRS}")
+     target_link_libraries(test_linux_session_exec_policy PRIVATE "${LIBCAP_LIBRARIES}")
+     add_test(NAME test_component_linux_session_exec_policy COMMAND test_linux_session_exec_policy)
+diff --git a/tests/unit/platform/linux/test_desktop_lock_dbus.cpp b/tests/unit/platform/linux/test_desktop_lock_dbus.cpp
+new file mode 100644
+index 0000000..d232171
+--- /dev/null
++++ b/tests/unit/platform/linux/test_desktop_lock_dbus.cpp
+@@ -0,0 +1,215 @@
++/**
++ * @file tests/unit/platform/linux/test_desktop_lock_dbus.cpp
++ * @brief Pyrovision 0242: GNOME's lock decision from stand-ins for GNOME Shell and logind on a
++ * private bus: a screen that only blanked streams, a locked one is refused (412).
++ */
++#include "../../../tests_common.h"
++
++#include <atomic>
++#include <condition_variable>
++#include <mutex>
++#include <src/platform/linux/desktop_lock_dbus.h>
++#include <src/platform/linux/desktop_lock_policy.h>
++#include <string>
++#include <thread>
++
++namespace {
++  constexpr const char *session_path = "/org/freedesktop/login1/session/_32";
++
++  /**
++   * @brief GNOME Shell's org.gnome.ScreenSaver and logind's user/self and session objects, served
++   * from their own thread (the readers call synchronously).
++   */
++  class stand_ins {
++  public:
++    std::atomic<bool> shield_up {false};
++    std::atomic<bool> locked_hint {false};
++    std::atomic<bool> graphical_session {true};
++
++    stand_ins(std::string address, bool gnome, bool logind):
++        address_ {std::move(address)},
++        gnome_ {gnome},
++        logind_ {logind} {
++      thread_ = std::thread([this]() {
++        serve();
++      });
++      std::unique_lock lock {mutex_};
++      ready_cv_.wait(lock, [this]() {
++        return ready_;
++      });
++    }
++
++    ~stand_ins() {
++      g_main_context_invoke(
++        context_,
++        [](gpointer loop) -> gboolean {
++          g_main_loop_quit(static_cast<GMainLoop *>(loop));
++          return G_SOURCE_REMOVE;
++        },
++        loop_
++      );
++      thread_.join();
++    }
++
++  private:
++    static void call(GDBusConnection *, const char *, const char *, const char *, const char *method, GVariant *, GDBusMethodInvocation *invocation, gpointer data) {
++      auto *self = static_cast<stand_ins *>(data);
++      ASSERT_STREQ(method, "GetActive");
++      g_dbus_method_invocation_return_value(invocation, g_variant_new("(b)", self->shield_up.load()));
++    }
++
++    static GVariant *property(GDBusConnection *, const char *, const char *path, const char *, const char *name, GError **, gpointer data) {
++      auto *self = static_cast<stand_ins *>(data);
++      if (g_strcmp0(name, "Display") == 0) {
++        EXPECT_STREQ(path, "/org/freedesktop/login1/user/self");
++        return self->graphical_session ? g_variant_new("(so)", "32", session_path) : g_variant_new("(so)", "", "/");
++      }
++      EXPECT_STREQ(name, "LockedHint");
++      EXPECT_STREQ(path, session_path);
++      return g_variant_new_boolean(self->locked_hint.load());
++    }
++
++    void own(GDBusConnection *bus, const char *name) {
++      g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
++        bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
++        g_variant_new("(su)", name, 0u), G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr
++      );
++      ASSERT_NE(reply, nullptr);
++    }
++
++    void serve() {
++      context_ = g_main_context_new();
++      g_main_context_push_thread_default(context_);
++      loop_ = g_main_loop_new(context_, FALSE);
++      GDBusConnection *bus = g_dbus_connection_new_for_address_sync(
++        address_.c_str(),
++        static_cast<GDBusConnectionFlags>(G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT | G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION),
++        nullptr, nullptr, nullptr
++      );
++      EXPECT_NE(bus, nullptr);
++      GDBusNodeInfo *info = g_dbus_node_info_new_for_xml(
++        "<node>"
++        "<interface name='org.gnome.ScreenSaver'><method name='GetActive'><arg type='b' direction='out'/></method></interface>"
++        "<interface name='org.freedesktop.login1.User'><property name='Display' type='(so)' access='read'/></interface>"
++        "<interface name='org.freedesktop.login1.Session'><property name='LockedHint' type='b' access='read'/></interface>"
++        "</node>",
++        nullptr
++      );
++      const GDBusInterfaceVTable methods {call, nullptr, nullptr, {}};
++      const GDBusInterfaceVTable properties {nullptr, property, nullptr, {}};
++      std::vector<guint> objects;
++      if (gnome_) {
++        objects.push_back(g_dbus_connection_register_object(bus, "/org/gnome/ScreenSaver", info->interfaces[0], &methods, this, nullptr, nullptr));
++        own(bus, "org.gnome.ScreenSaver");
++      }
++      if (logind_) {
++        objects.push_back(g_dbus_connection_register_object(bus, "/org/freedesktop/login1/user/self", info->interfaces[1], &properties, this, nullptr, nullptr));
++        objects.push_back(g_dbus_connection_register_object(bus, session_path, info->interfaces[2], &properties, this, nullptr, nullptr));
++        own(bus, "org.freedesktop.login1");
++      }
++      {
++        std::lock_guard lock {mutex_};
++        ready_ = true;
++      }
++      ready_cv_.notify_all();
++      g_main_loop_run(loop_);
++      for (const auto object : objects) {
++        g_dbus_connection_unregister_object(bus, object);
++      }
++      g_dbus_node_info_unref(info);
++      g_dbus_connection_close_sync(bus, nullptr, nullptr);
++      g_object_unref(bus);
++      g_main_loop_unref(loop_);
++      g_main_context_pop_thread_default(context_);
++      g_main_context_unref(context_);
++    }
++
++    std::string address_;
++    bool gnome_;
++    bool logind_;
++    GMainContext *context_ = nullptr;
++    GMainLoop *loop_ = nullptr;
++    std::thread thread_;
++    std::mutex mutex_;
++    std::condition_variable ready_cv_;
++    bool ready_ = false;
++  };
++
++  class DesktopLockDbus: public ::testing::Test {
++  protected:
++    void SetUp() override {
++      test_bus_ = g_test_dbus_new(G_TEST_DBUS_NONE);
++      g_test_dbus_up(test_bus_);
++      address_ = g_test_dbus_get_bus_address(test_bus_);
++      client_ = g_dbus_connection_new_for_address_sync(
++        address_.c_str(),
++        static_cast<GDBusConnectionFlags>(G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT | G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION),
++        nullptr, nullptr, nullptr
++      );
++      ASSERT_NE(client_, nullptr);
++    }
++
++    void TearDown() override {
++      g_dbus_connection_close_sync(client_, nullptr, nullptr);
++      g_object_unref(client_);
++      g_test_dbus_down(test_bus_);
++      g_object_unref(test_bus_);
++    }
++
++    /**
++     * @brief The decision /launch makes for a portal capture (misc.cpp and portalgrab.cpp,
++     * gnome_screen_locked): the session bus and the system bus are the same private bus here.
++     */
++    bool refused() {
++      return desktop_lock::refuse(true, desktop_lock::read_lock_screen_active(client_), desktop_lock::read_session_locked_hint(client_));
++    }
++
++    GTestDBus *test_bus_ = nullptr;
++    std::string address_;
++    GDBusConnection *client_ = nullptr;
++  };
++}  // namespace
++
++TEST_F(DesktopLockDbus, AScreenThatOnlyBlankedStreams) {
++  stand_ins desktop {address_, true, true};
++  desktop.shield_up = true;
++  desktop.locked_hint = false;
++  EXPECT_EQ(desktop_lock::read_lock_screen_active(client_), std::optional<bool> {true});
++  EXPECT_EQ(desktop_lock::read_session_locked_hint(client_), std::optional<bool> {false});
++  EXPECT_FALSE(refused());
++}
++
++TEST_F(DesktopLockDbus, ALockedScreenIsRefused) {
++  stand_ins desktop {address_, true, true};
++  desktop.shield_up = true;
++  desktop.locked_hint = true;
++  EXPECT_EQ(desktop_lock::read_session_locked_hint(client_), std::optional<bool> {true});
++  EXPECT_TRUE(refused());
++  // unlocked again
++  desktop.shield_up = false;
++  desktop.locked_hint = false;
++  EXPECT_FALSE(refused());
++}
++
++TEST_F(DesktopLockDbus, NoGraphicalSessionOrNoLogindIsNoAnswer) {
++  {
++    stand_ins desktop {address_, true, true};
++    desktop.shield_up = true;
++    desktop.graphical_session = false;
++    EXPECT_EQ(desktop_lock::read_session_locked_hint(client_), std::nullopt);
++    EXPECT_FALSE(refused());
++  }
++  stand_ins gnome_only {address_, true, false};
++  gnome_only.shield_up = true;
++  EXPECT_EQ(desktop_lock::read_session_locked_hint(client_), std::nullopt);
++  EXPECT_FALSE(refused());
++}
++
++TEST_F(DesktopLockDbus, NotGnomeIsNoAnswer) {
++  EXPECT_EQ(desktop_lock::read_lock_screen_active(client_), std::nullopt);
++  EXPECT_EQ(desktop_lock::read_session_locked_hint(nullptr), std::nullopt);
++  stand_ins logind_only {address_, false, true};
++  logind_only.locked_hint = true;
++  EXPECT_EQ(desktop_lock::read_lock_screen_active(client_), std::nullopt);
++  EXPECT_FALSE(refused());
++}
+diff --git a/tests/unit/platform/linux/test_desktop_lock_policy.cpp b/tests/unit/platform/linux/test_desktop_lock_policy.cpp
+index 56bdd99..2d89062 100644
+--- a/tests/unit/platform/linux/test_desktop_lock_policy.cpp
++++ b/tests/unit/platform/linux/test_desktop_lock_policy.cpp
+@@ -21,14 +21,22 @@ TEST(DesktopLockPolicy, ThePortalIsTheCaptureOnlyWhenNothingComesBeforeIt) {
+   EXPECT_FALSE(portal_is_capture(true, false, true));
+ }
+ 
+-TEST(DesktopLockPolicy, OnlyAnActiveLockScreenRefusesThePortal) {
+-  EXPECT_TRUE(refuse(true, true));
+-  EXPECT_FALSE(refuse(true, false));
++TEST(DesktopLockPolicy, OnlyALockedScreenRefusesThePortal) {
++  // refuse(portal_capture, lock_screen_active, session_locked)
++  EXPECT_TRUE(refuse(true, true, true));
++  // 0242: the shield is up but the session is not locked: the screen only blanked (lock off)
++  EXPECT_FALSE(refuse(true, true, false));
++  // logind did not answer: as before 0236, never a refused stream on a PC that is not locked
++  EXPECT_FALSE(refuse(true, true, std::nullopt));
++  EXPECT_FALSE(refuse(true, false, false));
++  // logind's hint alone is not GNOME's lock screen (another desktop, or the shield already down)
++  EXPECT_FALSE(refuse(true, false, true));
+   // nothing answered: not GNOME, or no session bus; the stream goes on as before
+-  EXPECT_FALSE(refuse(true, std::nullopt));
++  EXPECT_FALSE(refuse(true, std::nullopt, true));
++  EXPECT_FALSE(refuse(true, std::nullopt, std::nullopt));
+   // another capture: no refusal, whatever the lock screen says
+-  EXPECT_FALSE(refuse(false, true));
+-  EXPECT_FALSE(refuse(false, std::nullopt));
++  EXPECT_FALSE(refuse(false, true, true));
++  EXPECT_FALSE(refuse(false, std::nullopt, std::nullopt));
+ }
+ 
+ TEST(DesktopLockPolicy, ItsOwnStatus) {
+diff --git a/tests/unit/test_pyrovision_desktop_lock.py b/tests/unit/test_pyrovision_desktop_lock.py
+index 381cd3a..0c84a7c 100644
+--- a/tests/unit/test_pyrovision_desktop_lock.py
++++ b/tests/unit/test_pyrovision_desktop_lock.py
+@@ -9,6 +9,9 @@ test_component_linux_desktop_lock_policy):
+   probe would skip the capture and launch a stream that cannot start), and answer with
+   desktop_lock::launch_status and its message.
+ - The question goes to org.gnome.ScreenSaver.GetActive, bounded, without auto-starting anything.
++- 0242: GetActive is also true for a screen that only blanked (lock off), so a refusal also needs
++  logind's LockedHint for the user's graphical session (desktop_lock_dbus.h; the D-Bus side is
++  tested by test_component_linux_desktop_lock_dbus).
+ - The portal's CreateSession logs the lock when it answers 2 with the lock screen up.
+ """
+ 
+@@ -72,15 +75,31 @@ start = body(misc, "  std::unique_ptr<deinit_t> init() {", "\n  }\n")
+ check("portal_wanted = linux_private_display_capture::probe_portal(" in start
+       and "if (portal_wanted && verify_portal()) {" in start,
+       "init() keeps that it chose the portal, whether or not the portal answered")
+-check("gnome_lock_screen_active()" in refused, "it asks GNOME's lock screen")
++# 0242: a lock, not a screen that only blanked: GNOME's shield and logind's LockedHint
++check("return gnome_screen_locked();" in refused, "it asks whether GNOME's screen is locked")
+ 
+ portal = read("src/platform/linux/portalgrab.cpp")
+-active = body(portal, "  std::optional<bool> gnome_lock_screen_active() {", "\n  }\n")
++dbus = read("src/platform/linux/desktop_lock_dbus.h")
++active = body(dbus, "  inline std::optional<bool> read_lock_screen_active(", "\n  }\n")
+ check('"org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver", "GetActive"' in active,
+       "it asks org.gnome.ScreenSaver.GetActive")
+ check("G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000," in active, "the question is bounded and starts nothing")
++prop = body(dbus, "  inline GVariant *read_login1_property(", "\n  }\n")
++check("G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000," in prop, "logind's question is bounded and starts nothing")
++hint = body(dbus, "  inline std::optional<bool> read_session_locked_hint(", "\n  }\n")
++check('"/org/freedesktop/login1/user/self", "org.freedesktop.login1.User", "Display"' in hint
++      and '"org.freedesktop.login1.Session", "LockedHint"' in hint,
++      "it reads LockedHint of the user's graphical session")
++check("desktop_lock::read_lock_screen_active(bus)" in body(portal, "  std::optional<bool> gnome_lock_screen_active() {", "\n  }\n"),
++      "GetActive goes to the session bus")
++check("desktop_lock::read_session_locked_hint(bus)" in body(portal, "  std::optional<bool> session_locked_hint() {", "\n  }\n")
++      and "G_BUS_TYPE_SYSTEM" in body(portal, "  std::optional<bool> session_locked_hint() {", "\n  }\n"),
++      "LockedHint goes to the system bus")
++locked = body(portal, "  bool gnome_screen_locked() {", "\n  }\n")
++check("desktop_lock::refuse(true, shield, locked)" in locked, "the policy decides from both answers")
+ create = body(portal, "    int create_portal_session(", "\n    }\n")
+ check("response_code == 2 && platf::gnome_lock_screen_active().value_or(false)" in create
++      and "platf::session_locked_hint().value_or(false)" in create
+       and "Session creation inhibited" in create,
+       "a CreateSession refused on a locked screen says so in the log")
+ 
+diff --git a/tests/unit/test_pyrovision_hardware_only.py b/tests/unit/test_pyrovision_hardware_only.py
+index 55ed350..01783e0 100644
+--- a/tests/unit/test_pyrovision_hardware_only.py
++++ b/tests/unit/test_pyrovision_hardware_only.py
+@@ -8,6 +8,9 @@ Source checks (the probe isn't built into a unit test):
+   Pyrovision's tuned path first.
+ - When no encoder passes, the engine logs the one line the Host's health check matches
+   (host/app/core/src/health.rs, NO_HW_ENCODER_LINE), before it falls back to PyroWave only.
++- When no probe opened a display (no capture yet), no encoder was tested: it logs a line that
++  names the capture instead (0242; health.rs, NO_CAPTURE_PROBE_LINE). Not on Windows: its probe
++  display is a synthetic D3D one that fails only without a usable GPU.
+ - When `encoder = nvenc` is pinned and native NVENC fails (the fail-closed return), it logs
+   its own line the Host matches (NVENC_PINNED_LINE).
+ - On Windows, the probe list is NVENC, Quick Sync, AMF (native, then FFmpeg's) and Media
+@@ -47,6 +50,23 @@ line = "Pyrovision: no hardware video encoder works on this PC, and the engine h
+ check(video.count(line) == 1, "video.cpp: the no-hardware-encoder line is missing or repeated")
+ fatal = body(video, "Unable to initialize a working video encoder during startup.", "return fail_probe();")
+ check(line in fatal, "video.cpp: the no-hardware-encoder line is not logged where the probe gives up")
++# 0242: a probe that opened no display tested no encoder: it names the capture instead
++no_capture = "Pyrovision: no video encoder was tested because the engine couldn't capture the screen: H.264, HEVC and AV1 streams can't start until it can"
++check(video.count(no_capture) == 1, "video.cpp: the no-capture line is missing or repeated")
++branch = fatal.find("if (probe_never_captured) {")
++check(0 <= branch < fatal.find(no_capture) < fatal.find("} else {", branch + 1) < fatal.find(line),
++      "video.cpp: the no-capture line is not the one logged when no probe display opened")
++# Windows probes a synthetic D3D display, never the screen: one that fails to open means no usable
++# GPU, so Windows keeps the hardware-encoder line (the Host's Fail, not a capture Warn)
++check("#ifdef _WIN32\n      const bool probe_never_captured = false;\n#else\n"
++      "      const bool probe_never_captured = !probe_opened_display;\n#endif\n"
++      "      if (probe_never_captured) {" in fatal,
++      "video.cpp: Windows names the capture when its synthetic probe display fails (no GPU)")
++opened = body(video, "  bool validate_encoder(", "const auto initial_probe_adapter")
++check(opened.rstrip().endswith("probe_opened_display = true;") and "    if (!disp) {\n      clear_capabilities();\n      return false;\n    }" in opened,
++      "video.cpp: the probe does not record that it opened a display")
++check("cached_probe_display.reset();\n    probe_opened_display = false;" in video,
++      "video.cpp: the probe does not forget an earlier probe's display")
+ pinned = "Pyrovision: encoder = nvenc is set and native NVENC doesn't work on this PC: H.264, HEVC and AV1 streams can't start"
+ check(video.count(pinned) == 1, "video.cpp: the pinned-NVENC line is missing or repeated")
+ refused = body(video, "Native NVENC was explicitly selected; refusing", "return fail_probe();")
+diff --git a/tests/unit/test_pyrovision_portal_token.py b/tests/unit/test_pyrovision_portal_token.py
+index cede38f..44e6558 100644
+--- a/tests/unit/test_pyrovision_portal_token.py
++++ b/tests/unit/test_pyrovision_portal_token.py
+@@ -135,7 +135,7 @@ check(worker.find("permission_wait = portal::permission_wait_e::waiting_for_unlo
+       and worker.count("permission_wait = portal::permission_wait_e::off;") >= 2,
+       "the background request publishes its state for /launch's text")
+ unlock = body(src, "    bool wait_for_unlock(const std::stop_token &stop) {", "\n    }\n")
+-check("gnome_lock_screen_active().value_or(false)" in unlock and "stop.stop_requested()" in unlock
++check("while (gnome_lock_screen_active().value_or(false)) {" in unlock and "stop.stop_requested()" in unlock
+       and "wait_or_stop(stop, " in unlock,
+       "the wait for the unlock asks GNOME and ends when the engine stops")
+ nvhttp = (ROOT / "src/nvhttp.cpp").read_text(encoding="utf-8")
+-- 
+2.56.0
+

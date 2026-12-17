@@ -1,0 +1,334 @@
+From 4ca099661da9efde31fed8e53cf15f9d67269894 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 06:58:04 +0000
+Subject: [PATCH] packaging: WebView2's bootstrapper in a new admin-only folder
+ and only when Microsoft signed it; more
+
+Second review of the r39 fixes:
+- H1 (from 0077): EnsureWebView2Runtime downloaded into a fixed %TEMP%\PyrovisionInstaller\webview2
+  and started the EXE by path with no signature check; as SYSTEM that is C:\Windows\Temp, where
+  users can make the folder or a junction first. Now a new folder of a random name (as SYSTEM under
+  ProgramData\Pyrovision\InstallerCache, checked SYSTEM's or Administrators'; elevated, with the
+  admin-only list), and the bootstrapper runs only when WinVerifyTrust trusts its Authenticode
+  signature and its signer is Microsoft Corporation; otherwise it is logged and not run.
+- M1: the policy guard catches rd, rmdir, del or erase with any arguments and any ProgramData
+  spelling ([CommonAppDataFolder], [%ProgramData], [%ALLUSERSPROFILE], %...%, a literal
+  ProgramData) then a deeper path, in every Value= of every .wxs; it is tested on the reviewer's
+  twelve variants and allows the empty ProgramData\Sunshine itself.
+- M2 (upstream code): stale VibepolloInstallerRecovery_* folders in C:\Windows\Temp go by handle
+  (SafeFs.RemoveIn, AdminOwnedOnly | RefuseLinks), not Delete(true) by path.
+- L1: as SYSTEM, OwnSetupLogs and TryRemoveOwnSetupLogs leave %TEMP% alone.
+- L3: the done page's app start is cleared only once the restart started.
+---
+ .../bootstrapper/VibeshineInstaller.cs        | 146 ++++++++++++++++--
+ tests/unit/test_windows_installer_policy.py   |  68 +++++++-
+ 2 files changed, 199 insertions(+), 15 deletions(-)
+
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index c1c0555..612c700 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -1636,14 +1636,15 @@ namespace VibepolloInstaller {
+     }
+ 
+     private void RestartNow() {
+-      // The PC restarts: the done page's app start isn't owed any more (review of the r39 fixes, L7)
+-      _appStartOwed = false;
+       try {
+         var shutdown = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "shutdown.exe");
+         Process.Start(new ProcessStartInfo(shutdown, "/r /t 0") {
+           UseShellExecute = false,
+           CreateNoWindow = true
+         });
++        // The PC restarts: the done page's app start isn't owed any more (review of the r39 fixes,
++        // L7; only once the restart started, round 2 L3)
++        _appStartOwed = false;
+       } catch {
+         return;
+       }
+@@ -4760,19 +4761,32 @@ namespace VibepolloInstaller {
+       return false;
+     }
+ 
++    // The bootstrapper goes into a new folder of a random name (review of the r39 fixes, round 2,
++    // H1: a fixed %TEMP%\PyrovisionInstaller\webview2 was C:\Windows\Temp as SYSTEM, where any user
++    // can make that folder or a junction first): as SYSTEM under ProgramData\Pyrovision\InstallerCache
++    // (SYSTEM's and Administrators' only), else in the account's own %TEMP%; elevated, the folder gets
++    // the SYSTEM-and-Administrators-only list. It runs only when Windows trusts its Authenticode
++    // signature and Microsoft Corporation signed it.
+     internal static void EnsureWebView2Runtime(string logPath) {
+       if (IsWebView2Installed()) {
+         AppendInstallerLogMessage(logPath, "WebView2 is installed.");
+         return;
+       }
+-      var folder = Path.Combine(Path.GetTempPath(), "PyrovisionInstaller", "webview2");
+-      var setup = Path.Combine(folder, "MicrosoftEdgeWebview2Setup.exe");
++      string folder = null;
++      string setup = null;
+       try {
+-        Directory.CreateDirectory(folder);
++        folder = CreateWebView2DownloadFolder();
++        setup = Path.Combine(folder, "MicrosoftEdgeWebview2Setup.exe");
+         System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+         using (var client = new System.Net.WebClient()) {
+           client.DownloadFile(WebView2BootstrapperUrl, setup);
+         }
++        var untrusted = MicrosoftSignatureProblem(setup);
++        if (untrusted != null) {
++          AppendInstallerLogMessage(logPath, "WebView2's bootstrapper wasn't run: " + untrusted
++            + ". Pyrovision's window needs it: install Microsoft Edge WebView2 Runtime.");
++          return;
++        }
+         using (var process = Process.Start(new ProcessStartInfo(setup, "/silent /install") {
+           UseShellExecute = false,
+           CreateNoWindow = true
+@@ -4784,10 +4798,111 @@ namespace VibepolloInstaller {
+         AppendInstallerLogMessage(logPath, "WebView2 isn't installed and its bootstrapper couldn't run: " + ex.Message
+           + ". Pyrovision's window needs it: install Microsoft Edge WebView2 Runtime.");
+       } finally {
+-        TryDeleteFile(setup);
++        if (setup != null) {
++          TryDeleteFile(setup);
++        }
++        if (folder != null) {
++          TryDeleteDirectoryIfEmpty(folder);
++        }
+       }
+     }
+ 
++    // A new folder of a random name for the WebView2 bootstrapper, never one that was there.
++    private static string CreateWebView2DownloadFolder() {
++      string parent;
++      if (IsRunningAsSystem()) {
++        var programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
++        if (string.IsNullOrWhiteSpace(programData)) {
++          throw new IOException("ProgramData couldn't be found");
++        }
++        parent = Path.Combine(programData, "Pyrovision", "InstallerCache");
++        EnsureAdminOwnedDirectory(Path.GetDirectoryName(parent));
++        EnsureAdminOwnedDirectory(parent);
++      } else {
++        parent = Path.Combine(Path.GetTempPath(), "PyrovisionInstaller");
++        Directory.CreateDirectory(parent);
++      }
++      var folder = Path.Combine(parent, "webview2_" + Guid.NewGuid().ToString("N"));
++      var info = new DirectoryInfo(folder);
++      if (info.Exists) {
++        throw new IOException(folder + " already exists");
++      }
++      if (IsProcessElevated()) {
++        info.Create(BuildInstallerRecoveryDirectorySecurity());
++        info.SetAccessControl(BuildInstallerRecoveryDirectorySecurity());
++      } else {
++        info.Create();
++      }
++      info.Refresh();
++      if ((info.Attributes & FileAttributes.ReparsePoint) != 0) {
++        throw new IOException(folder + " is a link");
++      }
++      return folder;
++    }
++
++    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
++    private sealed class WinTrustFileInfo {
++      public int StructSize = Marshal.SizeOf(typeof(WinTrustFileInfo));
++      public string FilePath;
++      public IntPtr File = IntPtr.Zero;
++      public IntPtr KnownSubject = IntPtr.Zero;
++    }
++
++    [StructLayout(LayoutKind.Sequential)]
++    private sealed class WinTrustData {
++      public int StructSize = Marshal.SizeOf(typeof(WinTrustData));
++      public IntPtr PolicyCallbackData = IntPtr.Zero;
++      public IntPtr SipClientData = IntPtr.Zero;
++      public int UiChoice = 2;           // WTD_UI_NONE
++      public int RevocationChecks = 0;   // WTD_REVOKE_NONE
++      public int UnionChoice = 1;        // WTD_CHOICE_FILE
++      public IntPtr FileInfo = IntPtr.Zero;
++      public int StateAction = 0;        // WTD_STATEACTION_IGNORE
++      public IntPtr StateData = IntPtr.Zero;
++      public IntPtr UrlReference = IntPtr.Zero;
++      public int ProvFlags = 0x10;       // WTD_REVOCATION_CHECK_NONE
++      public int UiContext = 0;
++      public IntPtr SignatureSettings = IntPtr.Zero;
++    }
++
++    [DllImport("wintrust.dll", ExactSpelling = true)]
++    private static extern int WinVerifyTrust(IntPtr window, ref Guid action, IntPtr data);
++
++    // WINTRUST_ACTION_GENERIC_VERIFY_V2: Authenticode, the chain to a root Windows trusts
++    private static readonly Guid GenericVerifyV2 = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
++
++    // Why a downloaded file isn't Microsoft's, or null when Windows trusts its Authenticode
++    // signature and its signer is Microsoft Corporation.
++    internal static string MicrosoftSignatureProblem(string path) {
++      var fileInfo = new WinTrustFileInfo { FilePath = path };
++      var filePointer = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WinTrustFileInfo)));
++      var dataPointer = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WinTrustData)));
++      try {
++        Marshal.StructureToPtr(fileInfo, filePointer, false);
++        Marshal.StructureToPtr(new WinTrustData { FileInfo = filePointer }, dataPointer, false);
++        var action = GenericVerifyV2;
++        var trust = WinVerifyTrust(new IntPtr(-1), ref action, dataPointer);
++        if (trust != 0) {
++          return "Windows doesn't trust its signature (0x" + trust.ToString("X8") + ")";
++        }
++      } finally {
++        Marshal.DestroyStructure(filePointer, typeof(WinTrustFileInfo));
++        Marshal.FreeHGlobal(filePointer);
++        Marshal.FreeHGlobal(dataPointer);
++      }
++      try {
++        var signer = new X509Certificate2(X509Certificate.CreateFromSignedFile(path));
++        var name = signer.GetNameInfo(X509NameType.SimpleName, false);
++        if (!string.Equals(name, "Microsoft Corporation", StringComparison.Ordinal)
++            || signer.Subject.IndexOf("O=Microsoft Corporation", StringComparison.Ordinal) < 0) {
++          return "it is signed by " + signer.Subject + ", not Microsoft Corporation";
++        }
++      } catch (Exception ex) {
++        return "its signer couldn't be read (" + ex.Message + ")";
++      }
++      return null;
++    }
++
+     // The setup's window (or the elevated install run for it) leaves starting the app to the window.
+     internal static bool AppStartedByWindow;
+ 
+@@ -5430,11 +5545,14 @@ namespace VibepolloInstaller {
+             || !recoveryName.StartsWith(InstallerRecoveryDirectoryPrefix, StringComparison.Ordinal)) {
+           return;
+         }
+-        var recoveryInfo = new DirectoryInfo(fullRecoveryDirectory);
+-        if ((recoveryInfo.Attributes & FileAttributes.ReparsePoint) != 0) {
+-          return;
++        // By handle (review of the r39 fixes, round 2, M2): C:\Windows\Temp lets users make folders,
++        // so a folder of this name goes only when SYSTEM or Administrators own all of it and nothing
++        // in it is a link (SafeFs.RemoveIn, the whole tree looked at first); otherwise it stays
++        using (var temp = global::Pyrovision.SafeFs.OpenFolder(recoveryRoot)) {
++          if (temp != null) {
++            global::Pyrovision.SafeFs.RemoveIn(temp, recoveryName, CacheEntryRules);
++          }
+         }
+-        recoveryInfo.Delete(true);
+       } catch {
+       }
+     }
+@@ -9062,6 +9180,11 @@ namespace VibepolloInstaller {
+     // only those that mention Pyrovision), never the one named.
+     private static List<string> OwnSetupLogs(string exclude) {
+       var own = new List<string>();
++      // As SYSTEM, %TEMP% is C:\Windows\Temp: its vibeshine_*.log files may be anyone's (review of
++      // the r39 fixes, round 2, L1)
++      if (IsRunningAsSystem()) {
++        return own;
++      }
+       try {
+         foreach (var path in Directory.GetFiles(Path.GetTempPath(), "vibeshine_*.log")) {
+           if (!string.IsNullOrWhiteSpace(exclude) && string.Equals(Path.GetFullPath(path), Path.GetFullPath(exclude), StringComparison.OrdinalIgnoreCase)) {
+@@ -9097,6 +9220,9 @@ namespace VibepolloInstaller {
+     }
+ 
+     private static void TryRemoveOwnSetupLogs(string currentLog) {
++      if (IsRunningAsSystem()) {
++        return;
++      }
+       foreach (var path in OwnSetupLogs(currentLog)) {
+         TryDeleteFile(path);
+       }
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index 048b9f6..42c4792 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -570,6 +570,21 @@ def cs_string_literals(text):
+     return out
+ 
+ 
++def programdata_removals(wxs):
++    """The removal commands (rd, rmdir, del, erase, any arguments) in a WiX file's Value attributes
++    that name a path below a ProgramData folder, whatever its spelling (review of the r39 fixes,
++    round 2, M1): SYSTEM follows a junction in an earlier part of such a path."""
++    import html
++    spelled = (r"(?:\[CommonAppDataFolder\]|(?:\[%ProgramData\]|\[%ALLUSERSPROFILE\]|%ProgramData%|%ALLUSERSPROFILE%"
++               r"|\bProgramData)[\\/])")
++    removal = re.compile(r"(?i)\b(?:rd|rmdir|del|erase)\b[^&|\r\n]*?" + spelled + r"[^\s\"'&|\\/]+[\\/]")
++    hits = []
++    for value in re.findall(r"""\bValue=(?:"([^"]*)"|'([^']*)')""", wxs):
++        text = html.unescape(value[0] or value[1])
++        hits += [m.group(0) for m in removal.finditer(text)]
++    return hits
++
++
+ def method(cs, name):
+     found = re.search(r"(?ms)^    (?:private|public|internal) static [^\n(]*\b" + name + r"\(.*?^    \}\n", cs)
+     return found.group(0) if found else ""
+@@ -697,8 +712,27 @@ def setup_exe():
+           "as SYSTEM the %TEMP% caches (C:\\Windows\\Temp) are neither read nor deleted")
+     check("FileMode.CreateNew" in method(cs, "TryWriteQuietFailureLog") and "Guid.NewGuid()" in method(cs, "BuildLogPath"),
+           "setup logs: new files of unguessable names")
+-    check("private void RestartNow() {\n      // The PC restarts" in cs and "_appStartOwed = false;\n" in cs,
+-          "a restart from the done page owes no app start")
++    restart = cs[cs.index("private void RestartNow() {"):cs.index("private void RestartNow() {") + 900]
++    check(restart.index("Process.Start(") < restart.index("_appStartOwed = false;") < restart.index("} catch {"),
++          "a restart from the done page owes no app start, once it started")
++    # Round 2: H1 WebView2, M2 the recovery folders, L1 the setup's logs
++    webview = method(cs, "EnsureWebView2Runtime")
++    check("CreateWebView2DownloadFolder()" in webview and '"PyrovisionInstaller", "webview2"' not in cs
++          and webview.index("MicrosoftSignatureProblem(setup)") < webview.index("Process.Start("),
++          "WebView2's bootstrapper: a new folder, and Microsoft's signature checked before it runs")
++    folder = method(cs, "CreateWebView2DownloadFolder")
++    check("IsRunningAsSystem()" in folder and '"Pyrovision", "InstallerCache"' in folder and "Guid.NewGuid()" in folder
++          and "BuildInstallerRecoveryDirectorySecurity()" in folder and "already exists" in folder,
++          "as SYSTEM under ProgramData\\Pyrovision\\InstallerCache, a new random folder with the admin-only list")
++    sig = method(cs, "MicrosoftSignatureProblem")
++    check("WinVerifyTrust(" in sig and '"Microsoft Corporation"' in sig and "CreateFromSignedFile" in sig,
++          "the signature: Windows trusts it, and Microsoft Corporation signed it")
++    recovery = method(cs, "TryDeleteInstallerRecoveryDirectory")
++    check("global::Pyrovision.SafeFs.RemoveIn(temp, recoveryName, CacheEntryRules)" in recovery and ".Delete(true)" not in recovery,
++          "stale recovery folders go by handle, only SYSTEM's or Administrators' with no link")
++    check("if (IsRunningAsSystem()) {\n        return own;" in method(cs, "OwnSetupLogs")
++          and "if (IsRunningAsSystem()) {\n        return;" in method(cs, "TryRemoveOwnSetupLogs"),
++          "as SYSTEM the setup's logs in %TEMP% are neither listed nor removed")
+     # VM 0021 #10, #13: the uninstaller's title; the release when the versions read the same
+     check('Title = BuildFlavor.IsUninstallOnly ? BuildUninstallTitle() : "Pyrovision setup " + GetTargetVersionText();' in cs
+           and '"Uninstall Pyrovision " + installed' in cs, "the uninstaller is titled Uninstall Pyrovision <version>")
+@@ -1471,9 +1505,33 @@ def uninstall_choices():
+         check(argument in reset, f"FactoryResetAppData gets {argument}")
+     # Review of the r39 fixes, H1: rd as SYSTEM follows a junction in an earlier part of its path,
+     # so no rd names a path below a ProgramData folder; those go by handle (SafeFs)
+-    check(re.search(r"\brd &quot;\[CommonAppDataFolder\][^&]*\\", custom) is None
+-          and "rd &quot;[CommonAppDataFolder]Sunshine&quot;" in custom,
+-          "no rd below [CommonAppDataFolder]<x>\\ (only the empty ProgramData\\Sunshine itself)")
++    # Round 2 M1: any removal command, any arguments, any ProgramData spelling, in every Value= of
++    # every .wxs; proven on the reviewer's twelve variants and the allowed ProgramData\Sunshine
++    wix_dir = ROOT / "packaging" / "windows" / "wix"
++    for wxs in sorted(wix_dir.glob("*.wxs")):
++        hits = programdata_removals(wxs.read_text(encoding="utf-8"))
++        check(not hits, f"{wxs.name}: no rd/rmdir/del/erase below a ProgramData folder ({hits})")
++    check("rd &quot;[CommonAppDataFolder]Sunshine&quot;" in custom, "the empty ProgramData\\Sunshine itself stays allowed")
++    variants = [
++        'rd &quot;[CommonAppDataFolder]Pyrovision\\InstallerCache&quot;',
++        'rd /s /q &quot;[CommonAppDataFolder]Pyrovision\\InstallerCache&quot;',
++        'rd /q &quot;[CommonAppDataFolder]Pyrovision\\Engine&quot;',
++        'rmdir &quot;[CommonAppDataFolder]Pyrovision\\Engine&quot;',
++        'RD &quot;[CommonAppDataFolder]Pyrovision\\InstallerCache&quot;',
++        'rd  &quot;[CommonAppDataFolder]Pyrovision\\InstallerCache&quot;',
++        'rd [CommonAppDataFolder]Pyrovision\\InstallerCache',
++        'rd &quot;[%ProgramData]\\Pyrovision\\InstallerCache&quot;',
++        'rd &quot;[%ALLUSERSPROFILE]\\Pyrovision\\InstallerCache&quot;',
++        'rd &quot;C:\\ProgramData\\Pyrovision\\InstallerCache&quot;',
++        'rd &quot;[CommonAppDataFolder]Pyrovision/Engine&quot;',
++        'del /q &quot;[CommonAppDataFolder]Pyrovision\\x.txt&quot;',
++    ]
++    for v in variants:
++        wrapped = '<CustomAction Id="X" Property="Y" Value="&quot;[SystemFolder]cmd.exe&quot; /C ' + v + ' 2&gt;nul &amp; exit /b 0"/>'
++        check(programdata_removals(wrapped), f"the guard catches {v}")
++    for allowed in ('rd &quot;[CommonAppDataFolder]Sunshine&quot;', 'rd &quot;[ProgramFiles64Folder]Pyrovision\\Engine&quot;'):
++        wrapped = '<CustomAction Id="X" Property="Y" Value="&quot;[SystemFolder]cmd.exe&quot; /C ' + allowed + ' 2&gt;nul"/>'
++        check(not programdata_removals(wrapped), f"the guard allows {allowed}")
+     reset_script = read("src_assets", "windows", "misc", "migration", "factory-reset-appdata.ps1")
+     tail = reset_script[reset_script.rindex("Remove-DirectoryIfEmpty $root $config"):]
+     check(all(f"Remove-DirectoryIfEmpty $programData {p}" in tail for p in (
+-- 
+2.56.0
+

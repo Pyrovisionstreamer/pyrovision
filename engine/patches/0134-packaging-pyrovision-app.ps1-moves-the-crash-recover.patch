@@ -1,0 +1,328 @@
+From 7db8d4f21ba428a3ac1e1f1d80131309a3623402 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 16:58:45 +0000
+Subject: [PATCH] packaging: pyrovision-app.ps1 moves the crash-recovery files
+ by handle
+
+Track W2 (deep dive 2026-11-12; second review of the r39 fixes, L4). -Action Install, as SYSTEM,
+moved our crash-recovery files from ProgramData\Sunshine to ProgramData\Pyrovision by path, made
+that folder with New-Item -Force and removed ProgramData\Sunshine by path. Now, as
+factory-reset-appdata.ps1 does, through pyrovision-safe-fs.dll (loaded in -Action Install only):
+- both folders are opened from ProgramData without following a link and entered only when SYSTEM
+  or Administrators own them; a missing ProgramData\Pyrovision is made with the setup's list
+  (SYSTEM and Administrators only) and then opened the same way;
+- a file moves only when it is a plain file with one name that SYSTEM or Administrators own,
+  renamed through its own handle (held read-shared only) into the folder's handle, never over a
+  file that is there (new SafeFs.MoveFileIn; MoveFolder's rename moves into a shared RenameInto);
+  anything else stays, logged with why;
+- ProgramData\Sunshine goes only when it is an empty real folder they own (SafeFs.RemoveIfEmpty).
+
+The policy test now reads every .ps1 the MSI carries and fails on a by-path change below
+ProgramData (a variable that holds a ProgramData path, followed through its assignments); it is
+proven on 0126's step 4 and other spellings, and checks MoveFileIn's order of checks.
+---
+ packaging/windows/safe-fs/PyrovisionSafeFs.cs | 67 +++++++++----
+ .../windows/misc/migration/pyrovision-app.ps1 | 79 ++++++++++++---
+ tests/unit/test_windows_installer_policy.py   | 98 ++++++++++++++++++-
+ 3 files changed, 208 insertions(+), 36 deletions(-)
+
+diff --git a/packaging/windows/safe-fs/PyrovisionSafeFs.cs b/packaging/windows/safe-fs/PyrovisionSafeFs.cs
+index 9f5df32d..3ddaf147 100644
+--- a/packaging/windows/safe-fs/PyrovisionSafeFs.cs
++++ b/packaging/windows/safe-fs/PyrovisionSafeFs.cs
+@@ -437,30 +437,57 @@ namespace Pyrovision {
+         if (found != null) throw new IOException(found + ": nothing was moved");
+         using (SafeFileHandle parent = OpenFolder(toParent)) {
+           if (parent == null) throw new IOException(Full(toParent) + " isn't there");
+-          // FILE_RENAME_INFO: Flags (4, padded to 8), RootDirectory (8), FileNameLength (4), FileName
+-          byte[] text = Encoding.Unicode.GetBytes(name);
+-          int size = 20 + text.Length + 2;
+-          IntPtr buffer = Marshal.AllocHGlobal(size);
+-          bool added = false;
+-          try {
+-            for (int i = 0; i < size; i++) Marshal.WriteByte(buffer, i, 0);
+-            parent.DangerousAddRef(ref added);
+-            Marshal.WriteIntPtr(buffer, 8, parent.DangerousGetHandle());
+-            Marshal.WriteInt32(buffer, 16, text.Length);
+-            Marshal.Copy(text, 0, new IntPtr(buffer.ToInt64() + 20), text.Length);
+-            IO_STATUS_BLOCK status;
+-            int result = NtSetInformationFile(source, out status, buffer, (uint)size, 10);  // FileRenameInformation
+-            if (result != 0) {
+-              throw Fail("moving " + full + " to " + Full(toParent) + "\\" + name, RtlNtStatusToDosError(result));
+-            }
+-          } finally {
+-            if (added) parent.DangerousRelease();
+-            Marshal.FreeHGlobal(buffer);
+-          }
++          RenameInto(source, parent, name, "moving " + full + " to " + Full(toParent) + "\\" + name);
+         }
+       }
+     }
+ 
++    // Moves the entry `name` of the open folder `from` into the open folder `to` under the same
++    // name, through the entry's own handle (track W2: pyrovision-app.ps1's crash-recovery files
++    // as SYSTEM). Only a plain file (no folder, no link), with one name, that SYSTEM or
++    // Administrators own; held read-shared only while it is looked at and renamed, so it can't be
++    // changed or swapped meanwhile. Never replaces. Returns null when it isn't there, "moved", or
++    // "kept: <why>". Errors throw, keeping their Win32 code in HResult.
++    public static string MoveFileIn(SafeFileHandle from, string name, SafeFileHandle to) {
++      if (to == null) throw new ArgumentNullException("to");
++      using (SafeFileHandle handle = OpenIn(from, name, DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, 0)) {
++        if (handle == null) return null;
++        uint attributes = Attributes(handle);
++        if ((attributes & (ATTR_REPARSE_POINT | ATTR_DIRECTORY)) != 0) return "kept: not a plain file";
++        if (LinkCount(handle) > 1) return "kept: a file with more than one name (a hard link)";
++        if (!OwnedByAdministrators(handle)) return "kept: owned by " + Owner(handle) + ", not SYSTEM or Administrators";
++        RenameInto(handle, to, name, "moving " + name);
++        return "moved";
++      }
++    }
++
++    // Renames the open entry `source` to `name` in the open folder `parent` (FileRenameInformation
++    // with the new parent by its handle; NtSetInformationFile, as kernel32 refuses a
++    // RootDirectory). Never replaces.
++    static void RenameInto(SafeFileHandle source, SafeFileHandle parent, string name, string what) {
++      if (string.IsNullOrEmpty(name) || name.IndexOfAny(new[] { '\\', '/', ':', '*', '?' }) >= 0) throw new ArgumentException("not a single name: " + name);
++      // FILE_RENAME_INFO: Flags (4, padded to 8), RootDirectory (8), FileNameLength (4), FileName
++      byte[] text = Encoding.Unicode.GetBytes(name);
++      int size = 20 + text.Length + 2;
++      IntPtr buffer = Marshal.AllocHGlobal(size);
++      bool added = false;
++      try {
++        for (int i = 0; i < size; i++) Marshal.WriteByte(buffer, i, 0);
++        parent.DangerousAddRef(ref added);
++        Marshal.WriteIntPtr(buffer, 8, parent.DangerousGetHandle());
++        Marshal.WriteInt32(buffer, 16, text.Length);
++        Marshal.Copy(text, 0, new IntPtr(buffer.ToInt64() + 20), text.Length);
++        IO_STATUS_BLOCK status;
++        int result = NtSetInformationFile(source, out status, buffer, (uint)size, 10);  // FileRenameInformation
++        if (result != 0) {
++          throw Fail(what, RtlNtStatusToDosError(result));
++        }
++      } finally {
++        if (added) parent.DangerousRelease();
++        Marshal.FreeHGlobal(buffer);
++      }
++    }
++
+     // Copies the folder `from` names into the existing folder `to`, file by file through handles:
+     // any link (or file with more than one name) in the source fails the copy, nothing is
+     // overwritten, and each copied file is read back and compared (SHA-256) with the bytes read
+diff --git a/src_assets/windows/misc/migration/pyrovision-app.ps1 b/src_assets/windows/misc/migration/pyrovision-app.ps1
+index 057d676b..aa289529 100644
+--- a/src_assets/windows/misc/migration/pyrovision-app.ps1
++++ b/src_assets/windows/misc/migration/pyrovision-app.ps1
+@@ -192,21 +192,74 @@ if ($Action -eq 'Install') {
+         }
+     }
+     # 4. Crash-recovery files of ours from ProgramData\Sunshine (the engine reads ProgramData\Pyrovision
+-    #    since 0.2.0). Only our file names; another host's files there stay.
+-    $oldData = Join-Path $env:ProgramData 'Sunshine'
+-    $newData = Join-Path $env:ProgramData 'Pyrovision'
+-    foreach ($name in @('nvprefs_undo.json', 'nvcp_overrides.json', 'rtss_overrides.json',
+-                        'display_golden_restore.json', 'display_golden_restore_status.json',
+-                        'display_session_current.json', 'display_session_previous.json')) {
+-        $from = Join-Path $oldData $name
+-        $to = Join-Path $newData $name
+-        if ((Test-Path -LiteralPath $from -PathType Leaf) -and -not (Test-Path -LiteralPath $to)) {
+-            New-Item -ItemType Directory -Force -Path $newData | Out-Null
+-            Move-Item -LiteralPath $from -Destination $to
+-            Write-Step "moved $from to $newData"
++    #    since 0.2.0). Only our file names; another host's files there stay. By handle (SafeFs, as
++    #    factory-reset-appdata.ps1 does; track W2): any user can make folders, files and links in
++    #    ProgramData, so both folders are opened from ProgramData without following a link and
++    #    entered only when SYSTEM or Administrators own them, and a file moves only when it is a
++    #    plain file with one name that they own, renamed through its own handle, never over one
++    #    that is there already.
++    $programData = [Environment]::GetFolderPath('CommonApplicationData')
++    $oldData = Join-Path $programData 'Sunshine'
++    $newData = Join-Path $programData 'Pyrovision'
++    $recoveryNames = @('nvprefs_undo.json', 'nvcp_overrides.json', 'rtss_overrides.json',
++                       'display_golden_restore.json', 'display_golden_restore_status.json',
++                       'display_session_current.json', 'display_session_previous.json')
++    # Precompiled, loaded by its full path in this (Program Files) folder: nothing is compiled here
++    if (-not ('Pyrovision.SafeFs' -as [type])) {
++        [void][System.Reflection.Assembly]::LoadFile((Join-Path $PSScriptRoot 'pyrovision-safe-fs.dll'))
++    }
++    $fromDir = $null
++    $toDir = $null
++    try {
++        $fromDir = [Pyrovision.SafeFs]::OpenBelow($programData, $oldData)
++        $present = @()
++        if ($null -ne $fromDir) {
++            $present = @([Pyrovision.SafeFs]::List($fromDir) | Where-Object { $recoveryNames -contains $_ })
+         }
++        if ($present.Count -gt 0) {
++            $toDir = [Pyrovision.SafeFs]::OpenBelow($programData, $newData)
++            if ($null -eq $toDir) {
++                # As the setup makes it (SYSTEM and Administrators only), then opened by handle like
++                # any other: a folder or link someone else put there meanwhile is refused
++                $list = New-Object System.Security.AccessControl.DirectorySecurity
++                $list.SetAccessRuleProtection($true, $false)
++                foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
++                    $list.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
++                        (New-Object System.Security.Principal.SecurityIdentifier($sid)), 'FullControl',
++                        'ContainerInherit, ObjectInherit', 'None', 'Allow')))
++                }
++                [void][System.IO.Directory]::CreateDirectory($newData, $list)
++                $toDir = [Pyrovision.SafeFs]::OpenBelow($programData, $newData)
++                if ($null -eq $toDir) { throw "$newData isn't there" }
++            }
++            foreach ($name in $present) {
++                try {
++                    $result = [Pyrovision.SafeFs]::MoveFileIn($fromDir, $name, $toDir)
++                    if ($result -eq 'moved') {
++                        Write-Step "moved $(Join-Path $oldData $name) to $newData"
++                    } elseif ($null -ne $result) {
++                        Write-Step "$(Join-Path $oldData $name) stays: $result"
++                    }
++                } catch {
++                    Write-Step "$(Join-Path $oldData $name) stays: $($_.Exception.Message)"
++                }
++            }
++        }
++    } catch {
++        Write-Step "the crash-recovery files in $oldData stay: $($_.Exception.Message)"
++    } finally {
++        if ($null -ne $toDir) { $toDir.Dispose() }
++        if ($null -ne $fromDir) { $fromDir.Dispose() }
++    }
++    # ProgramData\Sunshine itself when empty, by handle: only a real folder SYSTEM or Administrators own
++    $topDir = $null
++    try {
++        $topDir = [Pyrovision.SafeFs]::OpenFolder($programData)
++        if ($null -ne $topDir) { [void][Pyrovision.SafeFs]::RemoveIfEmpty($topDir, 'Sunshine') }
++    } catch {
++    } finally {
++        if ($null -ne $topDir) { $topDir.Dispose() }
+     }
+-    Remove-Item -LiteralPath $oldData -Force -ErrorAction SilentlyContinue  # only when empty
+     exit 0
+ }
+ 
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index 23ecd1b9..5a85f47a 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -604,6 +604,43 @@ def programdata_removals(wxs):
+     return hits
+ 
+ 
++PS_PROGRAMDATA = re.compile(r"(?i)\$env:ProgramData\b|\$env:ALLUSERSPROFILE\b|'CommonApplicationData'|\"CommonApplicationData\""
++                            r"|SpecialFolder\]::CommonApplicationData|\bProgramData\\")
++PS_CHANGE_BY_PATH = re.compile(r"(?i)(?<![\w-])(?:Move-Item|Copy-Item|New-Item|Remove-Item|Rename-Item|Set-Content|Add-Content"
++                               r"|Clear-Content|Out-File|Set-Acl|Set-ItemProperty|mkdir|md|rd|rmdir|del|erase|icacls|takeown"
++                               r"|robocopy|xcopy)(?![\w-])"
++                               r"|\[(?:System\.)?IO\.(?:File|Directory|FileInfo|DirectoryInfo)\]::\w+")
++# Creates only its last part (never through a link), with the admin-only list, and is opened by
++# handle at once after (SafeFs.OpenBelow refuses a link or a folder someone else owns)
++PS_PROGRAMDATA_ALLOWED = {"[void][System.IO.Directory]::CreateDirectory($newData, $list)"}
++
++
++def ps_programdata_by_path(script):
++    """Lines of a PowerShell script that change something below ProgramData by path (track W2):
++    any user can make folders, files and links there, so as SYSTEM that goes by handle (SafeFs).
++    A variable holds a ProgramData path when its value names ProgramData or such a variable."""
++    code = re.sub(r"(?s)<#.*?#>", "", script)
++    lines = [line.split(" #", 1)[0] for line in code.splitlines() if not line.lstrip().startswith("#")]
++    tainted, grew = set(), True
++    while grew:
++        grew = False
++        for line in lines:
++            m = re.match(r"\s*\$(\w+)\s*=\s*(.+)", line)
++            if not m or m.group(1).lower() in tainted:
++                continue
++            rhs = m.group(2)
++            if PS_PROGRAMDATA.search(rhs) or any(re.search(r"(?i)\$" + t + r"\b", rhs) for t in tainted):
++                tainted.add(m.group(1).lower())
++                grew = True
++    hits = []
++    for line in lines:
++        if line.strip() in PS_PROGRAMDATA_ALLOWED or not PS_CHANGE_BY_PATH.search(line):
++            continue
++        if PS_PROGRAMDATA.search(line) or any(re.search(r"(?i)\$" + t + r"\b", line) for t in tainted):
++            hits.append(line.strip())
++    return hits
++
++
+ def unquoted_public_properties(value):
+     """The public properties ([ALL_CAPS]) in a command line that sit outside double quotes (track
+     W5): a value with a space would be read as more arguments."""
+@@ -1160,9 +1197,14 @@ def one_install_review():
+     mover_cs = re.search(r"public static void MoveFolder\(.*?\n    \}\n", safe, re.S)
+     mover_cs = mover_cs.group(0) if mover_cs else ""
+     order = ["OpenFolderFor(full, DELETE | READ_CONTROL)", "FindLinkOrStranger(source, full, false)", "OpenFolder(toParent)",
+-             "NtSetInformationFile(source, out status, buffer, (uint)size, 10)"]
+-    check(all(x in mover_cs for x in order) and [mover_cs.index(x) for x in order] == sorted(mover_cs.index(x) for x in order),
+-          "the same-drive move: one handle opened, looked at for links, and that handle renamed into the install folder's handle")
++             "RenameInto(source, parent, name,"]
++    rename_cs = re.search(r"static void RenameInto\(.*?\n    \}\n", safe, re.S)
++    rename_cs = rename_cs.group(0) if rename_cs else ""
++    check(all(x in mover_cs for x in order) and [mover_cs.index(x) for x in order] == sorted(mover_cs.index(x) for x in order)
++          and "NtSetInformationFile(source, out status, buffer, (uint)size, 10)" in rename_cs
++          and "for (int i = 0; i < size; i++) Marshal.WriteByte(buffer, i, 0);" in rename_cs,
++          "the same-drive move: one handle opened, looked at for links, and that handle renamed into the install folder's handle"
++          " (flags 0: never replacing)")
+     check("unchecked((int)0x80070000) | (error & 0xFFFF)" in safe, "a failed rename keeps its Win32 code (ERROR_NOT_SAME_DEVICE falls back to the copy)")
+     record = re.search(r"function New-Record \{.*?\n\}", move, re.S)
+     check(record is not None and "SetAccessRuleProtection($true, $false)" in record.group(0)
+@@ -1960,6 +2002,56 @@ def engine_file_versions():
+           "the setup's pages show the product's version (0.2.2 -> 0.2.3), not the MSI's 2.1.x")
+ 
+ 
++@section
++def programdata_by_handle_in_scripts():
++    """Track W2: no PowerShell script the MSI carries changes anything below ProgramData by path;
++    pyrovision-app.ps1 moves the crash-recovery files by handle (SafeFs.MoveFileIn)."""
++    scripts = []
++    for top in ("src_assets/windows", "packaging/windows"):
++        scripts += [p for p in (ROOT / top).rglob("*.ps1")
++                    if "tests" not in p.parts and not p.name.startswith("test_")]
++    check(len(scripts) > 10, f"the guard reads the scripts ({len(scripts)})")
++    for script in sorted(scripts):
++        for hit in ps_programdata_by_path(script.read_text(encoding="utf-8-sig")):
++            check(False, f"{script.relative_to(ROOT)}: by path below ProgramData: {hit}")
++    # The guard on what pyrovision-app.ps1 did before (0126's step 4), and on spellings
++    old_step = """    $oldData = Join-Path $env:ProgramData 'Sunshine'
++    $newData = Join-Path $env:ProgramData 'Pyrovision'
++    foreach ($name in @('nvprefs_undo.json')) {
++        $from = Join-Path $oldData $name
++        $to = Join-Path $newData $name
++        if ((Test-Path -LiteralPath $from -PathType Leaf) -and -not (Test-Path -LiteralPath $to)) {
++            New-Item -ItemType Directory -Force -Path $newData | Out-Null
++            Move-Item -LiteralPath $from -Destination $to
++        }
++    }
++    Remove-Item -LiteralPath $oldData -Force -ErrorAction SilentlyContinue  # only when empty
++"""
++    check(len(ps_programdata_by_path(old_step)) == 3, f"the guard catches 0126's step 4 ({ps_programdata_by_path(old_step)})")
++    for variant in ("$d = [Environment]::GetFolderPath('CommonApplicationData')\n$x = Join-Path $d 'P'\n[IO.File]::Delete($x)",
++                    "Remove-Item -LiteralPath 'C:\\ProgramData\\Pyrovision\\x' -Force",
++                    "$p = \"$env:ALLUSERSPROFILE\\Pyrovision\"\nCopy-Item a $p"):
++        check(ps_programdata_by_path(variant), f"the guard catches {variant!r}")
++    check(not ps_programdata_by_path("$t = Join-Path $env:TEMP 'x'\nRemove-Item -LiteralPath $t"),
++          "the guard leaves other folders alone")
++    app = read("src_assets", "windows", "misc", "migration", "pyrovision-app.ps1")
++    step = app[app.index("# 4. Crash-recovery files"):app.index("if ($Action -eq 'Uninstall')")]
++    check("[Pyrovision.SafeFs]::OpenBelow($programData, $oldData)" in step
++          and "[Pyrovision.SafeFs]::MoveFileIn($fromDir, $name, $toDir)" in step
++          and "[Pyrovision.SafeFs]::RemoveIfEmpty($topDir, 'Sunshine')" in step
++          and "Join-Path $PSScriptRoot 'pyrovision-safe-fs.dll'" in step
++          and "pyrovision-safe-fs.dll" not in app[:app.index("if ($Action -eq 'Install')")],
++          "pyrovision-app.ps1 moves the crash-recovery files by handle, loading SafeFs only in -Action Install")
++    safe = read("packaging", "windows", "safe-fs", "PyrovisionSafeFs.cs")
++    move = re.search(r"public static string MoveFileIn\(.*?\n    \}\n", safe, re.S)
++    move = move.group(0) if move else ""
++    order = ["OpenIn(from, name, DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, 0)",
++             "ATTR_REPARSE_POINT | ATTR_DIRECTORY", "LinkCount(handle) > 1", "OwnedByAdministrators(handle)",
++             "RenameInto(handle, to, name,"]
++    check(all(x in move for x in order) and [move.index(x) for x in order] == sorted(move.index(x) for x in order),
++          "MoveFileIn: one handle, read-shared only, a plain admin-owned file with one name, renamed through that handle")
++
++
+ @section
+ def public_properties_on_system_command_lines():
+     """Track W5: every public property in a PowerShell or cmd command line sits inside double
+-- 
+2.56.0
+

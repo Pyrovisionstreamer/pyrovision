@@ -1,0 +1,57 @@
+From a9efd3557f2a03ba04169d36f0b65c1ceef980ea Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 00:59:26 +0000
+Subject: [PATCH 24/49] stream: host latency from the capture time when there
+ is no processing time
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Pyrovision (docs/design/latency-measurement.md §8). The frame header's host latency is
+measured from the image's host processing time, and the wlr capture sets none, so stream.cpp
+fell back to frame_timestamp. For HEVC/H.264/AV1 that is the encode loop's paced time:
+encode_run snaps each capture to the stream's frame grid when it is within a quarter frame of
+it. The LG streamed here runs at 165 Hz, so 60 fps captures land three vsyncs (18.2 ms) or two
+(12.1 ms) apart; the snapped time drifted 1.5 ms a frame against them and reset after 4.2 ms.
+The header carried a sawtooth (0.5, 2.0, 3.5, 5.0 ms ...) around a real capture-to-header time
+of 2.0-2.5 ms, a value under 0 was sent as 0 (a repeat frame to the client), and a run could
+lock at any offset: one HEVC session's p50 read 5.9 ms for a real 2.8 ms. 1612 of 2877 HEVC
+frames in the first 2026-10-23 matrix were more than 0.2 ms off.
+
+The fallback is now the raw capture time (capture_timestamp) before frame_timestamp. KMS
+captures set a processing time and are unchanged; PyroWave never snapped (its frame_timestamp
+is the capture time) and is unchanged; repeats still send 0. RTP timestamps and pacing keep
+using frame_timestamp.
+
+This changes the numbers clients see for native/legacy NVENC on wlr: the header value,
+/api/session and /api/stats host latency (the Host's badge and the TV's Auto bitrate input)
+now follow the capture-to-header time. Before/after comparisons of pvclient's host_ms or the
+TV's badge must not credit this patch's change to anything else, and pvclient's "host_ms > 0"
+filter only means "a new capture" from this patch on.
+---
+ src/stream.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/stream.cpp b/src/stream.cpp
+index f849353..fa2b3b6 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -2280,7 +2280,14 @@ namespace stream {
+       // Pyrovision trace: the frame's size before headers and FEC, and when its header latency was taken
+       [[maybe_unused]] const std::size_t trace_frame_bytes = payload.size();  // read by the Linux trace only
+       const auto header_timestamp = std::chrono::steady_clock::now();
+-      auto host_processing_timestamp = packet->host_processing_timestamp ? packet->host_processing_timestamp : packet->frame_timestamp;
++      // Pyrovision: a capture backend that sets no host processing time (wlr) is measured from its
++      // capture time. frame_timestamp is the encode loop's paced time, snapped to the stream's
++      // frame grid within a quarter frame: on a 165 Hz output streamed at 60 fps it drifts 1.5 ms
++      // a frame against the captures, and the header value swung between 0 and 5.9 ms around a
++      // real 2.0-2.5 ms (latency-measurement.md §8).
++      auto host_processing_timestamp = packet->host_processing_timestamp ? packet->host_processing_timestamp :
++                                       packet->capture_timestamp         ? packet->capture_timestamp :
++                                                                           packet->frame_timestamp;
+       if (decoder_nudge) {
+         // Latency 0 (a repeated frame) and no frame in the session's latency window or frame
+         // counts: the host latency and frame rate stay those of the real frames
+-- 
+2.56.0
+

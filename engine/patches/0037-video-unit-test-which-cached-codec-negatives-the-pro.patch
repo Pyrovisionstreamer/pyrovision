@@ -1,0 +1,177 @@
+From 84301584434eaa1eb2b08f48ed067587e668d787 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 26 Oct 2026 04:10:48 +0000
+Subject: [PATCH 37/38] video: unit-test which cached codec negatives the probe
+ cache trusts (0012)
+
+Pyrovision. Patch 0012 lets the encoder probe cache trust, for 30 minutes, a cached success
+that lacks a codec the configuration only wants when available (hevc_mode / av1_mode 0, auto:
+AV1 on an RTX 30-series GPU), instead of re-running the whole probe, PyroWave's included, on
+every connect; 0027 excluded probes that hit an out-of-memory. The rule sat inside video.cpp's
+probe_cache_matches, which no test target compiles (docs/design/optimization-plan.md section
+5: "the probe-cache key").
+
+The rule moves to src/pyrovision_probe_cache.h (trust_codec_gap, auto_negative_ttl;
+unchanged), which probe_cache_matches calls. test_component_pyrovision_probe_cache checks it:
+an absent auto codec (HEVC, AV1 or both) is trusted while fresh; a codec the config requires
+(mode 2 or 3) is always probed again, also next to an auto one; the trust ends at exactly 30
+minutes; and an out-of-memory probe's negatives are never trusted.
+
+---
+ cmake/compile_definitions/common.cmake     |  1 +
+ src/pyrovision_probe_cache.h               | 30 +++++++++++++
+ src/video.cpp                              | 11 +++--
+ tests/CMakeLists.txt                       |  1 +
+ tests/unit/test_pyrovision_probe_cache.cpp | 50 ++++++++++++++++++++++
+ 5 files changed, 87 insertions(+), 6 deletions(-)
+ create mode 100644 src/pyrovision_probe_cache.h
+ create mode 100644 tests/unit/test_pyrovision_probe_cache.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 611ae28..0bd6fbe 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -142,6 +142,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_quiet_host.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_output_mode.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_probe_cache.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/pyrovision_probe_cache.h b/src/pyrovision_probe_cache.h
+new file mode 100644
+index 0000000..c77b8da
+--- /dev/null
++++ b/src/pyrovision_probe_cache.h
+@@ -0,0 +1,30 @@
++/**
++ * @file src/pyrovision_probe_cache.h
++ * @brief Pyrovision: when the encoder probe cache trusts a codec its cached probe lacked (0012, 0027).
++ */
++#pragma once
++
++#include <chrono>
++
++namespace pyrovision_probe_cache {
++  /// How long a probe that found no codec the configuration only wants when available is trusted.
++  constexpr auto auto_negative_ttl = std::chrono::minutes {30};
++
++  /**
++   * Whether a cached successful probe that lacks a codec this launch wants still counts as a hit
++   * (video.cpp probe_cache_matches; upstream never trusts such a negative and probes again, 0.3 to
++   * 0.5 s per connect with PyroWave's probe). A codec the config only wants when available
++   * (hevc_mode / av1_mode 0, auto) that the same adapter could not provide within
++   * auto_negative_ttl is absent, not flaky: AV1 on an RTX 30-series GPU. A codec the config
++   * requires (mode 2 or 3) is always probed again, and so is any after a probe that hit an
++   * out-of-memory (oom_tainted, 0027): that codec may only have failed for memory.
++   * @param hevc_gap, av1_gap The launch wants the codec and the cached probe doesn't have it;
++   *        the cache asks only when one of them is true.
++   * @param age How long ago the cached probe ran.
++   */
++  constexpr bool trust_codec_gap(const bool hevc_gap, const int hevc_mode, const bool av1_gap, const int av1_mode,
++                                 const bool oom_tainted, const std::chrono::steady_clock::duration age) {
++    const bool only_auto_gaps = (!hevc_gap || hevc_mode == 0) && (!av1_gap || av1_mode == 0);
++    return only_auto_gaps && !oom_tainted && age < auto_negative_ttl;
++  }
++}  // namespace pyrovision_probe_cache
+diff --git a/src/video.cpp b/src/video.cpp
+index 9e1929f..e1aac66 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -50,6 +50,7 @@ extern "C" {
+ #include "pyrovision_avcodec_rate.h"
+ #include "pyrovision_decoder_nudge.h"
+ #include "pyrovision_gpu_memory.h"
++#include "pyrovision_probe_cache.h"
+ #include "pyrovision_vram_check.h"
+ #include "pyrowave_host.h"
+ #include "stream.h"
+@@ -792,12 +793,10 @@ namespace video {
+           // this same adapter could not provide a moment ago is absent, not flaky: AV1 on an
+           // RTX 30-series GPU. Re-probing for it on every launch also re-ran the PyroWave probe
+           // (0.3-0.4 s per connect). Trust such a negative for 30 minutes; a codec the config
+-          // explicitly requires keeps upstream's rule below.
+-          constexpr auto auto_negative_ttl = std::chrono::minutes {30};
+-          const bool only_auto_gaps = (!hevc_gap || config::video.hevc_mode == 0) &&
+-                                      (!av1_gap || config::video.av1_mode == 0);
+-          // A codec that failed while the GPU was out of memory isn't absent: probe again
+-          if (only_auto_gaps && !state.oom_tainted && std::chrono::steady_clock::now() - state.probed_at < auto_negative_ttl) {
++          // explicitly requires keeps upstream's rule below, and a codec that failed while the
++          // GPU was out of memory isn't absent (pyrovision_probe_cache::trust_codec_gap).
++          if (pyrovision_probe_cache::trust_codec_gap(hevc_gap, config::video.hevc_mode, av1_gap, config::video.av1_mode,
++                                                      state.oom_tainted, std::chrono::steady_clock::now() - state.probed_at)) {
+             return true;
+           }
+           // Never trust a cached negative codec result; force a fresh probe.
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index d7a2f5f..263252b 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -939,6 +939,7 @@ sunshine_register_component(NAME test_component_pyrovision_quiet_host TEST_SOURC
+ sunshine_register_component(NAME test_component_pyrovision_output_mode TEST_SOURCE unit/test_pyrovision_output_mode.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/video_policy.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json)
++sunshine_register_component(NAME test_component_pyrovision_probe_cache TEST_SOURCE unit/test_pyrovision_probe_cache.cpp)
+ # A real hook child (sh) and waitid: Linux
+ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     sunshine_register_component(NAME test_component_pyrovision_session_hook TEST_SOURCE unit/test_pyrovision_session_hook.cpp
+diff --git a/tests/unit/test_pyrovision_probe_cache.cpp b/tests/unit/test_pyrovision_probe_cache.cpp
+new file mode 100644
+index 0000000..7de5341
+--- /dev/null
++++ b/tests/unit/test_pyrovision_probe_cache.cpp
+@@ -0,0 +1,50 @@
++/**
++ * @file tests/unit/test_pyrovision_probe_cache.cpp
++ * @brief Patch 0012 (with 0027): which cached negatives the encoder probe cache trusts.
++ */
++#include "src/pyrovision_probe_cache.h"
++
++#include <chrono>
++#include <gtest/gtest.h>
++
++namespace {
++  using namespace std::chrono_literals;
++  using pyrovision_probe_cache::trust_codec_gap;
++
++  constexpr int auto_mode = 0;  // advertise what the probe finds
++  constexpr auto fresh = std::chrono::steady_clock::duration {1min};
++}  // namespace
++
++TEST(PyrovisionProbeCache, AnAbsentAutoCodecIsTrustedWhileFresh) {
++  // AV1 on an RTX 30-series GPU: av1_mode auto, no AV1 in the probe a minute ago
++  EXPECT_TRUE(trust_codec_gap(false, auto_mode, true, auto_mode, false, fresh));
++  EXPECT_TRUE(trust_codec_gap(true, auto_mode, false, auto_mode, false, fresh));
++  EXPECT_TRUE(trust_codec_gap(true, auto_mode, true, auto_mode, false, fresh));
++}
++
++TEST(PyrovisionProbeCache, ARequiredCodecIsAlwaysProbedAgain) {
++  for (const int required : {2, 3}) {
++    EXPECT_FALSE(trust_codec_gap(false, auto_mode, true, required, false, fresh)) << "av1_mode " << required;
++    EXPECT_FALSE(trust_codec_gap(true, required, false, auto_mode, false, fresh)) << "hevc_mode " << required;
++    // One required gap is enough, even next to an auto one
++    EXPECT_FALSE(trust_codec_gap(true, auto_mode, true, required, false, fresh));
++    EXPECT_FALSE(trust_codec_gap(true, required, true, auto_mode, false, fresh));
++  }
++  // A required codec the probe has is no gap: only the other one counts
++  EXPECT_TRUE(trust_codec_gap(false, 2, true, auto_mode, false, fresh));
++}
++
++TEST(PyrovisionProbeCache, TheTrustLastsThirtyMinutes) {
++  using namespace std::chrono;
++  EXPECT_EQ(pyrovision_probe_cache::auto_negative_ttl, 30min);
++  EXPECT_TRUE(trust_codec_gap(false, auto_mode, true, auto_mode, false, steady_clock::duration::zero()));
++  EXPECT_TRUE(trust_codec_gap(false, auto_mode, true, auto_mode, false, duration_cast<steady_clock::duration>(30min) - 1ns));
++  EXPECT_FALSE(trust_codec_gap(false, auto_mode, true, auto_mode, false, duration_cast<steady_clock::duration>(30min)));
++  EXPECT_FALSE(trust_codec_gap(false, auto_mode, true, auto_mode, false, duration_cast<steady_clock::duration>(2h)));
++}
++
++TEST(PyrovisionProbeCache, ANegativeFromAnOutOfMemoryProbeIsNotTrusted) {
++  // 0027: the codec may only have failed because the GPU was out of memory
++  EXPECT_FALSE(trust_codec_gap(false, auto_mode, true, auto_mode, true, fresh));
++  EXPECT_FALSE(trust_codec_gap(true, auto_mode, false, auto_mode, true, fresh));
++}
+-- 
+2.56.0
+

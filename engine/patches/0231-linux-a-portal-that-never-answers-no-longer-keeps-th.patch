@@ -1,0 +1,563 @@
+From a2368fac49e55f4b0b43b76b787b926bc194859a Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:09:35 +0000
+Subject: [PATCH] linux: a portal that never answers no longer keeps the ports
+ closed
+
+Port of Sunshine #6044 (010f9564) with what it relies on upstream:
+
+- Subscribe to Request::Response before each portal call (CreateSession,
+  SelectDevices, SelectSources, Start) at the path handle_token predicts,
+  and move the subscription if the portal returns another handle. A portal
+  that answers at once (restore token, KDE pre-authorisation) could send
+  Response before the subscription existed, and the engine waited forever.
+  dbus_response_t unsubscribes on destruction and cannot be copied.
+- Every wait is bounded when probing: 10 s for CreateSession,
+  SelectDevices, SelectSources and Start. For a stream and for the
+  background request below, SelectSources and Start wait for the user
+  (GNOME and KDE ask in Start, xdg-desktop-portal-hyprland shows its
+  picker in SelectSources). Each connection waits on a main context of
+  its own, and every wait ends within a second when the engine stops.
+- At startup without a saved restore token the portal is asked in a
+  background thread (the dialog), and the engine restarts once permission
+  is granted and the portal saved a restore token (Sunshine #5774's path
+  for a missing token); without a token it only logs, so a portal that
+  gives none cannot cause a restart loop. The restart waits until no
+  stream runs (one may run on KWin or X11 capture meanwhile). main stops
+  the background request on shutdown whatever platf::init() returned.
+  Before, startup waited for the dialog's answer before opening the ports.
+
+Not ported: #5774's stale-token deletion and restart, #6112.
+---
+ src/main.cpp                      |  14 ++
+ src/platform/linux/misc.cpp       |   7 +-
+ src/platform/linux/portalgrab.cpp | 289 ++++++++++++++++++++++++------
+ 3 files changed, 257 insertions(+), 53 deletions(-)
+
+diff --git a/src/main.cpp b/src/main.cpp
+index d61ff48..22be345 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -84,6 +84,13 @@ extern "C" {
+ 
+ using namespace std::literals;
+ 
++#if defined(__linux__) && defined(SUNSHINE_BUILD_PORTAL)
++namespace platf {
++  // src/platform/linux/portalgrab.cpp: ends the background request for portal permission
++  void portal_stop_permission_worker();
++}  // namespace platf
++#endif
++
+ #ifndef __linux__
+ std::map<int, std::function<void()>> signal_handlers;
+ 
+@@ -797,6 +804,13 @@ int main(int argc, char *argv[]) {
+   if (!platf_deinit_guard) {
+     BOOST_LOG(error) << "Platform failed to initialize"sv;
+   }
++#if defined(__linux__) && defined(SUNSHINE_BUILD_PORTAL)
++  // platf::init() may have started it even when it failed (capture=portal, no saved permission):
++  // stop it here, before logging ends, whatever init returned
++  auto portal_permission_worker_guard = util::fail_guard([]() {
++    platf::portal_stop_permission_worker();
++  });
++#endif
+ 
+ #ifdef _WIN32
+   display_helper_integration::start_orphan_recovery_monitor();
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+index f93a32b..4e5f0f6 100644
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -1272,11 +1272,12 @@ namespace platf {
+ #endif
+ 
+ #ifdef SUNSHINE_BUILD_PORTAL
+-  std::vector<std::string> portal_display_names();
++  std::vector<std::string> portal_display_names(bool allow_start_timeout);
+   std::shared_ptr<display_t> portal_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
++  bool portal_verify_at_startup();
+ 
+   bool verify_portal() {
+-    return !portal_display_names().empty();
++    return portal_verify_at_startup();
+   }
+ #endif
+ 
+@@ -1353,7 +1354,7 @@ namespace platf {
+ #endif
+ #ifdef SUNSHINE_BUILD_PORTAL
+     if (sources[source::PORTAL]) {
+-      return portal_display_names();
++      return portal_display_names(true);
+     }
+ #endif
+ #ifdef SUNSHINE_BUILD_KWIN
+diff --git a/src/platform/linux/portalgrab.cpp b/src/platform/linux/portalgrab.cpp
+index fe24664..eef949e 100644
+--- a/src/platform/linux/portalgrab.cpp
++++ b/src/platform/linux/portalgrab.cpp
+@@ -2,8 +2,18 @@
+  * @file src/platform/linux/portalgrab.cpp
+  * @brief Definitions for XDG portal grab.
+  */
++// standard includes
++#include <filesystem>
++#include <mutex>
++#include <stop_token>
++#include <thread>
++
+ // local includes
+ #include "pipewire.cpp"
++#include "src/globals.h"
++#include "src/rtsp.h"
++#include "src/stream.h"
++#include "src/webrtc_stream.h"
+ 
+ namespace {
+   // Portal configuration constants
+@@ -49,6 +59,12 @@ namespace portal {
+       return token_->empty();
+     }
+ 
++    /** A token file with content exists; does not read it into memory. */
++    static bool exists() {
++      std::error_code ec;
++      return std::filesystem::file_size(get_file_path(), ec) > 0 && !ec;
++    }
++
+     static void load() {
+       std::ifstream file(get_file_path());
+       if (file.is_open()) {
+@@ -80,10 +96,31 @@ namespace portal {
+     }
+   };
+ 
++  // How long a portal request may go unanswered before it counts as failed. Only Start
++  // waits longer, for the user's answer to the screen-sharing dialog.
++  constexpr guint DBUS_RESPONSE_TIMEOUT_SECONDS = 10;
++
++  // The stop token of the thread that asks for permission in the background, so its
++  // unbounded wait for the dialog ends when the engine stops (set on that thread only)
++  thread_local const std::stop_token *response_wait_stop_token = nullptr;
++
+   struct dbus_response_t {
+-    GMainLoop *loop;
+-    GVariant *response;
+-    guint subscription_id;
++    GMainLoop *loop = nullptr;
++    GVariant *response = nullptr;
++    guint subscription_id = 0;
++    GDBusConnection *conn = nullptr;  // Borrowed from the dbus_t that makes the request
++    std::string request_path;
++
++    dbus_response_t() = default;
++    dbus_response_t(const dbus_response_t &) = delete;
++    dbus_response_t &operator=(const dbus_response_t &) = delete;
++
++    // Stop listening if the request is abandoned before its response is awaited
++    ~dbus_response_t() {
++      if (subscription_id != 0) {
++        g_dbus_connection_signal_unsubscribe(conn, subscription_id);
++      }
++    }
+   };
+ 
+   struct pipewire_streaminfo_t {
+@@ -175,21 +212,28 @@ namespace portal {
+       return 0;
+     }
+ 
+-    int connect_to_portal() {
+-      g_autoptr(GMainLoop) loop = g_main_loop_new(nullptr, FALSE);
++    // allow_start_timeout: Start and SelectSources may go unanswered for DBUS_RESPONSE_TIMEOUT_SECONDS
++    // only. Without it they wait for the user's answer to the dialog until the engine stops (GNOME and
++    // KDE ask in Start, xdg-desktop-portal-hyprland shows its picker in SelectSources).
++    int connect_to_portal(bool allow_start_timeout) {
++      const guint dialog_timeout = allow_start_timeout ? DBUS_RESPONSE_TIMEOUT_SECONDS : 0;
++      // A context of its own: a background request for permission and a stream's request
++      // may wait at the same time, and must not wait on each other's loop
++      g_autoptr(GMainContext) context = g_main_context_new();
++      g_autoptr(GMainLoop) loop = g_main_loop_new(context, FALSE);
+       g_autofree gchar *session_path = nullptr;
+       g_autofree gchar *session_token = nullptr;
+       create_session_path(conn, nullptr, &session_token);
+ 
+       // Try combined RemoteDesktop + ScreenCast session first
+-      bool use_screencast_only = !try_remote_desktop_session(loop, &session_path, session_token);
++      bool use_screencast_only = !try_remote_desktop_session(loop, &session_path, session_token, dialog_timeout);
+ 
+       // Fall back to ScreenCast-only if RemoteDesktop failed
+-      if (use_screencast_only && try_screencast_only_session(loop, &session_path) < 0) {
++      if (use_screencast_only && try_screencast_only_session(loop, &session_path, dialog_timeout) < 0) {
+         return -1;
+       }
+ 
+-      if (start_portal_session(loop, session_path, pipewire_streams, use_screencast_only) < 0) {
++      if (start_portal_session(loop, session_path, pipewire_streams, use_screencast_only, dialog_timeout) < 0) {
+         return -1;
+       }
+ 
+@@ -202,7 +246,7 @@ namespace portal {
+ 
+     // Try to create a combined RemoteDesktop + ScreenCast session
+     // Returns true on success, false if should fall back to ScreenCast-only
+-    bool try_remote_desktop_session(GMainLoop *loop, gchar **session_path, const gchar *session_token) {
++    bool try_remote_desktop_session(GMainLoop *loop, gchar **session_path, const gchar *session_token, guint dialog_timeout) {
+       if (create_portal_session(loop, session_path, session_token, false) < 0) {
+         return false;
+       }
+@@ -214,7 +258,7 @@ namespace portal {
+         return false;
+       }
+ 
+-      if (select_screencast_sources(loop, *session_path, false) < 0) {
++      if (select_screencast_sources(loop, *session_path, false, dialog_timeout) < 0) {
+         BOOST_LOG(warning) << "[portalgrab] ScreenCast.SelectSources failed with RemoteDesktop session, trying ScreenCast-only mode"sv;
+         g_free(*session_path);
+         *session_path = nullptr;
+@@ -225,13 +269,13 @@ namespace portal {
+     }
+ 
+     // Create a ScreenCast-only session
+-    int try_screencast_only_session(GMainLoop *loop, gchar **session_path) {
++    int try_screencast_only_session(GMainLoop *loop, gchar **session_path, guint dialog_timeout) {
+       g_autofree gchar *new_session_token = nullptr;
+       create_session_path(conn, nullptr, &new_session_token);
+       if (create_portal_session(loop, session_path, new_session_token, true) < 0) {
+         return -1;
+       }
+-      if (select_screencast_sources(loop, *session_path, true) < 0) {
++      if (select_screencast_sources(loop, *session_path, true, dialog_timeout) < 0) {
+         g_free(*session_path);
+         *session_path = nullptr;
+         return -1;
+@@ -279,11 +323,9 @@ namespace portal {
+       GDBusProxy *proxy = use_screencast ? screencast_proxy : remote_desktop_proxy;
+       const char *session_type = use_screencast ? "ScreenCast" : "RemoteDesktop";
+ 
+-      dbus_response_t response = {
+-        nullptr,
+-      };
++      dbus_response_t response {};
+       g_autofree gchar *request_token = nullptr;
+-      create_request_path(conn, nullptr, &request_token);
++      dbus_response_prepare(&response, loop, conn, &request_token);
+ 
+       GVariantBuilder builder;
+       g_variant_builder_init(&builder, G_VARIANT_TYPE("(a{sv})"));
+@@ -300,11 +342,9 @@ namespace portal {
+         return -1;
+       }
+ 
+-      const gchar *request_path = nullptr;
+-      g_variant_get(reply, "(o)", &request_path);
+-      dbus_response_init(&response, loop, conn, request_path);
++      dbus_response_follow_handle(&response, reply);
+ 
+-      g_autoptr(GVariant) create_response = dbus_response_wait(&response);
++      g_autoptr(GVariant) create_response = dbus_response_wait(&response, DBUS_RESPONSE_TIMEOUT_SECONDS);
+ 
+       if (!create_response) {
+         BOOST_LOG(error) << "[portalgrab] " << session_type << " CreateSession: no response received"sv;
+@@ -342,11 +382,9 @@ namespace portal {
+     }
+ 
+     int select_remote_desktop_devices(GMainLoop *loop, const gchar *session_path) {
+-      dbus_response_t response = {
+-        nullptr,
+-      };
++      dbus_response_t response {};
+       g_autofree gchar *request_token = nullptr;
+-      create_request_path(conn, nullptr, &request_token);
++      dbus_response_prepare(&response, loop, conn, &request_token);
+ 
+       GVariantBuilder builder;
+       g_variant_builder_init(&builder, G_VARIANT_TYPE("(oa{sv})"));
+@@ -368,11 +406,9 @@ namespace portal {
+         return -1;
+       }
+ 
+-      const gchar *request_path = nullptr;
+-      g_variant_get(reply, "(o)", &request_path);
+-      dbus_response_init(&response, loop, conn, request_path);
++      dbus_response_follow_handle(&response, reply);
+ 
+-      g_autoptr(GVariant) devices_response = dbus_response_wait(&response);
++      g_autoptr(GVariant) devices_response = dbus_response_wait(&response, DBUS_RESPONSE_TIMEOUT_SECONDS);
+ 
+       if (!devices_response) {
+         BOOST_LOG(error) << "[portalgrab] SelectDevices: no response received"sv;
+@@ -391,12 +427,11 @@ namespace portal {
+       return 0;
+     }
+ 
+-    int select_screencast_sources(GMainLoop *loop, const gchar *session_path, bool persist) {
+-      dbus_response_t response = {
+-        nullptr,
+-      };
++    // dialog_timeout: how long to wait for the answer (0: no limit); a source picker may be open
++    int select_screencast_sources(GMainLoop *loop, const gchar *session_path, bool persist, guint dialog_timeout) {
++      dbus_response_t response {};
+       g_autofree gchar *request_token = nullptr;
+-      create_request_path(conn, nullptr, &request_token);
++      dbus_response_prepare(&response, loop, conn, &request_token);
+ 
+       GVariantBuilder builder;
+       g_variant_builder_init(&builder, G_VARIANT_TYPE("(oa{sv})"));
+@@ -421,11 +456,9 @@ namespace portal {
+         return -1;
+       }
+ 
+-      const gchar *request_path = nullptr;
+-      g_variant_get(reply, "(o)", &request_path);
+-      dbus_response_init(&response, loop, conn, request_path);
++      dbus_response_follow_handle(&response, reply);
+ 
+-      g_autoptr(GVariant) sources_response = dbus_response_wait(&response);
++      g_autoptr(GVariant) sources_response = dbus_response_wait(&response, dialog_timeout);
+ 
+       if (!sources_response) {
+         BOOST_LOG(error) << "[portalgrab] SelectSources: no response received"sv;
+@@ -444,15 +477,14 @@ namespace portal {
+       return 0;
+     }
+ 
+-    int start_portal_session(GMainLoop *loop, const gchar *session_path, std::vector<pipewire_streaminfo_t> &out_pipewire_streams, bool use_screencast) {
++    // dialog_timeout: how long to wait for the answer (0: no limit); the dialog may be open
++    int start_portal_session(GMainLoop *loop, const gchar *session_path, std::vector<pipewire_streaminfo_t> &out_pipewire_streams, bool use_screencast, guint dialog_timeout) {
+       GDBusProxy *proxy = use_screencast ? screencast_proxy : remote_desktop_proxy;
+       const char *session_type = use_screencast ? "ScreenCast" : "RemoteDesktop";
+ 
+-      dbus_response_t response = {
+-        nullptr,
+-      };
++      dbus_response_t response {};
+       g_autofree gchar *request_token = nullptr;
+-      create_request_path(conn, nullptr, &request_token);
++      dbus_response_prepare(&response, loop, conn, &request_token);
+ 
+       GVariantBuilder builder;
+       g_variant_builder_init(&builder, G_VARIANT_TYPE("(osa{sv})"));
+@@ -469,11 +501,9 @@ namespace portal {
+         return -1;
+       }
+ 
+-      const gchar *request_path = nullptr;
+-      g_variant_get(reply, "(o)", &request_path);
+-      dbus_response_init(&response, loop, conn, request_path);
++      dbus_response_follow_handle(&response, reply);
+ 
+-      g_autoptr(GVariant) start_response = dbus_response_wait(&response);
++      g_autoptr(GVariant) start_response = dbus_response_wait(&response, dialog_timeout);
+ 
+       if (!start_response) {
+         BOOST_LOG(error) << "[portalgrab] " << session_type << " Start: no response received"sv;
+@@ -610,11 +640,96 @@ namespace portal {
+ 
+     static void dbus_response_init(struct dbus_response_t *response, GMainLoop *loop, GDBusConnection *conn, const char *request_path) {
+       response->loop = loop;
++      response->conn = conn;
++      response->request_path = request_path;
++      // The signal is delivered in the thread-default context at subscription time: the loop's
++      GMainContext *context = g_main_loop_get_context(loop);
++      g_main_context_push_thread_default(context);
+       response->subscription_id = g_dbus_connection_signal_subscribe(conn, PORTAL_NAME, REQUEST_IFACE, "Response", request_path, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, on_response_received_cb, response, nullptr);
++      g_main_context_pop_thread_default(context);
+     }
+ 
+-    static GVariant *dbus_response_wait(struct dbus_response_t *response) {
++    // Subscribe to the Response signal of a portal request before making the request (Sunshine
++    // #6044). The portal can send Response right after its reply to the method call, so a
++    // subscription made only after the reply may miss it and wait forever. The request path
++    // follows from handle_token (org.freedesktop.portal.Request, xdg-desktop-portal 0.9 and later).
++    static void dbus_response_prepare(struct dbus_response_t *response, GMainLoop *loop, GDBusConnection *conn, gchar **out_token) {
++      g_autofree gchar *request_path = nullptr;
++      create_request_path(conn, &request_path, out_token);
++      dbus_response_init(response, loop, conn, request_path);
++    }
++
++    // Move the subscription to the request handle the portal returned if it is not the predicted
++    // one (xdg-desktop-portal before 0.9; a Response sent before this is still missed there).
++    static void dbus_response_follow_handle(struct dbus_response_t *response, GVariant *reply) {
++      const gchar *request_path = nullptr;
++      g_variant_get(reply, "(&o)", &request_path);
++      if (response->request_path != request_path) {
++        g_dbus_connection_signal_unsubscribe(response->conn, response->subscription_id);
++        dbus_response_init(response, response->loop, response->conn, request_path);
++      }
++    }
++
++    // Quits a response loop when the engine stops, or when the background request for permission
++    // is told to stop (std::jthread's destructor)
++    struct response_wait_stop_t {
++      GMainLoop *loop;
++      std::shared_ptr<safe::event_t<bool>> shutdown_event;
++      const std::stop_token *stop_token;
++    };
++
++    static gboolean response_wait_check_stop_cb(gpointer user_data) {
++      auto *ctx = static_cast<response_wait_stop_t *>(user_data);
++      if ((ctx->shutdown_event && ctx->shutdown_event->peek()) || (ctx->stop_token && ctx->stop_token->stop_requested())) {
++        g_main_loop_quit(ctx->loop);
++        return G_SOURCE_REMOVE;
++      }
++      return G_SOURCE_CONTINUE;
++    }
++
++    // Waits for the Response signal; nullptr after timeout_seconds (0: no limit) or when the
++    // engine stops. Before this wait had no limit, so a portal that never answered (or whose
++    // answer came before the subscription) kept the engine from opening its ports.
++    static GVariant *dbus_response_wait(struct dbus_response_t *response, guint timeout_seconds) {
++      GMainContext *context = g_main_loop_get_context(response->loop);
++      GSource *timeout_source = nullptr;
++      if (timeout_seconds > 0) {
++        timeout_source = g_timeout_source_new_seconds(timeout_seconds);
++        g_source_set_callback(
++          timeout_source,
++          [](gpointer loop) {
++            g_main_loop_quit(static_cast<GMainLoop *>(loop));
++            return G_SOURCE_REMOVE;
++          },
++          response->loop,
++          nullptr
++        );
++        g_source_attach(timeout_source, context);
++      }
++
++      response_wait_stop_t stop {response->loop, mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr, response_wait_stop_token};
++      GSource *stop_source = g_timeout_source_new_seconds(1);
++      g_source_set_callback(stop_source, response_wait_check_stop_cb, &stop, nullptr);
++      g_source_attach(stop_source, context);
++
+       g_main_loop_run(response->loop);
++
++      // Both sources point at this frame or at the loop: never leave them for the next wait
++      g_source_destroy(stop_source);
++      g_source_unref(stop_source);
++      if (timeout_source) {
++        g_source_destroy(timeout_source);
++        g_source_unref(timeout_source);
++      }
++      if (response->subscription_id != 0) {
++        g_dbus_connection_signal_unsubscribe(response->conn, response->subscription_id);
++        response->subscription_id = 0;
++      }
++
++      if (!response->response) {
++        BOOST_LOG(warning) << "[portalgrab] No answer from the portal for "sv << response->request_path
++                           << (timeout_seconds > 0 ? std::format(" within {} s", timeout_seconds) : std::string {" before the engine stopped"});
++      }
+       return response->response;
+     }
+   };
+@@ -627,7 +742,8 @@ namespace portal {
+         BOOST_LOG(error) << "[portalgrab] Failed to connect to dbus. portal_t setup failed.";
+         return -1;
+       }
+-      if (dbus.connect_to_portal() < 0) {
++      // A stream: the user may be answering the dialog, so Start waits for the answer
++      if (dbus.connect_to_portal(false) < 0) {
+         BOOST_LOG(error) << "[portalgrab] Failed to connect to portal. portal_t setup failed.";
+         return -1;
+       }
+@@ -721,7 +837,7 @@ namespace platf {
+     return portal;
+   }
+ 
+-  std::vector<std::string> portal_display_names() {
++  std::vector<std::string> portal_display_names(bool allow_start_timeout) {
+     std::vector<std::string> display_names;
+     auto dbus = std::make_shared<portal::dbus_t>();
+ 
+@@ -737,7 +853,7 @@ namespace platf {
+       return display_names;
+     }
+ 
+-    if (dbus->connect_to_portal() < 0) {
++    if (dbus->connect_to_portal(allow_start_timeout) < 0) {
+       BOOST_LOG(warning) << "[portalgrab] Failed to connect to portal. Cannot enumerate displays, returning empty list.";
+       return {};
+     }
+@@ -752,4 +868,77 @@ namespace platf {
+     // Return currently active display names
+     return display_names;
+   }
++
++  namespace {
++    std::once_flag portal_permission_worker_flag;
++    std::jthread portal_permission_worker;
++
++    /** Whether a stream is streaming, starting or pending, either transport. */
++    bool stream_running() {
++      return rtsp_stream::has_pending_launch_or_startup() ||
++             rtsp_stream::session_count_no_cleanup() > 0 ||
++             stream::session::running_sessions.load(std::memory_order_acquire) != 0 ||
++             webrtc_stream::has_active_or_pending_sessions() ||
++             webrtc_stream::has_capture_active();
++    }
++  }  // namespace
++
++  // At startup. With a saved restore token the portal answers without a dialog: probe it, each
++  // request bounded. Without one, Start would wait for the user's answer to the dialog and the
++  // engine would not open its ports until then (or ever, with a portal that never answers): ask
++  // in the background instead and restart once permission is granted, so the next start finds
++  // the token (Sunshine #5774's path for a missing token).
++  bool portal_verify_at_startup() {
++    if (has_elevated_privileges(true) || portal::restore_token_t::exists()) {
++      return !portal_display_names(true).empty();
++    }
++
++    BOOST_LOG(warning) << "[portalgrab] No saved portal permission: asking for it in the background (the screen-sharing dialog); the engine restarts once it is granted"sv;
++    std::call_once(portal_permission_worker_flag, []() {
++      portal_permission_worker = std::jthread([](std::stop_token stop) {
++        platf::set_thread_name("portal_ask");
++        portal::response_wait_stop_token = &stop;
++        try {
++          const bool granted = !portal_display_names(false).empty();
++          if (stop.stop_requested()) {
++            return;
++          }
++          if (granted && !portal::restore_token_t::exists()) {
++            // Without a token the next start would ask again and restart again: a loop
++            BOOST_LOG(warning) << "[portalgrab] Portal permission granted, but the portal gave no restore token; portal capture stays off until the engine restarts"sv;
++          } else if (granted) {
++            // A restart would cut a stream that runs on another capture source: wait for its end
++            if (stream_running()) {
++              BOOST_LOG(info) << "[portalgrab] Portal permission granted; restarting once no stream runs"sv;
++              while (stream_running()) {
++                if (stop.stop_requested()) {
++                  return;
++                }
++                std::this_thread::sleep_for(1s);
++              }
++            }
++            if (stop.stop_requested()) {
++              return;
++            }
++            BOOST_LOG(info) << "[portalgrab] Portal permission granted; restarting to capture with it"sv;
++            platf::restart();
++          } else {
++            BOOST_LOG(error) << "[portalgrab] Portal permission was not granted; portal capture stays off until the engine restarts"sv;
++          }
++        } catch (const std::exception &e) {
++          BOOST_LOG(error) << "[portalgrab] Exception while asking for portal permission: "sv << e.what();
++        }
++        portal::response_wait_stop_token = nullptr;
++      });
++    });
++    return false;
++  }
++
++  // Ends the background request for permission (its wait checks the stop token every second)
++  void portal_stop_permission_worker() {
++    if (portal_permission_worker.joinable()) {
++      portal_permission_worker.request_stop();
++      portal_permission_worker.join();
++    }
++  }
+ }  // namespace platf
+-- 
+2.56.0
+

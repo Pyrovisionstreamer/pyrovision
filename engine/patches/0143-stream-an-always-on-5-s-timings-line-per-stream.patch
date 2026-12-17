@@ -1,0 +1,893 @@
+From 88f10a57cb363534d804e8b2db48841adb00853b Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 16:15:27 +0000
+Subject: [PATCH 143/144] stream: an always-on 5 s timings line per stream
+
+Pyrovision (Phase 1, N9b). Vibepollo's periodic loggers (frame processing
+latency, queue latency, send bursts) are debug-only and the per-frame trace
+(0019/0023) needs PYROVISION_TIMING_TRACE, so a tester's report bundle (the
+engine log) said nothing about how a stream went. Each session's sender now logs
+one info line every 5 s while it sends (src/pyrovision_stream_timings.h):
+
+  Stream timings: "Living Room" 192.168.1.50, HEVC 1920x1080@60 20000 kbps:
+  60.0 fps (59.8 new), 21.3 Mbit/s; ms p50/p95 host 4.0/6.0, encode 3.0/3.0,
+  queue 0.1/0.1, send 0.9/2.0; last 5 s: client asked IDR 1, RFI 0; refused 2
+  (keyframes 1, left out 3); FEC blocks rebuilt 4, unrecoverable 1, lost whole
+  2; frames lost 3
+
+(one line). fps counts the frames sent and, in brackets, those with a new
+picture (the rest repeat a static one); Mbit/s is what the socket took, FEC and
+headers included; the kbps is the encoder's target. The stage times are what the
+engine measures on every frame without the trace: host is the latency the client
+shows (capture, or the backend's processing time, to the frame header), encode
+from that time to the send queue (conversion and encoding; the trace's 0023
+stages split it), queue the wait there, send from the queue to the frame's last
+packet (pacing included); p50 and p95 by nearest rank, "-" when no frame had
+one. The counts are the interval's: the client's IDR and reference-invalidation
+requests, frames the PC's socket refused with the keyframes asked and frames
+left out (0141), and the client's FEC reports (0140): blocks it rebuilt, gave up
+on (unrecoverable) and never got (lost whole), and the frames it dropped. On
+PyroWave the end reads "frames with holes N, lost N": a frame with a given-up
+block is shown with the lost detail blank, not dropped. "With holes" counts the
+frames newly counted so in the interval, from a counter that only grows: one
+later found dropped shows again under lost, and no interval reads low.
+
+Nothing secret: the client's name and its address. The name is cut to 64 bytes
+and quoted; it is read as strict UTF-8 (RFC 3629: no overlong forms such as
+C0 8A, no surrogates, nothing past U+10FFFF), every byte that isn't part of a
+well-formed sequence becomes '?', and so do C0 and C1 controls (U+0085 NEL,
+U+009B CSI), DEL, the quote and backslash, U+2028/2029, the bidirectional marks,
+embeddings, overrides and isolates (U+061C, U+200E/200F, U+202A-202E,
+U+2066-2069) and the byte-order mark. The target kbps comes from an atomic the
+session keeps beside config.monitor.bitrate, which GET /bitrate changes under the
+sessions' lock only (0042's pace check still reads the config directly on the
+same thread; left as it was). A stream whose encoder sends nothing logs nothing
+(the line is written when a frame is taken from the queue).
+
+Tests: test_component_pyrovision_stream_timings (nearest-rank percentiles, the
+whole line for a known interval, an empty interval, the PyroWave ending, frames
+with holes exact per interval when one is later found dropped, name
+quoting, every unsafe or malformed sequence named above and well-formed
+characters at each length kept, 20000 random names leaving nothing unsafe,
+counters that never go backwards, no address yet);
+regression_stream_timings_wiring (source check: the line is logged at info when
+due, before anything can skip the frame; stages are added for frames sent only,
+never nudges or refused frames; the line names only the client and its address;
+it gets the blocks lost whole and the PyroWave holes; the bitrate atomic is set at
+the session's start and by GET /bitrate and read by the line);
+test_component_video_pacing_admission, whose fixture runs set_bitrate_for_sessions
+as stream.cpp has it, now also checks the atomic. On the test instance
+(coordinator, 2026-11-09, the format before this round's FEC wording): one line
+per stream every 5 s, 32 over four streams; with PVCLIENT_DROP=40 "FEC blocks
+rebuilt 74, lost 0, frames lost 0".
+
+---
+ src/pyrovision_stream_timings.h               | 298 ++++++++++++++++++
+ src/stream.cpp                                |  67 ++++
+ tests/CMakeLists.txt                          |   4 +
+ tests/unit/test_pyrovision_stream_timings.cpp | 264 ++++++++++++++++
+ .../test_pyrovision_stream_timings_wiring.py  |  65 ++++
+ .../unit/test_video_pacing_integration.cpp.in |   3 +
+ 6 files changed, 701 insertions(+)
+ create mode 100644 src/pyrovision_stream_timings.h
+ create mode 100644 tests/unit/test_pyrovision_stream_timings.cpp
+ create mode 100644 tests/unit/test_pyrovision_stream_timings_wiring.py
+
+diff --git a/src/pyrovision_stream_timings.h b/src/pyrovision_stream_timings.h
+new file mode 100644
+index 0000000..5fb117a
+--- /dev/null
++++ b/src/pyrovision_stream_timings.h
+@@ -0,0 +1,298 @@
++/**
++ * @file src/pyrovision_stream_timings.h
++ * @brief Pyrovision: one info line per stream every 5 s with its rates, stage times and losses.
++ *
++ * Vibepollo's periodic loggers (frame processing latency, queue latency, send bursts) are
++ * debug-only and the per-frame trace (0019/0023) needs PYROVISION_TIMING_TRACE, so a tester's
++ * report bundle (the engine log) said nothing about how a stream went. Each session's sender
++ * now logs, every interval while it sends:
++ *
++ *   Stream timings: "Living Room" 192.168.1.50, HEVC 1920x1080@60 20000 kbps: 59.9 fps
++ *   (59.9 new), 21.3 Mbit/s; ms p50/p95 host 4.1/6.3, encode 3.2/4.8, queue 0.1/0.4, send
++ *   0.9/2.1; last 5 s: client asked IDR 0, RFI 0; refused 0 (keyframes 0, left out 0); FEC
++ *   blocks rebuilt 2, unrecoverable 0, lost whole 0; frames lost 0
++ *
++ * (one line). fps counts the frames sent and, in brackets, those with a new picture (the rest
++ * repeat a static one); Mbit/s is what the socket took, FEC and headers included. The stage
++ * times are what the engine measures on every frame: host is the latency the client shows
++ * (capture, or the backend's processing time, to the frame header), encode from the capture to
++ * the send queue (conversion and encoding), queue the wait there, send from the queue to the
++ * frame's last packet (pacing included). The counts are the interval's: the client's keyframe
++ * and reference-invalidation requests, frames the PC's socket refused (0141) and the client's
++ * FEC reports (0140): blocks it rebuilt, gave up on (unrecoverable) and never got (lost whole),
++ * and the frames it dropped (on PyroWave "frames with holes N, lost N": a frame with a given-up
++ * block is shown with the lost detail blank; a frame with holes later found dropped is counted
++ * again under lost, in the interval it was found). Nothing secret: the client's name and address only.
++ */
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++namespace pyrovision_stream_timings {
++  using clock = std::chrono::steady_clock;
++  using namespace std::chrono_literals;
++
++  inline constexpr clock::duration interval = 5s;
++  /// A client name longer than this is cut (names come from the client)
++  inline constexpr std::size_t max_name_bytes = 64;
++
++  struct percentiles_t {
++    double p50 = 0;
++    double p95 = 0;
++    std::size_t count = 0;
++  };
++
++  /// The median and 95th percentile (nearest rank) of @p samples, which it reorders
++  inline percentiles_t percentiles(std::vector<float> &samples) {
++    percentiles_t result;
++    result.count = samples.size();
++    if (samples.empty()) {
++      return result;
++    }
++    const auto at = [&samples](const std::size_t rank) {
++      const auto nth = samples.begin() + static_cast<std::ptrdiff_t>(rank);
++      std::nth_element(samples.begin(), nth, samples.end());
++      return double(*nth);
++    };
++    // Nearest rank: the smallest sample with at least p% of the samples at or below it
++    const auto rank = [&samples](const std::size_t percent) {
++      return (samples.size() * percent + 99) / 100 - 1;
++    };
++    result.p50 = at(rank(50));
++    result.p95 = at(rank(95));
++    return result;
++  }
++
++  /// The counters the line reports as differences over the interval
++  struct counters_t {
++    std::uint64_t bytes = 0;  ///< what the socket took
++    std::uint64_t idr_requests = 0;
++    std::uint64_t rfi_requests = 0;
++    std::uint64_t refused_frames = 0;
++    std::uint64_t refusal_keyframes = 0;
++    std::uint64_t refusal_left_out = 0;
++    std::uint64_t fec_blocks_recovered = 0;
++    std::uint64_t fec_blocks_unrecoverable = 0;
++    std::uint64_t fec_blocks_lost = 0;
++    std::uint64_t fec_frames_unrecoverable = 0;
++    /// Frames ever counted with holes (only grows: a frame later found dropped stays in it and
++    /// shows again under lost)
++    std::uint64_t fec_frames_with_holes = 0;
++
++    counters_t since(const counters_t &before) const {
++      const auto d = [](std::uint64_t now, std::uint64_t then) {
++        return now >= then ? now - then : 0;
++      };
++      return {
++        d(bytes, before.bytes),
++        d(idr_requests, before.idr_requests),
++        d(rfi_requests, before.rfi_requests),
++        d(refused_frames, before.refused_frames),
++        d(refusal_keyframes, before.refusal_keyframes),
++        d(refusal_left_out, before.refusal_left_out),
++        d(fec_blocks_recovered, before.fec_blocks_recovered),
++        d(fec_blocks_unrecoverable, before.fec_blocks_unrecoverable),
++        d(fec_blocks_lost, before.fec_blocks_lost),
++        d(fec_frames_unrecoverable, before.fec_frames_unrecoverable),
++        d(fec_frames_with_holes, before.fec_frames_with_holes),
++      };
++    }
++  };
++
++  /// Who the line is about
++  struct stream_t {
++    std::string client_name;
++    std::string client_address;
++    std::string_view codec;
++    bool pyrowave = false;  ///< frames with a given-up FEC block are shown with holes, not dropped
++    int width = 0;
++    int height = 0;
++    int fps = 0;
++    int bitrate_kbps = 0;
++  };
++
++  /// The code point of the well-formed UTF-8 sequence at @p at (RFC 3629: no overlong forms,
++  /// no surrogates, nothing above U+10FFFF) and its length, or length 0 when there is none
++  inline std::pair<char32_t, std::size_t> utf8_at(std::string_view text, std::size_t at) {
++    const auto byte = [&text](std::size_t i) {
++      return static_cast<unsigned char>(text[i]);
++    };
++    const auto c = byte(at);
++    if (c < 0x80) {
++      return {c, 1};
++    }
++    std::size_t length;
++    char32_t point;
++    unsigned char low = 0x80;  // the allowed range of the second byte
++    unsigned char high = 0xbf;
++    if (c >= 0xc2 && c <= 0xdf) {
++      length = 2;
++      point = c & 0x1f;
++    } else if (c >= 0xe0 && c <= 0xef) {
++      length = 3;
++      point = c & 0x0f;
++      low = c == 0xe0 ? 0xa0 : 0x80;  // E0 80-9F would be overlong
++      high = c == 0xed ? 0x9f : 0xbf;  // ED A0-BF would be a surrogate
++    } else if (c >= 0xf0 && c <= 0xf4) {
++      length = 4;
++      point = c & 0x07;
++      low = c == 0xf0 ? 0x90 : 0x80;  // F0 80-8F would be overlong
++      high = c == 0xf4 ? 0x8f : 0xbf;  // F4 90 and up would be above U+10FFFF
++    } else {
++      return {0, 0};  // a continuation byte, C0/C1 (overlong) or F5-FF
++    }
++    if (at + length > text.size()) {
++      return {0, 0};
++    }
++    for (std::size_t k = 1; k < length; ++k) {
++      const auto next = byte(at + k);
++      if (next < (k == 1 ? low : 0x80) || next > (k == 1 ? high : 0xbf)) {
++        return {0, 0};
++      }
++      point = (point << 6) | (next & 0x3f);
++    }
++    return {point, length};
++  }
++
++  /// A code point that must not reach the log as itself: C0 and C1 controls, DEL, the quote and
++  /// backslash, line and paragraph separators, bidirectional marks, embeddings, overrides and
++  /// isolates, and the byte-order mark
++  inline bool unsafe_in_log(char32_t point) {
++    return point < 0x20 || point == '"' || point == '\\' || (point >= 0x7f && point <= 0x9f) || point == 0x061c ||
++           point == 0x200e || point == 0x200f || (point >= 0x2028 && point <= 0x202e) || (point >= 0x2066 && point <= 0x2069) ||
++           point == 0xfeff;
++  }
++
++  /// A client's name as one quoted line: every byte that isn't part of well-formed UTF-8, and
++  /// every code point unsafe_in_log, becomes '?'; cut to max_name_bytes (whole characters)
++  /// with "..."
++  inline std::string quoted_name(std::string_view name) {
++    std::string out = "\"";
++    std::size_t i = 0;
++    std::size_t kept = 0;
++    while (i < name.size()) {
++      const auto [point, length] = utf8_at(name, i);
++      const bool keep = length != 0 && !unsafe_in_log(point);
++      const std::size_t width = keep ? length : 1;
++      if (kept + width > max_name_bytes) {
++        break;
++      }
++      if (keep) {
++        out.append(name.substr(i, length));
++      } else {
++        out += '?';
++      }
++      kept += width;
++      i += length != 0 ? length : 1;
++    }
++    if (i < name.size()) {
++      out += "...";
++    }
++    out += '"';
++    return out;
++  }
++
++  /// One session's interval, kept by its send thread
++  class window_t {
++  public:
++    /// A frame was sent (decoder nudges are not counted). Times in ms; host and encode are
++    /// absent for a repeat of a static picture, which has no capture time.
++    void sent(std::optional<double> host_ms, std::optional<double> encode_ms, double queue_ms, double send_ms) {
++      ++frames_;
++      if (host_ms) {
++        ++new_frames_;
++        host_.push_back(float(*host_ms));
++      }
++      if (encode_ms) {
++        encode_.push_back(float(*encode_ms));
++      }
++      queue_.push_back(float(queue_ms));
++      send_.push_back(float(send_ms));
++    }
++
++    bool started() const {
++      return started_;
++    }
++
++    /// Starts the first interval at @p now with the session's counters
++    void start(clock::time_point now, const counters_t &counters) {
++      started_ = true;
++      begin_ = now;
++      before_ = counters;
++    }
++
++    bool due(clock::time_point now) const {
++      return started_ && now - begin_ >= interval;
++    }
++
++    /// The line for the interval ending at @p now, and a new interval begun
++    std::string line(clock::time_point now, const stream_t &stream, const counters_t &counters) {
++      const auto seconds = std::max(std::chrono::duration<double>(now - begin_).count(), 1e-3);
++      const auto delta = counters.since(before_);
++      char buffer[512];
++      std::string out = "Stream timings: " + quoted_name(stream.client_name) + ' ' +
++                        (stream.client_address.empty() ? std::string("(no address)") : stream.client_address);
++      std::snprintf(buffer, sizeof(buffer), ", %.*s %dx%d@%d %d kbps: %.1f fps (%.1f new), %.1f Mbit/s; ms p50/p95",
++                    int(stream.codec.size()), stream.codec.data(), stream.width, stream.height, stream.fps,
++                    stream.bitrate_kbps, frames_ / seconds, new_frames_ / seconds, delta.bytes * 8.0 / seconds / 1e6);
++      out += buffer;
++      const auto stage = [&](const char *name, std::vector<float> &samples, const char *separator) {
++        const auto p = percentiles(samples);
++        if (p.count == 0) {
++          std::snprintf(buffer, sizeof(buffer), " %s -%s", name, separator);
++        } else {
++          std::snprintf(buffer, sizeof(buffer), " %s %.1f/%.1f%s", name, p.p50, p.p95, separator);
++        }
++        out += buffer;
++      };
++      stage("host", host_, ",");
++      stage("encode", encode_, ",");
++      stage("queue", queue_, ",");
++      stage("send", send_, ";");
++      std::snprintf(buffer, sizeof(buffer),
++                    " last %.0f s: client asked IDR %llu, RFI %llu; refused %llu (keyframes %llu, left out %llu); "
++                    "FEC blocks rebuilt %llu, unrecoverable %llu, lost whole %llu; frames ",
++                    seconds, (unsigned long long) delta.idr_requests, (unsigned long long) delta.rfi_requests,
++                    (unsigned long long) delta.refused_frames, (unsigned long long) delta.refusal_keyframes,
++                    (unsigned long long) delta.refusal_left_out, (unsigned long long) delta.fec_blocks_recovered,
++                    (unsigned long long) delta.fec_blocks_unrecoverable, (unsigned long long) delta.fec_blocks_lost);
++      out += buffer;
++      if (stream.pyrowave) {
++        std::snprintf(buffer, sizeof(buffer), "with holes %llu, lost %llu", (unsigned long long) delta.fec_frames_with_holes,
++                      (unsigned long long) delta.fec_frames_unrecoverable);
++      } else {
++        std::snprintf(buffer, sizeof(buffer), "lost %llu", (unsigned long long) delta.fec_frames_unrecoverable);
++      }
++      out += buffer;
++
++      begin_ = now;
++      before_ = counters;
++      frames_ = new_frames_ = 0;
++      host_.clear();
++      encode_.clear();
++      queue_.clear();
++      send_.clear();
++      return out;
++    }
++
++  private:
++    bool started_ = false;
++    clock::time_point begin_ {};
++    counters_t before_;
++    std::uint64_t frames_ = 0;
++    std::uint64_t new_frames_ = 0;
++    std::vector<float> host_;
++    std::vector<float> encode_;
++    std::vector<float> queue_;
++    std::vector<float> send_;
++  };
++}  // namespace pyrovision_stream_timings
+diff --git a/src/stream.cpp b/src/stream.cpp
+index d38d4f2..55dc892 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -64,6 +64,7 @@ extern "C" {
+ #include "pyrovision_link_pacing.h"
+ #include "pyrovision_send_refusal.h"
+ #include "pyrovision_session_hook.h"
++#include "pyrovision_stream_timings.h"
+ #include "remote_display_topology.h"
+ #include "rtsp.h"
+ #include "rtsp_pending_policy.h"
+@@ -677,6 +678,9 @@ namespace stream {
+     std::shared_ptr<void> display_power_guard;
+     std::shared_ptr<void> normal_display_capture;
+     config_t config;
++    /// Pyrovision (0143): config.monitor.bitrate for other threads (GET /bitrate changes it
++    /// under the sessions' lock only; the send thread's 5 s line reads this)
++    std::atomic_int pyro_bitrate_kbps {0};
+     int stream_fps = 0;
+     int stream_fps_scaled = 0;
+     std::uint32_t client_display_refresh_millihz = 0;
+@@ -994,6 +998,7 @@ namespace stream {
+       // Keep the session metadata (runtime sessions API, history, stats) in sync with the
+       // value the encoder thread will adopt from the event below.
+       session->config.monitor.bitrate = bitrate_kbps;
++      session->pyro_bitrate_kbps.store(bitrate_kbps, std::memory_order_relaxed);
+       session->config.monitor.client_requested_bitrate = bitrate_kbps;
+       session->video.bitrate_events->raise(bitrate_kbps);
+       ++updated;
+@@ -2399,6 +2404,44 @@ namespace stream {
+     return all_sessions_latency.stats(std::chrono::steady_clock::now());
+   }
+ 
++  /// Pyrovision (pyrovision_stream_timings.h): the counters a session's 5 s line reports
++  static pyrovision_stream_timings::counters_t stream_timing_counters(session_t &session) {
++    pyrovision_stream_timings::counters_t counters;
++    counters.bytes = session.stats.bytes_sent.load(std::memory_order_relaxed);
++    counters.idr_requests = session.stats.idr_requests.load(std::memory_order_relaxed);
++    counters.rfi_requests = session.stats.invalidate_ref_count.load(std::memory_order_relaxed);
++    counters.refused_frames = session.stats.refused_frames.load(std::memory_order_relaxed);
++    counters.refusal_keyframes = session.stats.refusal_keyframes.load(std::memory_order_relaxed);
++    counters.refusal_left_out = session.stats.refusal_frames_left_out.load(std::memory_order_relaxed);
++    std::lock_guard lg {session.fec_status_mutex};
++    const auto &fec = session.fec_status.counters();
++    counters.fec_blocks_recovered = fec.blocks_recovered;
++    counters.fec_blocks_unrecoverable = fec.blocks_unrecoverable;
++    counters.fec_blocks_lost = fec.blocks_lost;
++    counters.fec_frames_unrecoverable = fec.frames_unrecoverable;
++    counters.fec_frames_with_holes = fec.frames_with_holes_seen;  // grows only: exact per interval
++    return counters;
++  }
++
++  /// Pyrovision: who and what a session's 5 s line is about
++  static pyrovision_stream_timings::stream_t stream_timing_identity(session_t &session) {
++    pyrovision_stream_timings::stream_t stream;
++    {
++      std::lock_guard lg {session.metadata_mutex};
++      stream.client_name = !session.history_device_name.empty() ? session.history_device_name : session.device_name;
++    }
++    if (session.video.peer.port() != 0) {
++      stream.client_address = session.video.peer.address().to_string();
++    }
++    stream.codec = video_format_name(session.config.monitor.videoFormat);
++    stream.pyrowave = session.config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;
++    stream.width = session.config.monitor.width;
++    stream.height = session.config.monitor.height;
++    stream.fps = session.stream_fps;
++    stream.bitrate_kbps = session.pyro_bitrate_kbps.load(std::memory_order_relaxed);
++    return stream;
++  }
++
+   /**
+    * @brief Send one session's video: FEC, encryption, pacing and the datagrams.
+    *
+@@ -2457,6 +2500,8 @@ namespace stream {
+       pyrovision_send_refusal::keyframe_asks_t keyframe_asks;
+       std::uint64_t frames = 0;  ///< frames popped, for the test refusals
+       std::uint64_t left_out_since_log = 0;
++      /// pyrovision_stream_timings.h: the stream's info line every 5 s
++      pyrovision_stream_timings::window_t timings;
+     };
+     std::unordered_map<session_t *, pyro_sender_t> pyro_sender_by_session;
+     const auto test_refuse_every = pyrovision_send_refusal::test_refuse_every(std::getenv(pyrovision_send_refusal::test_env.data()));
+@@ -2568,6 +2613,13 @@ namespace stream {
+       if (!packet->decoder_nudge) {
+         ++pyro_sender.frames;
+       }
++      // Pyrovision (pyrovision_stream_timings.h): one info line per stream every 5 s, for the
++      // interval up to this frame
++      if (!pyro_sender.timings.started()) {
++        pyro_sender.timings.start(packet_pop_timestamp, stream_timing_counters(*session));
++      } else if (pyro_sender.timings.due(packet_pop_timestamp)) {
++        BOOST_LOG(info) << pyro_sender.timings.line(packet_pop_timestamp, stream_timing_identity(*session), stream_timing_counters(*session));
++      }
+ 
+       // Pyrovision link pacing (0042): on a paced link the queue can fall behind (a keyframe
+       // takes several frame intervals). The mail queue clears itself, every frame, when 32 are
+@@ -3445,6 +3497,20 @@ namespace stream {
+           wire_timeline_state.previous_frame = current_wire_frame;
+         }
+ 
++        // Pyrovision (pyrovision_stream_timings.h): this frame's stages for the 5 s line. A repeat
++        // of a static picture has no capture time, so no host or encode time.
++        if (!decoder_nudge) {
++          const auto ms = [](std::chrono::steady_clock::duration d) {
++            return std::chrono::duration<double, std::milli>(d).count();
++          };
++          pyro_sender.timings.sent(
++            host_processing_timestamp ? std::optional<double>(frame_header.frame_processing_latency / 10.0) : std::nullopt,
++            host_processing_timestamp ? std::optional<double>(ms(packet->packet_enqueue_timestamp - *host_processing_timestamp)) : std::nullopt,
++            ms(packet_pop_timestamp - packet->packet_enqueue_timestamp),
++            ms(send_complete_timestamp - packet_pop_timestamp)
++          );
++        }
++
+         // Update per-session performance counters (frames: real ones only; a nudge's bytes and
+         // packets were counted above)
+         if (!decoder_nudge) {
+@@ -4813,6 +4879,7 @@ namespace stream {
+       session->config = config;
+       session->config.gcpersist = launch_session.gcpersist;
+       session->stream_fps = session->config.monitor.framerate;
++      session->pyro_bitrate_kbps.store(session->config.monitor.bitrate, std::memory_order_relaxed);
+       session->stream_fps_scaled = session->config.monitor.encodingFramerate;
+       if (launch_session.fps > 0) {
+         int fps_millihz = launch_session.fps;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index c602a8b..d0f9e58 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -953,6 +953,7 @@ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOUR
+ sunshine_register_component(NAME test_component_pyrovision_idr_limiter TEST_SOURCE unit/test_pyrovision_idr_limiter.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_fec_status TEST_SOURCE unit/test_pyrovision_fec_status.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_send_refusal TEST_SOURCE unit/test_pyrovision_send_refusal.cpp)
++sunshine_register_component(NAME test_component_pyrovision_stream_timings TEST_SOURCE unit/test_pyrovision_stream_timings.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_session_end TEST_SOURCE unit/test_pyrovision_session_end.cpp)
+@@ -1431,6 +1432,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: a keyframe at once when the PC's own socket refuses a frame
+     add_test(NAME regression_send_refusal_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_send_refusal_wiring.py")
++    # Pyrovision: each stream's 5 s timings line
++    add_test(NAME regression_stream_timings_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_stream_timings_wiring.py")
+     # Pyrovision: a stream the PC ends tells its client so before it disconnects
+     add_test(NAME regression_host_end_termination
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_host_end_termination.py")
+diff --git a/tests/unit/test_pyrovision_stream_timings.cpp b/tests/unit/test_pyrovision_stream_timings.cpp
+new file mode 100644
+index 0000000..46d35c0
+--- /dev/null
++++ b/tests/unit/test_pyrovision_stream_timings.cpp
+@@ -0,0 +1,264 @@
++/**
++ * @file tests/unit/test_pyrovision_stream_timings.cpp
++ * @brief Pyrovision: one info line per stream every 5 s with its rates, stage times and losses.
++ */
++#include "src/pyrovision_stream_timings.h"
++
++#include "src/pyrovision_fec_status.h"
++
++#include <gtest/gtest.h>
++#include <numeric>
++#include <string>
++#include <vector>
++
++namespace {
++  using namespace std::chrono_literals;
++  using namespace pyrovision_stream_timings;
++
++  const clock::time_point t0 {};
++
++  stream_t living_room() {
++    stream_t stream;
++    stream.client_name = "Living Room";
++    stream.client_address = "192.168.1.50";
++    stream.codec = "HEVC";
++    stream.width = 1920;
++    stream.height = 1080;
++    stream.fps = 60;
++    stream.bitrate_kbps = 20000;
++    return stream;
++  }
++}  // namespace
++
++TEST(PyrovisionStreamTimings, PercentilesAreNearestRank) {
++  std::vector<float> samples(100);
++  std::iota(samples.begin(), samples.end(), 1.0f);  // 1..100
++  std::reverse(samples.begin(), samples.end());
++  auto p = percentiles(samples);
++  EXPECT_EQ(p.count, 100u);
++  EXPECT_DOUBLE_EQ(p.p50, 50.0);
++  EXPECT_DOUBLE_EQ(p.p95, 95.0);
++
++  std::vector<float> one {7.5f};
++  p = percentiles(one);
++  EXPECT_DOUBLE_EQ(p.p50, 7.5);
++  EXPECT_DOUBLE_EQ(p.p95, 7.5);
++
++  std::vector<float> twenty(19, 1.0f);
++  twenty.push_back(9.0f);  // one slow frame in twenty is the 95th percentile
++  EXPECT_DOUBLE_EQ(percentiles(twenty).p95, 1.0);
++  twenty.push_back(9.0f);
++  EXPECT_DOUBLE_EQ(percentiles(twenty).p95, 9.0);
++
++  std::vector<float> none;
++  EXPECT_EQ(percentiles(none).count, 0u);
++}
++
++TEST(PyrovisionStreamTimings, TheLineReadsAsDocumented) {
++  window_t window;
++  EXPECT_FALSE(window.started());
++  counters_t before;
++  before.bytes = 1'000'000;
++  before.idr_requests = 3;
++  window.start(t0, before);
++  EXPECT_TRUE(window.started());
++  // 300 frames in 5 s: 299 new pictures and one repeat
++  for (int i = 0; i < 300; ++i) {
++    const bool repeat = i == 150;
++    window.sent(repeat ? std::nullopt : std::optional<double>(4.0 + (i % 20 == 0 ? 2.0 : 0.0)),
++                repeat ? std::nullopt : std::optional<double>(3.0),
++                0.1,
++                i % 10 == 0 ? 2.0 : 0.9);
++  }
++  EXPECT_FALSE(window.due(t0 + 4999ms));
++  EXPECT_TRUE(window.due(t0 + 5s));
++  counters_t after = before;
++  after.bytes += 13'312'500;  // 21.3 Mbit/s for 5 s
++  after.idr_requests += 1;
++  after.refused_frames = 2;
++  after.refusal_keyframes = 1;
++  after.refusal_left_out = 3;
++  after.fec_blocks_recovered = 4;
++  after.fec_blocks_unrecoverable = 1;
++  after.fec_blocks_lost = 2;
++  after.fec_frames_unrecoverable = 3;
++  const auto line = window.line(t0 + 5s, living_room(), after);
++  EXPECT_EQ(line,
++            "Stream timings: \"Living Room\" 192.168.1.50, HEVC 1920x1080@60 20000 kbps: 60.0 fps (59.8 new), "
++            "21.3 Mbit/s; ms p50/p95 host 4.0/6.0, encode 3.0/3.0, queue 0.1/0.1, send 0.9/2.0; last 5 s: "
++            "client asked IDR 1, RFI 0; refused 2 (keyframes 1, left out 3); FEC blocks rebuilt 4, unrecoverable 1, lost whole 2; "
++            "frames lost 3");
++  EXPECT_EQ(line.find('\n'), std::string::npos);
++
++  // The next interval starts empty from these counters
++  EXPECT_FALSE(window.due(t0 + 9s));
++  EXPECT_TRUE(window.due(t0 + 10s));
++  const auto quiet = window.line(t0 + 10s, living_room(), after);
++  EXPECT_NE(quiet.find("0.0 fps (0.0 new), 0.0 Mbit/s; ms p50/p95 host -, encode -, queue -, send -;"), std::string::npos) << quiet;
++  EXPECT_NE(quiet.find("client asked IDR 0, RFI 0; refused 0 (keyframes 0, left out 0); FEC blocks rebuilt 0, unrecoverable 0, lost whole 0; "
++                       "frames lost 0"),
++            std::string::npos)
++    << quiet;
++}
++
++TEST(PyrovisionStreamTimings, PyroWaveShowsFramesWithHoles) {
++  // On PyroWave a frame with a given-up block is shown with the lost detail blank: the line
++  // says so instead of calling those frames lost
++  window_t window;
++  window.start(t0, {});
++  auto stream = living_room();
++  stream.codec = "PyroWave";
++  stream.pyrowave = true;
++  counters_t after;
++  after.fec_blocks_unrecoverable = 7;
++  after.fec_blocks_lost = 1;
++  after.fec_frames_with_holes = 6;
++  after.fec_frames_unrecoverable = 1;
++  const auto line = window.line(t0 + 5s, stream, after);
++  EXPECT_NE(line.find("FEC blocks rebuilt 0, unrecoverable 7, lost whole 1; frames with holes 6, lost 1"), std::string::npos) << line;
++  EXPECT_EQ(line.find('\n'), std::string::npos);
++}
++
++TEST(PyrovisionStreamTimings, FramesWithHolesPerIntervalAreExact) {
++  // A PyroWave frame counted with holes and found dropped in the next interval: that interval
++  // still shows the new frame with holes (diffing the level showed 0 there)
++  pyrovision_fec_status::tracker_t tracker;
++  tracker.set_pyrowave(true);
++  const auto counters = [&tracker] {
++    counters_t c;
++    c.fec_frames_with_holes = tracker.counters().frames_with_holes_seen;
++    c.fec_frames_unrecoverable = tracker.counters().frames_unrecoverable;
++    return c;
++  };
++  // A given-up block of frame 7 (10 data + 2 parity, 4 + 1 received), sequence numbers from 100
++  const auto given_up = [](std::uint32_t frame, std::uint8_t block, std::uint16_t lowest) {
++    const std::uint16_t highest = std::uint16_t(lowest + 10);
++    const std::uint16_t next = std::uint16_t(lowest + 4);
++    const std::uint8_t b[] = {std::uint8_t(frame >> 24), std::uint8_t(frame >> 16), std::uint8_t(frame >> 8), std::uint8_t(frame),
++                              std::uint8_t(highest >> 8), std::uint8_t(highest), std::uint8_t(next >> 8), std::uint8_t(next),
++                              0, 6, 0, 10, 0, 2, 0, 4, 0, 1, 20, block, 2};
++    return std::string(reinterpret_cast<const char *>(b), sizeof(b));
++  };
++  auto stream = living_room();
++  stream.codec = "PyroWave";
++  stream.pyrowave = true;
++  window_t window;
++  window.start(t0, counters());
++  tracker.add(given_up(7, 0, 100));
++  EXPECT_NE(window.line(t0 + 5s, stream, counters()).find("frames with holes 1, lost 0"), std::string::npos);
++  // Frame 7's block 1 never arrived (the same counts as block 1), and frame 9 has holes
++  tracker.add(given_up(7, 1, 100));
++  tracker.add(given_up(9, 0, 300));
++  EXPECT_EQ(tracker.counters().frames_with_holes, 1u);
++  const auto second = window.line(t0 + 10s, stream, counters());
++  EXPECT_NE(second.find("frames with holes 1, lost 1"), std::string::npos) << second;
++}
++
++TEST(PyrovisionStreamTimings, ANameIsOneQuotedLine) {
++  EXPECT_EQ(quoted_name("Living Room"), "\"Living Room\"");
++  EXPECT_EQ(quoted_name(""), "\"\"");
++  // Control characters, quotes and backslashes can't end the line or the quotes
++  EXPECT_EQ(quoted_name("TV\nStream timings: fake\r\t\"x\\"), "\"TV?Stream timings: fake???x?\"");
++  // UTF-8 is kept; invalid bytes, line separators and bidirectional controls are not
++  EXPECT_EQ(quoted_name("Télé"), "\"Télé\"");
++  EXPECT_EQ(quoted_name("a\xc3"), "\"a?\"");
++  EXPECT_EQ(quoted_name("a\xc3\x0a"), "\"a??\"");
++  EXPECT_EQ(quoted_name("a\xe2\x80\xa8" "b\xe2\x80\xae" "c\xe2\x81\xa6" "d"), "\"a?b?c?d\"");
++  EXPECT_EQ(quoted_name("\xff\xfe"), "\"??\"");
++  // Long names are cut on a character boundary
++  const std::string long_name(100, 'x');
++  EXPECT_EQ(quoted_name(long_name), "\"" + std::string(max_name_bytes, 'x') + "...\"");
++  std::string accents;
++  for (int i = 0; i < 40; ++i) {
++    accents += "é";  // two bytes each
++  }
++  EXPECT_EQ(quoted_name(accents), "\"" + accents.substr(0, max_name_bytes) + "...\"");
++}
++
++TEST(PyrovisionStreamTimings, OnlyWellFormedSafeUtf8IsKept) {
++  struct case_t {
++    const char *what;
++    std::string in;
++    std::string out;
++  };
++  const case_t cases[] = {
++    // C1 controls (a terminal's line break and control sequence introducer)
++    {"U+0085 NEL", "a\xc2\x85" "b", "\"a?b\""},
++    {"U+009B CSI", "a\xc2\x9b" "31mb", "\"a?31mb\""},
++    {"U+0080", "a\xc2\x80" "b", "\"a?b\""},
++    // Overlong forms of '\n', '"' and '/' (each byte that can't start a sequence is one '?')
++    {"C0 8A", "a\xc0\x8a" "b", "\"a??b\""},
++    {"C0 A2", "a\xc0\xa2" "b", "\"a??b\""},
++    {"C1 BF", "a\xc1\xbf" "b", "\"a??b\""},
++    {"E0 80 8A", "a\xe0\x80\x8a" "b", "\"a???b\""},
++    {"F0 80 80 AF", "a\xf0\x80\x80\xaf" "b", "\"a????b\""},
++    // UTF-16 surrogates and code points past U+10FFFF
++    {"ED A0 80", "a\xed\xa0\x80" "b", "\"a???b\""},
++    {"ED BF BF", "a\xed\xbf\xbf" "b", "\"a???b\""},
++    {"F4 90 80 80", "a\xf4\x90\x80\x80" "b", "\"a????b\""},
++    {"F5 80 80 80", "a\xf5\x80\x80\x80" "b", "\"a????b\""},
++    {"FF", "a\xff" "b", "\"a?b\""},
++    // Bidirectional marks, the Arabic letter mark, separators and the byte-order mark
++    {"U+200E LRM", "a\xe2\x80\x8e" "b", "\"a?b\""},
++    {"U+200F RLM", "a\xe2\x80\x8f" "b", "\"a?b\""},
++    {"U+061C ALM", "a\xd8\x9c" "b", "\"a?b\""},
++    {"U+2029 PS", "a\xe2\x80\xa9" "b", "\"a?b\""},
++    {"U+202A LRE", "a\xe2\x80\xaa" "b", "\"a?b\""},
++    {"U+2069 PDI", "a\xe2\x81\xa9" "b", "\"a?b\""},
++    {"U+FEFF BOM", "a\xef\xbb\xbf" "b", "\"a?b\""},
++    // A truncated sequence at the end
++    {"E2 82", "a\xe2\x82", "\"a??\""},
++    // Well-formed characters at each length are kept, the edges included
++    {"U+00A0", "a\xc2\xa0" "b", "\"a\xc2\xa0" "b\""},
++    {"U+0800", "a\xe0\xa0\x80" "b", "\"a\xe0\xa0\x80" "b\""},
++    {"U+D7FF", "a\xed\x9f\xbf" "b", "\"a\xed\x9f\xbf" "b\""},
++    {"U+20AC", "a\xe2\x82\xac" "b", "\"a\xe2\x82\xac" "b\""},
++    {"U+10000", "a\xf0\x90\x80\x80" "b", "\"a\xf0\x90\x80\x80" "b\""},
++    {"U+1F600", "a\xf0\x9f\x98\x80" "b", "\"a\xf0\x9f\x98\x80" "b\""},
++    {"U+10FFFF", "a\xf4\x8f\xbf\xbf" "b", "\"a\xf4\x8f\xbf\xbf" "b\""},
++  };
++  for (const auto &c : cases) {
++    EXPECT_EQ(quoted_name(c.in), c.out) << c.what;
++  }
++}
++
++TEST(PyrovisionStreamTimings, RandomBytesNeverLeaveAnUnsafeCharacter) {
++  std::uint64_t state = 99;
++  const auto next = [&state] {
++    state = state * 6364136223846793005ull + 1442695040888963407ull;
++    return std::uint8_t(state >> 56);
++  };
++  for (int i = 0; i < 20000; ++i) {
++    std::string in(next() % 90, '\0');
++    for (auto &c : in) {
++      c = char(next());
++    }
++    const auto q = quoted_name(in);
++    ASSERT_GE(q.size(), 2u);
++    ASSERT_LE(q.size(), 2 + max_name_bytes + 3);
++    const std::string_view inside(q.data() + 1, q.size() - 2);
++    for (std::size_t at = 0; at < inside.size();) {
++      const auto [point, length] = utf8_at(inside, at);
++      ASSERT_NE(length, 0u) << "malformed UTF-8 left in " << q;
++      ASSERT_FALSE(unsafe_in_log(point)) << "U+" << std::hex << unsigned(point) << " left in " << q;
++      at += length;
++    }
++  }
++}
++
++TEST(PyrovisionStreamTimings, CountersNeverGoBackwards) {
++  counters_t before;
++  before.bytes = 10;
++  counters_t after;  // a counter that went down (a new session's) reads as no change
++  after.bytes = 5;
++  EXPECT_EQ(after.since(before).bytes, 0u);
++}
++
++TEST(PyrovisionStreamTimings, NoAddressYet) {
++  window_t window;
++  window.start(t0, {});
++  auto stream = living_room();
++  stream.client_address.clear();
++  const auto line = window.line(t0 + 5s, stream, {});
++  EXPECT_EQ(line.rfind("Stream timings: \"Living Room\" (no address), HEVC", 0), 0u) << line;
++}
+diff --git a/tests/unit/test_pyrovision_stream_timings_wiring.py b/tests/unit/test_pyrovision_stream_timings_wiring.py
+new file mode 100644
+index 0000000..0942ba7
+--- /dev/null
++++ b/tests/unit/test_pyrovision_stream_timings_wiring.py
+@@ -0,0 +1,65 @@
++#!/usr/bin/env python3
++"""Pyrovision: each stream's sender logs its 5 s timings line at info (stream.cpp wiring).
++
++Source checks (videoSendThread is not built into a unit test; the line itself is tested by
++test_component_pyrovision_stream_timings):
++- The sender starts each session's window at its first frame and logs the line at info when the
++  interval is due, before anything can skip the frame.
++- Every frame sent (not decoder nudges) adds its stage times; refused frames add none.
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++stream = read("src/stream.cpp")
++sender = body(stream, "void videoSendThread(", "void audioBroadcastThread(")
++emit = sender.find("BOOST_LOG(info) << pyro_sender.timings.line(packet_pop_timestamp, stream_timing_identity(*session), stream_timing_counters(*session));")
++check(emit >= 0, "stream.cpp: the sender logs the timings line at info")
++check(0 <= emit < sender.find("Pyrovision link pacing (0042)") and emit < sender.find("if (pyro_sender.recovery.awaiting()) {"),
++      "stream.cpp: the line is due before the frame can be skipped")
++check("pyro_sender.timings.start(packet_pop_timestamp, stream_timing_counters(*session));" in sender,
++      "stream.cpp: each session's first frame starts its window")
++sent = sender.find("pyro_sender.timings.sent(")
++check(0 <= sent < sender.find("} catch (const video_send_failed_t &e) {") and sent > sender.find("const auto send_complete_timestamp"),
++      "stream.cpp: a frame's stages are added once it is sent, never for a refused one")
++check("if (!decoder_nudge) {\n          const auto ms = " in sender, "stream.cpp: decoder nudges add no stage times")
++identity = body(stream, "static pyrovision_stream_timings::stream_t stream_timing_identity(", "return stream;")
++check("cert" not in identity and "uuid" not in identity and "key" not in identity.lower(),
++      "stream.cpp: the line names the client and its address only")
++counters = body(stream, "static pyrovision_stream_timings::counters_t stream_timing_counters(", "return counters;")
++check("counters.fec_blocks_lost = fec.blocks_lost;" in counters and "counters.fec_frames_with_holes = fec.frames_with_holes_seen;" in counters,
++      "stream.cpp: the line gets the blocks lost whole and, on PyroWave, the frames shown with holes")
++check("stream.pyrowave = session.config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;" in identity,
++      "stream.cpp: the line knows a PyroWave session")
++# The bitrate GET /bitrate changes under the sessions' lock reaches the send thread through an atomic
++check("session.pyro_bitrate_kbps.load(std::memory_order_relaxed)" in identity and "config.monitor.bitrate" not in identity,
++      "stream.cpp: the line reads the target bitrate from the session's atomic")
++setter = body(stream, "int set_bitrate_for_sessions(", "return updated;")
++check("session->config.monitor.bitrate = bitrate_kbps;\n      session->pyro_bitrate_kbps.store(bitrate_kbps, std::memory_order_relaxed);" in setter,
++      "stream.cpp: a runtime bitrate updates the atomic with the config")
++check("session->pyro_bitrate_kbps.store(session->config.monitor.bitrate, std::memory_order_relaxed);" in body(stream, "std::shared_ptr<session_t> alloc(", "return session;"),
++      "stream.cpp: a new session's atomic starts at its bitrate")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+diff --git a/tests/unit/test_video_pacing_integration.cpp.in b/tests/unit/test_video_pacing_integration.cpp.in
+index f562a4f..1596a80 100644
+--- a/tests/unit/test_video_pacing_integration.cpp.in
++++ b/tests/unit/test_video_pacing_integration.cpp.in
+@@ -42,6 +42,7 @@ struct Event { std::vector<int> raised; void raise(int value) { raised.push_back
+ struct Broadcast;
+ struct session_t {
+   config_t config;
++  std::atomic_int pyro_bitrate_kbps {0};  // Pyrovision (0143): the 5 s line's copy of config.monitor.bitrate
+   std::string device_uuid = "client";
+   struct { std::shared_ptr<Event> bitrate_events = std::make_shared<Event>(); bool cipher = false; } video;
+   std::shared_ptr<Broadcast> broadcast_ref;
+@@ -159,6 +160,8 @@ TEST(VideoPacingIntegration, FeasibleUpdateKeepsOtherClientAndNotFoundSemantics)
+   EXPECT_EQ(set_bitrate_for_sessions("client", 100000), 1);
+   EXPECT_EQ(one.config.monitor.bitrate, 100000);
+   EXPECT_EQ(two.config.monitor.bitrate, 150000);
++  EXPECT_EQ(one.pyro_bitrate_kbps.load(), 100000);
++  EXPECT_EQ(two.pyro_bitrate_kbps.load(), 0);
+   EXPECT_EQ(one.video.bitrate_events->raised, std::vector<int>{100000});
+   EXPECT_TRUE(two.video.bitrate_events->raised.empty());
+ }
+-- 
+2.56.0
+

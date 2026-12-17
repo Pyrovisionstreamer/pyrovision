@@ -1,0 +1,454 @@
+From ea522c332cfc83cf43f8779182eac04bf3097e5c Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 00:05:16 +0000
+Subject: [PATCH] packaging: the same-drive move renames the handle it checked;
+ nothing written as SYSTEM by name in Temp
+
+Third review of the step 4 fixes.
+
+- move-engine-state.ps1 renamed <old>\config by path after looking at it by
+  handle: a user with Modify on an r24 custom folder could swap a parent
+  for a junction in between (timed by the Users-readable
+  config.move-transaction), and SYSTEM would move another program's
+  config into Program Files. SafeFs.MoveFolder opens <old>\config once
+  (no link, where its path says, held without FILE_SHARE_DELETE), looks at
+  it for links on that handle, and renames that handle into the install
+  folder's handle (FileRenameInfo with RootDirectory, never replacing).
+  Errors keep their Win32 code, so ERROR_NOT_SAME_DEVICE still falls back
+  to the copy. config.move-transaction is created protected, SYSTEM and
+  Administrators only.
+- Get-MsiUpgradeCode releases its COM objects (view closed,
+  FinalReleaseComObject) in finally, so our own cache entry can be deleted.
+- The service's log (tools/sunshinesvc.cpp, CREATE_ALWAYS) and the CA
+  bundle (src/httpcommon.cpp) were written as SYSTEM by name in
+  C:\Windows\Temp, where users can create the name first. Both go to
+  %ProgramData%\Pyrovision\Engine (protected_data_dir.h): each part made
+  SYSTEM and Administrators only, opened without following a link, owned
+  by them, Engine's protected list set again each time; nothing is written
+  when that fails. The CA bundle is ca-bundle.pem there. The uninstall
+  (factory-reset-appdata.ps1) and the done screen remove and check them
+  there; the old Temp names stay in the cleanup for earlier builds.
+---
+ .../bootstrapper/VibeshineInstaller.cs        |  1 +
+ packaging/windows/safe-fs/PyrovisionSafeFs.cs | 43 +++++++++-
+ src/httpcommon.cpp                            | 11 ++-
+ src/platform/windows/protected_data_dir.h     | 82 +++++++++++++++++++
+ .../misc/migration/factory-reset-appdata.ps1  | 28 +++++--
+ .../misc/migration/move-engine-state.ps1      | 27 +++++-
+ tests/unit/test_windows_installer_policy.py   | 32 +++++++-
+ tools/sunshinesvc.cpp                         | 19 +++--
+ 8 files changed, 223 insertions(+), 20 deletions(-)
+ create mode 100644 src/platform/windows/protected_data_dir.h
+
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index 277205f..fa6f344 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -8643,6 +8643,7 @@ namespace VibepolloInstaller {
+ 
+       // Logs and the installer cache.
+       var logs = engineFolders.SelectMany(folder => ExistingPaths(folder, EngineLogNames)).ToList();
++      logs.AddRange(ExistingPaths(Path.Combine(programData, "Engine"), new[] { "pyrovision-engine.log", "ca-bundle.pem" }));
+       logs.AddRange(ExistingPaths(systemTemp, new[] { "pyrovision-engine.log" }));
+       if (before.OtherHost == null) {
+         logs.AddRange(ExistingPaths(systemTemp, new[] { "sunshine-ca-bundle.pem" }));
+diff --git a/packaging/windows/safe-fs/PyrovisionSafeFs.cs b/packaging/windows/safe-fs/PyrovisionSafeFs.cs
+index df5a76f..3288431 100644
+--- a/packaging/windows/safe-fs/PyrovisionSafeFs.cs
++++ b/packaging/windows/safe-fs/PyrovisionSafeFs.cs
+@@ -40,7 +40,7 @@ namespace Pyrovision {
+     const uint FILE_OPEN_REPARSE_POINT = 0x00200000;
+     const uint OBJ_CASE_INSENSITIVE = 0x40;
+     const uint ATTR_READONLY = 0x1, ATTR_DIRECTORY = 0x10, ATTR_NORMAL = 0x80, ATTR_REPARSE_POINT = 0x400;
+-    const int FileBasicInfo = 0, FileStandardInfo = 1, FileDispositionInfo = 4, FileAttributeTagInfo = 9;
++    const int FileBasicInfo = 0, FileStandardInfo = 1, FileRenameInfo = 3, FileDispositionInfo = 4, FileAttributeTagInfo = 9;
+     const int FileFullDirectoryInfo = 14, FileFullDirectoryRestartInfo = 15, FileDispositionInfoEx = 21;
+     const int ERROR_INVALID_FUNCTION = 1, ERROR_FILE_NOT_FOUND = 2, ERROR_PATH_NOT_FOUND = 3;
+     const int ERROR_NO_MORE_FILES = 18, ERROR_NOT_SUPPORTED = 50, ERROR_INVALID_PARAMETER = 87;
+@@ -95,8 +95,9 @@ namespace Pyrovision {
+     [DllImport("ntdll.dll")]
+     static extern int RtlNtStatusToDosError(int status);
+ 
++    // The Win32 code stays in HResult (0x8007xxxx), so a caller can tell ERROR_NOT_SAME_DEVICE apart
+     static IOException Fail(string what, int error) {
+-      return new IOException(what + ": " + new Win32Exception(error).Message);
++      return new IOException(what + ": " + new Win32Exception(error).Message, unchecked((int)0x80070000) | (error & 0xFFFF));
+     }
+ 
+     static string Full(string path) {
+@@ -413,6 +414,44 @@ namespace Pyrovision {
+       if (!SetKernelObjectSecurity(handle, info, bytes)) throw Fail("setting an access list", Marshal.GetLastWin32Error());
+     }
+ 
++    // Renames the folder `from` names to `name` in the folder `toParent` names, on the handle that
++    // was checked: `from` is opened once without following it (and must be where its path says),
++    // held without FILE_SHARE_DELETE so nobody renames it meanwhile, looked at for links (a link or
++    // a file with more than one name anywhere in it refuses the move), and that same handle is
++    // renamed (FileRenameInfo, the new parent by its handle). A folder swapped in on the way after
++    // the look is never the one moved. Never replaces. Errors keep their Win32 code in HResult
++    // (ERROR_NOT_SAME_DEVICE: another volume, copy instead).
++    public static void MoveFolder(string from, string toParent, string name) {
++      if (string.IsNullOrEmpty(name) || name.IndexOfAny(new[] { '\\', '/', ':', '*', '?' }) >= 0) throw new ArgumentException("not a single name: " + name);
++      string full = Full(from);
++      using (SafeFileHandle source = OpenFolderFor(full, DELETE | READ_CONTROL)) {
++        if (source == null) throw new IOException(full + " isn't there");
++        string found = FindLinkOrStranger(source, full, false);
++        if (found != null) throw new IOException(found + ": nothing was moved");
++        using (SafeFileHandle parent = OpenFolder(toParent)) {
++          if (parent == null) throw new IOException(Full(toParent) + " isn't there");
++          // FILE_RENAME_INFO: Flags (4, padded to 8), RootDirectory (8), FileNameLength (4), FileName
++          byte[] text = Encoding.Unicode.GetBytes(name);
++          int size = 20 + text.Length + 2;
++          IntPtr buffer = Marshal.AllocHGlobal(size);
++          bool added = false;
++          try {
++            for (int i = 0; i < size; i++) Marshal.WriteByte(buffer, i, 0);
++            parent.DangerousAddRef(ref added);
++            Marshal.WriteIntPtr(buffer, 8, parent.DangerousGetHandle());
++            Marshal.WriteInt32(buffer, 16, text.Length);
++            Marshal.Copy(text, 0, new IntPtr(buffer.ToInt64() + 20), text.Length);
++            if (!SetFileInformationByHandle(source, FileRenameInfo, buffer, (uint)size)) {
++              throw Fail("moving " + full + " to " + Full(toParent) + "\\" + name, Marshal.GetLastWin32Error());
++            }
++          } finally {
++            if (added) parent.DangerousRelease();
++            Marshal.FreeHGlobal(buffer);
++          }
++        }
++      }
++    }
++
+     // Copies the folder `from` names into the existing folder `to`, file by file through handles:
+     // any link (or file with more than one name) in the source fails the copy, nothing is
+     // overwritten, and each copied file is read back and compared (SHA-256) with the bytes read
+diff --git a/src/httpcommon.cpp b/src/httpcommon.cpp
+index 08ba5e0..7de2568 100644
+--- a/src/httpcommon.cpp
++++ b/src/httpcommon.cpp
+@@ -40,6 +40,8 @@
+ 
+ #ifdef _WIN32
+   #include <wincrypt.h>
++
++  #include "platform/windows/protected_data_dir.h"
+   #include <Windows.h>
+ #endif
+ 
+@@ -134,7 +136,14 @@ namespace {
+         return;
+       }
+       try {
+-        auto temp = std::filesystem::temp_directory_path() / "sunshine-ca-bundle.pem";
++        // Pyrovision: in %ProgramData%\Pyrovision\Engine (SYSTEM and Administrators only), not
++        // the Temp folder, where a user can create the name first
++        const auto folder = pyrovision::protected_data_dir();
++        if (!folder) {
++          BOOST_LOG(warning) << "No protected folder for the Windows CA bundle; using the native store only";
++          return;
++        }
++        auto temp = std::filesystem::path(*folder) / "ca-bundle.pem";
+         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+         out.write(windows_ca_bundle.data(), static_cast<std::streamsize>(windows_ca_bundle.size()));
+         if (out && out.good()) {
+diff --git a/src/platform/windows/protected_data_dir.h b/src/platform/windows/protected_data_dir.h
+new file mode 100644
+index 0000000..d5befc2
+--- /dev/null
++++ b/src/platform/windows/protected_data_dir.h
+@@ -0,0 +1,82 @@
++/**
++ * @file src/platform/windows/protected_data_dir.h
++ * @brief Pyrovision: %ProgramData%\Pyrovision\Engine, the folder only SYSTEM and Administrators
++ * can write, for what the service and the engine (both as SYSTEM) used to write by name to
++ * C:\Windows\Temp, where any user can create that name first (a file, or a link to elsewhere):
++ * the service's log and the CA bundle.
++ */
++#pragma once
++
++// Windows.h first: the security headers need its types
++#include <Windows.h>
++
++#include <aclapi.h>
++#include <optional>
++#include <sddl.h>
++#include <string>
++
++namespace pyrovision {
++  namespace detail {
++    inline bool owned_by_system_or_administrators(HANDLE handle) {
++      PSID owner = nullptr;
++      PSECURITY_DESCRIPTOR descriptor = nullptr;
++      if (GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr, &descriptor) != ERROR_SUCCESS) {
++        return false;
++      }
++      const bool ours = IsWellKnownSid(owner, WinLocalSystemSid) || IsWellKnownSid(owner, WinBuiltinAdministratorsSid);
++      LocalFree(descriptor);
++      return ours;
++    }
++  }  // namespace detail
++
++  /**
++   * @brief The protected folder, made when missing. Each part is created with SYSTEM and
++   * Administrators only (protected), then opened without following a link: it must be a real
++   * folder owned by SYSTEM or Administrators (a user can create folders in ProgramData first).
++   * Engine gets the protected list again each time. nullopt when any of that fails: the caller
++   * then writes nothing.
++   */
++  inline std::optional<std::wstring> protected_data_dir() {
++    wchar_t base[MAX_PATH];
++    const DWORD length = GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH);
++    if (length == 0 || length >= MAX_PATH) {
++      return std::nullopt;
++    }
++    PSECURITY_DESCRIPTOR descriptor = nullptr;
++    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr)) {
++      return std::nullopt;
++    }
++    std::wstring path = base;
++    bool ok = true;
++    const wchar_t *parts[] = {L"Pyrovision", L"Engine"};
++    for (int i = 0; i < 2 && ok; ++i) {
++      path += L'\\';
++      path += parts[i];
++      SECURITY_ATTRIBUTES attributes {sizeof(attributes), descriptor, FALSE};
++      if (!CreateDirectoryW(path.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) {
++        ok = false;
++        break;
++      }
++      HANDLE handle = CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++      if (handle == INVALID_HANDLE_VALUE) {
++        ok = false;
++        break;
++      }
++      FILE_ATTRIBUTE_TAG_INFO tag {};
++      ok = GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag)) && (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && detail::owned_by_system_or_administrators(handle);
++      if (ok && i == 1) {
++        BOOL present = FALSE;
++        BOOL defaulted = FALSE;
++        PACL dacl = nullptr;
++        ok = GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted) && present &&
++             SetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS;
++      }
++      CloseHandle(handle);
++    }
++    LocalFree(descriptor);
++    if (!ok) {
++      return std::nullopt;
++    }
++    return path;
++  }
++}  // namespace pyrovision
+diff --git a/src_assets/windows/misc/migration/factory-reset-appdata.ps1 b/src_assets/windows/misc/migration/factory-reset-appdata.ps1
+index 7a56133..4e838c3 100644
+--- a/src_assets/windows/misc/migration/factory-reset-appdata.ps1
++++ b/src_assets/windows/misc/migration/factory-reset-appdata.ps1
+@@ -5,10 +5,11 @@ effort, before RemoveFiles) when any of these is 1:
+ 
+   -Settings (FACTORYRESET)  pairings, credentials and settings in config\ (and directly in the
+                             install folder, where older versions kept them)
+-  -Logs (REMOVELOGS)        the engine's logs; the service's log in the system Temp folder; the
+-                            display and capture helpers' logs in SYSTEM's profile; the CA bundle
+-                            the engine writes to the system Temp folder (only while no other
+-                            host is installed: Sunshine writes the same name); the setup's MSI
++  -Logs (REMOVELOGS)        the engine's logs; the service's log and the CA bundle in
++                            ProgramData\Pyrovision\Engine (and in the system Temp folder, where
++                            earlier builds wrote them; their CA bundle there only while no
++                            other host is installed: Sunshine writes the same name); the
++                            display and capture helpers' logs in SYSTEM's profile; the setup's MSI
+                             caches in ProgramData (ours whole; in upstream Vibepollo's shared
+                             folder only the entries whose MSI has our UpgradeCode)
+   -AppData (REMOVEAPPDATA)  the engine's runtime files in config\, the crash-recovery files in
+@@ -120,8 +121,13 @@ function Remove-DirectoryIfEmpty([string]$Top, [string]$Folder) {
+     }
+ }
+ 
+-# The UpgradeCode of an MSI package, read-only; empty when it can't be read.
++# The UpgradeCode of an MSI package, read-only; empty when it can't be read. Every COM object is
++# released before it returns, so the file isn't held open and its cache entry can be deleted.
+ function Get-MsiUpgradeCode([string]$Path) {
++    $installer = $null
++    $database = $null
++    $view = $null
++    $record = $null
+     try {
+         $installer = New-Object -ComObject WindowsInstaller.Installer
+         $database = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($Path, 0))
+@@ -133,6 +139,13 @@ function Get-MsiUpgradeCode([string]$Path) {
+         return [string]$record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, 1)
+     } catch {
+         return ''
++    } finally {
++        if ($null -ne $view) { try { $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null) | Out-Null } catch { } }
++        foreach ($com in @($record, $view, $database, $installer)) {
++            if ($null -ne $com) { try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($com) } catch { } }
++        }
++        [System.GC]::Collect()
++        [System.GC]::WaitForPendingFinalizers()
+     }
+ }
+ 
+@@ -173,7 +186,10 @@ if (Test-On $Settings) {
+ if (Test-On $Logs) {
+     Remove-Known $root $config $logNames
+     Remove-Known $root $root $logNames
+-    # Any user can plant files, folders and junctions here: plain files SYSTEM or Administrators own only
++    # The service's log and the CA bundle (ProgramData\Pyrovision\Engine, SYSTEM and Administrators only)
++    Remove-Known $programData (Join-Path $ourData 'Engine') @('pyrovision-engine.log', 'ca-bundle.pem')
++    # Where earlier builds wrote them. Any user can plant files, folders and junctions here: plain
++    # files SYSTEM or Administrators own only
+     Remove-Known $systemTemp $systemTemp @('pyrovision-engine.log') ([Pyrovision.SafeFs]::PlainFilesOnly)
+     if ((Test-On $HostCheckRan) -and $OtherHostFound.Trim().TrimEnd('.') -eq '0') {
+         Remove-Known $systemTemp $systemTemp @('sunshine-ca-bundle.pem') ([Pyrovision.SafeFs]::PlainFilesOnly)
+diff --git a/src_assets/windows/misc/migration/move-engine-state.ps1 b/src_assets/windows/misc/migration/move-engine-state.ps1
+index d63946c..ab54b2a 100644
+--- a/src_assets/windows/misc/migration/move-engine-state.ps1
++++ b/src_assets/windows/misc/migration/move-engine-state.ps1
+@@ -18,8 +18,10 @@ again, so the folder moves whole:
+   file with more than one name) refuses the move in either mode, before anything changes; the
+   check before InstallInitialize refuses it too. An r24 in a custom folder may sit where users can
+   write, so the folder is looked at again by handle (pyrovision-safe-fs.dll) once it is ours.
+-- Same drive: one rename of <old>\config to <new>\config ([System.IO.Directory]::Move, never a
+-  copy). Another drive (an r24 in a custom folder there; -Mode copy from the check, or the rename
++- Same drive: one rename of <old>\config to <new>\config, never a copy, on the handle that was
++  checked (SafeFs.MoveFolder: opened once without following it, looked at for links, that handle
++  renamed into the install folder's handle). The record config.move-transaction is readable by
++  SYSTEM and Administrators only. Another drive (an r24 in a custom folder there; -Mode copy from the check, or the rename
+   says ERROR_NOT_SAME_DEVICE): <new>\config.incoming gets config\'s protected list and
+   credentials\'s closed list first, the files are copied into it through handles (any link
+   refuses the copy), every file is read back and compared (SHA-256) with the bytes read from its
+@@ -220,6 +222,20 @@ function Add-Step([string]$Line) {
+     Add-Content -LiteralPath $transaction -Value $Line -Encoding UTF8
+ }
+ 
++# The record, made empty and readable by SYSTEM and Administrators only (protected): nobody else
++# can watch it to time a swap of a folder on the way
++function New-Record {
++    $security = New-Object System.Security.AccessControl.FileSecurity
++    $security.SetAccessRuleProtection($true, $false)
++    foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
++        $who = New-Object System.Security.Principal.SecurityIdentifier($sid)
++        $security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($who, 'FullControl', 'Allow')))
++    }
++    $security.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
++    $stream = [System.IO.File]::Create($transaction, 4096, [System.IO.FileOptions]::None, $security)
++    $stream.Dispose()
++}
++
+ function Test-OwnRecord {
+     if (-not (Test-Path -LiteralPath $transaction -PathType Leaf)) { return $false }
+     $first = (Get-Content -LiteralPath $transaction -TotalCount 1)
+@@ -378,6 +394,7 @@ if ($Action -eq 'Rollback') {
+ # Move. A record left by an earlier transaction (its commit didn't run) is stale: this one starts its own
+ Remove-Item -LiteralPath $transaction -Force -ErrorAction SilentlyContinue
+ if (-not $Transaction) { throw 'no transaction id' }
++New-Record
+ Add-Step "txn=$Transaction"
+ 
+ $oldConfig = if ($old) { Join-Path $old 'config' } else { '' }
+@@ -429,7 +446,11 @@ Add-Step "mode=$moveMode"
+ 
+ if ($moveMode -eq 'rename') {
+     try {
+-        [System.IO.Directory]::Move($oldConfig, $newConfig)
++        # On the handle that was checked: opened once, looked at for links, then that handle renamed
++        # into the install folder (by its handle), so a parent swapped for a junction after the
++        # look never makes another folder the one moved
++        Use-SafeFs
++        [Pyrovision.SafeFs]::MoveFolder($oldConfig, $new, 'config')
+         Write-Step "moved $oldConfig to $newConfig"
+     } catch {
+         if ((Get-Win32Code $_) -ne 17) {
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index b0747b4..5b3e988 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -742,7 +742,9 @@ def one_install():
+     body = move.split(marker)[1] if marker in move else ""
+     check("$moveMode = if ($sameDrive) { 'rename' } else { 'copy' }" in body
+           and "[System.IO.Path]::GetPathRoot($old), [System.IO.Path]::GetPathRoot($new)" in body
+-          and "if ($moveMode -eq 'rename') {\n    try {\n        [System.IO.Directory]::Move($oldConfig, $newConfig)" in body
++          and "if ($moveMode -eq 'rename') {\n    try {" in body
++          and "[Pyrovision.SafeFs]::MoveFolder($oldConfig, $new, 'config')" in body.split("if ($moveMode -eq 'rename') {")[1].split("} catch {")[0]
++          and "[System.IO.Directory]::Move($oldConfig" not in move
+           and "Copy-Item" not in move and "config-moved-old" not in move,
+           "the same drive is one rename of the folder; only another drive copies")
+     check("if ((Get-Win32Code $_) -ne 17) {" in body and body.index("if ((Get-Win32Code $_) -ne 17) {") < body.index("$moveMode = 'copy'"),
+@@ -951,6 +953,34 @@ def one_install_review():
+         check("Add-Type" not in script and "[System.Reflection.Assembly]::LoadFile((Join-Path $PSScriptRoot 'pyrovision-safe-fs.dll'))" in script,
+               f"{name} loads the precompiled DLL by full path, compiles nothing")
+     check(not list((ROOT / "src_assets" / "windows" / "misc" / "migration").glob("*.cs")), "no C# source among the installed scripts")
++    # Nothing written as SYSTEM by name in the system Temp folder (users create names there first)
++    svc = read("tools", "sunshinesvc.cpp")
++    http = read("src", "httpcommon.cpp")
++    pdir = read("src", "platform", "windows", "protected_data_dir.h")
++    check("GetTempPathW" not in svc and "pyrovision::protected_data_dir()" in svc
++          and 'temp_directory_path() / "sunshine-ca-bundle.pem"' not in http and "pyrovision::protected_data_dir()" in http,
++          "the service's log and the CA bundle go to ProgramData\\Pyrovision\\Engine, not Temp")
++    check('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)' in pdir and "FILE_FLAG_OPEN_REPARSE_POINT" in pdir
++          and "owned_by_system_or_administrators(handle)" in pdir and "PROTECTED_DACL_SECURITY_INFORMATION" in pdir,
++          "that folder: made SYSTEM and Administrators only, never a link, owned by them, its list set again")
++    fr = read("src_assets", "windows", "misc", "migration", "factory-reset-appdata.ps1")
++    check("Remove-Known $programData (Join-Path $ourData 'Engine') @('pyrovision-engine.log', 'ca-bundle.pem')" in fr,
++          "the uninstall removes them there")
++    msi = fr.split("function Get-MsiUpgradeCode")[1].split("\n}\n")[0] if "function Get-MsiUpgradeCode" in fr else ""
++    check("} finally {" in msi and "FinalReleaseComObject($com)" in msi.split("} finally {")[1],
++          "the MSI's COM objects are released in finally, so its cache entry can go")
++    mover_cs = re.search(r"public static void MoveFolder\(.*?\n    \}\n", safe, re.S)
++    mover_cs = mover_cs.group(0) if mover_cs else ""
++    order = ["OpenFolderFor(full, DELETE | READ_CONTROL)", "FindLinkOrStranger(source, full, false)", "OpenFolder(toParent)",
++             "SetFileInformationByHandle(source, FileRenameInfo, buffer, (uint)size)"]
++    check(all(x in mover_cs for x in order) and [mover_cs.index(x) for x in order] == sorted(mover_cs.index(x) for x in order),
++          "the same-drive move: one handle opened, looked at for links, and that handle renamed into the install folder's handle")
++    check("unchecked((int)0x80070000) | (error & 0xFFFF)" in safe, "a failed rename keeps its Win32 code (ERROR_NOT_SAME_DEVICE falls back to the copy)")
++    record = re.search(r"function New-Record \{.*?\n\}", move, re.S)
++    check(record is not None and "SetAccessRuleProtection($true, $false)" in record.group(0)
++          and "@('S-1-5-18', 'S-1-5-32-544')" in record.group(0)
++          and move.index("New-Record\nAdd-Step \"txn=$Transaction\"") > 0 if "New-Record\nAdd-Step \"txn=$Transaction\"" in move else False,
++          "the move's record is readable by SYSTEM and Administrators only, made before its first line")
+     rename_back = rollback.split("} elseif (-not $oldThere -and $newThere) {")[1].split("} elseif")[0] if "} elseif (-not $oldThere -and $newThere) {" in rollback else ""
+     check(rename_back and "SafeFs" not in rename_back and "Remove-TreeWithoutLinks" not in rename_back and "Find-Link" not in rename_back
+           and "Use-SafeFs" not in move.split("function Move-FolderWithRetry")[1].split("\n}\n")[0]
+diff --git a/tools/sunshinesvc.cpp b/tools/sunshinesvc.cpp
+index 1a26e78..619cb3d 100644
+--- a/tools/sunshinesvc.cpp
++++ b/tools/sunshinesvc.cpp
+@@ -8,6 +8,7 @@
+ #include <Windows.h>
+ #include <WtsApi32.h>
+ 
++#include "src/platform/windows/protected_data_dir.h"
+ #include "src/platform/windows/service_constants.h"
+ 
+ // PROC_THREAD_ATTRIBUTE_JOB_LIST is currently missing from MinGW headers
+@@ -123,17 +124,21 @@ HANDLE DuplicateTokenForSession(DWORD console_session_id) {
+ }
+ 
+ HANDLE OpenLogFileHandle() {
+-  WCHAR log_file_name[MAX_PATH];
+-
+-  // Create pyrovision-engine.log in the Temp folder (usually %SYSTEMROOT%\Temp)
+-  GetTempPathW(_countof(log_file_name), log_file_name);
+-  wcscat_s(log_file_name, L"pyrovision-engine.log");
++  // Pyrovision: pyrovision-engine.log in %ProgramData%\Pyrovision\Engine, which only SYSTEM and
++  // Administrators can write. Not the Temp folder: as SYSTEM, a name there that a user created
++  // first (a file of theirs, a link to another file) would be opened and overwritten.
++  const auto folder = pyrovision::protected_data_dir();
++  if (!folder) {
++    SetLastError(ERROR_ACCESS_DENIED);
++    return INVALID_HANDLE_VALUE;
++  }
++  const std::wstring log_file_name = *folder + L"\\pyrovision-engine.log";
+ 
+   // The file handle must be inheritable for our child process to use it
+   SECURITY_ATTRIBUTES security_attributes = {sizeof(security_attributes), nullptr, TRUE};
+ 
+-  // Overwrite the old sunshine.log
+-  return CreateFileW(log_file_name, GENERIC_WRITE, FILE_SHARE_READ, &security_attributes, CREATE_ALWAYS, 0, nullptr);
++  // Overwrite the previous run's log
++  return CreateFileW(log_file_name.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &security_attributes, CREATE_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+ }
+ 
+ bool RunTerminationHelper(HANDLE console_token, DWORD pid) {
+-- 
+2.56.0
+

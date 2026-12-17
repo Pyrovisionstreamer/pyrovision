@@ -1,0 +1,645 @@
+From bc4d39ce3b24341c8eaab102db9bbefd704b6015 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 26 Oct 2026 04:02:59 +0000
+Subject: [PATCH 33/37] stream: wake the control loop on a stop instead of
+ waiting for its next pass
+
+Pyrovision. POST /api/clients/disconnect (the Host's end of one device's stream) took 180 to
+340 ms (p50 about 275 ms on the test instance, patch 0030's notes). The control thread only
+notices a stop at its next pass, and between passes it waits in enet_host_service for up to
+150 ms; the join behind the API call waits for that pass, then for the termination, the
+client's disconnect and the media threads.
+
+A condition variable can't end that wait: ENet waits in poll() on its own socket. So the
+control server now has a wake (src/pyrovision_control_wake.{h,cpp}): bind() opens a UDP socket
+aimed at the control socket (its loopback when it is bound to every address; IPv4's loopback
+when an IPv6 host's ::1 is off) and installs an ENet intercept; wake() sends a 32-byte random
+secret of this process. The intercept recognizes exactly that datagram, takes it back out of
+ENet's received counters (the "no datagram reached the control socket" diagnosis reads them)
+and returns -1, which makes enet_host_service return at once; iterate() acts only on events,
+so the loop just goes round. Any other datagram is ENet's as before, and later ones wait in the
+socket for the next call. session::request_stop (stop, graceful_stop, error_stop: the first
+stop request that wins) calls it after publishing STOPPING, unless it runs on the control
+thread itself (on_control_thread): that thread's next pass comes anyway, after the service call
+that sends what it just queued. Its "app terminated" branch (an app exit, /api/apps/close)
+queues the termination, stops the session and disconnects a pass later; waking itself would put
+the disconnect right behind the termination, which 0030 measured as -1 in 13 of 25 runs. If the
+wake can't be set up (logged) or a datagram is lost, the loop notices the stop at its next pass
+as before. 0030's linger is unchanged (300 ms, then up to one more pass, or the client's
+disconnect).
+
+test_component_pyrovision_control_wake runs real ENet hosts on loopback (every IPv4 address, one
+address, dual-stack IPv6): a wake from another thread ends a 5 s service wait soon after the
+wake and not before, a wake before the wait isn't lost, a datagram of the same length or a runt
+doesn't end the wait and is counted, and a wake is not. test_stream_disconnect_lifecycle's
+fixture gains the wake (a counter, not a transport call) and checks that a stop request wakes
+the control thread once and a repeated or losing request doesn't again; a new case, app_exit,
+runs the production "app terminated" branch on the control thread: no wake, the termination
+goes out with the service call, the disconnect follows on the next pass.
+
+---
+ cmake/compile_definitions/common.cmake        |   2 +
+ src/pyrovision_control_wake.cpp               | 142 ++++++++++++++
+ src/pyrovision_control_wake.h                 |  44 +++++
+ src/stream.cpp                                |  32 ++++
+ tests/CMakeLists.txt                          |   6 +
+ tests/unit/test_pyrovision_control_wake.cpp   | 173 ++++++++++++++++++
+ .../test_stream_disconnect_lifecycle.cpp.in   |  42 +++++
+ .../unit/test_stream_disconnect_lifecycle.py  |   3 +
+ 8 files changed, 444 insertions(+)
+ create mode 100644 src/pyrovision_control_wake.cpp
+ create mode 100644 src/pyrovision_control_wake.h
+ create mode 100644 tests/unit/test_pyrovision_control_wake.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 7b088a2..3d4b136 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -136,6 +136,8 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_vram_check.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_vram_check.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_admission_wait.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_control_wake.cpp"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_control_wake.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/pyrovision_control_wake.cpp b/src/pyrovision_control_wake.cpp
+new file mode 100644
+index 0000000..63ad17c
+--- /dev/null
++++ b/src/pyrovision_control_wake.cpp
+@@ -0,0 +1,142 @@
++/**
++ * @file src/pyrovision_control_wake.cpp
++ * @brief Pyrovision: end a thread's wait in enet_host_service from another thread.
++ */
++#include "pyrovision_control_wake.h"
++
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <random>
++
++namespace pyrovision_control_wake {
++  namespace {
++    using secret_t = std::array<unsigned char, 32>;
++
++    /// Random for this process: only a datagram with exactly these bytes wakes a host.
++    const secret_t &secret() {
++      static const secret_t value = [] {
++        secret_t bytes {};
++        std::random_device random;
++        for (auto &byte : bytes) {
++          byte = static_cast<unsigned char>(random());
++        }
++        return bytes;
++      }();
++      return value;
++    }
++
++    std::uint16_t port_of(const ENetAddress &address) {
++      if (address.address.ss_family == AF_INET) {
++        return ENET_NET_TO_HOST_16(reinterpret_cast<const sockaddr_in *>(&address.address)->sin_port);
++      }
++      if (address.address.ss_family == AF_INET6) {
++        return ENET_NET_TO_HOST_16(reinterpret_cast<const sockaddr_in6 *>(&address.address)->sin6_port);
++      }
++      return 0;
++    }
++
++    /// The loopback address of family at port.
++    ENetAddress loopback(const int family, const std::uint16_t port) {
++      ENetAddress address {};
++      if (family == AF_INET6) {
++        sockaddr_in6 sin6 {};
++        sin6.sin6_family = AF_INET6;
++        sin6.sin6_addr = in6addr_loopback;
++        sin6.sin6_port = ENET_HOST_TO_NET_16(port);
++        std::memcpy(&address.address, &sin6, sizeof(sin6));
++        address.addressLength = sizeof(sin6);
++      } else {
++        sockaddr_in sin {};
++        sin.sin_family = AF_INET;
++        sin.sin_addr.s_addr = ENET_HOST_TO_NET_32(INADDR_LOOPBACK);
++        sin.sin_port = ENET_HOST_TO_NET_16(port);
++        std::memcpy(&address.address, &sin, sizeof(sin));
++        address.addressLength = sizeof(sin);
++      }
++      return address;
++    }
++
++    /// A datagram socket bound to address, or ENET_SOCKET_NULL.
++    ENetSocket bound_socket(const ENetAddress &address) {
++      const auto socket = enet_socket_create(address.address.ss_family, ENET_SOCKET_TYPE_DATAGRAM);
++      if (socket != ENET_SOCKET_NULL && enet_socket_bind(socket, &address) != 0) {
++        enet_socket_destroy(socket);
++        return ENET_SOCKET_NULL;
++      }
++      return socket;
++    }
++  }  // namespace
++
++  int ENET_CALLBACK intercept(ENetHost *host, ENetEvent *) {
++    const auto &bytes = secret();
++    if (host->receivedDataLength != bytes.size() ||
++        std::memcmp(host->receivedData, bytes.data(), bytes.size()) != 0) {
++      return 0;  // ENet's own traffic
++    }
++    // Not control traffic: keep it out of the counters (the "no datagram reached the control
++    // socket" diagnosis reads totalReceivedPackets)
++    host->totalReceivedData -= static_cast<enet_uint32>(host->receivedDataLength);
++    --host->totalReceivedPackets;
++    // enet_host_service returns -1 at once; it has sent and dispatched as usual before this
++    // receive, and later datagrams wait in the socket for the next call
++    return -1;
++  }
++
++  wake_t::~wake_t() {
++    if (socket_ != ENET_SOCKET_NULL) {
++      enet_socket_destroy(socket_);
++    }
++  }
++
++  bool wake_t::arm(ENetHost *host) {
++    if (socket_ != ENET_SOCKET_NULL) {
++      enet_socket_destroy(socket_);
++      socket_ = ENET_SOCKET_NULL;
++    }
++    if (!host) {
++      return false;
++    }
++    ENetAddress target = host->address;
++    ENetSocket socket = ENET_SOCKET_NULL;
++    if (enet_address_wildcard(&host->address)) {
++      // Bound to every address: its own loopback reaches it. An IPv6 host whose ::1 is off
++      // (disable_ipv6, as in some containers) takes IPv4's too: ENet's IPv6 sockets are dual-stack.
++      const auto port = port_of(host->address);
++      if (port == 0) {
++        return false;
++      }
++      const int own_family = host->address.address.ss_family == AF_INET6 ? AF_INET6 : AF_INET;
++      for (const int family : {own_family, AF_INET}) {
++        socket = bound_socket(loopback(family, 0));
++        if (socket != ENET_SOCKET_NULL) {
++          target = loopback(family, port);
++          break;
++        }
++      }
++    } else {
++      socket = enet_socket_create(target.address.ss_family, ENET_SOCKET_TYPE_DATAGRAM);
++    }
++    if (socket == ENET_SOCKET_NULL) {
++      return false;
++    }
++    // A full send buffer drops the wake rather than blocking the stopping thread
++    enet_socket_set_option(socket, ENET_SOCKOPT_NONBLOCK, 1);
++    (void) secret();  // created once here, not on the first stop
++    socket_ = socket;
++    target_ = target;
++    host->intercept = intercept;
++    return true;
++  }
++
++  void wake_t::wake() const {
++    if (socket_ == ENET_SOCKET_NULL) {
++      return;
++    }
++    const auto &bytes = secret();
++    ENetBuffer buffer;
++    buffer.data = const_cast<unsigned char *>(bytes.data());
++    buffer.dataLength = bytes.size();
++    (void) enet_socket_send(socket_, &target_, nullptr, &buffer, 1);
++  }
++}  // namespace pyrovision_control_wake
+diff --git a/src/pyrovision_control_wake.h b/src/pyrovision_control_wake.h
+new file mode 100644
+index 0000000..39336d4
+--- /dev/null
++++ b/src/pyrovision_control_wake.h
+@@ -0,0 +1,44 @@
++/**
++ * @file src/pyrovision_control_wake.h
++ * @brief Pyrovision: end a thread's wait in enet_host_service from another thread.
++ */
++#pragma once
++
++#include <enet/enet.h>
++
++namespace pyrovision_control_wake {
++  /**
++   * Wakes the thread that services an ENet host (the stream's control loop, which waits up to
++   * 150 ms per pass). ENet waits in poll() on its own socket, which no condition variable can
++   * interrupt, so wake() sends that socket a datagram carrying a random secret of this process,
++   * from a socket of its own. The host's intercept recognizes it, takes it back out of ENet's
++   * received counters and makes enet_host_service return -1 at once, as for a receive error:
++   * a caller that acts only on events (control_server_t::iterate) simply goes round again. ENet
++   * keeps any datagram behind it for the next call. When the wake can't be set up or a datagram
++   * is lost, the wait ends at its own timeout as before.
++   */
++  class wake_t {
++  public:
++    wake_t() = default;
++    wake_t(const wake_t &) = delete;
++    wake_t &operator=(const wake_t &) = delete;
++    ~wake_t();
++
++    /**
++     * Installs the intercept on host (bound, before anyone services it) and opens the sending
++     * socket, aimed at the host's own address, or at its loopback when it is bound to every
++     * address. False when that fails; wake() then does nothing.
++     */
++    bool arm(ENetHost *host);
++
++    /// Any thread, after arm(): the host's current or next enet_host_service call returns.
++    void wake() const;
++
++  private:
++    ENetSocket socket_ = ENET_SOCKET_NULL;
++    ENetAddress target_ {};
++  };
++
++  /// The intercept arm() installs (exposed for the unit test).
++  int ENET_CALLBACK intercept(ENetHost *host, ENetEvent *event);
++}  // namespace pyrovision_control_wake
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 8515291..da1b51a 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -55,6 +55,7 @@ extern "C" {
+ #include "pyrowave_policy.h"
+ #include "pyrowave_bandwidth.h"
+ #include "pyrowave_protocol.h"
++#include "pyrovision_control_wake.h"
+ #include "pyrovision_decoder_nudge.h"
+ #include "remote_display_topology.h"
+ #include "rtsp.h"
+@@ -510,10 +511,23 @@ namespace stream {
+   public:
+     int bind(net::af_e address_family, std::uint16_t port) {
+       _host = net::host_create(address_family, _addr, port);
++      // Pyrovision: lets a stop requested on another thread end the loop's service wait (wake)
++      if (_host && !_wake.arm(_host.get())) {
++        BOOST_LOG(warning) << "Control stream: no wake socket; a stop waits for the next control pass (up to 150 ms)"sv;
++      }
+ 
+       return !(bool) _host;
+     }
+ 
++    /**
++     * @brief Pyrovision: ends the control thread's current or next service wait, so a stop
++     * requested on another thread (session::request_stop) is acted on at once instead of on the
++     * next 150 ms pass. Any thread.
++     */
++    void wake() const {
++      _wake.wake();
++    }
++
+     // Get session associated with address.
+     // If none are found, try to find a session not yet claimed. (It will be marked by a port of value 0
+     // If none of those are found, return nullptr
+@@ -566,6 +580,7 @@ namespace stream {
+ 
+     ENetAddress _addr;
+     net::host_t _host;
++    pyrovision_control_wake::wake_t _wake;  ///< Pyrovision: wake(); destroyed before _host
+   };
+ 
+   struct broadcast_ctx_t {
+@@ -606,6 +621,12 @@ namespace stream {
+   /// failures and in 13 of 25 graceful stops (/api/clients/disconnect).
+   constexpr auto termination_linger = std::chrono::milliseconds(300);
+ 
++  /// Pyrovision: true on the control thread (controlBroadcastThread). A stop it requests itself
++  /// is acted on by its own next pass and must not wake it early: the "app terminated" branch
++  /// queues its termination and relies on the service wait before the next pass (which
++  /// disconnects) to send it, as 0030 measured.
++  thread_local bool on_control_thread = false;
++
+   struct session_t {
+     std::shared_ptr<void> display_power_guard;
+     std::shared_ptr<void> normal_display_capture;
+@@ -1522,6 +1543,7 @@ namespace stream {
+   }
+ 
+   void controlBroadcastThread(control_server_t *server) {
++    on_control_thread = true;  // Pyrovision: request_stop doesn't wake this thread from itself
+     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
+       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
+     });
+@@ -3824,6 +3846,16 @@ namespace stream {
+       input::reset(session.input);
+       session.shutdown_event->raise(true);
+       session.state.store(state_e::STOPPING, std::memory_order_release);
++      // Pyrovision: the control thread sends the termination and detaches the session at its next
++      // pass; a stop requested on another thread wakes it from its service wait (up to 150 ms) so
++      // that, and the join behind it, follow at once. Not on the control thread itself: its next
++      // pass comes anyway, after the service call that sends what it just queued (on_control_thread).
++      // Detaching doesn't end the session: broadcast_ref is only released with the session itself,
++      // which every caller keeps alive through this call (rtsp's and nvhttp's shared_ptr, or the
++      // media threads that join() waits for), so the control server outlives the wake.
++      if (!on_control_thread && session.broadcast_ref) {
++        session.broadcast_ref->control_server.wake();
++      }
+     }
+ 
+     void stop(session_t &session) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 13b8e6d..f059cd5 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -931,6 +931,12 @@ sunshine_register_component(NAME test_component_pyrovision_decoder_nudge TEST_SO
+ sunshine_register_component(NAME test_component_pyrovision_gpu_memory TEST_SOURCE unit/test_pyrovision_gpu_memory.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_gpu_memory.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_admission_wait TEST_SOURCE unit/test_pyrovision_admission_wait.cpp)
++# Real ENet hosts on loopback: the project's enet library (absent when tests/ is configured alone)
++if(TARGET enet)
++    sunshine_register_component(NAME test_component_pyrovision_control_wake TEST_SOURCE unit/test_pyrovision_control_wake.cpp
++        PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_control_wake.cpp"
++        LINK_LIBRARIES enet sunshine_test_enet_headers ${SUNSHINE_TEST_SOCKET_LIBRARIES})
++endif()
+ sunshine_register_component(NAME test_component_tls_client_identity TEST_SOURCE unit/test_tls_client_identity.cpp
+     PRODUCT_SOURCES
+         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/tls_client_identity.cpp"
+diff --git a/tests/unit/test_pyrovision_control_wake.cpp b/tests/unit/test_pyrovision_control_wake.cpp
+new file mode 100644
+index 0000000..2b59629
+--- /dev/null
++++ b/tests/unit/test_pyrovision_control_wake.cpp
+@@ -0,0 +1,173 @@
++#include "src/pyrovision_control_wake.h"
++
++#include <array>
++#include <chrono>
++#include <cstring>
++#include <future>
++#include <gtest/gtest.h>
++#include <thread>
++
++namespace {
++  using namespace std::chrono_literals;
++  using steady = std::chrono::steady_clock;
++
++  struct enet_t {
++    enet_t() {
++      enet_initialize();
++    }
++
++    ~enet_t() {
++      enet_deinitialize();
++    }
++  };
++
++  ENetAddress ipv4(const std::uint32_t host_order_address) {
++    sockaddr_in sin {};
++    sin.sin_family = AF_INET;
++    sin.sin_addr.s_addr = ENET_HOST_TO_NET_32(host_order_address);
++    ENetAddress address {};
++    std::memcpy(&address.address, &sin, sizeof(sin));
++    address.addressLength = sizeof(sin);
++    return address;
++  }
++
++  ENetAddress ipv6_any() {
++    sockaddr_in6 sin6 {};
++    sin6.sin6_family = AF_INET6;
++    sin6.sin6_addr = in6addr_any;
++    ENetAddress address {};
++    std::memcpy(&address.address, &sin6, sizeof(sin6));
++    address.addressLength = sizeof(sin6);
++    return address;
++  }
++
++  /// A host bound like the control server (to address, here on a free port).
++  struct host_t {
++    ENetHost *host = nullptr;
++
++    host_t(const int family, const ENetAddress &address) {
++      host = enet_host_create(family, &address, 4, 0, 0, 0);
++    }
++
++    ~host_t() {
++      if (host) enet_host_destroy(host);
++    }
++
++    std::uint16_t port() const {
++      const auto &storage = host->address.address;
++      return storage.ss_family == AF_INET6 ?
++               ENET_NET_TO_HOST_16(reinterpret_cast<const sockaddr_in6 *>(&storage)->sin6_port) :
++               ENET_NET_TO_HOST_16(reinterpret_cast<const sockaddr_in *>(&storage)->sin_port);
++    }
++  };
++
++  struct serviced_t {
++    int result;
++    steady::time_point started, ended;
++  };
++
++  /// enet_host_service on host from another thread: its result, when it started and ended.
++  auto service_async(ENetHost *host, const enet_uint32 timeout_ms) {
++    return std::async(std::launch::async, [host, timeout_ms] {
++      ENetEvent event;
++      const auto started = steady::now();
++      const int result = enet_host_service(host, &event, timeout_ms);
++      return serviced_t {result, started, steady::now()};
++    });
++  }
++
++  /// A wake from another thread ends a long service wait soon after it, not before.
++  void expect_woken(ENetHost *host, const pyrovision_control_wake::wake_t &wake) {
++    auto service = service_async(host, 5000);
++    std::this_thread::sleep_for(100ms);
++    const auto woken_at = steady::now();
++    wake.wake();
++    ASSERT_EQ(service.wait_for(3s), std::future_status::ready) << "the wake did not end the wait";
++    const auto serviced = service.get();
++    EXPECT_LT(serviced.result, 0);
++    EXPECT_GE(serviced.ended, woken_at) << "the wait ended before the wake";
++    EXPECT_LT(serviced.ended - woken_at, 1s);
++    // A wake is not control traffic
++    EXPECT_EQ(host->totalReceivedPackets, 0u);
++    EXPECT_EQ(host->totalReceivedData, 0u);
++  }
++}  // namespace
++
++TEST(PyrovisionControlWake, AWakeEndsTheWaitOfAHostOnEveryIpv4Address) {
++  enet_t enet;
++  host_t control(AF_INET, ipv4(INADDR_ANY));  // the control server's default bind
++  ASSERT_NE(control.host, nullptr);
++  pyrovision_control_wake::wake_t wake;
++  ASSERT_TRUE(wake.arm(control.host));
++  expect_woken(control.host, wake);
++  // Again: each wake ends one wait
++  expect_woken(control.host, wake);
++}
++
++TEST(PyrovisionControlWake, AHostOnOneAddressIsWokenThere) {
++  enet_t enet;
++  host_t control(AF_INET, ipv4(INADDR_LOOPBACK));
++  ASSERT_NE(control.host, nullptr);
++  pyrovision_control_wake::wake_t wake;
++  ASSERT_TRUE(wake.arm(control.host));
++  expect_woken(control.host, wake);
++}
++
++TEST(PyrovisionControlWake, ADualStackIpv6HostIsWokenToo) {
++  enet_t enet;
++  host_t control(AF_INET6, ipv6_any());  // address_family = both
++  if (!control.host) {
++    GTEST_SKIP() << "no IPv6 here";
++  }
++  pyrovision_control_wake::wake_t wake;
++  ASSERT_TRUE(wake.arm(control.host));
++  expect_woken(control.host, wake);
++}
++
++TEST(PyrovisionControlWake, AWakeBeforeTheWaitIsNotLost) {
++  enet_t enet;
++  host_t control(AF_INET, ipv4(INADDR_ANY));
++  ASSERT_NE(control.host, nullptr);
++  pyrovision_control_wake::wake_t wake;
++  ASSERT_TRUE(wake.arm(control.host));
++  wake.wake();  // the stop came while the loop was busy with its pass
++  auto service = service_async(control.host, 5000);
++  ASSERT_EQ(service.wait_for(3s), std::future_status::ready);
++  const auto serviced = service.get();
++  EXPECT_LT(serviced.result, 0);
++  EXPECT_LT(serviced.ended - serviced.started, 1s);
++}
++
++TEST(PyrovisionControlWake, OtherDatagramsDoNotEndTheWait) {
++  enet_t enet;
++  host_t control(AF_INET, ipv4(INADDR_ANY));
++  ASSERT_NE(control.host, nullptr);
++  pyrovision_control_wake::wake_t wake;
++  ASSERT_TRUE(wake.arm(control.host));
++  // As long as the secret, but not it, and a short one: ENet ignores both (no peer) and keeps waiting
++  const auto sender = enet_socket_create(AF_INET, ENET_SOCKET_TYPE_DATAGRAM);
++  ASSERT_NE(sender, ENET_SOCKET_NULL);
++  auto target = ipv4(INADDR_LOOPBACK);
++  enet_address_set_port(&target, control.port());
++  std::array<unsigned char, 32> zeros {};
++  std::array<unsigned char, 8> runt {};
++  for (auto *bytes : {static_cast<void *>(zeros.data()), static_cast<void *>(runt.data())}) {
++    ENetBuffer buffer;
++    buffer.data = bytes;
++    buffer.dataLength = bytes == zeros.data() ? zeros.size() : runt.size();
++    ASSERT_GT(enet_socket_send(sender, &target, nullptr, &buffer, 1), 0);
++  }
++  auto service = service_async(control.host, 400);
++  ASSERT_EQ(service.wait_for(3s), std::future_status::ready);
++  const auto serviced = service.get();
++  EXPECT_EQ(serviced.result, 0);
++  EXPECT_GE(serviced.ended - serviced.started, 350ms);
++  EXPECT_EQ(control.host->totalReceivedPackets, 2u);  // counted: they reached the socket
++  enet_socket_destroy(sender);
++}
++
++TEST(PyrovisionControlWake, WithoutAHostThereIsNothingToWake) {
++  pyrovision_control_wake::wake_t wake;
++  EXPECT_FALSE(wake.arm(nullptr));
++  wake.wake();  // does nothing
++}
+diff --git a/tests/unit/test_stream_disconnect_lifecycle.cpp.in b/tests/unit/test_stream_disconnect_lifecycle.cpp.in
+index 0d8dafc..74dd415 100644
+--- a/tests/unit/test_stream_disconnect_lifecycle.cpp.in
++++ b/tests/unit/test_stream_disconnect_lifecycle.cpp.in
+@@ -198,8 +198,14 @@ namespace stream {
+     std::shared_ptr<host_t> _host = std::make_shared<host_t>();
+     /* PRODUCTION_SEND_METHOD */
+     /* PRODUCTION_FLUSH_METHOD */
++    // Pyrovision: request_stop wakes the control thread (a datagram in production; counted here,
++    // and not a transport call: it never touches the peer or the cipher)
++    int wakes = 0;
++    void wake() { ++wakes; }
+   };
+   struct broadcast_t { control_server_t control_server; };
++  // Pyrovision: production's flag for the control thread (request_stop doesn't wake it from itself)
++  thread_local bool on_control_thread = false;
+   struct session_t {
+     state_t state;
+     /* PRODUCTION_REASON_FIELD */
+@@ -278,6 +284,26 @@ namespace stream {
+     /* PRODUCTION_UPDATE_DEVICE */
+   }
+ }
++namespace stream {
++  // Pyrovision (0033): one control pass over the production "app terminated" branch, which runs
++  // on the control thread: it queues the termination and stops the session itself; the service
++  // call before the next pass sends it, and that pass (drain_once) disconnects.
++  void app_exit_once(control_server_t *server) {
++    const auto previous_owner = std::exchange(control_owner, true);
++    const auto previous_thread = std::exchange(on_control_thread, true);
++    /* PRODUCTION_SEND_TERMINATION_APP_EXIT */
++    bool has_game_session_pending_or_draining = false;
++    const bool game_session_requires_shutdown = true;
++    for (auto pos = server->_sessions->begin(); pos != server->_sessions->end();) {
++      auto session = *pos;
++      /* PRODUCTION_APP_EXIT */
++      ++pos;
++    }
++    (void) has_game_session_pending_or_draining;
++    on_control_thread = previous_thread;
++    control_owner = previous_owner;
++  }
++}
+ 
+ namespace remote_session {
+   enum class role_e { input, monitor };
+@@ -407,16 +433,32 @@ int main(int argc, char **argv) {
+         require(proc::proc.app_id == 42 && proc::proc.terminations == 0 && proc::proc.pause_continued == 1,
+                 "disconnect must retain the app and enter its existing pause path");
+       }
++    } else if (name == "app_exit") {
++      // Pyrovision (0033): the control thread stopping a session itself doesn't wake itself; its
++      // termination goes out with the service call, and the disconnect only on the next pass
++      stream::app_exit_once(&f.server);
++      require(f.server.wakes == 0, "the control thread must not wake itself");
++      require(session.state.load() == stream::session::state_e::STOPPING, "the app exit must stop the session");
++      require(!session.controlEnd.raised && f.peer.connected, "the disconnect must wait for the next pass");
++      {
++        const auto previous_owner = std::exchange(control_owner, true);
++        f.server.flush();  // the service call between the passes
++        control_owner = previous_owner;
++      }
++      f.drain();
++      f.completed(true);
+     } else if (name == "request_ownership") {
+       stream::session::graceful_stop(session);
+       require(!session.controlEnd.raised, "requester published control completion prematurely");
+       require(off_owner_transport_calls == 0, "requester touched ENet or cipher");
++      require(f.server.wakes == 1, "a stop request must wake the control thread once");
+       f.drain();
+       f.completed(true);
+     } else if (name == "graceful_delivery" || name == "graceful_wins") {
+       stream::session::graceful_stop(session);
+       if (name == "graceful_wins") stream::session::stop(session);
+       stream::session::graceful_stop(session);  // Idempotent repeated request.
++      require(f.server.wakes == 1, "only the stop that wins wakes the control thread");
+       f.drain();
+       f.drain();
+       f.completed(true);
+diff --git a/tests/unit/test_stream_disconnect_lifecycle.py b/tests/unit/test_stream_disconnect_lifecycle.py
+index a6f1a56..01850c0 100644
+--- a/tests/unit/test_stream_disconnect_lifecycle.py
++++ b/tests/unit/test_stream_disconnect_lifecycle.py
+@@ -67,6 +67,8 @@ def program(root, revision=None):
+         "GRACEFUL_STOP": block(stream, "void graceful_stop(session_t &session)"),
+         "UPDATE_DEVICE": block(stream, "bool update_device_info(session_t &session,"),
+         "SEND_TERMINATION": termination_setup + block(stream, "auto send_termination =") + ";",
++        "SEND_TERMINATION_APP_EXIT": termination_setup + block(stream, "auto send_termination =") + ";",
++        "APP_EXIT": block(stream, "if (game_session_requires_shutdown) {"),
+         "STOPPING": block(stream, "if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING)"),
+         "DISCONNECT": block(route, "for (auto &slot : to_cleanup)"),
+         "NVHTTP_DISCONNECT": block(nvhttp, "bool disconnect_client(const std::string &uuid)"),
+@@ -109,6 +111,7 @@ CASES = (
+     "configured_termination",
+     "racing_failure_wins",
+     "racing_graceful_wins",
++    "app_exit",
+ )
+ 
+ 
+-- 
+2.56.0
+

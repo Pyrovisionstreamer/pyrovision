@@ -1,0 +1,86 @@
+This file serves to document some of the decoder errata when using MediaCodec hardware decoders on certain devices.
+
+1. num_ref_frames is set to 16 by NVENC which causes decoders to allocate 16+ buffers. This can cause an error or lag on some devices.
+	- Affected decoders: TI OMAP4 crashes, Allwinner A20, MT8176 lags (HEVC not affected)
+	
+2. Some H.264 decoders have a huge per-frame latency with the unmodified SPS sent from NVENC. Setting max_dec_frame_buffering=1 fixes this latency issue.
+	- Affected decoders: NVIDIA Tegra 3 and 4, Broadcom VideoCore IV
+
+3. Some decoders strictly require that you pass BUFFER_FLAG_CODEC_CONFIG and crash upon the IDR frame if you don't
+	- Affected decoders: TI OMAP4
+
+4. Some decoders require num_ref_frames=1 and max_dec_frame_buffering=1 to avoid crashing on SPS on first I-frame
+	- Affected decoders: Qualcomm in GS3 on 4.3+, Exynos 4 at 1080p only
+
+5. Some decoders will hang or crash if max_dec_frame_buffering is not present and level_idc is >= 50
+	- Affected decoders: MediaTek decoder in Fire HD 6/7 (2014)
+	
+6. Some decoders will hang if max_dec_frame_buffering IS present
+	- Affected decoders: Exynos 5 in Galaxy Note 10.1 (2014)
+
+7. Some decoders will not enter low latency mode if adaptive playback is enabled
+	- Affected decoders: Intel decoder in Nexus Player
+
+8. Some decoders will not enter low latency mode if the profile isn't baseline in the first SPS because B-frames may be present.
+	- Affected decoders: Intel decoder in Nexus Player (prior to Android 6.0)
+
+9. Some decoders will not enter low latency mode if the profile isn't constrained high profile because B-frames may be present.
+	- Affected decoders: Intel decoder in Nexus Player (after Android 6.0)
+
+10. Some decoders actually suffer increased latency when max_dec_frame_buffering=1
+	- Affected decoders: MediaTek decoder in Fire TV 2015
+
+11. Attempting to use reference picture invalidation at 1080p causes the decoder to crash on low-end Snapdragon SoCs. 720p is unaffected.
+	- Affected decoders: Snapdragon 200, 410, 415, 430, 435, 616
+
+12. Enabling adaptive playback causes H.265 1080p and 4K playback to fail on some MediaTek SoCs.
+	- Affected decoders: MT5832 in Sony BRAVIA 4K GB (BRAVIA_ATV2) and MT5890 in Phillips 55PUS6501
+
+13. Some HEVC decoders hang when receiving a stream with 16 reference frames
+	- Affected decoders: Amlogic S905Z in Fire TV 3
+
+14. Some HEVC decoders lag when receiving a stream with 16 reference frames
+	- Affected decoders: Tegra X1 in Pixel C (but NOT in SHIELD TV darcy)
+
+15. Some devices that support Android 11's FEATURE_LowLatency don't support it on their first compatible H.264/HEVC decoder. It is important to examine *all* decoders for FEATURE_LowLatency before deciding on one.
+    - Affected devices: Pixel 4 (c2.qti.avc.decoder.low_latency vs c2.qti.avc.decoder) and Galaxy S21 Exynos (OMX.Exynos.avc.dec [FEATURE_LowLatency] vs C2.Exynos.avc.decoder [no FEATURE_LowLatency])
+
+16. Some decoder have magic undocumented MediaFormat options to enable low latency prior to the introduction of KEY_LOW_LATENCY in Android 11. See MediaCodecHelper.java for info.
+    - Affected devices: MediaTek, Amlogic, Amazon, Qualcomm, Exynos, Huawei
+
+17. Fire TV 3's Amlogic HEVC decoder doesn't produce any output frames without setting the magic "vdec-lowlatency" MediaFormat option
+    - Affected devices: Fire TV 3
+
+2024+ device evidence review (entries 18-23 from Nightjar's decoder-errata.txt by RamazanKara,
+GPL-3.0, Rubylight 7ba3b9af1, 2026-10-09 to 2026-11-05; reports, not local measurements. The
+"Pyrovision policy" lines are ours; Nightjar's own settings and policies are left out.)
+
+18. Vivo Pad3 Pro / Dimensity 9300, Android 14: the reporter observed a decode-time spike and cursor stutter when motion resumed after 2-3 seconds of a static image above 1440p. Neither a codec or firmware cause nor a client workaround is established. Do not generalize older MTK OMX errata to all C2 MTK decoders.
+    - Source: https://github.com/moonlight-stream/moonlight-android/issues/1356
+    - Related codec-info evidence lists c2.mtk.hevc.decoder.lowlatency on Poco X6 Pro / Dimensity 8300 Ultra: https://github.com/moonlight-stream/moonlight-android/issues/1241#issuecomment-2833328947
+    - Pyrovision policy: none. MediaCodecHelper.findKnownSafeDecoder() searches all candidates for advertised FEATURE_LowLatency first, and setDecoderLowLatencyOptions() prefers KEY_LOW_LATENCY on that path before vendor retries. No new MTK key or SoC blacklist is justified by these reports.
+
+19. Samsung Galaxy S24+ (Exynos), Android 14: upstream reports high decode latency/stutter at 2560x1440/60, changing while screen recording is active. Comments contain conflicting software/workload workarounds and reports from older Exynos devices. No controlled result establishes an Exynos 2400 codec quirk or a reliable fix.
+    - Source: https://github.com/moonlight-stream/moonlight-android/issues/1370
+    - Pyrovision policy: none. The omx.exynos/c2.exynos vendor.rtc-ext-dec-low-latency.enable fallback remains.
+
+20. iQOO 12 Pro / Snapdragon 8 Gen 3, Android 14: an upstream report describes periodic rendered-FPS drops at 3200x1440/120 with AV1/HDR and balanced pacing, while incoming FPS remains steady. This does not establish a codec-specific decoder defect or an effective vendor key.
+    - Source: https://github.com/moonlight-stream/moonlight-android/issues/1371
+    - Counterexample to a blanket Snapdragon blacklist: the Xiaomi Pad 7 Pro / 8s Gen 3 corruption/freeze reporter later resolved their issue by replacing the router: https://github.com/moonlight-stream/moonlight-android/issues/1471#issuecomment-2816285963
+    - Pyrovision policy: none. The omx.qcom/c2.qti low-latency and picture-order retries remain capability-based.
+
+21. Snapdragon 8 Elite, Tensor G4/Pixel 9, newer Dimensity and Exynos revisions: no verified model-specific decoder workaround or reproducible decode measurement was established by the reachable upstream issues. Absence of evidence is not certification.
+    - Upstream issue searches: https://github.com/moonlight-stream/moonlight-android/issues?q=is%3Aissue+%228+Elite%22 and https://github.com/moonlight-stream/moonlight-android/issues?q=is%3Aissue+%22Tensor+G4%22
+    - Pyrovision policy: none. Standard low-latency capability selection, size/rate/profile checks and the vendor-option retry fallback stay; no SoC timings or new tuning keys.
+
+22. Xiaomi TV Stick MiTV-AYFR0, Android TV 14, c2.amlogic.hevc.decoder: a patched Moonlight build reports slideshow-like HEVC playback despite normal FPS statistics. Omitting setDecoderLowLatencyOptions() fixes the reported 1920x1080/60 Sunshine stream. configure() succeeds, so no configure fallback catches it.
+    - Source: https://github.com/Viktsolovevwork278/moonlight-android-hevc-fix/releases/tag/v1.0.0 (710e90e04b3c9f940d149e29f9b74fe737b42245; decoder change 44a3bb3677270af68996acb9047571757eb153d9); moonlight-android issues 1504 (S905X5/S905X5M: Xiaomi TV Box S 3rd Gen, Onn 4K Pro V2) and 1584 (S905Y4); Moonlight V+ issue 499 and PR 575; Artemis PR 603.
+    - Related firmware-specific evidence: https://github.com/sven253/artemis-moonlight-android-hevc-fix#hevc-low-latency-options reports KEY_LOW_LATENCY as problematic on Homatics Box 4K Pro V2 / S905X5M.
+    - HEVC RFI on the same Codec2 decoders goes with about a second of errored frames after an invalidation (Artemis PR 603: 14 in about 61 minutes) or a black screen (Moonlight V+ issue 249, PR 289); the Fire TV Cube 3 (OMX.amlogic.hevc, Fire OS 7) stops rendering seconds into a stream once the host may mark long-term references (Rubylight issue 73).
+    - Pyrovision policy (ca.pyrovision.tv.stream.AmlogicHevc, by decoder name only): c2.amlogic HEVC decoders outside Fire TV (the amazon.hardware.fire_tv feature) get neither KEY_LOW_LATENCY nor vendor.low-latency.enable; vdec-lowlatency, the operating rate/priority and the retries stay. omx.amlogic and every Fire TV keep the flags (erratum 17; the reports are Codec2 only). No Amlogic HEVC decoder gets RFI, since it isn't confirmed safe on any of them; that check comes before the low-latency shortcut that turned RFI on for decoders advertising FEATURE_LowLatency. H.264 and AV1 are unchanged. Not run on any Amlogic device: Pyrovision's TVs are MediaTek and MStar.
+
+23. Fire TV AFTNE4E43F (Xiaomi FX Mini LED, Android 11), MediaTek decoders, with KEY_LOW_LATENCY: the picture turns into "rainbow" garbage or blocks that the decoder never reports, until the next keyframe. First reported on 10-bit (HDR) AV1; later on AV1, HEVC and H.264 at 4K, H.264 in SDR too. It often starts on a large frame (stream start, a menu or scene change; 1.5-3.3 MB frames at 4K 160 Mbps) but also shows at 40 and 80 Mbps. It looks like blocky, smeared prediction and noisy bands that change every frame, after a clean picture.
+    - Source: Rubylight issue 56 (Nightjar 4.0.1, RX 9000-series GPU host, wired). Rainbows with every low-latency combination except KEY_LOW_LATENCY off, which costs 10-11 ms decode against 2-3 ms. With it off a 2026-11-05 test was clean on all three codecs at 16-20 ms in short runs. With it on and the host at amd_ltr_frames = 0, blocks came less often but didn't go away. Decode latency climbed from about 3 to about 20 ms and stayed there 10-15 s around the start of the artifacts (one test).
+    - Ruled out by the reporter: the MediaTek vendor keys, AV1 screen content tools, HDR10+ metadata, split-frame encoding, the input buffer, HDR alone and link capacity alone. Loss is neither ruled in nor out.
+    - Not established: why. Candidates are a decode overrun corrupting a reference without a report, long-term references and the deeper picture buffer of the low-latency mode, a low-latency bug with frames pipelined behind a large one, and slices at 4K. A TCL C6K (MT9689) shows no rainbows in about 50 AV1 HDR starts, so this is not a rule for every MediaTek decoder.
+    - Pyrovision policy: none yet. The Fire TV 4K Max (AFTKRT, MediaTek, OMX.MTK with low-latency=1 and vdec-lowlatency=1, c2.mtk HEVC RFI) has shown no rainbow. If it ever does (blocks or smears that end at a keyframe, on long 1080p60 HEVC sessions at the top Wi-Fi bitrate), compare with KEY_LOW_LATENCY off before porting Nightjar's model-gated safety net (KeyframeSafetyNet: a keyframe on a decode-latency climb).

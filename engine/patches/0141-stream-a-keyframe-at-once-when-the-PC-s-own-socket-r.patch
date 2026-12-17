@@ -1,0 +1,869 @@
+From a5f02894ea74d351f3f6eed8d134c27aee386570 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 16:09:33 +0000
+Subject: [PATCH 141/144] stream: a keyframe at once when the PC's own socket
+ refuses a frame
+
+Pyrovision (Phase 1, N3). When the socket refused part of a frame (a send error
+such as ENOBUFS, or a batch only partly accepted) the sender abandoned the rest
+of it and only logged "Video frame send aborted". The client learnt of the loss from
+the frames that followed, which reference the lost one and which it could not
+decode: it asked for a keyframe at the first whole frame after the loss, a frame
+and a round trip later, and showed a frozen picture meanwhile.
+
+Now (src/pyrovision_send_refusal.h) a refused batch says whether what got out
+still lets the client rebuild the frame: only when it was the frame's last FEC
+block and every data packet of it was sent. When it doesn't, the sender asks the
+encoder for a keyframe at once (session->video.idr_events, as 0042's backlog
+drop does) and leaves out the frames before it, which reference what was lost,
+so the client's next complete frame is the keyframe and it has no reason to ask.
+A keyframe already queued is used instead of a new one (also when it vanishes
+from a full queue: then one is asked); while one is awaited and hasn't come for
+500 ms it is asked again; after 2 s without one, frames go out again rather than
+never. The keyframes follow 0041's limits, kept apart from the client's
+requests: three at once, then, while refusals go on, one per 500 ms, a held one
+asked when its turn comes; a second without a refusal ends that. 0041's class
+counts requests, and here refusals pause while a keyframe is awaited (nothing
+else is sent), so the rule is kept in the recovery itself: a socket that refuses
+every frame gets two keyframes a second, not one per frame. PyroWave frames stand
+alone: a refused one costs that frame only, nothing is asked or left out.
+The keyframe the sender asks for itself is one, whoever asks: a refused frame,
+or 0042's backlog drop on a paced link (keyframe_asks_t). From the ask until a
+keyframe leaves the queue (at most 500 ms) neither asks again, since the encoder
+makes one keyframe per ask it sees and an ask can't be seen in the queue until
+its keyframe is encoded: a refusal and a backlog drop a frame apart made two.
+Rubylight's SendLossRecovery (RamazanKara, GPL-3.0) made the same change; their
+measurement: client keyframe requests 17 to 1, stall 97.7 to 88.4 ms (theirs,
+not ours).
+
+GET /api/stats gives each session's "send_refusals": frames (refused),
+keyframes_asked and frames_left_out; the warning (at most every 5 s) says what
+was done. TEST ONLY: PYROVISION_TEST_REFUSE_FRAME_EVERY=<n> in the engine's
+environment refuses the first batch of one frame in n per session (nothing of it
+is sent), logged at start; unset, nothing changes.
+
+A refused batch after a partial GSO or sendmmsg batch can count fewer packets
+sent than went out (the platform's send_batch reports none on a partial batch,
+linux/misc.cpp), so such a frame may get a keyframe it didn't need; never the
+other way round.
+
+Tests: test_component_pyrovision_send_refusal (which partial sends the client
+survives; an ask at once and the frames before the keyframe left out; a queued
+keyframe used, and asked for when it is gone; asked again every 500 ms and given
+up after 2 s; a socket refusing every frame for 10 s gets 20 to 23 keyframes; a
+quiet second ends the limit; one keyframe for a refusal and a backlog drop a
+frame apart, either way round; the test variable's values);
+regression_send_refusal_wiring (source check of videoSendThread: the refused
+batch's survival, the ask through the recovery except for PyroWave, the ask
+shared with 0042's backlog drop and ended by a keyframe leaving the queue, frames
+left out before anything is sent, the test refusal opt-in, /api/stats). On the
+test instance (coordinator, 2026-11-09): a refusal every 120 frames for 30 s gave
+12 refusals, 12 keyframes and 12 frames left out with the client streaming on;
+PyroWave 7 refusals, nothing asked or left out; every frame refused, 26
+keyframes in about 12 s.
+
+---
+ src/confighttp_pyrovision.cpp                 |   9 +-
+ src/pyrovision_send_refusal.h                 | 207 +++++++++++++++++
+ src/stream.cpp                                | 128 ++++++++++-
+ src/stream.h                                  |   5 +
+ tests/CMakeLists.txt                          |   4 +
+ tests/unit/test_pyrovision_send_refusal.cpp   | 215 ++++++++++++++++++
+ .../test_pyrovision_send_refusal_wiring.py    |  72 ++++++
+ 7 files changed, 635 insertions(+), 5 deletions(-)
+ create mode 100644 src/pyrovision_send_refusal.h
+ create mode 100644 tests/unit/test_pyrovision_send_refusal.cpp
+ create mode 100644 tests/unit/test_pyrovision_send_refusal_wiring.py
+
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index 675e1ac..40c74c9 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -247,7 +247,9 @@ namespace confighttp {
+    *          `blocks_lost` (reports naming a block that never arrived; each drops its frame),
+    *          frames that needed FEC and of those recovered, dropped (`frames_unrecoverable`) or,
+    *          on PyroWave, shown with holes (`frames_with_holes`), data packets missing and
+-   *          rebuilt, parity packets lost, and reports rejected or repeated.
++   *          rebuilt, parity packets lost, and reports rejected or repeated; and
++   *          `send_refusals`: frames the PC's own socket refused, the keyframes the sender asked
++   *          for at once, and the frames it left out before them.
+    * @param response The HTTP response object.
+    * @param request The HTTP request object.
+    *
+@@ -275,6 +277,11 @@ namespace confighttp {
+         {"frames_sent", info.host_latency.frames_sent},
+         {"host_latency_ms", latency_json(info.host_latency)},
+         {"fec", fec_json(info.fec_status)},
++        {"send_refusals", {
++          {"frames", info.refused_frames},
++          {"keyframes_asked", info.refusal_keyframes},
++          {"frames_left_out", info.refusal_frames_left_out},
++        }},
+       });
+     }
+     output_tree["encoder"] = video::active_encoder_name();
+diff --git a/src/pyrovision_send_refusal.h b/src/pyrovision_send_refusal.h
+new file mode 100644
+index 0000000..db0104a
+--- /dev/null
++++ b/src/pyrovision_send_refusal.h
+@@ -0,0 +1,207 @@
++/**
++ * @file src/pyrovision_send_refusal.h
++ * @brief Pyrovision: a keyframe at once when the PC's own socket refuses a frame.
++ *
++ * When sendmsg/sendmmsg (Windows: WSASendMsg) refuses part of a frame (a send error such as
++ * ENOBUFS, or a batch only partly accepted), the sender abandons the rest of that frame
++ * (stream.cpp, video_send_failed_t).
++ * Upstream only logged it: the client learnt of the loss from the frames that followed, which
++ * reference the lost one and which it could not decode, asked for a keyframe a frame and a
++ * round trip later, and saw a frozen picture meanwhile. Now the sender asks the encoder for a
++ * keyframe itself, at once, and leaves out the frames before it, which reference what was lost:
++ * the next frame the client completes is the keyframe, so it has no reason to ask (Rubylight's
++ * SendLossRecovery made the same change; their measurement: client keyframe requests 17 to 1).
++ *
++ * The keyframes asked this way follow 0041's limits (pyrovision_idr_limiter.h): the first
++ * storm_requests within storm_window at once, then, while the refusals go on, at most one per
++ * storm_interval, a held one asked when its turn comes; a second without a refusal ends that.
++ * So a socket that refuses every frame gets two keyframes a second, not one per frame. They are
++ * counted apart from the client's requests, which keep their own limiter (0041's class counts
++ * requests, and here the refusals pause while a keyframe is awaited, since nothing else is sent).
++ * PyroWave frames are all intra: a refused one costs that frame only, and nothing here applies.
++ *
++ * Send thread only (no locking).
++ */
++#pragma once
++
++#include "pyrovision_idr_limiter.h"
++
++#include <array>
++#include <charconv>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <string_view>
++
++namespace pyrovision_send_refusal {
++  using clock = pyrovision_idr::clock;
++  using namespace std::chrono_literals;
++
++  /// While a keyframe is awaited and none has come this long after the last ask, ask again
++  inline constexpr clock::duration ask_again_after = pyrovision_idr::storm_interval;
++  /// Awaiting this long without any keyframe taken from the queue (the encoder isn't making
++  /// them), frames are sent again rather than left out for good
++  inline constexpr clock::duration give_up_after = 2s;
++
++  /**
++   * Whether the client can still rebuild a frame whose send stopped part way: only when the
++   * frame's last FEC block was the one refused and what wasn't sent of it is within its parity.
++   * The sender sends nothing after a refusal, so an earlier block leaves the blocks after it unsent.
++   * @param last_block the refused block is the frame's last
++   * @param block_packets data and parity packets of the refused block
++   * @param block_data_packets its data packets
++   * @param block_packets_sent its packets the socket accepted
++   */
++  inline bool frame_survives(bool last_block, std::size_t block_packets, std::size_t block_data_packets, std::size_t block_packets_sent) {
++    return last_block && block_packets_sent <= block_packets && block_packets_sent >= block_data_packets;
++  }
++
++  /**
++   * The keyframe a session's sender asked the encoder for itself, for a refused frame or for
++   * 0042's dropped backlog: from the ask until a keyframe leaves the queue (at most
++   * ask_again_after), the keyframe coming repairs both, so neither asks again. The encoder
++   * makes one keyframe per ask it sees, and an ask can't be seen in the queue until the keyframe
++   * is encoded: two asks a frame apart made two keyframes.
++   */
++  class keyframe_asks_t {
++  public:
++    void asked(clock::time_point now) {
++      at_ = now;
++    }
++
++    /// A keyframe left the queue (it answers any ask before it)
++    void keyframe_taken() {
++      at_.reset();
++    }
++
++    bool outstanding(clock::time_point now) const {
++      return at_ && now - *at_ < ask_again_after;
++    }
++
++  private:
++    std::optional<clock::time_point> at_;
++  };
++
++  /// TEST ONLY: the engine's environment can make the socket "refuse" the first batch of every
++  /// n-th frame a session sends (the sender sends nothing of it), to see this recovery work
++  inline constexpr std::string_view test_env = "PYROVISION_TEST_REFUSE_FRAME_EVERY";
++  inline constexpr std::uint32_t test_max_every = 100000;
++
++  /// The test variable's value: a whole number from 1 (every frame) to test_max_every, else off
++  inline std::optional<std::uint32_t> test_refuse_every(const char *value) {
++    if (!value || !*value) {
++      return std::nullopt;
++    }
++    const std::string_view text {value};
++    std::uint32_t every = 0;
++    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), every);
++    if (ec != std::errc {} || end != text.data() + text.size() || every == 0 || every > test_max_every) {
++      return std::nullopt;
++    }
++    return every;
++  }
++
++  /// A session's recovery from refused frames
++  class recovery_t {
++  public:
++    /// What the sender does with a frame it took from its queue
++    struct pop_t {
++      bool skip = false;  ///< leave it out: a keyframe is awaited and this isn't one
++      bool ask = false;  ///< ask the encoder for a keyframe now
++      bool gave_up = false;  ///< no keyframe came for give_up_after: frames are sent again
++    };
++
++    /**
++     * A frame the client can't rebuild was refused at @p now.
++     * @param keyframe_queued a keyframe is already queued behind it (it repairs this loss)
++     * @return ask the encoder for a keyframe now
++     */
++    bool refused(clock::time_point now, bool keyframe_queued) {
++      if (limited_ && last_refusal_ && now - *last_refusal_ >= pyrovision_idr::storm_window) {
++        limited_ = false;  // a quiet second since the last refusal
++      }
++      last_refusal_ = now;
++      if (!awaiting_) {
++        awaiting_ = true;
++        awaiting_since_ = now;
++        asked_ = false;
++      }
++      if (keyframe_queued || !try_ask(now)) {
++        return false;
++      }
++      asked_ = true;
++      return true;
++    }
++
++    /**
++     * The sender took a frame from its queue at @p now.
++     * @param keyframe the frame is a keyframe
++     * @param keyframe_queued a keyframe is queued behind it
++     */
++    pop_t popped(clock::time_point now, bool keyframe, bool keyframe_queued) {
++      if (!awaiting_) {
++        return {};
++      }
++      if (keyframe) {
++        awaiting_ = false;
++        return {};
++      }
++      if (now - awaiting_since_ >= give_up_after) {
++        awaiting_ = false;
++        return {false, false, true};
++      }
++      pop_t result {true, false, false};
++      if (keyframe_queued) {
++        return result;
++      }
++      if (!asked_) {
++        // Held for its turn, or the keyframe that was queued is gone (a full queue clears itself)
++        result.ask = asked_ = try_ask(now);
++      } else if (now - *last_ask_ >= ask_again_after) {
++        // Asked and not answered: ask again, at most two a second
++        record_ask(now);
++        result.ask = true;
++      }
++      return result;
++    }
++
++    /// A refused frame's keyframe hasn't been sent yet
++    bool awaiting() const {
++      return awaiting_;
++    }
++
++  private:
++    bool try_ask(clock::time_point now) {
++      if (!limited_) {
++        std::size_t recent = 0;
++        for (std::size_t i = 0; i < asks_; ++i) {
++          recent += now - recent_[i] < pyrovision_idr::storm_window;
++        }
++        limited_ = recent >= pyrovision_idr::storm_requests;
++      }
++      if (limited_ && last_ask_ && now - *last_ask_ < pyrovision_idr::storm_interval) {
++        return false;  // held: popped() asks when its turn comes
++      }
++      record_ask(now);
++      return true;
++    }
++
++    void record_ask(clock::time_point now) {
++      recent_[next_] = now;
++      next_ = (next_ + 1) % recent_.size();
++      asks_ = asks_ < recent_.size() ? asks_ + 1 : asks_;
++      last_ask_ = now;
++    }
++
++    std::array<clock::time_point, pyrovision_idr::storm_requests> recent_ {};  ///< the last asks, a ring
++    std::size_t next_ = 0;
++    std::size_t asks_ = 0;
++    std::optional<clock::time_point> last_ask_;
++    std::optional<clock::time_point> last_refusal_;
++    bool limited_ = false;  ///< storm_requests asks within storm_window: one per storm_interval
++    bool awaiting_ = false;
++    bool asked_ = false;  ///< a keyframe was asked since awaiting_ began
++    clock::time_point awaiting_since_ {};
++  };
++}  // namespace pyrovision_send_refusal
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 76f599e..d38d4f2 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -62,6 +62,7 @@ extern "C" {
+ #include "pyrovision_fec_status.h"
+ #include "pyrovision_idr_limiter.h"
+ #include "pyrovision_link_pacing.h"
++#include "pyrovision_send_refusal.h"
+ #include "pyrovision_session_hook.h"
+ #include "remote_display_topology.h"
+ #include "rtsp.h"
+@@ -801,6 +802,11 @@ namespace stream {
+       std::atomic<std::uint32_t> idr_requests {0};
+       std::atomic<std::uint32_t> invalidate_ref_count {0};
+       std::atomic<std::int64_t> client_reported_losses {0};
++      /// Pyrovision (pyrovision_send_refusal.h): frames the PC's socket refused, keyframes the
++      /// sender asked for them, and frames it left out before those keyframes
++      std::atomic<std::uint64_t> refused_frames {0};
++      std::atomic<std::uint64_t> refusal_keyframes {0};
++      std::atomic<std::uint64_t> refusal_frames_left_out {0};
+       std::atomic<std::uint16_t> last_encode_latency_us10 {0};  // in 1/10 ms units
+       std::atomic<std::int64_t> last_frame_index {0};
+       std::chrono::steady_clock::time_point start_time {std::chrono::steady_clock::now()};
+@@ -1055,6 +1061,9 @@ namespace stream {
+       info.idr_requests = session->stats.idr_requests.load(std::memory_order_relaxed);
+       info.invalidate_ref_count = session->stats.invalidate_ref_count.load(std::memory_order_relaxed);
+       info.client_reported_losses = session->stats.client_reported_losses.load(std::memory_order_relaxed);
++      info.refused_frames = session->stats.refused_frames.load(std::memory_order_relaxed);
++      info.refusal_keyframes = session->stats.refusal_keyframes.load(std::memory_order_relaxed);
++      info.refusal_frames_left_out = session->stats.refusal_frames_left_out.load(std::memory_order_relaxed);
+       {
+         std::lock_guard lg {session->fec_status_mutex};
+         info.fec_status = session->fec_status.counters();
+@@ -2436,6 +2445,34 @@ namespace stream {
+       bool cancelled;
+       unsigned block;
+       std::size_t packets_accepted;
++      /// Pyrovision: what was sent of the frame is enough for the client to rebuild it
++      bool frame_survives = false;
++    };
++    // Pyrovision: a session's sender state (each session has its own sender, 0025)
++    struct pyro_sender_t {
++      /// pyrovision_send_refusal.h: a refused frame's keyframe, asked at once
++      pyrovision_send_refusal::recovery_t recovery;
++      /// The keyframe the sender asked for itself (a refused frame's or 0042's backlog's), until
++      /// one leaves the queue: neither asks again while it is coming
++      pyrovision_send_refusal::keyframe_asks_t keyframe_asks;
++      std::uint64_t frames = 0;  ///< frames popped, for the test refusals
++      std::uint64_t left_out_since_log = 0;
++    };
++    std::unordered_map<session_t *, pyro_sender_t> pyro_sender_by_session;
++    const auto test_refuse_every = pyrovision_send_refusal::test_refuse_every(std::getenv(pyrovision_send_refusal::test_env.data()));
++    if (test_refuse_every) {
++      BOOST_LOG(warning) << "Pyrovision: TEST ONLY the socket refuses the first batch of "sv
++                         << (*test_refuse_every == 1 ? "every frame"s : "one frame in "s + std::to_string(*test_refuse_every))
++                         << " ("sv << pyrovision_send_refusal::test_env << ')';
++    }
++    // A refused frame and those after it reference what the client lost: whether a keyframe is
++    // already waiting in the queue
++    const auto keyframe_queued = [&packets] {
++      return packets->locked([](std::vector<video::packet_t> &queue) {
++        return std::any_of(queue.begin(), queue.end(), [](const video::packet_t &queued) {
++          return queued && queued->is_idr();
++        });
++      });
+     };
+ 
+     crypto::aes_t iv(12);
+@@ -2519,6 +2556,18 @@ namespace stream {
+         ).first;
+       }
+       auto &wire_timeline_state = wire_state_it->second;
++      // Pyrovision: this session's sender state (pyro_sender_t)
++      auto pyro_sender_it = pyro_sender_by_session.find(session);
++      if (pyro_sender_it == pyro_sender_by_session.end()) {
++        if (pyro_sender_by_session.size() >= 16) {
++          pyro_sender_by_session.erase(pyro_sender_by_session.begin());
++        }
++        pyro_sender_it = pyro_sender_by_session.emplace(session, pyro_sender_t {}).first;
++      }
++      auto &pyro_sender = pyro_sender_it->second;
++      if (!packet->decoder_nudge) {
++        ++pyro_sender.frames;
++      }
+ 
+       // Pyrovision link pacing (0042): on a paced link the queue can fall behind (a keyframe
+       // takes several frame intervals). The mail queue clears itself, every frame, when 32 are
+@@ -2559,8 +2608,10 @@ namespace stream {
+           // requests (0041): an ask far above the link would otherwise make every few frames
+           // a keyframe. Until it comes the frames are skipped (they reference what was dropped).
+           if (wire_timeline_state.awaiting_idr && !idr_pending && session->video.idr_events &&
+-              packet_pop_timestamp - wire_timeline_state.last_backlog_idr >= pyrovision_idr::storm_interval) {
++              packet_pop_timestamp - wire_timeline_state.last_backlog_idr >= pyrovision_idr::storm_interval &&
++              !pyro_sender.keyframe_asks.outstanding(packet_pop_timestamp)) {
+             wire_timeline_state.last_backlog_idr = packet_pop_timestamp;
++            pyro_sender.keyframe_asks.asked(packet_pop_timestamp);
+             session->video.idr_events->raise(true);
+           }
+           if (packet_pop_timestamp - wire_timeline_state.last_backlog_log >= 1s) {
+@@ -2573,6 +2624,35 @@ namespace stream {
+           continue;
+         }
+       }
++
++      // Pyrovision (pyrovision_send_refusal.h): a keyframe leaving the queue answers the one the
++      // sender asked for itself, whatever for
++      if (packet->is_idr()) {
++        pyro_sender.keyframe_asks.keyframe_taken();
++      }
++      // After a frame the socket refused, the frames before the keyframe asked for it reference
++      // what the client lost; leave them out, so the next frame the client completes is that
++      // keyframe. PyroWave frames stand alone.
++      if (pyro_sender.recovery.awaiting()) {
++        const bool popped_idr = packet->is_idr();
++        const bool keyframe_coming = !popped_idr && (pyro_sender.keyframe_asks.outstanding(packet_pop_timestamp) || keyframe_queued());
++        const auto pop = pyro_sender.recovery.popped(packet_pop_timestamp, popped_idr, keyframe_coming);
++        if (pop.ask && session->video.idr_events) {
++          pyro_sender.keyframe_asks.asked(packet_pop_timestamp);
++          session->video.idr_events->raise(true);
++          session->stats.refusal_keyframes.fetch_add(1, std::memory_order_relaxed);
++        }
++        if (pop.gave_up) {
++          BOOST_LOG(warning) << "Video send: no keyframe came "sv
++                             << std::chrono::duration_cast<std::chrono::milliseconds>(pyrovision_send_refusal::give_up_after).count()
++                             << " ms after a refused frame; sending the frames that follow again"sv;
++        }
++        if (pop.skip) {
++          ++pyro_sender.left_out_since_log;
++          session->stats.refusal_frames_left_out.fetch_add(1, std::memory_order_relaxed);
++          continue;
++        }
++      }
+       packet_queue_latency_logger.collect_and_log(std::chrono::duration<double, std::milli>(packet_pop_timestamp - packet->packet_enqueue_timestamp).count());
+       if (packet->frame_timestamp && !packet->decoder_nudge) {
+         if (last_frame_timestamp) {
+@@ -3113,11 +3193,17 @@ namespace stream {
+               if (!burst_first_send) {
+                 burst_first_send = send_start;
+               }
++              // TEST ONLY (pyrovision_send_refusal::test_env): this batch is refused, nothing sent
++              const bool test_refused = test_refuse_every && blockIndex == 0 && next_shard_to_send == 0 &&
++                                        !decoder_nudge && pyro_sender.frames % *test_refuse_every == 0;
+               const auto send_result = send_video_batch(
+                 current_batch_size,
+                 batch_info.allow_fallback,
+-                [&] { return platf::send_batch(batch_info); },
++                [&] { return !test_refused && platf::send_batch(batch_info); },
+                 [&](std::size_t y) {
++                  if (test_refused) {
++                    return false;
++                  }
+                   auto send_info = platf::send_info_t {
+                     shards.prefix(next_shard_to_send + y),
+                     shards.prefixsize,
+@@ -3142,7 +3228,19 @@ namespace stream {
+               ratecontrol_next_frame_start = ratecontrol_frame_start +
+                                              frame_pacing_delay(ratecontrol_frame_packets_sent);
+               if (!send_result.sent) {
+-                throw video_send_failed_t {send_result.cancelled, unsigned(blockIndex), send_result.packets_accepted};
++                // Pyrovision: nothing more of the frame is sent; the client can still rebuild it
++                // only when this was its last block and what got out holds every data packet
++                throw video_send_failed_t {
++                  send_result.cancelled,
++                  unsigned(blockIndex),
++                  send_result.packets_accepted,
++                  pyrovision_send_refusal::frame_survives(
++                    std::size_t(blockIndex) + 1 == fec_blocks_needed,
++                    shards.size(),
++                    shards.data_shards,
++                    next_shard_to_send + send_result.packets_accepted
++                  ),
++                };
+               }
+               frame_send_batch_latency_logger.second_point_now_and_log();
+               burst_last_return = std::chrono::steady_clock::now();
+@@ -3360,12 +3458,34 @@ namespace stream {
+         if (!e.cancelled) {
+           ++failed_video_frames;
+           const auto now = std::chrono::steady_clock::now();
++          session->stats.refused_frames.fetch_add(1, std::memory_order_relaxed);
++          // Pyrovision (pyrovision_send_refusal.h): the client can't decode this frame or the
++          // ones after it until a keyframe; ask for one now instead of waiting for its request
++          std::string_view recovery = "the client can rebuild it"sv;
++          if (session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT) {
++            recovery = "PyroWave: the next frame stands alone"sv;
++          } else if (!e.frame_survives && session->video.idr_events) {
++            // A keyframe already queued, or already asked for (here or by 0042's backlog drop),
++            // repairs this frame too: asking again would only add a second keyframe a frame later
++            const bool coming = pyro_sender.keyframe_asks.outstanding(now) || keyframe_queued();
++            if (pyro_sender.recovery.refused(now, coming)) {
++              recovery = "keyframe asked"sv;
++              pyro_sender.keyframe_asks.asked(now);
++              session->video.idr_events->raise(true);
++              session->stats.refusal_keyframes.fetch_add(1, std::memory_order_relaxed);
++            } else {
++              recovery = coming ? "a keyframe is already coming"sv : "keyframe held to two a second"sv;
++            }
++          }
+           if (now >= next_send_failure_log) {
+             BOOST_LOG(warning) << "Video frame send aborted: frame="sv << packet->frame_index()
+                                << "; block="sv << e.block
+                                << "; packets accepted in failed batch="sv << e.packets_accepted
+-                               << "; failed frames since previous report="sv << failed_video_frames;
++                               << "; failed frames since previous report="sv << failed_video_frames
++                               << "; "sv << recovery
++                               << "; frames left out for keyframes since previous report="sv << pyro_sender.left_out_since_log;
+             failed_video_frames = 0;
++            pyro_sender.left_out_since_log = 0;
+             next_send_failure_log = now + 5s;
+           }
+         }
+diff --git a/src/stream.h b/src/stream.h
+index dd16c01..b21c910 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -188,6 +188,11 @@ namespace stream {
+     std::int64_t client_reported_losses;
+     /// Pyrovision: the client's FEC reports (0x5502) since the session started
+     pyrovision_fec_status::counters_t fec_status;
++    /// Pyrovision: frames the PC's socket refused, keyframes the sender asked for them at once,
++    /// and frames it left out before those keyframes (pyrovision_send_refusal.h)
++    std::uint64_t refused_frames;
++    std::uint64_t refusal_keyframes;
++    std::uint64_t refusal_frames_left_out;
+     double encode_latency_ms;  // last frame encode latency in ms
+     std::int64_t last_frame_index;
+     double uptime_seconds;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index c22cd20..c602a8b 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -952,6 +952,7 @@ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOUR
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_idr_limiter TEST_SOURCE unit/test_pyrovision_idr_limiter.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_fec_status TEST_SOURCE unit/test_pyrovision_fec_status.cpp)
++sunshine_register_component(NAME test_component_pyrovision_send_refusal TEST_SOURCE unit/test_pyrovision_send_refusal.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_session_end TEST_SOURCE unit/test_pyrovision_session_end.cpp)
+@@ -1427,6 +1428,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: the client's FEC report (0x5502) is counted and shown in /api/stats
+     add_test(NAME regression_fec_status_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_fec_status_wiring.py")
++    # Pyrovision: a keyframe at once when the PC's own socket refuses a frame
++    add_test(NAME regression_send_refusal_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_send_refusal_wiring.py")
+     # Pyrovision: a stream the PC ends tells its client so before it disconnects
+     add_test(NAME regression_host_end_termination
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_host_end_termination.py")
+diff --git a/tests/unit/test_pyrovision_send_refusal.cpp b/tests/unit/test_pyrovision_send_refusal.cpp
+new file mode 100644
+index 0000000..32099c8
+--- /dev/null
++++ b/tests/unit/test_pyrovision_send_refusal.cpp
+@@ -0,0 +1,215 @@
++/**
++ * @file tests/unit/test_pyrovision_send_refusal.cpp
++ * @brief Pyrovision: a keyframe at once when the PC's own socket refuses a frame.
++ */
++#include "src/pyrovision_send_refusal.h"
++
++#include <gtest/gtest.h>
++
++namespace {
++  using namespace std::chrono_literals;
++  using pyrovision_send_refusal::clock;
++  using pyrovision_send_refusal::frame_survives;
++  using pyrovision_send_refusal::recovery_t;
++
++  const clock::time_point t0 {};
++  constexpr auto frame = 16667us;  // 60 fps
++}  // namespace
++
++TEST(PyrovisionSendRefusal, AFrameSurvivesOnlyWhenWhatWasntSentIsParityOfItsLastBlock) {
++  // 100 data and 20 parity packets in the frame's last block
++  EXPECT_TRUE(frame_survives(true, 120, 100, 120));  // nothing lost (a refusal can't be this, but)
++  EXPECT_TRUE(frame_survives(true, 120, 100, 100));  // only parity unsent: every data packet arrives
++  EXPECT_TRUE(frame_survives(true, 120, 100, 110));
++  EXPECT_FALSE(frame_survives(true, 120, 100, 99));  // one data packet short
++  EXPECT_FALSE(frame_survives(true, 120, 100, 0));  // refused from its first packet
++  // An earlier block: the blocks after it are never sent
++  EXPECT_FALSE(frame_survives(false, 120, 100, 120));
++  EXPECT_FALSE(frame_survives(false, 120, 100, 100));
++  // No parity (PyroWave detail, over-size frames): every data packet is needed
++  EXPECT_TRUE(frame_survives(true, 50, 50, 50));
++  EXPECT_FALSE(frame_survives(true, 50, 50, 49));
++}
++
++TEST(PyrovisionSendRefusal, ARefusalAsksForAKeyframeAtOnceAndLeavesOutTheFramesBeforeIt) {
++  recovery_t recovery;
++  EXPECT_FALSE(recovery.awaiting());
++  EXPECT_EQ(recovery.popped(t0, false, false).skip, false);  // nothing refused: frames go out
++
++  EXPECT_TRUE(recovery.refused(t0, false));
++  EXPECT_TRUE(recovery.awaiting());
++  // The P-frames already encoded reference the lost one: left out, no second ask
++  for (int i = 1; i <= 3; ++i) {
++    const auto pop = recovery.popped(t0 + i * frame, false, false);
++    EXPECT_TRUE(pop.skip) << i;
++    EXPECT_FALSE(pop.ask) << i;
++  }
++  // The keyframe goes out and ends the wait
++  const auto key = recovery.popped(t0 + 4 * frame, true, false);
++  EXPECT_FALSE(key.skip);
++  EXPECT_FALSE(recovery.awaiting());
++  EXPECT_FALSE(recovery.popped(t0 + 5 * frame, false, false).skip);
++}
++
++TEST(PyrovisionSendRefusal, AKeyframeAlreadyQueuedRepairsTheLossWithoutAnotherAsk) {
++  recovery_t recovery;
++  EXPECT_FALSE(recovery.refused(t0, true));
++  EXPECT_TRUE(recovery.awaiting());
++  // What is before the queued keyframe is left out, and nothing is asked
++  const auto pop = recovery.popped(t0 + frame, false, true);
++  EXPECT_TRUE(pop.skip);
++  EXPECT_FALSE(pop.ask);
++  EXPECT_FALSE(recovery.popped(t0 + 2 * frame, true, false).skip);
++  EXPECT_FALSE(recovery.awaiting());
++
++  // The queued keyframe is gone before it was sent (a full queue clears itself): asked at once
++  EXPECT_FALSE(recovery.refused(t0 + 1s, true));
++  const auto gone = recovery.popped(t0 + 1s + frame, false, false);
++  EXPECT_TRUE(gone.skip);
++  EXPECT_TRUE(gone.ask);
++  EXPECT_FALSE(recovery.popped(t0 + 1s + 2 * frame, false, false).ask);
++  EXPECT_FALSE(recovery.popped(t0 + 1s + 3 * frame, true, false).skip);
++}
++
++TEST(PyrovisionSendRefusal, AKeyframeThatDoesntComeIsAskedForAgainThenGivenUp) {
++  recovery_t recovery;
++  EXPECT_TRUE(recovery.refused(t0, false));
++  int asks = 1;
++  bool gave_up = false;
++  clock::time_point t = t0;
++  for (int i = 1; i < 200 && !gave_up; ++i) {
++    t = t0 + i * frame;
++    const auto pop = recovery.popped(t, false, false);
++    asks += pop.ask;
++    gave_up = pop.gave_up;
++    if (!gave_up) {
++      EXPECT_TRUE(pop.skip) << i;
++    }
++  }
++  // Asked again every 500 ms (at 0.5, 1.0 and 1.5 s), and after 2 s without a keyframe the
++  // frames go out again rather than never
++  EXPECT_TRUE(gave_up);
++  EXPECT_GE(t - t0, 2s);
++  EXPECT_LT(t - t0, 2s + frame);
++  EXPECT_EQ(asks, 4);
++  EXPECT_FALSE(recovery.awaiting());
++  EXPECT_FALSE(recovery.popped(t + frame, false, false).skip);
++}
++
++TEST(PyrovisionSendRefusal, ASocketThatRefusesEveryFrameGetsTwoKeyframesASecond) {
++  // Every frame popped is refused: only keyframes are sent while one is awaited, so each
++  // keyframe is refused in turn. 0041's limit: three at once, then one per 500 ms.
++  recovery_t recovery;
++  int asks = 0;
++  bool keyframe_coming = false;
++  for (auto t = t0; t < t0 + 10s; t += frame) {
++    // The encoder answers an ask with the next frame
++    const bool keyframe = keyframe_coming;
++    keyframe_coming = false;
++    const auto pop = recovery.popped(t, keyframe, false);
++    if (pop.ask) {
++      ++asks;
++      keyframe_coming = true;
++    }
++    if (pop.skip) {
++      continue;
++    }
++    if (recovery.refused(t, false)) {
++      ++asks;
++      keyframe_coming = true;
++    }
++  }
++  EXPECT_GE(asks, 20);
++  EXPECT_LE(asks, 23);
++}
++
++TEST(PyrovisionSendRefusal, OccasionalRefusalsAreEachRepairedAtOnce) {
++  recovery_t recovery;
++  for (int i = 0; i < 10; ++i) {
++    const auto t = t0 + i * 2s;
++    EXPECT_TRUE(recovery.refused(t, false)) << i;
++    EXPECT_TRUE(recovery.popped(t + frame, false, false).skip);
++    EXPECT_FALSE(recovery.popped(t + 2 * frame, true, false).skip);
++  }
++}
++
++TEST(PyrovisionSendRefusal, AQuietSecondEndsTheLimit) {
++  // The socket refuses every frame for 3 s, then nothing until one refusal at 6 s
++  recovery_t recovery;
++  int asks = 0;
++  bool keyframe_coming = false;
++  clock::time_point last_ask {};
++  for (auto t = t0; t < t0 + 3s; t += frame) {
++    const bool keyframe = keyframe_coming;
++    keyframe_coming = false;
++    const auto pop = recovery.popped(t, keyframe, false);
++    if (pop.ask) {
++      ++asks;
++      keyframe_coming = true;
++      last_ask = t;
++    }
++    if (!pop.skip && recovery.refused(t, false)) {
++      ++asks;
++      keyframe_coming = true;
++      last_ask = t;
++    }
++  }
++  EXPECT_GE(asks, 7);
++  EXPECT_LE(asks, 9);
++  // The last keyframe asked goes out
++  EXPECT_FALSE(recovery.popped(last_ask + frame, true, false).skip);
++  EXPECT_FALSE(recovery.awaiting());
++  // A lone refusal later is repaired at once, not held for the storm's interval
++  EXPECT_TRUE(recovery.refused(t0 + 6s, false));
++  EXPECT_TRUE(recovery.popped(t0 + 6s + frame, false, false).skip);
++  EXPECT_FALSE(recovery.popped(t0 + 6s + 2 * frame, true, false).skip);
++  EXPECT_TRUE(recovery.refused(t0 + 6s + 3 * frame, false));
++}
++
++TEST(PyrovisionSendRefusal, TheTestVariableTakesAWholeNumberOnly) {
++  using pyrovision_send_refusal::test_refuse_every;
++  EXPECT_EQ(test_refuse_every("1"), 1u);
++  EXPECT_EQ(test_refuse_every("120"), 120u);
++  EXPECT_EQ(test_refuse_every("100000"), 100000u);
++  EXPECT_FALSE(test_refuse_every(nullptr));
++  EXPECT_FALSE(test_refuse_every(""));
++  EXPECT_FALSE(test_refuse_every("0"));
++  EXPECT_FALSE(test_refuse_every("100001"));
++  EXPECT_FALSE(test_refuse_every("-5"));
++  EXPECT_FALSE(test_refuse_every("12x"));
++  EXPECT_FALSE(test_refuse_every(" 12"));
++}
++
++TEST(PyrovisionSendRefusal, AKeyframeAskedForAnotherReasonServesARefusalAndTheOtherWayRound) {
++  using pyrovision_send_refusal::keyframe_asks_t;
++  // As stream.cpp: an ask from either path is outstanding until a keyframe leaves the queue, and
++  // a refusal or 0042's backlog drop seeing one outstanding asks nothing
++  keyframe_asks_t asks;
++  recovery_t recovery;
++  EXPECT_FALSE(asks.outstanding(t0));
++
++  // A refused frame asks; one frame later 0042 drops a backlog: no second keyframe
++  EXPECT_TRUE(recovery.refused(t0, asks.outstanding(t0)));
++  asks.asked(t0);
++  EXPECT_TRUE(asks.outstanding(t0 + frame));  // 0042's raise condition is false
++  // The frames before the keyframe are left out without another ask
++  const auto pop = recovery.popped(t0 + 2 * frame, false, asks.outstanding(t0 + 2 * frame));
++  EXPECT_TRUE(pop.skip);
++  EXPECT_FALSE(pop.ask);
++  // The keyframe leaves: nothing is outstanding any more
++  asks.keyframe_taken();
++  EXPECT_FALSE(recovery.popped(t0 + 3 * frame, true, false).skip);
++  EXPECT_FALSE(asks.outstanding(t0 + 3 * frame));
++
++  // 0042 asks first; a frame refused before the keyframe comes is repaired by it
++  asks.asked(t0 + 1s);
++  EXPECT_FALSE(recovery.refused(t0 + 1s + frame, asks.outstanding(t0 + 1s + frame)));
++  EXPECT_TRUE(recovery.awaiting());
++  const auto waiting = recovery.popped(t0 + 1s + 2 * frame, false, asks.outstanding(t0 + 1s + 2 * frame));
++  EXPECT_TRUE(waiting.skip);
++  EXPECT_FALSE(waiting.ask);
++  // A keyframe that doesn't come: once the ask is ask_again_after old, the refusal asks itself
++  const auto late = t0 + 1s + pyrovision_send_refusal::ask_again_after;
++  EXPECT_FALSE(asks.outstanding(late));
++  EXPECT_TRUE(recovery.popped(late, false, asks.outstanding(late)).ask);
++}
+diff --git a/tests/unit/test_pyrovision_send_refusal_wiring.py b/tests/unit/test_pyrovision_send_refusal_wiring.py
+new file mode 100644
+index 0000000..9543475
+--- /dev/null
++++ b/tests/unit/test_pyrovision_send_refusal_wiring.py
+@@ -0,0 +1,72 @@
++#!/usr/bin/env python3
++"""Pyrovision: a keyframe at once when the PC's own socket refuses a frame (stream.cpp wiring).
++
++Source checks (videoSendThread is not built into a unit test; the rules are in
++test_component_pyrovision_send_refusal):
++- A refused batch says whether what got out of the frame still lets the client rebuild it.
++- A refused frame the client can't rebuild asks the session's encoder for a keyframe through the
++  session's recovery (0041's limits), except for PyroWave, whose frames stand alone.
++- While that keyframe is awaited the sender leaves out the frames before it, and asks again or
++  gives up as the recovery says.
++- GET /api/stats gives the counters as "send_refusals".
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++stream = read("src/stream.cpp")
++sender = body(stream, "void videoSendThread(", "void audioBroadcastThread(")
++check("pyrovision_send_refusal::frame_survives(" in body(sender, "if (!send_result.sent) {", "frame_send_batch_latency_logger.second_point_now_and_log();"),
++      "stream.cpp: a refused batch carries whether the client can still rebuild the frame")
++refused = body(sender, "} catch (const video_send_failed_t &e) {", "} catch (const std::exception &e) {")
++check("if (!e.cancelled) {" in refused, "stream.cpp: a cancelled send (the stream is ending) asks for nothing")
++check("pyrowave::protocol::BITSTREAM_FORMAT" in refused, "stream.cpp: PyroWave frames ask for no keyframe")
++ask = body(refused, "} else if (!e.frame_survives && session->video.idr_events) {", "if (now >= next_send_failure_log) {")
++check("pyro_sender.recovery.refused(now, coming)" in ask and "session->video.idr_events->raise(true);" in ask,
++      "stream.cpp: a frame the client can't rebuild asks the encoder for a keyframe through the recovery")
++check("pyro_sender.keyframe_asks.outstanding(now)" in ask and "pyro_sender.keyframe_asks.asked(now);" in ask,
++      "stream.cpp: a refusal asks nothing while a keyframe the sender asked for is coming, and records its own ask")
++# 0042's backlog drop and the refusal share the sender's one keyframe ask
++backlog = body(sender, "Restart from a keyframe, asked at most once per 500 ms", "if (packet_pop_timestamp - wire_timeline_state.last_backlog_log >= 1s) {")
++check("!pyro_sender.keyframe_asks.outstanding(packet_pop_timestamp)" in backlog and
++      "pyro_sender.keyframe_asks.asked(packet_pop_timestamp);" in backlog,
++      "stream.cpp: 0042's backlog drop asks nothing while a refusal's keyframe is coming, and records its own ask")
++taken = body(sender, "if (packet->is_idr()) {\n        pyro_sender.keyframe_asks.keyframe_taken();", "if (pyro_sender.recovery.awaiting()) {")
++check(taken != "", "stream.cpp: a keyframe leaving the queue ends the outstanding ask")
++popped = body(sender, "if (pyro_sender.recovery.awaiting()) {", "packet_queue_latency_logger.collect_and_log(")
++check("pyro_sender.recovery.popped(packet_pop_timestamp, popped_idr, keyframe_coming)" in popped and
++      "pyro_sender.keyframe_asks.outstanding(packet_pop_timestamp)" in popped and "session->video.idr_events->raise(true);" in popped and
++      "continue;" in popped, "stream.cpp: while a keyframe is awaited the frames before it are left out, and asked again")
++check(sender.find("if (pyro_sender.recovery.awaiting()) {") < sender.find("try {"),
++      "stream.cpp: frames are left out before anything of them is sent")
++# The test variable is off unless set, and refuses only a frame's first batch
++check("pyrovision_send_refusal::test_refuse_every(std::getenv(" in sender and
++      "blockIndex == 0 && next_shard_to_send == 0" in sender, "stream.cpp: the test refusal is opt-in and refuses a first batch")
++
++api = read("src/confighttp_pyrovision.cpp")
++stats = body(api, "void getStats(", "void getPendingPairings(")
++check('{"send_refusals", {' in stats, "confighttp_pyrovision.cpp: /api/stats gives each session's send_refusals")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+-- 
+2.56.0
+

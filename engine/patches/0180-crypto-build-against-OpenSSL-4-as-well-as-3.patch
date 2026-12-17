@@ -1,0 +1,91 @@
+From 8886d1ce3f2bc41261cf806df741fd3111cf16ff Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 11:52:02 +0000
+Subject: [PATCH] crypto: build against OpenSSL 4 as well as 3
+
+Pyrovision (patch 0180; README row 0180). Arch moved to OpenSSL 4.1
+(libssl.so.4), where ASN1_STRING is opaque and X509_get_subject_name()
+returns a const name, and the engine stopped compiling. The Windows build
+(MSYS2's OpenSSL 3) takes the same code as before 4.1:
+- crypto::signature() reads the signature through ASN1_STRING_get0_data()
+  and its length instead of the struct's data and length: on OpenSSL 4.1
+  and later ASN1_STRING_get_length() (4.1 deprecates ASN1_STRING_length()),
+  before it ASN1_STRING_length().
+- crypto::gen_creds() builds the CN name with X509_NAME_new() and sets it
+  as subject and issuer (both setters copy it; the name is freed after),
+  instead of adding the entry to the certificate's own subject name.
+- test_pairing_recovery's certificate fixture does the same.
+The certificates are the same as before: version 3, a random 159-bit
+serial, 20 years, CN as subject and issuer, signed with SHA-256.
+---
+ src/crypto.cpp                       | 19 +++++++++++++++----
+ tests/unit/test_pairing_recovery.cpp |  8 +++++---
+ 2 files changed, 20 insertions(+), 7 deletions(-)
+
+diff --git a/src/crypto.cpp b/src/crypto.cpp
+index 3cf4f11..55a6824 100644
+--- a/src/crypto.cpp
++++ b/src/crypto.cpp
+@@ -11,6 +11,7 @@
+ 
+ namespace crypto {
+   using asn1_string_t = util::safe_ptr<ASN1_STRING, ASN1_STRING_free>;
++  using x509_name_t = util::safe_ptr<X509_NAME, X509_NAME_free>;
+ 
+   cert_chain_t::cert_chain_t():
+       _certs {},
+@@ -411,7 +412,14 @@ namespace crypto {
+       return {};
+     }
+ 
+-    return {(const char *) asn1->data, (std::size_t) asn1->length};
++    // ASN1_STRING is opaque in OpenSSL 4: read it through its accessors. ASN1_STRING_get_length()
++    // is new in 4.1, which deprecates ASN1_STRING_length()
++#if OPENSSL_VERSION_NUMBER >= 0x40100000L
++    const auto length = ASN1_STRING_get_length(asn1);
++#else
++    const auto length = ASN1_STRING_length(asn1);
++#endif
++    return {(const char *) ASN1_STRING_get0_data(asn1), (std::size_t) length};
+   }
+ 
+   std::string_view signature(const x509_t &x) {
+@@ -485,10 +493,13 @@ namespace crypto {
+ 
+     X509_set_pubkey(x509.get(), pkey.get());
+ 
+-    auto name = X509_get_subject_name(x509.get());
+-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const std::uint8_t *) cn.data(), (int) cn.size(), -1, 0);
++    // X509_get_subject_name() returns a const name in OpenSSL 4: build the name on its own and
++    // set it as subject and issuer (both setters copy it)
++    x509_name_t name {X509_NAME_new()};
++    X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC, (const std::uint8_t *) cn.data(), (int) cn.size(), -1, 0);
+ 
+-    X509_set_issuer_name(x509.get(), name);
++    X509_set_subject_name(x509.get(), name.get());
++    X509_set_issuer_name(x509.get(), name.get());
+     X509_sign(x509.get(), pkey.get(), EVP_sha256());
+ 
+     return {pem(x509), pem(pkey)};
+diff --git a/tests/unit/test_pairing_recovery.cpp b/tests/unit/test_pairing_recovery.cpp
+index dcd048f..db7cdba 100644
+--- a/tests/unit/test_pairing_recovery.cpp
++++ b/tests/unit/test_pairing_recovery.cpp
+@@ -46,9 +46,11 @@ namespace {
+     X509_gmtime_adj(X509_getm_notBefore(cert.get()), -60);
+     X509_gmtime_adj(X509_getm_notAfter(cert.get()), 86400);
+     X509_set_pubkey(cert.get(), key.get());
+-    auto *name = X509_get_subject_name(cert.get());
+-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>("synthetic recovery fixture"), -1, -1, 0);
+-    X509_set_issuer_name(cert.get(), name);
++    // A name of its own: X509_get_subject_name() returns a const name in OpenSSL 4
++    std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> name(X509_NAME_new(), X509_NAME_free);
++    X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>("synthetic recovery fixture"), -1, -1, 0);
++    X509_set_subject_name(cert.get(), name.get());
++    X509_set_issuer_name(cert.get(), name.get());
+     if (!X509_sign(cert.get(), key.get(), EVP_sha256())) {
+       throw std::runtime_error("test signing failed");
+     }
+-- 
+2.56.0
+

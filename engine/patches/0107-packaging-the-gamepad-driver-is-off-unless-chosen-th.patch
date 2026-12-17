@@ -1,0 +1,323 @@
+From 1305ce936dc266bc72c76605eeaeaa9aa86a6cb7 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 14:34:51 +0000
+Subject: [PATCH] packaging: the gamepad driver is off unless chosen; the
+ uninstall keeps its six toggles
+
+VM 0020 B (release 27, a fresh install with the defaults): the virtual
+gamepad driver was on by default and always failed with "Virtual gamepad
+driver setup failed" on the done page. VibeshineVhfGamepad.cat is NotSigned,
+and a normal PC doesn't trust its test certificate. It stays an option, now
+off unless chosen:
+
+- MSI: DefaultGamepadDriverSelection sets INSTALL_VIRTUAL_GAMEPAD_DRIVER=0.
+  It was VhfGamepadDriverBundled, which is 1 in a build that carries the
+  driver. A quiet install (PyrovisionSetup.exe /qn, msiexec /i /qn) with
+  neither the property nor a saved choice now leaves the driver out. A
+  caller's INSTALL_VIRTUAL_GAMEPAD_DRIVER=1 and a saved choice still win.
+- Setup EXE: "Add the gamepad driver" under Driver options is unticked
+  unless the saved choice is 1 (InstallerDriverSelections). The display
+  driver's default is unchanged. --help documents =1 instead of =0.
+
+VM 0020 G3: the uninstall's confirm screen had five toggles. The plan
+(owner decision 2026-11-08: every item has a toggle; docs/testing/vm-0020 F
+and G3) and the Uninstall board have six, "Remove the gamepad driver"
+among them. A driver that wasn't on the PC got no toggle at all, and with
+the gamepad driver off by default that is most PCs. Such a driver now
+keeps its toggle, greyed and off, with "Not on this PC.", the same way a
+driver Pyrovision didn't install is greyed and off with why it stays.
+Such a toggle still sends the MSI's default
+(REMOVEVIRTUALGAMEPADDRIVER / REMOVEVIRTUALDISPLAYDRIVER = 1), not a 0.
+The screen's detection is only a DriverStore folder match and swallows
+errors. The MSI removes only what its ownership records (PvOwns*) say
+Pyrovision added. So a leftover the detection missed, such as our display
+certificate, still goes, and nothing that isn't ours is touched (review
+M3).
+
+Tests:
+- The WiX metadata test (Python, runs anywhere) expects the gamepad off
+  when nothing chose it.
+- The selections regression (C#) and the MSI session cases (PowerShell)
+  expect the same.
+- The policy test checks the greyed toggle and its reason.
+
+The saved choice moves to a new value name, GamepadDriverChosen. The MSI's
+SAVED_GAMEPAD_DRIVER_SELECTION search, the MSI's InstallerDriverSelections
+component and the setup EXE all use it. The old "GamepadEnabled" holds 1
+on every PC whose earlier install took the old default (upstream's
+default, kept by every Pyrovision release since), so upgrading testers
+would have hit the same failure. That value is no longer read: an
+upgrade leaves the driver off unless it is chosen again. This includes
+someone who chose it explicitly before; that choice can't be told apart
+from the default.
+
+---
+ .../bootstrapper/VibeshineInstaller.cs        | 44 +++++++++++++++----
+ .../tests/driver_selections_regression.cs     |  7 ++-
+ .../tests/test_gamepad_bundle_metadata.py     |  3 +-
+ .../tests/test_msi_driver_selections.ps1      | 16 +++----
+ packaging/windows/wix/custom_actions.wxs      |  9 ++--
+ .../windows/wix/patch_custom_actions.wxs      |  2 +-
+ tests/unit/test_windows_installer_policy.py   | 28 ++++++++++++
+ 7 files changed, 85 insertions(+), 24 deletions(-)
+
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index 4c17943..40c08d7 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -116,12 +116,16 @@ namespace VibepolloInstaller {
+     private readonly Action<string, bool> _save;
+     public InstallerDriverSelections(Func<string, int?> read, Action<string, bool> save) {
+       DisplayEnabled = Resolve(read("DisplayEnabled"));
+-      GamepadEnabled = Resolve(read("GamepadEnabled"));
++      // Pyrovision: the gamepad driver only when chosen (saved as 1); it is off by default. Saved
++      // under a new name: "GamepadEnabled" holds 1 on every PC whose earlier install took the old
++      // default (on), which would turn the failing driver on again at the upgrade.
++      GamepadEnabled = read(GamepadChoiceName) == 1;
+       _save = save;
+     }
+     private static bool Resolve(int? value) { return !value.HasValue || value.Value != 0; }
+     public void SelectDisplay(bool selected) { DisplayEnabled = selected; _save("DisplayEnabled", selected); }
+-    public void SelectGamepad(bool selected) { GamepadEnabled = selected; _save("GamepadEnabled", selected); }
++    public void SelectGamepad(bool selected) { GamepadEnabled = selected; _save(GamepadChoiceName, selected); }
++    internal const string GamepadChoiceName = "GamepadDriverChosen";
+   }
+   internal static class InstallerDriverSelectionStore {
+     private const string KeyPath = @"SOFTWARE\Pyrovision\Engine\Installer\DriverSelections";
+@@ -587,8 +591,11 @@ namespace VibepolloInstaller {
+       // Uninstall (Uninstall.dc.html, Confirm; owner decision 2026-11-08): everything Pyrovision
+       // put on this PC that could stay, one toggle each, every one "Remove …" (on removes). The
+       // defaults are the MSI's (a property given with --ui presets one). A driver Pyrovision
+-      // didn't install is shown greyed and off with why it stays; one that isn't there isn't shown.
++      // didn't install is shown greyed and off with why it stays; one that isn't on the PC (the
++      // gamepad driver is off unless chosen) greyed and off too, so the six toggles are always
++      // there (the plan and the board; VM 0020 G3 found five).
+       var choices = UninstallChoices.FromProperties(_arguments.ForwardedArguments);
++      _uninstallDefaults = choices;
+       _uninstallChoicesPanel = new StackPanel { Orientation = Orientation.Vertical };
+       _removeDisplayDriverCheckBox = MakeCheckBox("Remove the display driver and its certificate", choices.RemoveDisplayDriver);
+       _removeGamepadDriverCheckBox = MakeCheckBox("Remove the gamepad driver", choices.RemoveGamepadDriver);
+@@ -825,7 +832,9 @@ namespace VibepolloInstaller {
+       if (uninstall) {
+         AddProgressStep("Ending the stream", "Ended the stream", "StopSvcQuietImmediate", "KillProcsQuietImmediate");
+         AddProgressStep("Removing the firewall rules", "Removed the firewall rules", "PvFirewallRemove", "SetPvFirewallRemove");
+-        if (_lastUninstallChoices.RemoveDisplayDriver) {
++        // Only for a driver that is there: one shown as "Not on this PC." sends the MSI's default
++        // (remove) and the MSI decides, but there is nothing to show removing
++        if (_lastUninstallChoices.RemoveDisplayDriver && !_driversNotFound.Contains(_removeDisplayDriverCheckBox)) {
+           AddProgressStep("Removing the display driver", "Removed the display driver",
+             "UninstallVirtualDisplayDriver", "SetUninstallVirtualDisplayDriver", "UninstallSudovda", "SetUninstallSudovda");
+         }
+@@ -1227,8 +1236,15 @@ namespace VibepolloInstaller {
+     // The toggles as MSI properties (on = "1", remove).
+     private UninstallChoices CurrentUninstallChoices() {
+       return new UninstallChoices {
+-        RemoveDisplayDriver = _removeDisplayDriverCheckBox.IsChecked == true,
+-        RemoveGamepadDriver = _removeGamepadDriverCheckBox.IsChecked == true,
++        // A driver this screen didn't find keeps the MSI's default: the MSI removes only what its
++        // ownership records say Pyrovision added, so a leftover the detection missed (its
++        // certificate, say) still goes, and nothing that isn't ours is touched.
++        RemoveDisplayDriver = _driversNotFound.Contains(_removeDisplayDriverCheckBox)
++          ? _uninstallDefaults.RemoveDisplayDriver
++          : _removeDisplayDriverCheckBox.IsChecked == true,
++        RemoveGamepadDriver = _driversNotFound.Contains(_removeGamepadDriverCheckBox)
++          ? _uninstallDefaults.RemoveGamepadDriver
++          : _removeGamepadDriverCheckBox.IsChecked == true,
+         RemoveSettings = _removeSettingsCheckBox.IsChecked == true,
+         RemoveLogs = _removeLogsCheckBox.IsChecked == true,
+         RemoveStartAtLogin = _removeStartAtLoginCheckBox.IsChecked == true,
+@@ -1505,11 +1521,21 @@ namespace VibepolloInstaller {
+       return text;
+     }
+ 
+-    // A driver's toggle: none when the driver isn't on this PC; greyed and off, with why it
++    // The hint of a driver toggle when that driver isn't on this PC: nothing of it to remove.
++    internal const string DriverNotOnThisPc = "Not on this PC.";
++    // The driver toggles shown as "Not on this PC.", and the MSI's defaults they send instead.
++    private readonly HashSet<CheckBox> _driversNotFound = new HashSet<CheckBox>();
++    private UninstallChoices _uninstallDefaults = UninstallChoices.Defaults();
++
++    // A driver's toggle: greyed and off when the driver isn't on this PC, or, with why it
+     // stays, when Pyrovision didn't install it (driver-ownership.ps1's records) or another host
+     // is installed; else on by default.
+     private void AddDriverChoice(CheckBox box, InstallerRunner.DriverChoiceState state, string hint) {
+       if (state == null || !state.Present) {
++        box.IsChecked = false;
++        box.IsEnabled = false;
++        _driversNotFound.Add(box);
++        AddUninstallChoice(box, DriverNotOnThisPc);
+         return;
+       }
+       if (!string.IsNullOrWhiteSpace(state.KeptBecause)) {
+@@ -3262,7 +3288,7 @@ namespace VibepolloInstaller {
+       Console.WriteLine("Supported MSI properties:");
+       Console.WriteLine("  Pyrovision always installs in %ProgramFiles%\\Pyrovision (INSTALL_ROOT is refused)");
+       Console.WriteLine("  INSTALL_VIRTUAL_DISPLAY_DRIVER=0  Use SudoVDA instead of the default Sunshine Virtual Display Driver");
+-      Console.WriteLine("  INSTALL_VIRTUAL_GAMEPAD_DRIVER=0  Do not install the bundled virtual gamepad driver");
++      Console.WriteLine("  INSTALL_VIRTUAL_GAMEPAD_DRIVER=1  Also install the bundled virtual gamepad driver (off by default)");
+       Console.WriteLine("  INSTALL_SUDOVDA=1  Also install the SudoVDA fallback display driver (off by default)");
+       Console.WriteLine("  INSTALL_USBIP_TRANSPORT=1  Install the optional signed USB/IP driver for DualSense USB waveform haptics (off by default)");
+       Console.WriteLine("                            Requires a compatible Moonlight client; shared driver is retained on uninstall");
+@@ -3274,7 +3300,7 @@ namespace VibepolloInstaller {
+       Console.WriteLine("  PyrovisionSetup.exe /qn");
+       Console.WriteLine("  PyrovisionSetup.exe /x {PRODUCT-CODE} /qn");
+       Console.WriteLine("  PyrovisionSetup.exe /qn INSTALL_VIRTUAL_DISPLAY_DRIVER=0");
+-      Console.WriteLine("  PyrovisionSetup.exe /qn INSTALL_VIRTUAL_GAMEPAD_DRIVER=0");
++      Console.WriteLine("  PyrovisionSetup.exe /qn INSTALL_VIRTUAL_GAMEPAD_DRIVER=1");
+       Console.WriteLine("  PyrovisionSetup.exe /qn INSTALL_USBIP_TRANSPORT=1");
+       Console.WriteLine("  PyrovisionSetup.exe /uninstall");
+       Console.WriteLine("  PyrovisionSetup.exe /uninstall /quiet");
+diff --git a/packaging/windows/bootstrapper/tests/driver_selections_regression.cs b/packaging/windows/bootstrapper/tests/driver_selections_regression.cs
+index e598f20..f722c80 100644
+--- a/packaging/windows/bootstrapper/tests/driver_selections_regression.cs
++++ b/packaging/windows/bootstrapper/tests/driver_selections_regression.cs
+@@ -9,7 +9,7 @@ internal static class DriverSelectionsRegression {
+   Func<string,int?> read=name=>saved.ContainsKey(name)?(int?)saved[name]:null;
+   Action<string,bool> write=(name,value)=>saved[name]=value?1:0;
+   var fresh=new InstallerDriverSelections(read,write);
+-  Check(fresh.DisplayEnabled && fresh.GamepadEnabled,"clean and legacy missing values default on");
++  Check(fresh.DisplayEnabled && !fresh.GamepadEnabled,"clean and legacy missing values: display on, gamepad off");
+   fresh.SelectDisplay(false);fresh.SelectGamepad(false);
+   var canceledReopen=new InstallerDriverSelections(read,write);
+   Check(!canceledReopen.DisplayEnabled && !canceledReopen.GamepadEnabled,"cancel/reopen retains explicit optouts");
+@@ -43,7 +43,10 @@ internal static class DriverSelectionsRegression {
+     Check(metadata.HasBundledVirtualGamepadDriver==(i==0),"bundle detection must ignore mutable install selection and fail closed");
+     var enabled=new InstallerDriverSelections(name=>null,(name,value)=>{});
+     bool install=metadata.HasBundledVirtualGamepadDriver && enabled.GamepadEnabled;
+-    Check(InstallerRunner.BuildDriverSelectionArguments(args,true,install).Contains("INSTALL_VIRTUAL_GAMEPAD_DRIVER="+(i==0?"1":"0")),"fresh bundle defaults on; absent capability defaults off");
++    Check(InstallerRunner.BuildDriverSelectionArguments(args,true,install).Contains("INSTALL_VIRTUAL_GAMEPAD_DRIVER=0"),"fresh: the gamepad driver is off, bundled or not");
++    enabled.SelectGamepad(true);
++    install=metadata.HasBundledVirtualGamepadDriver && enabled.GamepadEnabled;
++    Check(InstallerRunner.BuildDriverSelectionArguments(args,true,install).Contains("INSTALL_VIRTUAL_GAMEPAD_DRIVER="+(i==0?"1":"0")),"chosen: on when bundled; absent capability stays off");
+     enabled.SelectGamepad(false);
+     install=metadata.HasBundledVirtualGamepadDriver && enabled.GamepadEnabled;
+     Check(InstallerRunner.BuildDriverSelectionArguments(args,true,install).Contains("INSTALL_VIRTUAL_GAMEPAD_DRIVER=0"),"explicit optout survives bundled capability");
+diff --git a/packaging/windows/bootstrapper/tests/test_gamepad_bundle_metadata.py b/packaging/windows/bootstrapper/tests/test_gamepad_bundle_metadata.py
+index 4c6c90f..208b0f0 100644
+--- a/packaging/windows/bootstrapper/tests/test_gamepad_bundle_metadata.py
++++ b/packaging/windows/bootstrapper/tests/test_gamepad_bundle_metadata.py
+@@ -40,7 +40,8 @@ class GamepadBundleMetadataTests(unittest.TestCase):
+         self.assertNotIn('Value', selection.attrib)
+         self.assertEqual(selection.get('Secure'), 'yes')
+         default = self.custom.find(f'.//{WIX}CustomAction[@Id="DefaultGamepadDriverSelection"]')
+-        self.assertEqual(default.get('Value'), '$(var.VhfGamepadDriverBundled)')
++        # Pyrovision: off unless chosen, bundled or not (VM 0020 B: it always failed by default)
++        self.assertEqual(default.get('Value'), '0')
+         self.assertEqual(default.get('Property'), 'INSTALL_VIRTUAL_GAMEPAD_DRIVER')
+         for action in ('RestoreSavedGamepadDriverSelection', 'DefaultGamepadDriverSelection'):
+             condition = self.patch.find(f'.//InstallExecuteSequence/Custom[@Action="{action}"]').text
+diff --git a/packaging/windows/bootstrapper/tests/test_msi_driver_selections.ps1 b/packaging/windows/bootstrapper/tests/test_msi_driver_selections.ps1
+index dcf62a7..d649bd5 100644
+--- a/packaging/windows/bootstrapper/tests/test_msi_driver_selections.ps1
++++ b/packaging/windows/bootstrapper/tests/test_msi_driver_selections.ps1
+@@ -25,17 +25,17 @@ function Set-Property($Name,$Value){$null=$session.GetType().InvokeMember('Prope
+ function Get-Property($Name){return $session.GetType().InvokeMember('Property',[Reflection.BindingFlags]::GetProperty,$null,$session,@($Name))}
+ $cleared=@('Installed','REMOVE','REINSTALL','REINSTALLMODE','INSTALL_DISPLAY_DRIVERS','INSTALL_VIRTUAL_GAMEPAD_DRIVER','SAVED_DISPLAY_DRIVER_SELECTION','SAVED_GAMEPAD_DRIVER_SELECTION')
+ $cases=@(
+- @{name='fresh';input=@{};display='1';gamepad='1';repair='';mode=''},
+- @{name='old missing preferences';input=@{Installed='1'};display='1';gamepad='1';repair='InstallerDriverSelections';mode='m'},
++ @{name='fresh';input=@{};display='1';gamepad='0';repair='';mode=''},
++ @{name='old missing preferences';input=@{Installed='1'};display='1';gamepad='0';repair='InstallerDriverSelections';mode='m'},
+  @{name='persisted optouts';input=@{Installed='1';SAVED_DISPLAY_DRIVER_SELECTION='0';SAVED_GAMEPAD_DRIVER_SELECTION='0'};display='0';gamepad='0';repair='InstallerDriverSelections';mode='m'},
+  @{name='caller overrides optouts';input=@{Installed='1';INSTALL_DISPLAY_DRIVERS='1';INSTALL_VIRTUAL_GAMEPAD_DRIVER='1';SAVED_DISPLAY_DRIVER_SELECTION='0';SAVED_GAMEPAD_DRIVER_SELECTION='0'};display='1';gamepad='1';repair='InstallerDriverSelections';mode='m'},
+  @{name='caller overrides enabled';input=@{Installed='1';INSTALL_DISPLAY_DRIVERS='0';INSTALL_VIRTUAL_GAMEPAD_DRIVER='0';SAVED_DISPLAY_DRIVER_SELECTION='1';SAVED_GAMEPAD_DRIVER_SELECTION='1'};display='0';gamepad='0';repair='InstallerDriverSelections';mode='m'},
+- @{name='malformed saved values';input=@{Installed='1';SAVED_DISPLAY_DRIVER_SELECTION='invalid';SAVED_GAMEPAD_DRIVER_SELECTION='#0'};display='1';gamepad='1';repair='InstallerDriverSelections';mode='m'},
+- @{name='Apollo full repair';input=@{Installed='1';REINSTALL='ALL';REINSTALLMODE='vams'};display='1';gamepad='1';repair='ALL';mode='vams'},
+- @{name='targeted repair';input=@{Installed='1';REINSTALL='ProductFeature'};display='1';gamepad='1';repair='ProductFeature,InstallerDriverSelections';mode='m'},
+- @{name='targeted explicit mode';input=@{Installed='1';REINSTALL='ProductFeature';REINSTALLMODE='omus'};display='1';gamepad='1';repair='ProductFeature,InstallerDriverSelections';mode='omus'},
+- @{name='preference repair already present';input=@{Installed='1';REINSTALL='ProductFeature,InstallerDriverSelections';REINSTALLMODE='m'};display='1';gamepad='1';repair='ProductFeature,InstallerDriverSelections';mode='m'},
+- @{name='uninstall';input=@{Installed='1';REMOVE='ALL'};display='1';gamepad='1';repair='';mode=''}
++ @{name='malformed saved values';input=@{Installed='1';SAVED_DISPLAY_DRIVER_SELECTION='invalid';SAVED_GAMEPAD_DRIVER_SELECTION='#0'};display='1';gamepad='0';repair='InstallerDriverSelections';mode='m'},
++ @{name='Apollo full repair';input=@{Installed='1';REINSTALL='ALL';REINSTALLMODE='vams'};display='1';gamepad='0';repair='ALL';mode='vams'},
++ @{name='targeted repair';input=@{Installed='1';REINSTALL='ProductFeature'};display='1';gamepad='0';repair='ProductFeature,InstallerDriverSelections';mode='m'},
++ @{name='targeted explicit mode';input=@{Installed='1';REINSTALL='ProductFeature';REINSTALLMODE='omus'};display='1';gamepad='0';repair='ProductFeature,InstallerDriverSelections';mode='omus'},
++ @{name='preference repair already present';input=@{Installed='1';REINSTALL='ProductFeature,InstallerDriverSelections';REINSTALLMODE='m'};display='1';gamepad='0';repair='ProductFeature,InstallerDriverSelections';mode='m'},
++ @{name='uninstall';input=@{Installed='1';REMOVE='ALL'};display='1';gamepad='0';repair='';mode=''}
+ )
+ foreach($case in $cases){
+  foreach($name in $cleared){Set-Property $name ''}
+diff --git a/packaging/windows/wix/custom_actions.wxs b/packaging/windows/wix/custom_actions.wxs
+index 7cb92d1..0f3b8e1 100644
+--- a/packaging/windows/wix/custom_actions.wxs
++++ b/packaging/windows/wix/custom_actions.wxs
+@@ -24,11 +24,14 @@
+     <!-- Pull this fragment into the CPack-generated MSI -->
+     <FeatureRef Id="ProductFeature"/>
+     <Property Id="DAILY_UNSIGNED_DRIVER_POLICY" Value="$(var.DailyUnsignedDriverPolicy)" Secure="yes"/>
+-    <!-- Driver selection covers the verified reusable beta signer; opt-outs skip trust. -->
++    <!-- Driver selection covers the verified reusable beta signer; opt-outs skip trust.
++         Pyrovision: the gamepad driver is off unless chosen (INSTALL_VIRTUAL_GAMEPAD_DRIVER=1, the
++         setup's Driver options, or a saved choice): its catalog isn't signed, so on a PC that
++         doesn't trust its test certificate it always failed (VM 0020 B). -->
+     <CustomAction Id="RestoreSavedDisplayDriverSelection" Property="INSTALL_DISPLAY_DRIVERS" Value="[SAVED_DISPLAY_DRIVER_SELECTION]"/>
+     <CustomAction Id="DefaultDisplayDriverSelection" Property="INSTALL_DISPLAY_DRIVERS" Value="1"/>
+     <CustomAction Id="RestoreSavedGamepadDriverSelection" Property="INSTALL_VIRTUAL_GAMEPAD_DRIVER" Value="[SAVED_GAMEPAD_DRIVER_SELECTION]"/>
+-    <CustomAction Id="DefaultGamepadDriverSelection" Property="INSTALL_VIRTUAL_GAMEPAD_DRIVER" Value="$(var.VhfGamepadDriverBundled)"/>
++    <CustomAction Id="DefaultGamepadDriverSelection" Property="INSTALL_VIRTUAL_GAMEPAD_DRIVER" Value="0"/>
+     <CustomAction Id="EnsureDriverSelectionsRepair" Property="REINSTALL" Value="InstallerDriverSelections"/>
+     <CustomAction Id="ExtendDriverSelectionsRepair" Property="REINSTALL" Value="[REINSTALL],InstallerDriverSelections"/>
+     <CustomAction Id="DefaultDriverSelectionsRepairMode" Property="REINSTALLMODE" Value="m"/>
+@@ -73,7 +76,7 @@
+       <Component Id="InstallerDriverSelectionPreferences" Guid="*" Win64="yes">
+         <RegistryKey Root="HKLM" Key="SOFTWARE\Pyrovision\Engine\Installer\DriverSelections">
+           <RegistryValue Name="DisplayEnabled" Type="string" Value="[INSTALL_DISPLAY_DRIVERS]" KeyPath="yes"/>
+-          <RegistryValue Name="GamepadEnabled" Type="string" Value="[INSTALL_VIRTUAL_GAMEPAD_DRIVER]"/>
++          <RegistryValue Name="GamepadDriverChosen" Type="string" Value="[INSTALL_VIRTUAL_GAMEPAD_DRIVER]"/>
+           <!-- Pyrovision: this product tracks driver ownership (r20+); removed with the product. -->
+           <RegistryValue Name="OwnershipTracking" Type="string" Value="1"/>
+         </RegistryKey>
+diff --git a/packaging/windows/wix/patch_custom_actions.wxs b/packaging/windows/wix/patch_custom_actions.wxs
+index 0f83166..51751af 100644
+--- a/packaging/windows/wix/patch_custom_actions.wxs
++++ b/packaging/windows/wix/patch_custom_actions.wxs
+@@ -58,7 +58,7 @@
+     <!-- Private, build-time capability: independent of saved/caller selection. -->
+     <Property Id="VhfGamepadDriverBundled" Value="$(var.VhfGamepadDriverBundled)"/>
+     <Property Id="SAVED_GAMEPAD_DRIVER_SELECTION">
+-      <RegistrySearch Id="SavedGamepadDriverSelection" Root="HKLM" Key="SOFTWARE\Pyrovision\Engine\Installer\DriverSelections" Name="GamepadEnabled" Type="raw" Win64="yes"/>
++      <RegistrySearch Id="SavedGamepadDriverSelection" Root="HKLM" Key="SOFTWARE\Pyrovision\Engine\Installer\DriverSelections" Name="GamepadDriverChosen" Type="raw" Win64="yes"/>
+     </Property>
+     <Property Id="ALLOW_LOCAL_VIRTUAL_GAMEPAD_TEST_PACKAGE" Value="$(var.VhfGamepadAllowLocalTest)" Secure="yes"/>
+     <Property Id="USBIP_TRANSPORT_BUNDLED" Value="$(var.UsbIpTransportBundled)"/>
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index c0cb818..c5b4179 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -1320,6 +1320,34 @@ def uninstall_choices():
+         check(re.search(field + r' = MakeCheckBox\("' + re.escape(label) + r'", choices\.Remove\w+\);', cs) is not None,
+               f"the uninstall screen has \"{label}\", preset from the MSI's defaults")
+     check("Keep my pairings" not in cs and "MakeCheckBox(\"Keep" not in cs, "every toggle reads \"Remove ...\" (on = remove)")
++    # Six toggles whatever is installed (VM 0020 G3): a driver that isn't on the PC keeps its
++    # toggle, greyed and off, with the reason; none is left out.
++    add_driver = method_any(cs, "AddDriverChoice")
++    missing = add_driver.split("if (state == null || !state.Present) {")[1].split("}")[0] if "if (state == null || !state.Present) {" in add_driver else ""
++    check("box.IsChecked = false;" in missing and "box.IsEnabled = false;" in missing
++          and "AddUninstallChoice(box, DriverNotOnThisPc);" in missing,
++          "a driver that isn't on the PC keeps its toggle, greyed and off, with why")
++    check('internal const string DriverNotOnThisPc = "Not on this PC.";' in cs, "the missing driver's reason")
++    # Review M3: such a toggle sends the MSI's default (the MSI's ownership guard decides), never a 0
++    # that would keep an owned leftover the detection missed
++    current = method_any(cs, "CurrentUninstallChoices")
++    check("_driversNotFound.Add(box);" in missing
++          and "_driversNotFound.Contains(_removeDisplayDriverCheckBox)\n          ? _uninstallDefaults.RemoveDisplayDriver" in current
++          and "_driversNotFound.Contains(_removeGamepadDriverCheckBox)\n          ? _uninstallDefaults.RemoveGamepadDriver" in current
++          and "_uninstallDefaults = choices;" in cs,
++          "a driver shown as not on this PC sends the MSI's default, so the ownership guard decides")
++    check("if (_lastUninstallChoices.RemoveDisplayDriver && !_driversNotFound.Contains(_removeDisplayDriverCheckBox)) {" in cs,
++          "the progress list shows removing the display driver only when it is there (review 2 L1)")
++    # The gamepad choice is saved under a new name, read by the MSI and the setup EXE alike: an earlier
++    # install's "GamepadEnabled" is 1 wherever it took the old default (on), and must not count.
++    patch_wxs = read("packaging", "windows", "wix", "patch_custom_actions.wxs")
++    custom_wxs = read("packaging", "windows", "wix", "custom_actions.wxs")
++    check('internal const string GamepadChoiceName = "GamepadDriverChosen";' in cs
++          and 'GamepadEnabled = read(GamepadChoiceName) == 1;' in cs and '_save(GamepadChoiceName, selected)' in cs
++          and 'Name="GamepadDriverChosen" Type="raw"' in patch_wxs
++          and '<RegistryValue Name="GamepadDriverChosen" Type="string" Value="[INSTALL_VIRTUAL_GAMEPAD_DRIVER]"/>' in custom_wxs
++          and 'GamepadEnabled"' not in patch_wxs + custom_wxs and 'read("GamepadEnabled")' not in cs,
++          "the gamepad choice is saved and read as GamepadDriverChosen, never the old default's GamepadEnabled")
+     check(': "Reinstall later and your devices connect without pairing again.";' in method_any(cs, "UpdateRemoveSettingsHelp"),
+           "with pairings kept, the board's line says a reinstall connects without pairing again")
+     check("The firewall rules Pyrovision added are always removed." in cs, "the firewall rules are shown, always removed")
+-- 
+2.56.0
+

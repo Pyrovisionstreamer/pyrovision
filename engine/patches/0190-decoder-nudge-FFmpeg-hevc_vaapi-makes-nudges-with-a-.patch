@@ -1,0 +1,1763 @@
+From 0f2865a0ad5d5e09e6b0eabbd0076b556ab74e5d Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 22:26:51 +0000
+Subject: [PATCH] decoder nudge: FFmpeg hevc_vaapi makes nudges with a
+ full-picture region of interest
+
+Patch 0022's decoder nudge (a near-empty repeat picture right after each new frame, for TV
+decoders that hold a frame until the next one arrives) was native NVENC only. The PC that
+streams to the Hisense encodes with FFmpeg hevc_vaapi on radeonsi (RX 9000-series GPU, Mesa 26.2.5).
+A proof run there (research R1, addendum): the previous picture sent again with an
+AV_FRAME_DATA_REGIONS_OF_INTEREST region over the whole frame at qoffset +1 encodes to 29
+bytes, a TRAIL_R picture with the next POC, and decodes to an exact copy, about 2.1 ms through
+the CLI.
+
+The encode loop now does the same for a session whose client asked for nudges (the existing
+gate and attribute) when its encoder is FFmpeg hevc_vaapi and the driver takes QP-delta regions
+under rate control (VAConfigAttribEncROI: regions > 0 and roi_rc_qp_delta_support, FFmpeg's own
+rule, asked in vaapi.cpp's init_codec_options for the entrypoint it chose;
+pyrovision_nudge::vaapi_roi_nudges). After each new capture or requested IDR it sends the same
+AVFrame again with that region and the next frame number, takes the packet and queues it as
+encode_nvenc_nudge does: decoder_nudge set, the frame's timestamps, no host processing time,
+no WebRTC submit. The region is removed from the shared frame right after the send, so the
+next real frame never carries it. FFmpeg numbers the nudge as the next P picture; the request
+flags were cleared (request_normal_frame), and events (keyframe requests, invalidations,
+bitrate and FEC-cap changes, the session's end) are read only at the top of the loop, so they
+apply to the next real frame, as on NVENC. FFmpeg opens a new GOP by itself every gop_size
+pictures (32,767 on VA-API) with an intra picture that has no keyframe flag:
+pyrovision_nudge::gop_t follows FFmpeg's counter from the packets, and the frame before such a
+picture goes without a nudge, so a nudge is never an intra picture.
+
+Rate control. FFmpeg sends bits_per_second (CBR: the bitrate; VBR: the peak, with the target
+percentage), the HRD buffer and the frame rate with each IDR, and radeonsi budgets per picture:
+avg_target_bits_per_picture = target_bitrate * fps_den / fps_num. With nudges the driver gets
+two pictures per frame at the client's frame rate, so each nudge's unused budget would go to
+the real frames (up to twice the bitrate). The 0048 hook (pyrovision_vaapi_rate) now scales
+the rate control's bits_per_second by the session's share (set_rate_share with
+pyrovision_nudge::RATE_BUDGET, one named constant: 1/2; the tests and the log line follow it,
+so a measured correction is that line), from the opening IDR on (it rewrites FFmpeg's own
+buffer even before a live bitrate target is set) and with every live bitrate or FEC-cap change:
+a frame and its nudge together get the frame's budget without nudges. The frame rate, the VUI,
+the HRD buffer and the window stay the session's. When nudges stop, the next picture carries the
+full rate again (radeonsi's need_rate_control picks up a bitrate change without a keyframe, as
+for 0048).
+
+CBR filler. FFmpeg never sets disable_bit_stuffing, so radeonsi's CBR pads a picture that leaves
+its buffer full with filler data. On a still screen that made every nudge exactly its picture's
+budget (15,612 bytes at 14,988 kbps / 120 pictures, FD_NUT units in the stream; the first
+loopback run of this patch, where the size limit below stopped nudges after a third of a
+second). A nudge session's rewritten rate control therefore also sets disable_bit_stuffing, from
+the opening IDR on, and keeps it for the session in the hook's own state, after nudges stop too
+(radeonsi would keep it off anyway: it sends the flag only with its per-picture rate control,
+which a bitrate change doesn't re-send). Real frames in such a session are no longer padded
+either (sessions without nudges keep FFmpeg's buffer untouched).
+
+What stops nudges for the session (va_nudger_t, each logged once; the session streams on at its
+whole budget, the next picture carrying the full rate):
+- a nudge's encode is a full encoder pass (2.1-2.2 ms at 1080p): when a frame and its nudge take
+  over 75 % of the frame period to encode (the median of each 120; the frame timed from its send
+  to its queued packet in encode_avcodec, the nudge likewise) in three windows in a row, the encode loop
+  would fall behind the captures, and nudges stop (warning: "a frame and its nudge take N ms to
+  encode of a P ms frame period"); one slow stretch (a second stream on the encoder) doesn't stop
+  them, and a window under the limit starts the count again;
+- the median of the first `fps` nudges over skipped_bytes_limit (64 bytes at 1080p, scaled by
+  area above it, never below; measured nudges 29-44 bytes, R1's plain copies without the region
+  86-575): the driver ignores the region;
+- a nudge over size_limit (one byte per 16x16 block): a backstop against padding or a driver
+  that codes the residual;
+- a frame that still asks for a keyframe gets no nudge (checked in encode_avcodec_nudge before
+  it takes a frame number), and a nudge that comes out as a keyframe is dropped, the next real
+  frame is made an IDR (the client misses that frame number), and nudges stop.
+
+The driver can't: no region support means no nudges ("can't make nudges; streaming without", as
+before). A failed send or no packet: the same as NVENC's failure (one warning, no more nudges;
+the frame number reads as one lost frame). The stops are per encode loop: after a capture reinit
+the new loop starts nudges again.
+
+Untested: Intel VA-API (the gate isn't vendor-limited: iHD gets nudges where it reports QP-delta
+regions under rate control; the engine asks the entrypoint it chose, LP when there is one) and
+10-bit HEVC (FFmpeg scales the offset to +63; a driver that refuses it ends nudges through the
+failure path).
+
+Not changed: sessions without nudges, H.264 and AV1 on VA-API, native NVENC (its nudge path is
+untouched), AMF, software (their encoded streams; the 5 s line of any FFmpeg-encoded session gains
+the encoded figure). low_power: the engine's common VA-API options ask for it and radeonsi
+has no low-power entrypoint, so the first open fails and the fallback opens without it
+("Retrying with fallback configuration options"); the opened session never runs low power, and
+this patch doesn't touch the option.
+
+Measurable: the 5 s timings line says "encoded: frames X Mbit/s (Y B average)" in every interval
+of a session whose frames come from FFmpeg (VA-API among them; the send thread can't tell VA-API
+from FFmpeg's other encoders) and, with nudges, ", nudges N (Z B average)" after it; a native
+NVENC nudge session's line gains both too (pyrovision_stream_timings.h). The encode loop's 10 s
+debug report adds a line with the nudges' bytes and encode times.
+
+Pins: test_pyrovision_link_rate_session_wiring.py and _signals_wiring.py pin make_avcodec_encode_session,
+encode_run, videoSendThread and pyrovision_stream_timings.h by hash. This patch's lines there are
+all insertions, each led by a "// Pyrovision" comment except one listed branch; they are kept in
+pyrovision_n6_lines.py (LINES_0190), which the pins take out first, and that file's digest is
+re-pinned with them appended after N6's data, so the exemption is itself pinned.
+test_pyrovision_decoder_nudge_wiring.py checks the loop's order and the nudge's guards.
+---
+ docs/configuration.md                         |   5 +-
+ src/platform/common.h                         |   3 +
+ src/platform/linux/pyrovision_vaapi_rate.cpp  |  51 ++-
+ src/platform/linux/pyrovision_vaapi_rate.h    |  27 +-
+ src/platform/linux/vaapi.cpp                  |  13 +
+ src/pyrovision_decoder_nudge.cpp              |  80 +++++
+ src/pyrovision_decoder_nudge.h                | 153 ++++++++-
+ src/pyrovision_stream_timings.h               |  34 ++
+ src/stream.cpp                                |   3 +
+ src/video.cpp                                 | 314 ++++++++++++++++++
+ src/video.h                                   |   3 +-
+ .../assets/web/public/assets/locale/en.json   |   2 +-
+ tests/CMakeLists.txt                          |   3 +
+ tests/unit/pyrovision_n6_lines.py             |  30 ++
+ tests/unit/test_pyrovision_decoder_nudge.cpp  | 192 +++++++++++
+ .../test_pyrovision_decoder_nudge_wiring.py   |  71 ++++
+ ...est_pyrovision_link_rate_session_wiring.py |  15 +-
+ ...est_pyrovision_link_rate_signals_wiring.py |  17 +-
+ tests/unit/test_pyrovision_stream_timings.cpp |  44 +++
+ tests/unit/test_pyrovision_vaapi_rate.cpp     | 129 +++++++
+ 20 files changed, 1171 insertions(+), 18 deletions(-)
+ create mode 100644 tests/unit/test_pyrovision_decoder_nudge_wiring.py
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index a145a30..71c509d 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -2288,8 +2288,9 @@ back to a physical output, the virtual-only promotion is not applied.
+             right after each new frame, the same image is encoded again as a nearly empty P-frame
+             (tens of bytes, plus its packet and FEC overhead) that makes the decoder output the real
+             frame at once; the client never shows it. Only clients that ask get nudges, only with
+-            H.264 or HEVC on the native NVENC encoder (`encoder = nvenc`), and never with intra refresh.
+-            Disable to refuse every client.
++            H.264 or HEVC on the native NVENC encoder (`encoder = nvenc`) or HEVC on VA-API
++            (when the driver supports it), and never with intra
++            refresh. Disable to refuse every client.
+         </td>
+     </tr>
+     <tr>
+diff --git a/src/platform/common.h b/src/platform/common.h
+index 67b88ed..6d04abf 100644
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -430,6 +430,9 @@ namespace platf {
+     /// Pyrovision (N6, pyrovision_rate_control.h): the rate control init_codec_options chose
+     /// (VA-API sets it; unknown where the device chooses none)
+     pyrovision_link_rate::rate_control_e pyrovision_rate_control = pyrovision_link_rate::rate_control_e::unknown;
++    /// Pyrovision decoder nudge (pyrovision_decoder_nudge.h, vaapi_roi_nudges): the driver takes
++    /// the QP-delta region of interest a VA-API nudge needs (VA-API sets it in init_codec_options)
++    bool pyrovision_roi_nudges = false;
+ 
+     virtual bool initialize_hardware_device() {
+       return true;
+diff --git a/src/platform/linux/pyrovision_vaapi_rate.cpp b/src/platform/linux/pyrovision_vaapi_rate.cpp
+index e98d6c1..3b7dde3 100644
+--- a/src/platform/linux/pyrovision_vaapi_rate.cpp
++++ b/src/platform/linux/pyrovision_vaapi_rate.cpp
+@@ -40,6 +40,8 @@ namespace pyrovision_vaapi_rate {
+ 
+     struct display_t {
+       std::optional<target_t> target;
++      share_t share;  ///< Decoder nudges: RATE_BUDGET
++      bool no_filler = false;  ///< Set by a nudge share, kept for the session
+       std::map<unsigned, context_t> contexts;
+     };
+ 
+@@ -57,7 +59,7 @@ namespace pyrovision_vaapi_rate {
+            (type == VAEncMiscParameterTypeHRD && size >= header_bytes + sizeof(VAEncMiscParameterHRD));
+   }
+ 
+-  bool rewrite_misc(std::uint8_t *data, std::size_t size, const target_t &target) {
++  bool rewrite_misc(std::uint8_t *data, std::size_t size, const target_t &target, share_t share, bool no_filler) {
+     const auto type = misc_type(data, size);
+     if (type == VAEncMiscParameterTypeRateControl && size >= header_bytes + sizeof(VAEncMiscParameterRateControl)) {
+       VAEncMiscParameterRateControl rc;
+@@ -69,6 +71,14 @@ namespace pyrovision_vaapi_rate {
+           rc.window_size = static_cast<std::uint32_t>(std::uint64_t(target.hrd_buffer_bits) * 1000 / target.bits_per_second);
+         }
+       }
++      // Decoder nudges: the per-picture budget of a frame and its nudge, and no CBR filler (see
++      // the header)
++      if (share.den > 0 && (share.num != share.den)) {
++        rc.bits_per_second = static_cast<std::uint32_t>(std::min<std::uint64_t>(std::uint64_t(rc.bits_per_second) * share.num / share.den, UINT32_MAX));
++      }
++      if (no_filler) {
++        rc.rc_flags.bits.disable_bit_stuffing = 1;
++      }
+       std::memcpy(data + header_bytes, &rc, sizeof(rc));
+       return true;
+     }
+@@ -131,6 +141,34 @@ namespace pyrovision_vaapi_rate {
+     return any;
+   }
+ 
++  bool set_rate_share(void *display, share_t share) {
++    if (!display) {
++      return false;
++    }
++    std::lock_guard lock {mutex};
++    auto it = displays.find(display);
++    if (it == displays.end()) {
++      return false;
++    }
++    if (share.num == 0 || share.den == 0) {
++      share = {};
++    }
++    const bool whole = share.num == share.den;
++    auto &state = it->second;
++    const bool no_filler = state.no_filler || !whole;
++    if (std::uint64_t(state.share.num) * share.den != std::uint64_t(share.num) * state.share.den || no_filler != state.no_filler) {
++      state.share = share;
++      state.no_filler = no_filler;
++      // A session already under way: the next picture carries the rate control again
++      for (auto &[id, context] : state.contexts) {
++        if (!context.rate_control.empty()) {
++          context.dirty = true;
++        }
++      }
++    }
++    return true;
++  }
++
+   const void *on_create_buffer(void *display, unsigned context, int va_buffer_type, std::size_t size, unsigned num_elements, const void *data, std::vector<std::uint8_t> &scratch) {
+     if (tracked.load(std::memory_order_relaxed) == 0 || !is_rate_misc(va_buffer_type, size, num_elements, data)) {
+       return data;
+@@ -144,12 +182,13 @@ namespace pyrovision_vaapi_rate {
+     auto &slot = misc_type(data, size) == VAEncMiscParameterTypeRateControl ? it->second.contexts[context].rate_control :
+                                                                               it->second.contexts[context].hrd;
+     slot.assign(bytes, bytes + size);
+-    if (!it->second.target) {
++    if (!it->second.target && it->second.share.num == it->second.share.den && !it->second.no_filler) {
+       return data;
+     }
+-    // FFmpeg resends its open-time values with an IDR: send the target instead
++    // FFmpeg resends its open-time values with an IDR: send the target instead (and a nudge
++    // session's per-picture budget from the opening IDR on)
+     scratch.assign(bytes, bytes + size);
+-    rewrite_misc(scratch.data(), scratch.size(), *it->second.target);
++    rewrite_misc(scratch.data(), scratch.size(), it->second.target.value_or(target_t {}), it->second.share, it->second.no_filler);
+     return scratch.data();
+   }
+ 
+@@ -160,7 +199,7 @@ namespace pyrovision_vaapi_rate {
+     }
+     std::lock_guard lock {mutex};
+     auto it = displays.find(display);
+-    if (it == displays.end() || !it->second.target) {
++    if (it == displays.end()) {
+       return out;
+     }
+     auto ctx = it->second.contexts.find(context);
+@@ -173,7 +212,7 @@ namespace pyrovision_vaapi_rate {
+         continue;
+       }
+       out.push_back(*tmpl);
+-      rewrite_misc(out.back().data(), out.back().size(), *it->second.target);
++      rewrite_misc(out.back().data(), out.back().size(), it->second.target.value_or(target_t {}), it->second.share, it->second.no_filler);
+     }
+     return out;
+   }
+diff --git a/src/platform/linux/pyrovision_vaapi_rate.h b/src/platform/linux/pyrovision_vaapi_rate.h
+index 9ae0408..08ad5cd 100644
+--- a/src/platform/linux/pyrovision_vaapi_rate.h
++++ b/src/platform/linux/pyrovision_vaapi_rate.h
+@@ -42,9 +42,24 @@ namespace pyrovision_vaapi_rate {
+    *          (buffer * 1000 / rate) when the HRD changes. HRD: buffer_size, and the initial
+    *          fullness at the same share of the buffer. target_percentage, QP limits and flags
+    *          stay FFmpeg's.
++   * @param share Decoder nudges (src/pyrovision_decoder_nudge.h, RATE_BUDGET): the share of
++   *        the bitrate the rate control carries. The driver budgets per picture (radeonsi:
++   *        bits_per_second / frame rate) and a nudge session makes two pictures per frame, so
++   *        1/2 gives a frame and its nudge what the frame alone gets without nudges. The HRD
++   *        buffer and the window stay as they are.
++   * @param no_filler Set disable_bit_stuffing: radeonsi's CBR otherwise pads a picture that
++   *        leaves the buffer full with filler data, and a near-empty nudge on a still screen
++   *        then takes its whole per-picture budget (15,612 bytes at 15 Mbps, loopback
++   *        2026-11-13) instead of tens of bytes.
+    * @return False when the buffer is neither (unchanged).
+    */
+-  bool rewrite_misc(std::uint8_t *data, std::size_t size, const target_t &target);
++  /// A share of the bitrate, num/den (1/1: all of it).
++  struct share_t {
++    std::uint32_t num = 1;
++    std::uint32_t den = 1;
++  };
++
++  bool rewrite_misc(std::uint8_t *data, std::size_t size, const target_t &target, share_t share = {}, bool no_filler = false);
+ 
+   /// Whether a vaCreateBuffer call is a rate-control or HRD misc parameter buffer.
+   bool is_rate_misc(int va_buffer_type, std::size_t size, unsigned num_elements, const void *data);
+@@ -62,6 +77,16 @@ namespace pyrovision_vaapi_rate {
+    */
+   bool set_target(void *display, const target_t &target);
+ 
++  /**
++   * @brief Pyrovision decoder nudge (src/pyrovision_decoder_nudge.h): the display's encoder gets
++   *        @p share of the bitrate from its next picture on (RATE_BUDGET with nudges, 1/1 again
++   *        when they stop). Applies before the first picture too: FFmpeg's own rate control is
++   *        then rewritten from the session's opening IDR. A share other than 1/1 also turns CBR
++   *        filler off for the rest of the session (see rewrite_misc), stopped nudges or not.
++   * @return False when the display isn't tracked.
++   */
++  bool set_rate_share(void *display, share_t share);
++
+   /**
+    * @brief vaCreateBuffer hook.
+    * @return The data to create the buffer with: @p data itself, or @p scratch rewritten for
+diff --git a/src/platform/linux/vaapi.cpp b/src/platform/linux/vaapi.cpp
+index 55b116d..15b4e65 100644
+--- a/src/platform/linux/vaapi.cpp
++++ b/src/platform/linux/vaapi.cpp
+@@ -44,6 +44,7 @@ extern "C" {
+ #include "src/config.h"
+ #include "src/logging.h"
+ #include "src/platform/common.h"
++#include "src/pyrovision_decoder_nudge.h"
+ #include "src/pyrovision_rate_control.h"
+ #include "src/utility.h"
+ #include "src/video.h"
+@@ -314,6 +315,18 @@ namespace va {
+           BOOST_LOG(info) << "Using default rate control"sv;
+           break;
+       }
++
++      // Pyrovision decoder nudge (pyrovision_decoder_nudge.h): FFmpeg's rule for honouring a
++      // region of interest (vaapi_encode_init_roi), asked of the entrypoint chosen above
++      VAConfigAttrib roi_attr = {VAConfigAttribEncROI};
++      status = vaGetConfigAttributes(va_display, va_profile, va_entrypoint, &roi_attr, 1);
++      pyrovision_roi_nudges = false;
++      if (status == VA_STATUS_SUCCESS && roi_attr.value != VA_ATTRIB_NOT_SUPPORTED) {
++        VAConfigAttribValEncROI roi {};
++        roi.value = roi_attr.value;
++        const bool cqp = branch == pyrovision_link_rate::va_branch_e::cqp || branch == pyrovision_link_rate::va_branch_e::cqp_frame;
++        pyrovision_roi_nudges = pyrovision_nudge::vaapi_roi_nudges(ctx->codec ? ctx->codec->name : "", roi.bits.num_roi_regions, roi.bits.roi_rc_qp_delta_support, cqp);
++      }
+     }
+ 
+     int set_frame(AVFrame *frame, AVBufferRef *hw_frames_ctx_buf) override {
+diff --git a/src/pyrovision_decoder_nudge.cpp b/src/pyrovision_decoder_nudge.cpp
+index d3375b4..25d9fb5 100644
+--- a/src/pyrovision_decoder_nudge.cpp
++++ b/src/pyrovision_decoder_nudge.cpp
+@@ -4,6 +4,9 @@
+  */
+ #include "pyrovision_decoder_nudge.h"
+ 
++// standard includes
++#include <algorithm>
++
+ namespace pyrovision_nudge {
+   bool asked(std::optional<std::string_view> value) {
+     if (!value) {
+@@ -60,4 +63,81 @@ namespace pyrovision_nudge {
+     const auto rows = (std::size_t(height) + QP_MAP_BLOCK - 1) / QP_MAP_BLOCK;
+     return cols * rows;
+   }
++
++  bool vaapi_roi_nudges(std::string_view codec_name, int roi_regions, bool roi_rc_qp_delta, bool cqp) {
++    return codec_name == "hevc_vaapi" && roi_regions > 0 && (roi_rc_qp_delta || cqp);
++  }
++
++  std::size_t size_limit(int width, int height) {
++    return qp_map_size(width, height);
++  }
++
++  bool too_big(std::size_t bytes, int width, int height) {
++    const auto limit = size_limit(width, height);
++    return limit > 0 && bytes > limit;
++  }
++
++  void gop_t::picture(bool idr, int gop_size) {
++    // FFmpeg: a forced IDR or a new GOP sets gop_counter to 1, a P picture adds 1 (no B pictures)
++    if (idr || next_is_intra(gop_size)) {
++      counter = 1;
++    } else {
++      ++counter;
++    }
++  }
++
++  bool gop_t::next_is_intra(int gop_size) const {
++    return counter > 0 && counter >= gop_size;
++  }
++
++  double encode_limit_ms(int fps) {
++    return MAX_PERIOD_SHARE * 1000.0 / (fps > 0 ? fps : 60);
++  }
++
++  std::size_t skipped_bytes_limit(int width, int height) {
++    constexpr std::uint64_t area_1080p = 1920ull * 1080;
++    const auto area = width > 0 && height > 0 ? std::uint64_t(width) * std::uint64_t(height) : 0;
++    return std::max<std::size_t>(SKIPPED_BYTES_1080P, std::size_t(SKIPPED_BYTES_1080P * area / area_1080p));
++  }
++
++  namespace {
++    /// The median (the upper one of an even count); the values are reordered
++    template<class T>
++    T median(std::vector<T> &values) {
++      const auto middle = values.begin() + std::ptrdiff_t(values.size() / 2);
++      std::nth_element(values.begin(), middle, values.end());
++      return *middle;
++    }
++  }  // namespace
++
++  watch_t::watch_t(int width, int height, int fps):
++      bytes_limit_ {skipped_bytes_limit(width, height)},
++      period_ms_ {1000.0 / (fps > 0 ? fps : 60)},
++      limit_ms_ {encode_limit_ms(fps)},
++      first_count_ {std::size_t(fps > 0 ? fps : 60)} {
++    first_bytes_.reserve(first_count_);
++    window_ms_.reserve(COST_WINDOW);
++  }
++
++  watch_t::verdict_e watch_t::add(std::size_t bytes, double frame_ms, double nudge_ms) {
++    if (first_bytes_.size() < first_count_) {
++      first_bytes_.push_back(bytes);
++      if (first_bytes_.size() == first_count_) {
++        first_median_bytes_ = median(first_bytes_);
++        if (first_median_bytes_ > bytes_limit_) {
++          return verdict_e::region_ignored;
++        }
++      }
++    }
++    window_ms_.push_back(frame_ms + nudge_ms);
++    if (window_ms_.size() == COST_WINDOW) {
++      median_ms_ = median(window_ms_);
++      window_ms_.clear();
++      slow_windows_ = median_ms_ > limit_ms_ ? slow_windows_ + 1 : 0;
++      if (slow_windows_ >= SLOW_WINDOWS) {
++        return verdict_e::too_slow;
++      }
++    }
++    return verdict_e::keep;
++  }
+ }  // namespace pyrovision_nudge
+diff --git a/src/pyrovision_decoder_nudge.h b/src/pyrovision_decoder_nudge.h
+index 09d447b..2998d4f 100644
+--- a/src/pyrovision_decoder_nudge.h
++++ b/src/pyrovision_decoder_nudge.h
+@@ -13,7 +13,10 @@
+  *          quantized away (QP delta map +51 on every block), sent with frame type
+  *          ::FRAME_TYPE and host latency 0 so the client releases it unshown and leaves it out
+  *          of its statistics. It is a normal reference picture: a lost nudge is a lost frame
+- *          (reference frame invalidation or an IDR). Native NVENC only; never for PyroWave.
++ *          (reference frame invalidation or an IDR). Native NVENC, and FFmpeg `hevc_vaapi` on a
++ *          driver that takes QP-delta regions of interest under rate control (the same frame
++ *          sent again with one region over the whole picture at the highest QP offset; FFmpeg
++ *          numbers it as the next P picture); never for PyroWave.
+  *          `decoder_nudge = disabled` refuses every client. Data-only so it can be tested
+  *          without sessions.
+  */
+@@ -24,6 +27,7 @@
+ #include <cstdint>
+ #include <optional>
+ #include <string_view>
++#include <vector>
+ 
+ namespace pyrovision_nudge {
+   /// The RTSP ANNOUNCE attribute a client sends to ask for nudges, value "1".
+@@ -40,6 +44,45 @@ namespace pyrovision_nudge {
+   /// are no smaller, so a map with one byte per 16x16 block covers any CTB size.
+   inline constexpr int QP_MAP_BLOCK = 16;
+ 
++  /// Pictures the encoder makes for each real frame in a session with nudges: the frame and its nudge.
++  inline constexpr unsigned PICTURES_PER_FRAME = 2;
++
++  /// A share of the session's bitrate, num/den.
++  struct budget_t {
++    std::uint32_t num;
++    std::uint32_t den;
++  };
++
++  /**
++   * @brief The rate-control bitrate a VA-API nudge session's encoder is told, as a share of the
++   *        session's bitrate. radeonsi budgets per picture (avg_target_bits_per_picture =
++   *        bits_per_second * fps_den / fps_num) and gets ::PICTURES_PER_FRAME pictures per
++   *        frame, so 1/2 gives a frame and its near-empty nudge one frame's budget. A measured
++   *        correction (the real frames' rate on moving content) is a change of this line.
++   */
++  inline constexpr budget_t RATE_BUDGET {1, PICTURES_PER_FRAME};
++
++  /// Share of the frame period a frame and its nudge may take to encode (the median of a window)
++  /// before the encode loop falls behind the captures: above it, the window is too slow.
++  // Capture and colour conversion must fit in the remaining quarter; unmeasured at 4K and at 120 fps and above.
++  inline constexpr double MAX_PERIOD_SHARE = 0.75;
++
++  /// Frames (each with its nudge) whose encode times are judged together: the median of each run of this many.
++  inline constexpr std::size_t COST_WINDOW = 120;
++
++  /// Windows in a row over the limit before nudges stop (one busy stretch, a second stream on the
++  /// same encoder or a compositor hitch, doesn't stop them; a window under the limit starts the count again).
++  inline constexpr int SLOW_WINDOWS = 3;
++
++  /// A nudge whose blocks are all skipped: 29-44 bytes at 1080p on radeonsi (loopback 2026-11-13);
++  /// a copy coded without the region was 86-575 bytes (median 146, R1's CLI proof).
++  inline constexpr std::size_t SKIPPED_BYTES_1080P = 64;
++
++  /// FFmpeg VA-API: the region of interest's QP offset on a nudge (AVRegionOfInterest::qoffset,
++  /// -1..+1): +1 is the highest, which FFmpeg turns into +51 for 8-bit HEVC (+63 at 10 bit).
++  inline constexpr int ROI_QOFFSET_NUM = 1;
++  inline constexpr int ROI_QOFFSET_DEN = 1;
++
+   enum class decision_e {
+     on,  ///< Send nudges
+     not_asked,  ///< The client didn't announce the attribute, or announced 0
+@@ -80,4 +123,112 @@ namespace pyrovision_nudge {
+ 
+   /// Bytes of a QP delta map for a @p width x @p height picture (one per ::QP_MAP_BLOCK square).
+   std::size_t qp_map_size(int width, int height);
++
++  /**
++   * @brief Whether an FFmpeg VA-API encoder makes nudges with a region of interest.
++   * @param codec_name The FFmpeg encoder: only `hevc_vaapi` (the H.264 path is unproven).
++   * @param roi_regions `VAConfigAttribEncROI`'s `num_roi_regions` (0: not supported).
++   * @param roi_rc_qp_delta `roi_rc_qp_delta_support`: QP-delta regions under rate control.
++   * @param cqp The session runs constant QP (FFmpeg takes regions there without that bit).
++   * @return FFmpeg's own rule for using the side data (vaapi_encode_init_roi), on `hevc_vaapi`:
++   *         otherwise FFmpeg ignores the region with a warning and the nudge is a full picture.
++   */
++  bool vaapi_roi_nudges(std::string_view codec_name, int roi_regions, bool roi_rc_qp_delta, bool cqp);
++
++  /**
++   * @brief The largest nudge a session keeps making nudges after: one byte per ::QP_MAP_BLOCK
++   *        square (8,160 bytes at 1080p). A nudge whose blocks are all skipped takes a fraction
++   *        of a bit each (29-44 bytes at 1080p on radeonsi). A backstop against a picture padded
++   *        with filler or a driver that codes the residual; a driver that only ignores the region
++   *        is caught by ::watch_t (a plain copy is 86-575 bytes, well under this).
++   */
++  std::size_t size_limit(int width, int height);
++
++  /// Whether a nudge of @p bytes is over ::size_limit (no picture size: never).
++  bool too_big(std::size_t bytes, int width, int height);
++
++  /**
++   * @brief FFmpeg's GOP counter (hw_base_encode.c, pick_next), followed from the pictures it
++   *        returned, so a nudge never lands on the intra picture that opens a new GOP: FFmpeg
++   *        starts one by itself every `gop_size` pictures (32,767 on VA-API, about 4.5 minutes
++   *        at 120 pictures a second), and such a picture carries no keyframe flag.
++   */
++  struct gop_t {
++    std::int64_t counter = 0;  ///< FFmpeg's gop_counter after the last picture (0: none yet)
++
++    /// One picture came out; @p idr when it carries the keyframe flag.
++    void picture(bool idr, int gop_size);
++
++    /// Whether FFmpeg makes the next picture an intra picture.
++    bool next_is_intra(int gop_size) const;
++  };
++
++  /// The longest a frame and its nudge may take to encode at @p fps: ::MAX_PERIOD_SHARE of the
++  /// frame period (12.5 ms at 60 fps, 6.25 at 120, 5.21 at 144). No frame rate: as at 60.
++  double encode_limit_ms(int fps);
++
++  /// The median size of a session's first `fps` nudges above which the driver ignores the region:
++  /// ::SKIPPED_BYTES_1080P, scaled by the picture's area above 1080p (256 at 2160p). Never below the
++  /// 1080p figure: under 1080p a plain copy may pass as skipped, and the nudges then go on as plain
++  /// copies (valid pictures, a few hundred bytes), which is harmless.
++  std::size_t skipped_bytes_limit(int width, int height);
++
++  /**
++   * @brief Watches a session's nudges and says when to stop making them: the median size of its
++   *        first `fps` nudges says the driver ignores the region (::skipped_bytes_limit), or the
++   *        median encode time of a frame and its nudge, over each run of ::COST_WINDOW, is over
++   *        ::encode_limit_ms in ::SLOW_WINDOWS windows in a row.
++   */
++  class watch_t {
++  public:
++    enum class verdict_e {
++      keep,  ///< Go on
++      region_ignored,  ///< The first `fps` nudges' median size is over skipped_bytes_limit
++      too_slow,  ///< SLOW_WINDOWS windows in a row over encode_limit_ms
++    };
++
++    watch_t(int width, int height, int fps);
++
++    /// One nudge was made: its size, how long its frame's encode took and how long its own.
++    verdict_e add(std::size_t bytes, double frame_ms, double nudge_ms);
++
++    /// How many nudges the size check judges (the session's fps).
++    std::size_t first_count() const {
++      return first_count_;
++    }
++
++    /// The first `fps` nudges' median size (0 until it is known).
++    std::size_t first_median_bytes() const {
++      return first_median_bytes_;
++    }
++
++    /// The last window's median encode time of a frame and its nudge (0 until one is full).
++    double median_ms() const {
++      return median_ms_;
++    }
++
++    std::size_t bytes_limit() const {
++      return bytes_limit_;
++    }
++
++    double limit_ms() const {
++      return limit_ms_;
++    }
++
++    /// The frame period the limit is a share of.
++    double period_ms() const {
++      return period_ms_;
++    }
++
++  private:
++    std::size_t bytes_limit_;
++    double period_ms_;
++    double limit_ms_;
++    std::size_t first_count_;  ///< The first `fps` nudges
++    std::vector<std::size_t> first_bytes_;
++    std::size_t first_median_bytes_ = 0;
++    std::vector<double> window_ms_;
++    double median_ms_ = 0;
++    int slow_windows_ = 0;  ///< Windows in a row over the limit
++  };
+ }  // namespace pyrovision_nudge
+diff --git a/src/pyrovision_stream_timings.h b/src/pyrovision_stream_timings.h
+index 2b0b1d5..9ae4ae7 100644
+--- a/src/pyrovision_stream_timings.h
++++ b/src/pyrovision_stream_timings.h
+@@ -247,6 +247,21 @@ namespace pyrovision_stream_timings {
+       send_.push_back(float(send_ms));
+     }
+ 
++    // Pyrovision decoder nudge (0190): a frame or a nudge was sent with @p bytes of encoded video;
++    // @p ffmpeg for an FFmpeg encoder's packet. An interval of an FFmpeg session (VA-API among them),
++    // and any interval with nudges, says after its rate what the real frames took, and the nudges:
++    // "encoded: frames 14.90 Mbit/s (31043 B average), nudges 300 (29 B average)".
++    void encoded(std::size_t bytes, bool nudge, bool ffmpeg) {
++      if (nudge) {
++        ++nudges_;
++        nudge_bytes_ += bytes;
++      } else {
++        ++encoded_frames_;
++        frame_bytes_ += bytes;
++        ffmpeg_ = ffmpeg_ || ffmpeg;
++      }
++    }
++
+     bool started() const {
+       return started_;
+     }
+@@ -277,6 +292,16 @@ namespace pyrovision_stream_timings {
+         out += ' ';
+         out += stream.pace;
+       }
++      // Pyrovision decoder nudge (0190): what the real frames and the nudges took
++      if (ffmpeg_ || nudges_) {
++        std::snprintf(buffer, sizeof(buffer), ", encoded: frames %.2f Mbit/s (%llu B average)",
++                      frame_bytes_ * 8.0 / seconds / 1e6, (unsigned long long) (encoded_frames_ ? frame_bytes_ / encoded_frames_ : 0));
++        out += buffer;
++      }
++      if (nudges_) {
++        std::snprintf(buffer, sizeof(buffer), ", nudges %llu (%llu B average)", (unsigned long long) nudges_, (unsigned long long) (nudge_bytes_ / nudges_));
++        out += buffer;
++      }
+       out += "; ms p50/p95";
+       const auto stage = [&](const char *name, std::vector<float> &samples, const char *separator) {
+         const auto p = percentiles(samples);
+@@ -330,6 +355,8 @@ namespace pyrovision_stream_timings {
+       begin_ = now;
+       before_ = counters;
+       frames_ = new_frames_ = 0;
++      // Pyrovision decoder nudge (0190): an FFmpeg session stays one (ffmpeg_ is kept)
++      encoded_frames_ = frame_bytes_ = nudges_ = nudge_bytes_ = 0;
+       host_.clear();
+       encode_.clear();
+       queue_.clear();
+@@ -343,6 +370,13 @@ namespace pyrovision_stream_timings {
+     counters_t before_;
+     std::uint64_t frames_ = 0;
+     std::uint64_t new_frames_ = 0;
++    // Pyrovision decoder nudge (0190): encoded bytes of the interval's frames and nudges, and
++    // whether the session's frames come from an FFmpeg encoder
++    bool ffmpeg_ = false;
++    std::uint64_t encoded_frames_ = 0;
++    std::uint64_t frame_bytes_ = 0;
++    std::uint64_t nudges_ = 0;
++    std::uint64_t nudge_bytes_ = 0;
+     std::vector<float> host_;
+     std::vector<float> encode_;
+     std::vector<float> queue_;
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 01b3ab6..470cfbc 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -4524,6 +4524,9 @@ namespace stream {
+           wire_timeline_state.previous_frame = current_wire_frame;
+         }
+ 
++        // Pyrovision decoder nudge (0190): the 5 s line's encoded bytes of frames and nudges
++        pyro_sender.timings.encoded(packet->data_size(), decoder_nudge, dynamic_cast<video::packet_raw_avcodec *>(packet.get()) != nullptr);
++
+         // Pyrovision (pyrovision_stream_timings.h): this frame's stages for the 5 s line. A repeat
+         // of a static picture has no capture time, so no host or encode time.
+         if (!decoder_nudge) {
+diff --git a/src/video.cpp b/src/video.cpp
+index 1031149..de7197a 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -1315,6 +1315,12 @@ namespace video {
+ 
+       inject = other.inject;
+       rate_shape = other.rate_shape;
++      roi_nudges = other.roi_nudges;
++      nudging = other.nudging;
++      gop = other.gop;
++      real_bytes = other.real_bytes;
++      real_pictures = other.real_pictures;
++      frame_encode_ms = other.frame_encode_ms;
+ 
+       return *this;
+     }
+@@ -1480,6 +1486,53 @@ namespace video {
+     // What the rate-control fields were opened with besides the bitrate (set_bitrate)
+     pyrovision_avcodec_rate::shape_t rate_shape;
+ 
++    /**
++     * @brief Pyrovision decoder nudge (pyrovision_decoder_nudge.h): start making nudges, if this
++     *        encoder can (FFmpeg `hevc_vaapi` on a driver that takes QP-delta regions of
++     *        interest under rate control, with its display tracked for the rate control).
++     * @details The driver budgets per picture (radeonsi: bits_per_second / frame rate) and now
++     *          gets two pictures per frame, so from the next picture on its rate control carries
++     *          pyrovision_nudge::RATE_BUDGET of the bitrate: a frame and its near-empty
++     *          nudge together get what the frame alone got. CBR filler goes off for the session.
++     *          The frame rate, the HRD buffer and the VUI stay the session's.
++     */
++    bool start_nudges() {
++#if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
++      if (roi_nudges && va_rate.display && device && device->frame &&
++          pyrovision_vaapi_rate::set_rate_share(va_rate.display, {pyrovision_nudge::RATE_BUDGET.num, pyrovision_nudge::RATE_BUDGET.den})) {
++        nudging = true;
++      }
++#endif
++      return nudging;
++    }
++
++    /// No more nudges in this session: the next picture's rate control is the frame's whole budget
++    /// again (CBR filler stays off: pyrovision_vaapi_rate::set_rate_share).
++    void stop_nudges() {
++#if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
++      if (nudging && va_rate.display) {
++        pyrovision_vaapi_rate::set_rate_share(va_rate.display, {});
++      }
++#endif
++      nudging = false;
++    }
++
++    /// Whether the picture after the one just encoded may be a nudge: never FFmpeg's new-GOP intra picture.
++    bool nudge_fits() const {
++      return nudging && avcodec_ctx && !gop.next_is_intra(avcodec_ctx->gop_size);
++    }
++
++    // Pyrovision decoder nudge: the driver takes the region of interest a nudge needs
++    // (vaapi_roi_nudges), nudges started, and FFmpeg's GOP counter as followed from its packets
++    bool roi_nudges = false;
++    bool nudging = false;
++    pyrovision_nudge::gop_t gop;
++    // Real frames' bytes and pictures since the encode loop's last report (decoder nudge sessions)
++    std::uint64_t real_bytes = 0;
++    std::uint64_t real_pictures = 0;
++    // The last real frame's encode time, send to packet (decoder nudge sessions)
++    double frame_encode_ms = 0;
++
+ #if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
+     // FFmpeg VA-API encoders: the display whose rate control set_bitrate rewrites, and how the
+     // open path sized the buffer
+@@ -3913,6 +3966,8 @@ namespace video {
+   ) {
+     auto &frame = session.device->frame;
+     frame->pts = frame_nr;
++    // Pyrovision decoder nudge: the frame's encode time (send to its packet), for va_nudger_t
++    const auto encode_start = std::chrono::steady_clock::now();
+ 
+     auto &ctx = session.avcodec_ctx;
+ 
+@@ -3934,6 +3989,9 @@ namespace video {
+ 
+       ret = avcodec_receive_packet(ctx.get(), av_packet);
+       if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
++        if (session.nudging) {
++          session.frame_encode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - encode_start).count();
++        }
+         return 0;
+       } else if (ret < 0) {
+         return ret;
+@@ -3947,6 +4005,13 @@ namespace video {
+         BOOST_LOG(error) << "Encoder did not produce IDR frame when requested!"sv;
+       }
+ 
++      // Pyrovision decoder nudge: FFmpeg's GOP counter, and the real frames' bytes
++      session.gop.picture(av_packet->flags & AV_PKT_FLAG_KEY, ctx->gop_size);
++      if (session.nudging) {
++        session.real_bytes += av_packet->size;
++        ++session.real_pictures;
++      }
++
+       if (session.inject) {
+         if (session.inject == 1) {
+           auto h264 = cbs::make_sps_h264(ctx.get(), av_packet);
+@@ -4066,6 +4131,238 @@ namespace video {
+     return 0;
+   }
+ 
++  /// Pyrovision decoder nudge on FFmpeg `hevc_vaapi`: what encode_avcodec_nudge did
++  enum class avcodec_nudge_e {
++    sent,  ///< A nudge was queued behind the frame
++    not_made,  ///< The frame asks for a keyframe: no nudge, no frame number taken
++    keyframe_dropped,  ///< The nudge came out as a keyframe and was dropped (its frame number reads as lost)
++    failed,  ///< No nudge packet (send or receive failed)
++  };
++
++  /**
++   * @brief Pyrovision decoder nudge (pyrovision_decoder_nudge.h) on FFmpeg `hevc_vaapi`: send the
++   *        frame just encoded again, with one region of interest over the whole picture at the
++   *        highest QP offset, and queue its packet right behind it as encode_nvenc_nudge does.
++   * @details The input surface still holds the image (async_depth 1: the frame's packet has
++   *          been received). FFmpeg numbers the picture itself, the next P picture after the
++   *          frame, so the reference chain needs nothing from the engine. It is never a keyframe:
++   *          a frame still asking for one gets no nudge, a nudge that comes out as one is
++   *          dropped, and the caller never makes one where FFmpeg opens a new GOP. The region is
++   *          removed again before any return: the next real frame must not carry it. With
++   *          async_depth 1 the nudge's packet comes out in this call; were it held (EAGAIN), it
++   *          would come out with the next frame's call there, as a frame without timestamps.
++   * @param frame_nr The nudge's frame number: taken (incremented) unless the result is not_made
++   *        (a frame asking for a keyframe, or no memory for the region).
++   * @param nudge_bytes The nudge packet's size (0 when there was none).
++   */
++  avcodec_nudge_e encode_avcodec_nudge(
++    int &frame_nr,
++    avcodec_encode_session_t &session,
++    safe::mail_raw_t::queue_t<packet_t> &packets,
++    void *channel_data,
++    std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
++    std::optional<std::chrono::steady_clock::time_point> capture_timestamp,
++    std::size_t &nudge_bytes
++  ) {
++    nudge_bytes = 0;
++    auto *frame = session.device->frame;
++    auto &ctx = session.avcodec_ctx;
++    if (frame->pict_type == AV_PICTURE_TYPE_I || (frame->flags & AV_FRAME_FLAG_KEY)) {
++      return avcodec_nudge_e::not_made;
++    }
++
++    auto *side_data = av_frame_new_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST, sizeof(AVRegionOfInterest));
++    if (!side_data) {
++      BOOST_LOG(error) << "VA-API: no memory for a decoder nudge's region of interest"sv;
++      return avcodec_nudge_e::not_made;
++    }
++    const auto nudge_nr = frame_nr++;
++    auto *roi = reinterpret_cast<AVRegionOfInterest *>(side_data->data);
++    *roi = {};
++    roi->self_size = sizeof(AVRegionOfInterest);
++    roi->top = 0;
++    roi->bottom = frame->height;
++    roi->left = 0;
++    roi->right = frame->width;
++    roi->qoffset = av_make_q(pyrovision_nudge::ROI_QOFFSET_NUM, pyrovision_nudge::ROI_QOFFSET_DEN);
++
++    frame->pts = nudge_nr;
++    auto ret = avcodec_send_frame(ctx.get(), frame);
++    // FFmpeg took its own reference with the side data; the shared frame drops it at once
++    av_frame_remove_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST);
++    if (ret < 0) {
++      char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
++      BOOST_LOG(error) << "VA-API: could not send a decoder nudge: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, ret);
++      return avcodec_nudge_e::failed;
++    }
++
++    auto result = avcodec_nudge_e::failed;
++    while (true) {
++      auto packet = std::make_unique<packet_raw_avcodec>();
++      auto av_packet = packet->av_packet;
++
++      ret = avcodec_receive_packet(ctx.get(), av_packet);
++      if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
++        break;
++      } else if (ret < 0) {
++        char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
++        BOOST_LOG(error) << "VA-API: could not receive a decoder nudge: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, ret);
++        return avcodec_nudge_e::failed;
++      }
++
++      const bool key = av_packet->flags & AV_PKT_FLAG_KEY;
++      session.gop.picture(key, ctx->gop_size);
++
++      packet->replacements = &session.replacements;
++      packet->channel_data = channel_data;
++      if (av_packet->pts == nudge_nr) {
++        if (key) {
++          // Never expected: a keyframe at the highest QP must not be shown or referenced
++          result = avcodec_nudge_e::keyframe_dropped;
++          continue;
++        }
++        packet->decoder_nudge = true;
++        packet->frame_timestamp = frame_timestamp;
++        packet->capture_timestamp = capture_timestamp ? capture_timestamp : frame_timestamp;
++        nudge_bytes = packet->data_size();
++        result = avcodec_nudge_e::sent;
++      }
++      packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
++      packets->raise(std::move(packet));
++    }
++
++    if (result == avcodec_nudge_e::failed) {
++      BOOST_LOG(error) << "VA-API: no decoder nudge came out for frame "sv << nudge_nr;
++    }
++    return result;
++  }
++
++  /**
++   * @brief Pyrovision decoder nudge (pyrovision_decoder_nudge.h) on FFmpeg `hevc_vaapi`: one
++   *        encode loop's nudges, the rules that stop them, and their report.
++   * @details Stops for good (the session streams on at its whole budget: stop_nudges) after a
++   *          failed nudge, a dropped keyframe (asking for the IDR the client needs), a nudge over
++   *          the size limit, first `fps` nudges whose median says the driver ignores the region,
++   *          or a frame and its nudge taking over 75 % of the frame period to encode (the median of
++   *          each 120, three windows in a row: pyrovision_nudge::watch_t). Each is logged once.
++   */
++  class va_nudger_t {
++  public:
++    va_nudger_t(avcodec_encode_session_t *session, int fps):
++        session_ {session} {
++      if (session_) {
++        watch_.emplace(session_->device->frame->width, session_->device->frame->height, fps);
++      }
++    }
++
++    bool on() const {
++      return session_ != nullptr;
++    }
++
++    /**
++     * @brief After a real frame: its nudge, if it gets one (pyrovision_nudge::follows, and never
++     *        on the picture FFmpeg opens a new GOP with).
++     * @return Whether a nudge was sent.
++     */
++    bool after_frame(
++      int &frame_nr,
++      bool new_capture,
++      bool requested_idr_frame,
++      bool placeholder_input,
++      safe::mail_raw_t::queue_t<packet_t> &packets,
++      void *channel_data,
++      std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
++      std::optional<std::chrono::steady_clock::time_point> capture_timestamp
++    ) {
++      if (!session_ || !session_->nudge_fits() ||
++          !pyrovision_nudge::follows(true, new_capture, requested_idr_frame, placeholder_input)) {
++        return false;
++      }
++      std::size_t bytes = 0;
++      const auto start = std::chrono::steady_clock::now();
++      const auto result = encode_avcodec_nudge(frame_nr, *session_, packets, channel_data, frame_timestamp, capture_timestamp, bytes);
++      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++      switch (result) {
++        case avcodec_nudge_e::not_made:
++          return false;
++        case avcodec_nudge_e::failed:
++          // As on NVENC: a frame number with no packet reads as one lost frame
++          stop(warning, "Decoder nudge: encoding one failed; no more nudges in this session"s);
++          return false;
++        case avcodec_nudge_e::keyframe_dropped:
++          // The client misses that frame number; the next real frame is the IDR it needs
++          session_->request_idr_frame();
++          stop(warning, "Decoder nudge: one came out as a keyframe and was dropped (the client recovers it as a lost frame); no more nudges in this session"s);
++          return false;
++        case avcodec_nudge_e::sent:
++          break;
++      }
++      ++nudges_;
++      bytes_ += bytes;
++      max_bytes_ = std::max(max_bytes_, bytes);
++      ms_ += ms;
++      max_ms_ = std::max(max_ms_, ms);
++      const auto *frame = session_->device->frame;
++      if (pyrovision_nudge::too_big(bytes, frame->width, frame->height)) {
++        // Sent all the same (the next frame references it)
++        stop(warning, "Decoder nudge: a nudge took "s + std::to_string(bytes) + " bytes (limit " +
++                        std::to_string(pyrovision_nudge::size_limit(frame->width, frame->height)) +
++                        "), so the driver pads it or codes its blocks; no more nudges in this session");
++        return true;
++      }
++      switch (watch_->add(bytes, session_->frame_encode_ms, ms)) {
++        case pyrovision_nudge::watch_t::verdict_e::keep:
++          break;
++        case pyrovision_nudge::watch_t::verdict_e::region_ignored:
++          stop(warning, "Decoder nudge: the first "s + std::to_string(watch_->first_count()) + " nudges took " + std::to_string(watch_->first_median_bytes()) +
++                          " bytes (median; limit " + std::to_string(watch_->bytes_limit()) +
++                          "), so the driver ignores their region of interest; no more nudges in this session");
++          break;
++        case pyrovision_nudge::watch_t::verdict_e::too_slow: {
++          char text[160];
++          std::snprintf(text, sizeof(text), "Decoder nudge: a frame and its nudge take %.2f ms to encode of a %.2f ms frame period (median of %zu, %d windows in a row over %.2f ms); ",
++                        watch_->median_ms(), watch_->period_ms(), pyrovision_nudge::COST_WINDOW, pyrovision_nudge::SLOW_WINDOWS, watch_->limit_ms());
++          stop(warning, text + "no more nudges in this session"s);
++          break;
++        }
++      }
++      return true;
++    }
++
++    /// The encode loop's 10 s report (debug): the nudges' bytes and encode time, the real frames' bytes
++    void report(void *channel_data) {
++      if (!session_) {
++        return;
++      }
++      const auto real = session_->real_pictures;
++      if (nudges_ || real) {
++        BOOST_LOG(debug) << "Decoder nudge (VA-API) [" << channel_data << "]: " << nudges_ << " nudges, "
++                         << (nudges_ ? bytes_ / nudges_ : 0) << " bytes average (max " << max_bytes_ << "), encode "
++                         << (nudges_ ? ms_ / nudges_ : 0.0) << " ms average (max " << max_ms_ << "); "
++                         << real << " real pictures, " << (real ? session_->real_bytes / real : 0) << " bytes average";
++      }
++      session_->real_bytes = 0;
++      session_->real_pictures = 0;
++      nudges_ = bytes_ = max_bytes_ = 0;
++      ms_ = max_ms_ = 0;
++    }
++
++  private:
++    void stop(boost::log::sources::severity_logger<int> &severity, const std::string &line) {
++      BOOST_LOG(severity) << line;
++      session_->stop_nudges();
++      session_ = nullptr;
++    }
++
++    avcodec_encode_session_t *session_;
++    std::optional<pyrovision_nudge::watch_t> watch_;
++    std::uint64_t nudges_ = 0;
++    std::uint64_t bytes_ = 0;
++    std::size_t max_bytes_ = 0;
++    double ms_ = 0;
++    double max_ms_ = 0;
++  };
++
+   void deliver_amf_frames(
+     int64_t submitted_frame_nr,
+     amf_encode_session_t &session,
+@@ -4854,6 +5151,8 @@ namespace video {
+     }
+     // Pyrovision (N6): what the device's init_codec_options chose for the attempt that opened
+     const auto device_rate_control = encode_device->pyrovision_rate_control;
++    // Pyrovision decoder nudge (0190): and whether its driver takes a nudge's region of interest
++    [[maybe_unused]] const bool device_roi_nudges = encode_device->pyrovision_roi_nudges;
+ 
+     avcodec_frame_t frame {av_frame_alloc()};
+     frame->format = ctx->pix_fmt;
+@@ -4941,6 +5240,8 @@ namespace video {
+       if (frames && frames->device_ctx && frames->device_ctx->hwctx) {
+         session->va_rule = va_rule;
+         session->va_rate.reset(*static_cast<void **>(frames->device_ctx->hwctx));
++        // Pyrovision decoder nudge (0190): the driver's answer, for start_nudges
++        session->roi_nudges = device_roi_nudges;
+       }
+     }
+ #endif
+@@ -5885,9 +6186,16 @@ namespace video {
+     // delta map its encoder took; the client asked for them and the RTSP handshake allowed it
+     auto *const nvenc_session = config.decoder_nudge ? dynamic_cast<nvenc_encode_session_t *>(session.get()) : nullptr;
+     nvenc_encode_session_t *nudge_session = nvenc_session && nvenc_session->nudges_ready() ? nvenc_session : nullptr;
++    // Pyrovision decoder nudge (0190): or FFmpeg hevc_vaapi, with a region of interest (va_nudger_t)
++    auto *const avcodec_session = config.decoder_nudge && !nvenc_session ? dynamic_cast<avcodec_encode_session_t *>(session.get()) : nullptr;
++    va_nudger_t va_nudger {avcodec_session && avcodec_session->start_nudges() ? avcodec_session : nullptr, config.framerate};
+     if (config.decoder_nudge) {
+       if (nudge_session) {
+         BOOST_LOG(info) << "Decoder nudge: on, a near-empty repeat picture follows each new frame"sv;
++      } else if (va_nudger.on()) {
++        BOOST_LOG(info) << "Decoder nudge: on, a near-empty repeat picture follows each new frame (VA-API: a region of interest at the highest QP; "sv
++                        << "the rate control gets "sv << pyrovision_nudge::RATE_BUDGET.num << '/' << pyrovision_nudge::RATE_BUDGET.den
++                        << " of the bitrate per picture, two pictures per frame)"sv;
+       } else {
+         BOOST_LOG(warning) << "Decoder nudge: the client asked for it, but encoder "sv << session_encoder->name
+                            << " can't make nudges; streaming without"sv;
+@@ -5906,6 +6214,8 @@ namespace video {
+                          << " dropped_submissions=" << loop_stats.dropped_submissions
+                          << " nudged=" << loop_stats.nudged
+                          << " frame_nr=" << frame_nr;
++        // Pyrovision decoder nudge (0190): the nudges' 10 s report
++        va_nudger.report(channel_data);
+         loop_stats = {};
+         loop_stats.last_log = now;
+       }
+@@ -6168,6 +6478,10 @@ namespace video {
+           ++loop_stats.nudged;
+         }
+       }
++      // Pyrovision decoder nudge (0190) on FFmpeg hevc_vaapi: the same rules (va_nudger_t)
++      if (va_nudger.after_frame(frame_nr, new_capture, requested_idr_frame, placeholder_input, packets, channel_data, frame_timestamp, capture_timestamp)) {
++        ++loop_stats.nudged;
++      }
+ 
+       // While streaming check to see if the mouse is present and enable Mouse Keys to force the cursor to appear
+       // This is useful for KVM switch scenarios where mouse may disappear during streaming
+diff --git a/src/video.h b/src/video.h
+index 01e3fd2..3ba23ff 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -125,7 +125,8 @@ namespace video {
+     // Highest loss-free frame pace the client calibrated (0 = not calibrated).
+     std::uint64_t pyrowave_peer_pace_bps = 0;
+     // Pyrovision: the client asked for decoder nudges and may get them (pyrovision_decoder_nudge.h):
+-    // after each new picture, the same image again as a near-empty P-frame. Native NVENC only.
++    // after each new picture, the same image again as a near-empty P-frame. Native NVENC, and
++    // FFmpeg hevc_vaapi on a driver that takes QP-delta regions of interest.
+     bool decoder_nudge = false;
+     // Pyrovision (pyrovision_fec_cap.h): frames held within full FEC while the link isn't proven
+     // clean; the stream session's sender flips it, the encoder follows. None for PyroWave.
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index c64c42b..a3431f3 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -825,7 +825,7 @@
+     "minimum_fps_target": "Minimum FPS Target",
+     "minimum_fps_target_desc": "The lowest effective FPS a stream can reach. A value of 0 is treated as roughly half of the stream's FPS. A setting of 20 is recommended if you stream 24 or 30fps content.",
+     "decoder_nudge": "Decoder Nudge",
+-    "decoder_nudge_desc": "For clients that ask for it (TV decoders that output a frame only when the next one arrives): right after each new frame, send the same image again as a nearly empty frame that the client never shows, so its decoder outputs the real frame a frame period sooner. H.264 and HEVC with the native NVENC encoder only. Disable to refuse every client.",
++    "decoder_nudge_desc": "For clients that ask for it (TV decoders that output a frame only when the next one arrives): right after each new frame, send the same image again as a nearly empty frame that the client never shows, so its decoder outputs the real frame a frame period sooner. H.264 and HEVC with the native NVENC encoder, and HEVC with VA-API when the driver supports it. Disable to refuse every client.",
+     "gpu_priority": "GPU Priority",
+     "gpu_priority_desc": "High (default): the stream's capture import, colour conversion and encode ask the GPU driver for high priority (EGL context, CUDA streams, PyroWave's Vulkan queues), so a game loading the GPU slows them less. A driver that refuses keeps the default priority. Default: ask for none.",
+     "vram_check": "Graphics Memory Check",
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index bd96f84..2fa6bb9 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1492,6 +1492,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: a wireless client's video paced adaptively from the first frame
+     add_test(NAME regression_wifi_pacing_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_wifi_pacing_wiring.py")
++    # Pyrovision decoder nudge (0190): the VA-API nudge's place in the encode loop
++    add_test(NAME regression_decoder_nudge_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_decoder_nudge_wiring.py")
+     # Pyrovision (N6, 0173): who the link-rate controller and the latch act on, never our clients
+     add_test(NAME regression_link_rate_session_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_link_rate_session_wiring.py")
+diff --git a/tests/unit/pyrovision_n6_lines.py b/tests/unit/pyrovision_n6_lines.py
+index 913dac8..8372178 100644
+--- a/tests/unit/pyrovision_n6_lines.py
++++ b/tests/unit/pyrovision_n6_lines.py
+@@ -709,3 +709,33 @@ RTSP_0176_REPLACED = {'cmd_announce_n6': [('                        << ", if the
+                       '(parts.latch ? "on"sv : "off"sv) << " ("sv\n'
+                       '                        << parts.latch_reason << "); observed only, nothing is applied or paced '
+                       'yet"sv;\n')]}
++
++
++# 0190 (the decoder nudge on FFmpeg hevc_vaapi; not an N6 patch, coordinator 2026-11-13): its lines in the
++# pinned functions and header it edits (video.cpp make_avcodec_encode_session and encode_run, stream.cpp
++# videoSendThread, src/pyrovision_stream_timings.h: the 5 s line's frame and nudge bytes),
++# all inserted whole, generated from its own diff against release 51's tree (patch 0186). A pin takes them out
++# first, then follows N6's rules. Each starts with a "// Pyrovision" comment line, except the ones whose first
++# line is in LINES_0190_UNCOMMENTED (the branch of the existing nudge log block that says VA-API nudges are on).
++LINES_0190 = {
++    "make_avcodec_encode_session": [
++        "    // Pyrovision decoder nudge (0190): and whether its driver takes a nudge's region of interest\n    [[maybe_unused]] const bool device_roi_nudges = encode_device->pyrovision_roi_nudges;\n",
++        "        // Pyrovision decoder nudge (0190): the driver's answer, for start_nudges\n        session->roi_nudges = device_roi_nudges;\n",
++    ],
++    "encode_run": [
++        "    // Pyrovision decoder nudge (0190): or FFmpeg hevc_vaapi, with a region of interest (va_nudger_t)\n    auto *const avcodec_session = config.decoder_nudge && !nvenc_session ? dynamic_cast<avcodec_encode_session_t *>(session.get()) : nullptr;\n    va_nudger_t va_nudger {avcodec_session && avcodec_session->start_nudges() ? avcodec_session : nullptr, config.framerate};\n",
++        "      } else if (va_nudger.on()) {\n        BOOST_LOG(info) << \"Decoder nudge: on, a near-empty repeat picture follows each new frame (VA-API: a region of interest at the highest QP; \"sv\n                        << \"the rate control gets \"sv << pyrovision_nudge::RATE_BUDGET.num << '/' << pyrovision_nudge::RATE_BUDGET.den\n                        << \" of the bitrate per picture, two pictures per frame)\"sv;\n",
++        "        // Pyrovision decoder nudge (0190): the nudges' 10 s report\n        va_nudger.report(channel_data);\n",
++        "      // Pyrovision decoder nudge (0190) on FFmpeg hevc_vaapi: the same rules (va_nudger_t)\n      if (va_nudger.after_frame(frame_nr, new_capture, requested_idr_frame, placeholder_input, packets, channel_data, frame_timestamp, capture_timestamp)) {\n        ++loop_stats.nudged;\n      }\n",
++    ],
++    "videoSendThread": [
++        "        // Pyrovision decoder nudge (0190): the 5 s line's encoded bytes of frames and nudges\n        pyro_sender.timings.encoded(packet->data_size(), decoder_nudge, dynamic_cast<video::packet_raw_avcodec *>(packet.get()) != nullptr);\n\n",
++    ],
++    "src/pyrovision_stream_timings.h": [
++        "    // Pyrovision decoder nudge (0190): a frame or a nudge was sent with @p bytes of encoded video;\n    // @p ffmpeg for an FFmpeg encoder's packet. An interval of an FFmpeg session (VA-API among them),\n    // and any interval with nudges, says after its rate what the real frames took, and the nudges:\n    // \"encoded: frames 14.90 Mbit/s (31043 B average), nudges 300 (29 B average)\".\n    void encoded(std::size_t bytes, bool nudge, bool ffmpeg) {\n      if (nudge) {\n        ++nudges_;\n        nudge_bytes_ += bytes;\n      } else {\n        ++encoded_frames_;\n        frame_bytes_ += bytes;\n        ffmpeg_ = ffmpeg_ || ffmpeg;\n      }\n    }\n\n",
++        "      // Pyrovision decoder nudge (0190): what the real frames and the nudges took\n      if (ffmpeg_ || nudges_) {\n        std::snprintf(buffer, sizeof(buffer), \", encoded: frames %.2f Mbit/s (%llu B average)\",\n                      frame_bytes_ * 8.0 / seconds / 1e6, (unsigned long long) (encoded_frames_ ? frame_bytes_ / encoded_frames_ : 0));\n        out += buffer;\n      }\n      if (nudges_) {\n        std::snprintf(buffer, sizeof(buffer), \", nudges %llu (%llu B average)\", (unsigned long long) nudges_, (unsigned long long) (nudge_bytes_ / nudges_));\n        out += buffer;\n      }\n",
++        "      // Pyrovision decoder nudge (0190): an FFmpeg session stays one (ffmpeg_ is kept)\n      encoded_frames_ = frame_bytes_ = nudges_ = nudge_bytes_ = 0;\n",
++        "    // Pyrovision decoder nudge (0190): encoded bytes of the interval's frames and nudges, and\n    // whether the session's frames come from an FFmpeg encoder\n    bool ffmpeg_ = false;\n    std::uint64_t encoded_frames_ = 0;\n    std::uint64_t frame_bytes_ = 0;\n    std::uint64_t nudges_ = 0;\n    std::uint64_t nudge_bytes_ = 0;\n",
++    ],
++}
++LINES_0190_UNCOMMENTED = ["      } else if (va_nudger.on()) {"]
+diff --git a/tests/unit/test_pyrovision_decoder_nudge.cpp b/tests/unit/test_pyrovision_decoder_nudge.cpp
+index b0a5bfc..d496594 100644
+--- a/tests/unit/test_pyrovision_decoder_nudge.cpp
++++ b/tests/unit/test_pyrovision_decoder_nudge.cpp
+@@ -74,3 +74,195 @@ TEST(PyrovisionDecoderNudge, QpMapCoversEveryBlock) {
+   EXPECT_GE(nudge::qp_map_size(1920, 1080), 60u * 34u);
+   EXPECT_GE(nudge::qp_map_size(1920, 1080), 30u * 17u);
+ }
++
++TEST(PyrovisionDecoderNudge, VaapiOnlyHevcWithQpDeltaRegions) {
++  // radeonsi on VCN 5 with the QP map firmware: 32 regions, QP deltas under rate control
++  EXPECT_TRUE(nudge::vaapi_roi_nudges("hevc_vaapi"sv, 32, true, false));
++  // FFmpeg's rule: without the rate-control bit only constant QP takes regions
++  EXPECT_FALSE(nudge::vaapi_roi_nudges("hevc_vaapi"sv, 32, false, false));
++  EXPECT_TRUE(nudge::vaapi_roi_nudges("hevc_vaapi"sv, 32, false, true));
++  // No regions: FFmpeg ignores the side data and the nudge would be a full picture
++  EXPECT_FALSE(nudge::vaapi_roi_nudges("hevc_vaapi"sv, 0, true, false));
++  // H.264, AV1 and the other FFmpeg encoders keep streaming as before
++  EXPECT_FALSE(nudge::vaapi_roi_nudges("h264_vaapi"sv, 32, true, false));
++  EXPECT_FALSE(nudge::vaapi_roi_nudges("av1_vaapi"sv, 32, true, false));
++  EXPECT_FALSE(nudge::vaapi_roi_nudges("hevc_nvenc"sv, 32, true, false));
++  EXPECT_FALSE(nudge::vaapi_roi_nudges(""sv, 32, true, false));
++}
++
++TEST(PyrovisionDecoderNudge, RegionIsTheHighestOffset) {
++  // AVRegionOfInterest::qoffset runs -1..+1; FFmpeg scales it by 51 (8-bit HEVC)
++  EXPECT_EQ(nudge::ROI_QOFFSET_NUM, nudge::ROI_QOFFSET_DEN);
++  EXPECT_EQ(nudge::ROI_QOFFSET_NUM * 51 / nudge::ROI_QOFFSET_DEN, nudge::QP_DELTA);
++}
++
++TEST(PyrovisionDecoderNudge, SizeLimit) {
++  EXPECT_EQ(nudge::size_limit(1920, 1080), 8160u);
++  // radeonsi's 29 bytes and NVENC's 1,368 bytes at 1080p are far under it
++  EXPECT_FALSE(nudge::too_big(29, 1920, 1080));
++  EXPECT_FALSE(nudge::too_big(1368, 1920, 1080));
++  EXPECT_FALSE(nudge::too_big(8160, 1920, 1080));
++  EXPECT_TRUE(nudge::too_big(8161, 1920, 1080));
++  // a nudge padded to a frame's budget (20 Mbps at 60 fps) is caught
++  EXPECT_TRUE(nudge::too_big(20'000'000 / 8 / 60, 1920, 1080));
++  // the limit grows with the picture
++  EXPECT_FALSE(nudge::too_big(20'000, 3840, 2160));
++  EXPECT_TRUE(nudge::too_big(20'000, 1280, 720));
++  // no picture size: never
++  EXPECT_FALSE(nudge::too_big(1'000'000, 0, 0));
++}
++
++TEST(PyrovisionDecoderNudge, NeverOnFfmpegsNewGopPicture) {
++  constexpr int gop_size = 5;
++  nudge::gop_t gop;
++  EXPECT_FALSE(gop.next_is_intra(gop_size));
++  gop.picture(true, gop_size);  // the opening IDR: gop_counter 1
++  // P pictures 2..5 (real frames and nudges alike)
++  for (int i = 0; i < 3; ++i) {
++    EXPECT_FALSE(gop.next_is_intra(gop_size));
++    gop.picture(false, gop_size);
++  }
++  EXPECT_FALSE(gop.next_is_intra(gop_size));
++  gop.picture(false, gop_size);
++  EXPECT_EQ(gop.counter, 5);
++  // FFmpeg makes the next picture intra: no nudge there; the real frame takes it
++  EXPECT_TRUE(gop.next_is_intra(gop_size));
++  gop.picture(false, gop_size);  // that I picture carries no keyframe flag
++  EXPECT_EQ(gop.counter, 1);
++  EXPECT_FALSE(gop.next_is_intra(gop_size));
++  // a requested IDR restarts the count
++  gop.picture(false, gop_size);
++  gop.picture(false, gop_size);
++  gop.picture(true, gop_size);
++  EXPECT_EQ(gop.counter, 1);
++  // the engine's VA-API GOP (INT16_MAX pictures) leaves every other picture a nudge
++  nudge::gop_t va;
++  va.picture(true, 32767);
++  int intra_before = 0;
++  for (int i = 0; i < 2 * 32767; ++i) {
++    if (va.next_is_intra(32767)) {
++      ++intra_before;
++    }
++    va.picture(false, 32767);
++  }
++  EXPECT_EQ(intra_before, 2);
++}
++
++TEST(PyrovisionDecoderNudge, RateBudgetIsAtMostOneFramesPerPair) {
++  // A frame and its nudge get PICTURES_PER_FRAME pictures at RATE_BUDGET each: never more than the
++  // frame's own budget. A measured correction changes RATE_BUDGET only (test_pyrovision_vaapi_rate
++  // pins the driver's arithmetic against it).
++  EXPECT_GT(nudge::RATE_BUDGET.num, 0u);
++  EXPECT_LE(std::uint64_t(nudge::RATE_BUDGET.num) * nudge::PICTURES_PER_FRAME, std::uint64_t(nudge::RATE_BUDGET.den));
++}
++
++TEST(PyrovisionDecoderNudge, EncodeTimeLimitIsThreeQuartersOfTheFramePeriod) {
++  EXPECT_NEAR(nudge::encode_limit_ms(60), 12.5, 1e-9);
++  EXPECT_NEAR(nudge::encode_limit_ms(90), 750.0 / 90, 1e-9);
++  EXPECT_NEAR(nudge::encode_limit_ms(120), 6.25, 1e-9);
++  EXPECT_NEAR(nudge::encode_limit_ms(144), 750.0 / 144, 1e-9);
++  EXPECT_NEAR(nudge::encode_limit_ms(0), 12.5, 1e-9);
++  // the 1080p60 loopback: a frame about 2 ms, its nudge 2.1-2.2 ms (3.7 at most), well under it
++  EXPECT_LT(2.0 + 2.2, nudge::encode_limit_ms(60));
++  EXPECT_LT(2.0 + 2.2, nudge::encode_limit_ms(144));
++}
++
++TEST(PyrovisionDecoderNudge, SkippedBytesLimit) {
++  EXPECT_EQ(nudge::skipped_bytes_limit(1920, 1080), 64u);
++  EXPECT_EQ(nudge::skipped_bytes_limit(1280, 720), 64u);  // never below the 1080p figure
++  EXPECT_EQ(nudge::skipped_bytes_limit(3840, 2160), 256u);
++  EXPECT_EQ(nudge::skipped_bytes_limit(0, 0), 64u);
++  // the measured skipped nudges pass, a plain copy (median 146 bytes) doesn't
++  EXPECT_LE(44u, nudge::skipped_bytes_limit(1920, 1080));
++  EXPECT_GT(146u, nudge::skipped_bytes_limit(1920, 1080));
++}
++
++namespace {
++  /// One window of COST_WINDOW nudges whose frame and nudge take @p frame_ms and @p nudge_ms; the last verdict
++  nudge::watch_t::verdict_e window(nudge::watch_t &watch, double frame_ms, double nudge_ms) {
++    auto verdict = nudge::watch_t::verdict_e::keep;
++    for (std::size_t i = 0; i < nudge::COST_WINDOW; ++i) {
++      verdict = watch.add(30, frame_ms, nudge_ms);
++      if (i + 1 < nudge::COST_WINDOW && verdict != nudge::watch_t::verdict_e::keep) {
++        ADD_FAILURE() << "a verdict before the window was full: " << i;
++      }
++    }
++    return verdict;
++  }
++}  // namespace
++
++TEST(PyrovisionDecoderNudge, WatchKeepsMeasuredNudges) {
++  // The 1080p60 loopback: 29-44 bytes, a frame about 2 ms and its nudge 2.2-3.5 ms
++  nudge::watch_t watch(1920, 1080, 60);
++  for (int i = 0; i < 10 * int(nudge::COST_WINDOW); ++i) {
++    ASSERT_EQ(watch.add(29 + i % 16, 2.0, 2.2 + (i % 13) * 0.1), nudge::watch_t::verdict_e::keep) << i;
++  }
++  EXPECT_EQ(watch.first_count(), 60u);
++  EXPECT_EQ(watch.first_median_bytes(), 36u);
++  EXPECT_LT(watch.median_ms(), watch.limit_ms());
++  EXPECT_NEAR(watch.period_ms(), 1000.0 / 60, 1e-9);
++}
++
++TEST(PyrovisionDecoderNudge, WatchStopsWhenTheRegionIsIgnored) {
++  // R1's plain copies: 86-575 bytes, median 146; judged once, on the first fps (60) nudges
++  nudge::watch_t watch(1920, 1080, 60);
++  for (int i = 0; i < 59; ++i) {
++    ASSERT_EQ(watch.add(146, 2.0, 2.0), nudge::watch_t::verdict_e::keep);
++  }
++  EXPECT_EQ(watch.add(146, 2.0, 2.0), nudge::watch_t::verdict_e::region_ignored);
++  EXPECT_EQ(watch.first_median_bytes(), 146u);
++  EXPECT_EQ(watch.bytes_limit(), 64u);
++  // a few large ones (a scene cut's residual) don't decide it: the median does
++  nudge::watch_t cut(1920, 1080, 60);
++  auto verdict = nudge::watch_t::verdict_e::keep;
++  for (int i = 0; i < 60; ++i) {
++    verdict = cut.add(i < 20 ? 600 : 30, 2.0, 2.0);
++  }
++  EXPECT_EQ(verdict, nudge::watch_t::verdict_e::keep);
++  // later nudges are not judged by size (the size limit is the backstop there)
++  for (int i = 0; i < 200; ++i) {
++    ASSERT_EQ(cut.add(500, 2.0, 2.0), nudge::watch_t::verdict_e::keep);
++  }
++}
++
++TEST(PyrovisionDecoderNudge, OneSlowWindowDoesNotStopNudges) {
++  // 1080p60: limit 12.5 ms; one window at 14 ms (a second stream on the encoder, say), then fine
++  nudge::watch_t watch(1920, 1080, 60);
++  EXPECT_EQ(window(watch, 6.0, 8.0), nudge::watch_t::verdict_e::keep);
++  EXPECT_NEAR(watch.median_ms(), 14.0, 1e-9);
++  for (int i = 0; i < 5; ++i) {
++    EXPECT_EQ(window(watch, 2.0, 2.2), nudge::watch_t::verdict_e::keep);
++  }
++}
++
++TEST(PyrovisionDecoderNudge, ThreeSlowWindowsInARowStopNudges) {
++  nudge::watch_t watch(1920, 1080, 60);
++  EXPECT_EQ(window(watch, 6.0, 8.0), nudge::watch_t::verdict_e::keep);
++  EXPECT_EQ(window(watch, 6.0, 8.0), nudge::watch_t::verdict_e::keep);
++  EXPECT_EQ(window(watch, 6.0, 8.0), nudge::watch_t::verdict_e::too_slow);
++  EXPECT_NEAR(watch.median_ms(), 14.0, 1e-9);
++  // 4K120, inferred: about 8 ms a nudge plus a 7 ms frame against an 8.33 ms period (limit 6.25)
++  nudge::watch_t slow(3840, 2160, 120);
++  EXPECT_NEAR(slow.limit_ms(), 6.25, 1e-9);
++  EXPECT_EQ(window(slow, 7.0, 8.0), nudge::watch_t::verdict_e::keep);
++  EXPECT_EQ(window(slow, 7.0, 8.0), nudge::watch_t::verdict_e::keep);
++  EXPECT_EQ(window(slow, 7.0, 8.0), nudge::watch_t::verdict_e::too_slow);
++}
++
++TEST(PyrovisionDecoderNudge, AFineWindowStartsTheCountAgain) {
++  // two slow, one fine, two slow: never three in a row
++  nudge::watch_t watch(1920, 1080, 144);
++  for (const double frame_ms : {4.0, 4.0, 1.0, 4.0, 4.0}) {
++    EXPECT_EQ(window(watch, frame_ms, 2.2), nudge::watch_t::verdict_e::keep) << frame_ms;
++  }
++  // a third slow one now stops them
++  EXPECT_EQ(window(watch, 4.0, 2.2), nudge::watch_t::verdict_e::too_slow);
++}
++
++TEST(PyrovisionDecoderNudge, SlowSpikesDoNotMoveTheMedian) {
++  // a quarter of the pairs slow (an IDR's neighbour, a busy GPU): the median stays low
++  nudge::watch_t spikes(1920, 1080, 60);
++  for (std::size_t i = 0; i < 6 * nudge::COST_WINDOW; ++i) {
++    ASSERT_EQ(spikes.add(30, 2.0, i % 4 == 0 ? 20.0 : 2.3), nudge::watch_t::verdict_e::keep) << i;
++  }
++}
+diff --git a/tests/unit/test_pyrovision_decoder_nudge_wiring.py b/tests/unit/test_pyrovision_decoder_nudge_wiring.py
+new file mode 100644
+index 0000000..2cfce26
+--- /dev/null
++++ b/tests/unit/test_pyrovision_decoder_nudge_wiring.py
+@@ -0,0 +1,71 @@
++#!/usr/bin/env python3
++"""Pyrovision decoder nudge on FFmpeg hevc_vaapi (0190): the encode loop's wiring (video.cpp).
++
++Source checks (encode_run is not built into a unit test; the rules are tested by
++test_component_pyrovision_decoder_nudge and test_component_pyrovision_vaapi_rate):
++- Nudges start only for a client that asked (config.decoder_nudge), never on a native NVENC session,
++  and only through start_nudges (the driver's region answer, the rate share).
++- A frame's nudge comes after the frame was queued and its keyframe request cleared
++  (request_normal_frame), never on FFmpeg's new-GOP picture, only after a new capture or a requested IDR.
++- The nudge itself refuses a frame that still asks for a keyframe before it takes a frame number, and
++  removes the region from the shared frame right after the send.
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def body(text, start, end):
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++video = (ROOT / "src/video.cpp").read_text(encoding="utf-8")
++run = body(video, "  encode_run_result_e encode_run(", "  input::touch_port_t make_port(")
++check(video.count("->start_nudges()") == 1 and
++      "auto *const avcodec_session = config.decoder_nudge && !nvenc_session ? dynamic_cast<avcodec_encode_session_t *>(session.get()) : nullptr;" in run and
++      "va_nudger_t va_nudger {avcodec_session && avcodec_session->start_nudges() ? avcodec_session : nullptr, config.framerate};" in run,
++      "video.cpp encode_run: VA-API nudges start only for a client that asked, never on native NVENC")
++encode = run.find("if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp)) {")
++normal = run.find("session->request_normal_frame();", encode)
++nudge = run.find("va_nudger.after_frame(frame_nr, new_capture, requested_idr_frame, placeholder_input,")
++check(0 <= encode < normal < nudge, "video.cpp encode_run: the frame is encoded and queued, its keyframe request cleared, then its nudge")
++check(run.count("va_nudger.after_frame(") == 1 and "encode_avcodec_nudge(" not in run, "video.cpp encode_run: one nudge call, through va_nudger_t")
++nudger = body(video, "  class va_nudger_t {", "  void deliver_amf_frames(")
++check("!session_->nudge_fits() ||\n          !pyrovision_nudge::follows(true, new_capture, requested_idr_frame, placeholder_input)" in nudger,
++      "video.cpp va_nudger_t: only where FFmpeg makes a P picture, after a new capture or a requested IDR")
++for verdict in ("avcodec_nudge_e::failed:", "avcodec_nudge_e::keyframe_dropped:", "pyrovision_nudge::too_big(", "verdict_e::region_ignored:", "verdict_e::too_slow:"):
++    check(verdict in nudger, f"video.cpp va_nudger_t: stops on {verdict}")
++check(nudger.count("session_->stop_nudges();") == 1 and "void stop(" in nudger, "video.cpp va_nudger_t: every stop gives the budget back (stop_nudges)")
++stop_body = body(video, "    void stop_nudges() {", "\n    }\n")
++check("pyrovision_vaapi_rate::set_rate_share(va_rate.display, {});" in stop_body,
++      "video.cpp stop_nudges: gives the whole rate back (set_rate_share to 1/1)")
++check("session_->request_idr_frame();\n          stop(warning," in nudger,
++      "video.cpp va_nudger_t: a dropped keyframe nudge asks for the IDR the client needs")
++# The frame-period stop judges the frame's encode time with its nudge's (review N3-1)
++frame_encode = body(video, "  int encode_avcodec(\n", "  int encode_nvenc(")
++check("if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {\n        if (session.nudging) {\n          session.frame_encode_ms = " in frame_encode,
++      "video.cpp encode_avcodec: a nudge session's frame records its encode time (send to queued packet)")
++check("watch_->add(bytes, session_->frame_encode_ms, ms)" in nudger,
++      "video.cpp va_nudger_t: the stop judges the frame's encode time with the nudge's")
++fn = body(video, "  avcodec_nudge_e encode_avcodec_nudge(", "  class va_nudger_t {")
++guard = fn.find("if (frame->pict_type == AV_PICTURE_TYPE_I || (frame->flags & AV_FRAME_FLAG_KEY)) {\n      return avcodec_nudge_e::not_made;")
++check(0 <= guard < fn.find("av_frame_new_side_data(") < fn.find("const auto nudge_nr = frame_nr++;"),
++      "video.cpp encode_avcodec_nudge: no nudge (and no frame number) for a frame that asks for a keyframe or without its region")
++send = fn.find("auto ret = avcodec_send_frame(ctx.get(), frame);")
++check(0 <= send < fn.find("av_frame_remove_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST);") < fn.find("if (ret < 0) {", send),
++      "video.cpp encode_avcodec_nudge: the region leaves the shared frame right after the send, before any return")
++check("result = avcodec_nudge_e::keyframe_dropped;\n          continue;" in fn, "video.cpp encode_avcodec_nudge: a nudge that comes out as a keyframe is dropped, not sent")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+index d6ad449..caa3bc3 100644
+--- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+@@ -71,10 +71,21 @@ STREAM_0176_REPLACED = N6_LINES["STREAM_0176_REPLACED"]  # 0176's changed chunks
+ VIDEO_0176 = N6_LINES["VIDEO_0176"]  # 0176's lines in the encoders' loops (the change report)
+ RTSP_0176_REPLACED = N6_LINES["RTSP_0176_REPLACED"]  # 0176's one changed line in the ANNOUNCE's N6 block (its log line)
+ RELEASE_38_0153 = N6_LINES["RELEASE_38_0153"]
++# 0190 (not N6): its inserted lines in the pinned functions it edits, taken out before N6's rules
++LINES_0190 = N6_LINES["LINES_0190"]
++LINES_0190_UNCOMMENTED = N6_LINES["LINES_0190_UNCOMMENTED"]
+ 
+ ROOT = pathlib.Path(__file__).resolve().parents[2]
+ failures = []
+ 
++# 0190's lines (review N-5): only the functions it edits, each snippet a "// Pyrovision" comment first or
++# one of the listed exceptions, so a snippet can't take out pinned behaviour under another name
++_0190_ok = set(LINES_0190) == {"make_avcodec_encode_session", "encode_run", "videoSendThread", "src/pyrovision_stream_timings.h"} and all(
++    snippet.lstrip().startswith("// Pyrovision") or snippet.split("\n", 1)[0] in LINES_0190_UNCOMMENTED
++    for snippets in LINES_0190.values() for snippet in snippets) and LINES_0190_UNCOMMENTED == ["      } else if (va_nudger.on()) {"]
++if not _0190_ok:
++    failures.append("pyrovision_n6_lines.py LINES_0190: the functions 0190 edits, each line a // Pyrovision comment first or the one listed exception")
++
+ 
+ def read(rel):
+     return (ROOT / rel).read_text(encoding="utf-8")
+@@ -320,6 +331,7 @@ pinned(without(control_text, STREAM_0174["controlBroadcastThread"], "stream.cpp
+ # Re-pinned by 0175 too (its replaced line put back, its inserted lines taken out, then 0174's): the
+ # digest is still release 36's
+ video_send = body(stream, "  void videoSendThread(udp::socket &sock, safe::mail_raw_t::queue_t<video::packet_t> packets) {", "  void audioBroadcastThread(")
++video_send = without(video_send, LINES_0190["videoSendThread"], "stream.cpp videoSendThread (0190)")
+ # 0176 first (its changed chunks put back, its inserted ones out: release 41's text), then 0175's rule
+ video_send = without(put_back(video_send, STREAM_0176_REPLACED.get("videoSendThread", []), "stream.cpp videoSendThread (0176)"),
+                      STREAM_0176.get("videoSendThread", []), "stream.cpp videoSendThread (0176)")
+@@ -363,6 +375,7 @@ AV_READ = """    // Pyrovision (N6): what the device's init_codec_options chose
+ """
+ AV_PUBLISH = """    publish_rate_control(config, encoder.name, device_rate_control);
+ """
++avcodec = without(avcodec, LINES_0190["make_avcodec_encode_session"], "video.cpp make_avcodec_encode_session (0190)")
+ pinned(without(without(avcodec, VIDEO_0175["make_avcodec_encode_session"], "video.cpp make_avcodec_encode_session (0175)"), [AV_READ, AV_PUBLISH],
+                "video.cpp make_avcodec_encode_session"), "f6e84dae343be550223a3e00ce8ab5a54effd386e68899884b8d9a65136fa962", "video.cpp make_avcodec_encode_session")
+ nvenc = body(video, "  std::unique_ptr<nvenc_encode_session_t> make_nvenc_encode_session(", "  using initialization_cancel_t")
+@@ -389,7 +402,7 @@ for region, start, end, digest in (
+          "d816f9b369d7feed8103457aa8da6e0e91d6e5ecd494f36dec41a3bfb2fecef8"),
+         ("encode_run_sync", "  encode_e encode_run_sync(", "  sunshine_colorspace_t pyrowave_session_colorspace(",
+          "fe0b05745a28177687a12f64c0d026515c502ac4fc3ce52e9a57039224290753")):
+-    text = body(video, start, end)
++    text = without(body(video, start, end), LINES_0190.get(region, []), f"video.cpp {region} (0190)")
+     calls = [line for line in text.splitlines() if "publish_rate_change(" in line]
+     check(len(calls) == 2 and all(c.strip().startswith("publish_rate_change(") and c.rstrip().endswith("// Pyrovision (N6, 0176)") for c in calls),
+           f"video.cpp {region}: the change report's two calls, each a whole statement")
+diff --git a/tests/unit/test_pyrovision_link_rate_signals_wiring.py b/tests/unit/test_pyrovision_link_rate_signals_wiring.py
+index ebdca07..321f01e 100644
+--- a/tests/unit/test_pyrovision_link_rate_signals_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_signals_wiring.py
+@@ -81,6 +81,9 @@ VIDEO_0176 = N6_LINES["VIDEO_0176"]
+ VIDEO_0176_REPLACED = N6_LINES["VIDEO_0176_REPLACED"]
+ RTSP_0176 = N6_LINES["RTSP_0176"]
+ RTSP_0176_REPLACED = N6_LINES["RTSP_0176_REPLACED"]
++# 0190 (not N6, the decoder nudge on VA-API): its inserted lines, taken out first where it edits a pinned text
++LINES_0190 = N6_LINES["LINES_0190"]
++LINES_0190_UNCOMMENTED = N6_LINES["LINES_0190_UNCOMMENTED"]
+ 
+ ROOT = pathlib.Path(__file__).resolve().parents[2]
+ failures = []
+@@ -130,8 +133,9 @@ def in_order(text, parts, where):
+ # otherwise pass every pin. Its data is pinned here, so such an edit must also edit this checker.
+ # Re-pin it deliberately when 0175 or 0176 add their lines (and say so in their README rows).
+ # 0175 re-pinned it (0174's data as it was, 0175's beside it; README row 0175), and 0176 (0174's and
+-# 0175's data as they were, 0176's after them; README row 0176)
+-N6_LINES_DIGEST = "0259a2cd9f17a5262ab971acde755033952977ae4295deac3c1d855c03682330"
++# 0175's data as they were, 0176's after them; README row 0176), and 0190 (N6's data as it was, 0190's
++# LINES_0190 after it; README row 0190; review N-5: 0190's exemption list is pinned with N6's)
++N6_LINES_DIGEST = "33ee4bcb8bc786e021f93a376f9726521b41a9c31229d3a59336f4d3563a4ce8"
+ 
+ 
+ def lines_digest(stream_0174, headers_0174, headers_replaced, release_38, *later):
+@@ -142,7 +146,9 @@ def lines_digest(stream_0174, headers_0174, headers_replaced, release_38, *later
+ LATER = (STREAM_0175, STREAM_0175_REPLACED, VIDEO_0175, HEADERS_0175, HEADERS_0175_REPLACED)
+ # 0176's (README row 0176): appended to 0175's in the digest, so 0174's and 0175's data are pinned as they were
+ LATER_0176 = (STREAM_0176, STREAM_0176_REPLACED, VIDEO_0176, VIDEO_0176_REPLACED, RTSP_0176, RTSP_0176_REPLACED)
+-actual_digest = lines_digest(STREAM_0174, HEADERS_0174, HEADERS_0174_REPLACED, RELEASE_38_0153, *LATER, *LATER_0176)
++# 0190's (README row 0190, coordinator 2026-11-13): appended after 0176's, so N6's data is pinned as it was
++LATER_0190 = (LINES_0190, LINES_0190_UNCOMMENTED)
++actual_digest = lines_digest(STREAM_0174, HEADERS_0174, HEADERS_0174_REPLACED, RELEASE_38_0153, *LATER, *LATER_0176, *LATER_0190)
+ check(actual_digest == N6_LINES_DIGEST, f"pyrovision_n6_lines.py: its data differs from what this check pinned (sha256 {actual_digest}); "
+                                         "a change to 0174's pinned lines must re-pin it here")
+ check({k: len(v) for k, v in STREAM_0174.items()} == {"controlBroadcastThread": 4, "videoSendThread": 9, "control_server_t::iterate": 1,
+@@ -743,7 +749,7 @@ HEADERS = {
+     "src/pyrovision_link_rate.h": "6e8a03e4a4ba1b8ffb637dee211cc7f3096c29cbff27c31713d67600a01506ef",
+ }
+ for path, digest in HEADERS.items():
+-    text = read(path)
++    text = without(read(path), LINES_0190.get(path, []), f"{path} (0190)")
+     # 0175's first (its replaced lines put back, its inserted lines out), then 0174's
+     for new, old in HEADERS_0175_REPLACED.get(path, []):
+         check(text.count(new) == 1, f"{path}: 0175's replaced lines are there once: {new.strip()[:70]}")
+@@ -753,7 +759,8 @@ for path, digest in HEADERS.items():
+         check(text.count(new) == 1, f"{path}: 0174's replaced lines are there once: {new.strip()[:70]}")
+         text = text.replace(new, old, 1)
+     pinned(without(text, HEADERS_0174[path], path), digest, path)
+-pinned(before_0153(without(read("src/pyrovision_stream_timings.h"), HEADERS_0174["src/pyrovision_stream_timings.h"], "stream_timings.h"),
++pinned(before_0153(without(without(read("src/pyrovision_stream_timings.h"), LINES_0190["src/pyrovision_stream_timings.h"], "stream_timings.h (0190)"),
++                           HEADERS_0174["src/pyrovision_stream_timings.h"], "stream_timings.h"),
+                    "src/pyrovision_stream_timings.h"),
+        "1e9ea016fb6a8754824e410731a078d19594c403395df4dae56d251d4c846b97", "src/pyrovision_stream_timings.h without 0153's lines")
+ check(list(HEADERS_0174_REPLACED) == ["src/pyrovision_link_rate.h"] and len(HEADERS_0174_REPLACED["src/pyrovision_link_rate.h"]) == 2 and
+diff --git a/tests/unit/test_pyrovision_stream_timings.cpp b/tests/unit/test_pyrovision_stream_timings.cpp
+index 9ff06fc..97406e5 100644
+--- a/tests/unit/test_pyrovision_stream_timings.cpp
++++ b/tests/unit/test_pyrovision_stream_timings.cpp
+@@ -309,3 +309,47 @@ TEST(PyrovisionStreamTimings, AWirelessHoldIsNamedAfterTheMode) {
+   const auto plain = window.line(t0 + 5s, stream, {});
+   EXPECT_TRUE(plain.ends_with("frames lost 0; FEC 20% held, loss 0.00%")) << plain;
+ }
++
++TEST(PyrovisionStreamTimings, AnFfmpegSessionSaysWhatFramesAndNudgesTook) {
++  window_t window;
++  window.start(t0, counters_t {});
++  // 300 frames of 31,250 bytes (15 Mbit/s over 5 s), each followed by a 29-byte decoder nudge
++  for (int i = 0; i < 300; ++i) {
++    window.sent(4.0, 3.0, 0.1, 0.9);
++    window.encoded(31'250, false, true);
++    window.encoded(29, true, true);
++  }
++  const auto line = window.line(t0 + 5s, living_room(), counters_t {});
++  EXPECT_NE(line.find(", encoded: frames 15.00 Mbit/s (31250 B average), nudges 300 (29 B average); ms p50/p95"), std::string::npos) << line;
++  // nudges aren't frames: the frame rate is the real frames'
++  EXPECT_NE(line.find("60.0 fps (60.0 new)"), std::string::npos) << line;
++  // nudges stopped (or never asked): the frames' part goes on, every interval, for an FFmpeg session
++  for (int i = 0; i < 300; ++i) {
++    window.encoded(3'000, false, true);
++  }
++  const auto stopped = window.line(t0 + 10s, living_room(), counters_t {});
++  EXPECT_NE(stopped.find(", encoded: frames 1.44 Mbit/s (3000 B average); ms p50/p95"), std::string::npos) << stopped;
++  // a still screen's few kbit/s still show
++  for (int i = 0; i < 300; ++i) {
++    window.encoded(50, false, true);
++  }
++  const auto still = window.line(t0 + 15s, living_room(), counters_t {});
++  EXPECT_NE(still.find("encoded: frames 0.02 Mbit/s (50 B average)"), std::string::npos) << still;
++}
++
++TEST(PyrovisionStreamTimings, OtherEncodersLinesAreAsBefore) {
++  window_t window;
++  window.start(t0, counters_t {});
++  for (int i = 0; i < 300; ++i) {
++    window.encoded(31'250, false, false);  // native NVENC or AMF, no nudges
++  }
++  const auto line = window.line(t0 + 5s, living_room(), counters_t {});
++  EXPECT_EQ(line.find("encoded:"), std::string::npos) << line;
++  // a native NVENC nudge session: its nudges and frames are said
++  for (int i = 0; i < 300; ++i) {
++    window.encoded(31'250, false, false);
++    window.encoded(1'000, true, false);
++  }
++  const auto nudged = window.line(t0 + 10s, living_room(), counters_t {});
++  EXPECT_NE(nudged.find(", encoded: frames 15.00 Mbit/s (31250 B average), nudges 300 (1000 B average)"), std::string::npos) << nudged;
++}
+diff --git a/tests/unit/test_pyrovision_vaapi_rate.cpp b/tests/unit/test_pyrovision_vaapi_rate.cpp
+index 967c1cd..bcab152 100644
+--- a/tests/unit/test_pyrovision_vaapi_rate.cpp
++++ b/tests/unit/test_pyrovision_vaapi_rate.cpp
+@@ -6,11 +6,21 @@
+ #include <cstring>
+ #include <gtest/gtest.h>
+ #include <src/platform/linux/pyrovision_vaapi_rate.h>
++#include <src/pyrovision_decoder_nudge.h>
+ #include <va/va.h>
+ #include <vector>
+ 
+ namespace {
+   namespace rate = pyrovision_vaapi_rate;
++  namespace nudge = pyrovision_nudge;
++
++  // The share a nudge session's encoder is told (the header's one named constant)
++  constexpr rate::share_t nudge_share {nudge::RATE_BUDGET.num, nudge::RATE_BUDGET.den};
++
++  // A rate at that share, as the hook computes it
++  constexpr std::uint32_t at_share(std::uint64_t bits_per_second) {
++    return static_cast<std::uint32_t>(bits_per_second * nudge::RATE_BUDGET.num / nudge::RATE_BUDGET.den);
++  }
+ 
+   constexpr std::size_t header = offsetof(VAEncMiscParameterBuffer, data);
+ 
+@@ -198,3 +208,122 @@ TEST_F(VaapiRate, UntrackForgetsTheSession) {
+   rate::track(A);
+   EXPECT_FALSE(rate::set_target(A, {10'000'000, 0}));
+ }
++
++TEST_F(VaapiRate, NudgesHalveThePerPictureBudgetFromTheOpeningIdr) {
++  rate::track(A);
++  // Set before the first picture: FFmpeg's own rate control is rewritten from the opening IDR
++  ASSERT_TRUE(rate::set_rate_share(A, nudge_share));
++  std::vector<std::vector<std::uint8_t>> sent;
++  ffmpeg_idr(A, 7, &sent);
++  ASSERT_EQ(sent.size(), 2u);
++  const auto rc = payload<VAEncMiscParameterRateControl>(sent[0]);
++  EXPECT_EQ(rc.bits_per_second, at_share(30'988'000));
++  // no CBR filler: a nudge on a still screen would be padded to its picture's budget
++  EXPECT_EQ(rc.rc_flags.bits.disable_bit_stuffing, 1u);
++  EXPECT_EQ(rc.rc_flags.bits.mb_rate_control, 2u);
++  // the mode, the window and the HRD buffer stay FFmpeg's
++  EXPECT_EQ(rc.target_percentage, 99u);
++  EXPECT_EQ(rc.window_size, ffmpeg_rc().window_size);
++  EXPECT_EQ(payload<VAEncMiscParameterHRD>(sent[1]).buffer_size, ffmpeg_hrd().buffer_size);
++  // nothing else to send until something changes
++  EXPECT_TRUE(rate::take_pending(A, 7).empty());
++}
++
++TEST_F(VaapiRate, AFrameAndItsNudgeGetOneFramesBudgetAsRadeonsiCountsIt) {
++  // radeonsi (radeon_vcn_enc.c): target_bitrate = bits_per_second (CBR), vbv_buffer_size = the
++  // HRD buffer, avg_target_bits_per_picture = target_bitrate * fps_den / fps_num (integer).
++  // A frame and its nudge get two pictures' budget, which must be the frame's own budget without
++  // nudges (to the bit an odd rate loses), never more; the buffer is the same either way.
++  struct fps_t {
++    std::uint32_t num;
++    std::uint32_t den;
++  };
++  for (const auto fps : {fps_t {60, 1}, fps_t {60000, 1001}, fps_t {120, 1}, fps_t {30, 1}}) {
++    for (const std::uint32_t bps : {20'000'000u, 30'988'000u, 1'000'001u, 250'000'000u}) {
++      for (const std::uint32_t buffer : {0u, 516'466u, 20'000'000u}) {
++        const rate::target_t target {bps, buffer};
++        auto off_rc = misc(VAEncMiscParameterTypeRateControl, ffmpeg_rc());
++        auto on_rc = off_rc;
++        auto off_hrd = misc(VAEncMiscParameterTypeHRD, ffmpeg_hrd());
++        auto on_hrd = off_hrd;
++        ASSERT_TRUE(rate::rewrite_misc(off_rc.data(), off_rc.size(), target));
++        ASSERT_TRUE(rate::rewrite_misc(off_hrd.data(), off_hrd.size(), target));
++        ASSERT_TRUE(rate::rewrite_misc(on_rc.data(), on_rc.size(), target, nudge_share, true));
++        ASSERT_TRUE(rate::rewrite_misc(on_hrd.data(), on_hrd.size(), target, nudge_share, true));
++        const auto per_picture = [&](const std::vector<std::uint8_t> &rc) {
++          return std::uint64_t(payload<VAEncMiscParameterRateControl>(rc).bits_per_second) * fps.den / fps.num;
++        };
++        const auto off = per_picture(off_rc);
++        const auto pair = std::uint64_t(nudge::PICTURES_PER_FRAME) * per_picture(on_rc);
++        // the budget the constant asks for (all of a frame's, today), to within rounding ...
++        const auto asked = off * nudge::RATE_BUDGET.num * nudge::PICTURES_PER_FRAME / nudge::RATE_BUDGET.den;
++        EXPECT_LE(pair, asked) << bps << " bps at " << fps.num << "/" << fps.den;
++        EXPECT_GE(pair + nudge::PICTURES_PER_FRAME * 2, asked) << bps << " bps at " << fps.num << "/" << fps.den;
++        // ... and never more than the frame's own: a correction may only take bits away
++        EXPECT_LE(pair, off);
++        EXPECT_EQ(payload<VAEncMiscParameterHRD>(on_hrd).buffer_size, payload<VAEncMiscParameterHRD>(off_hrd).buffer_size);
++        EXPECT_EQ(payload<VAEncMiscParameterHRD>(on_hrd).initial_buffer_fullness, payload<VAEncMiscParameterHRD>(off_hrd).initial_buffer_fullness);
++        EXPECT_EQ(payload<VAEncMiscParameterRateControl>(on_rc).window_size, payload<VAEncMiscParameterRateControl>(off_rc).window_size);
++      }
++    }
++  }
++}
++
++TEST_F(VaapiRate, NudgesKeepFollowingALiveBitrateChange) {
++  rate::track(A);
++  ASSERT_TRUE(rate::set_rate_share(A, nudge_share));
++  ffmpeg_idr(A, 7);
++  ASSERT_TRUE(rate::set_target(A, {20'000'000, 333'333}));
++  auto pending = rate::take_pending(A, 7);
++  ASSERT_EQ(pending.size(), 2u);
++  const auto rc = payload<VAEncMiscParameterRateControl>(pending[0]);
++  EXPECT_EQ(rc.bits_per_second, at_share(20'000'000));
++  EXPECT_EQ(rc.rc_flags.bits.disable_bit_stuffing, 1u);
++  // the window is the real stream's: the buffer over the session's bitrate
++  EXPECT_EQ(rc.window_size, 333'333u * 1000 / 20'000'000);
++  EXPECT_EQ(payload<VAEncMiscParameterHRD>(pending[1]).buffer_size, 333'333u);
++  // an IDR afterwards (a client's request) carries the same
++  std::vector<std::vector<std::uint8_t>> sent;
++  ffmpeg_idr(A, 7, &sent);
++  EXPECT_EQ(payload<VAEncMiscParameterRateControl>(sent[0]).bits_per_second, at_share(20'000'000));
++}
++
++TEST_F(VaapiRate, StoppingNudgesGivesTheWholeBudgetBackAndFillerStaysOff) {
++  rate::track(A);
++  ASSERT_TRUE(rate::set_rate_share(A, nudge_share));
++  ffmpeg_idr(A, 7);
++  EXPECT_TRUE(rate::take_pending(A, 7).empty());
++  ASSERT_TRUE(rate::set_rate_share(A, {}));
++  auto pending = rate::take_pending(A, 7);
++  ASSERT_EQ(pending.size(), 2u);
++  // no target was set: FFmpeg's own rate and buffer again ...
++  EXPECT_EQ(payload<VAEncMiscParameterRateControl>(pending[0]).bits_per_second, 30'988'000u);
++  EXPECT_EQ(payload<VAEncMiscParameterHRD>(pending[1]).buffer_size, ffmpeg_hrd().buffer_size);
++  // ... but filler stays off for the session, by design (radeonsi would keep it off anyway: it
++  // sends the flag only with its per-picture rate control, not with a bitrate change)
++  EXPECT_EQ(payload<VAEncMiscParameterRateControl>(pending[0]).rc_flags.bits.disable_bit_stuffing, 1u);
++  EXPECT_TRUE(rate::take_pending(A, 7).empty());
++  // and so does the next IDR, and a live change after it
++  std::vector<std::vector<std::uint8_t>> sent;
++  ffmpeg_idr(A, 7, &sent);
++  EXPECT_EQ(payload<VAEncMiscParameterRateControl>(sent[0]).bits_per_second, 30'988'000u);
++  EXPECT_EQ(payload<VAEncMiscParameterRateControl>(sent[0]).rc_flags.bits.disable_bit_stuffing, 1u);
++  ASSERT_TRUE(rate::set_target(A, {20'000'000, 0}));
++  pending = rate::take_pending(A, 7);
++  ASSERT_EQ(pending.size(), 2u);
++  EXPECT_EQ(payload<VAEncMiscParameterRateControl>(pending[0]).bits_per_second, 20'000'000u);
++  EXPECT_EQ(payload<VAEncMiscParameterRateControl>(pending[0]).rc_flags.bits.disable_bit_stuffing, 1u);
++}
++
++TEST_F(VaapiRate, RateShareNeedsATrackedDisplay) {
++  EXPECT_FALSE(rate::set_rate_share(A, nudge_share));
++  EXPECT_FALSE(rate::set_rate_share(nullptr, nudge_share));
++  rate::track(A);
++  EXPECT_TRUE(rate::set_rate_share(A, nudge_share));
++  // other displays stay as they are: FFmpeg's buffer untouched, filler as FFmpeg sends it
++  rate::track(B);
++  std::vector<std::vector<std::uint8_t>> sent;
++  ffmpeg_idr(B, 1, &sent);
++  EXPECT_EQ(payload<VAEncMiscParameterRateControl>(sent[0]).bits_per_second, 30'988'000u);
++  EXPECT_EQ(payload<VAEncMiscParameterRateControl>(sent[0]).rc_flags.bits.disable_bit_stuffing, 0u);
++}
+-- 
+2.56.0
+

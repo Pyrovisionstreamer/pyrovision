@@ -1,0 +1,213 @@
+From c7155ea31277ec8c381db88ef0358fb24cf56d98 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 21 Oct 2026 20:29:11 +0000
+Subject: [PATCH 07/13] config: run commands on session connect and disconnect
+
+Add session_connect_cmd and session_disconnect_cmd. The first runs when
+the first streaming client connects and the second when the last one
+leaves, including a client that drops off without quitting, which the app
+prep-cmd undo never sees. Both run in the background, are not run through
+a shell, and get SUNSHINE_SESSION_EVENT (connect or disconnect),
+SUNSHINE_CLIENT_NAME, SUNSHINE_CLIENT_ADDRESS and SUNSHINE_APP_NAME in the
+environment. The app name is the session's, noted when it starts, because a
+quit has already stopped the app (and cleared its name) when the session
+ends.
+
+Vibepollo has no equivalent: its global_prep_cmd/global_state_cmd and
+server_cmd are tied to app launches or client commands. The hooks sit at
+the session start (first_rtsp_session) and join (last_rtsp_session)
+transitions of Vibepollo's session counter, and are set in the config file.
+The options are documented in docs/configuration.md and named in en.json,
+which Vibepollo's config catalog test requires; the web UI has no field for
+them.
+
+---
+ docs/configuration.md                         | 49 +++++++++++++++++++
+ src/config.cpp                                |  2 +
+ src/config.h                                  |  2 +
+ src/stream.cpp                                | 46 +++++++++++++++++
+ .../assets/web/public/assets/locale/en.json   |  4 ++
+ 5 files changed, 103 insertions(+)
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 0668078..64d76eb 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -245,6 +245,55 @@ editing the `conf` file in a text editor. Use the examples as reference.
+     </tr>
+ </table>
+ 
++### session_connect_cmd
++
++<table>
++    <tr>
++        <td>Description</td>
++        <td colspan="2">
++            A command run when the first streaming client connects. It runs in the background and its
++            exit code is ignored. It is not run through a shell, so use `sh -c "..."` for `$HOME` or pipes.
++            The environment has `SUNSHINE_SESSION_EVENT` (`connect`), `SUNSHINE_CLIENT_NAME`,
++            `SUNSHINE_CLIENT_ADDRESS` and `SUNSHINE_APP_NAME`.
++        </td>
++    </tr>
++    <tr>
++        <td>Default</td>
++        <td colspan="2">@code{}
++            @endcode</td>
++    </tr>
++    <tr>
++        <td>Example</td>
++        <td colspan="2">@code{}
++            session_connect_cmd = pyrovision-stream start
++            @endcode</td>
++    </tr>
++</table>
++
++### session_disconnect_cmd
++
++<table>
++    <tr>
++        <td>Description</td>
++        <td colspan="2">
++            A command run when the last streaming client disconnects, whether it quit the app or
++            dropped off the network. The app may still be running. The environment is the same as for
++            `session_connect_cmd`, with `SUNSHINE_SESSION_EVENT` set to `disconnect`.
++        </td>
++    </tr>
++    <tr>
++        <td>Default</td>
++        <td colspan="2">@code{}
++            @endcode</td>
++    </tr>
++    <tr>
++        <td>Example</td>
++        <td colspan="2">@code{}
++            session_disconnect_cmd = pyrovision-stream stop
++            @endcode</td>
++    </tr>
++</table>
++
+ ### notify_pre_releases
+ 
+ <table>
+diff --git a/src/config.cpp b/src/config.cpp
+index c61169c..536900b 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -2113,6 +2113,8 @@ namespace config {
+ 
+     int_f(vars, "update_check_interval", config::sunshine.update_check_interval_seconds);
+     bool_f(vars, "session_history_enabled", config::sunshine.session_history_enabled);
++    string_f(vars, "session_connect_cmd", config::sunshine.session_connect_cmd);
++    string_f(vars, "session_disconnect_cmd", config::sunshine.session_disconnect_cmd);
+ 
+     string_f(vars, "audio_sink", audio.sink);
+     string_f(vars, "virtual_sink", audio.virtual_sink);
+diff --git a/src/config.h b/src/config.h
+index 6dd70d7..41dd4b0 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -514,6 +514,8 @@ namespace config {
+     std::vector<std::string> csrf_allowed_origins;
+     bool realtime_stats_enabled {true};  ///< Sample live host stats (CPU/GPU/RAM/VRAM) for the web UI
+     int realtime_stats_poll_interval_ms {2000};  ///< Host stats sampler interval in milliseconds
++    std::string session_connect_cmd;  ///< Command run when the first streaming client connects.
++    std::string session_disconnect_cmd;  ///< Command run when the last streaming client disconnects.
+   };
+ 
+   extern video_t video;
+diff --git a/src/stream.cpp b/src/stream.cpp
+index e2c9598..d3954fe 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -681,6 +681,7 @@ namespace stream {
+     std::mutex metadata_mutex;
+     std::string device_name;
+     std::string history_device_name;
++    std::string app_name;  ///< The app this session streams, for the session hooks (a quit has stopped the app by the time the session ends).
+     std::string device_uuid;
+     // Per-stream identifier used by the session_history subsystem. Distinct
+     // from device_uuid so that consecutive streams from the same Moonlight
+@@ -3595,6 +3596,43 @@ namespace stream {
+       return session.state.load(std::memory_order_relaxed);
+     }
+ 
++    /**
++     * @brief Run a session hook command without blocking the caller.
++     * @param cmd Command line to run; nothing happens when empty. It is not run through a shell.
++     * @param event Event name passed in SUNSHINE_SESSION_EVENT.
++     * @param session Session that triggered the event.
++     */
++    void run_session_hook(const std::string &cmd, std::string_view event, session_t &session) {
++      if (cmd.empty()) {
++        return;
++      }
++
++      bp::environment env = bp::this_process::env();
++      env["SUNSHINE_SESSION_EVENT"] = std::string {event};
++      {
++        std::lock_guard lg {session.metadata_mutex};
++        env["SUNSHINE_CLIENT_NAME"] = !session.history_device_name.empty() ? session.history_device_name : session.device_name;
++      }
++      env["SUNSHINE_CLIENT_ADDRESS"] = session.control.expected_peer_address;
++      env["SUNSHINE_APP_NAME"] = session.app_name;
++
++      boost::filesystem::path working_dir {platf::appdata().string()};
++      std::error_code ec;
++      auto child = platf::run_command(false, true, cmd, working_dir, env, nullptr, ec, nullptr);
++      if (ec) {
++        BOOST_LOG(warning) << "Couldn't run session "sv << event << " command ["sv << cmd << "]: System: "sv << ec.message();
++        return;
++      }
++
++      BOOST_LOG(info) << "Running session "sv << event << " command ["sv << cmd << ']';
++      // Wait for it on a thread of its own: its exit code is ignored, but a detached child
++      // that nobody waits for stays behind as a zombie of the engine
++      std::thread([child = std::move(child)]() mutable {
++        std::error_code wait_ec;
++        child.wait(wait_ec);
++      }).detach();
++    }
++
+     inline bool send(session_t &session, const std::string_view &payload) {
+       return session.broadcast_ref->control_server.send(payload, session.control.peer);
+     }
+@@ -3771,6 +3809,10 @@ namespace stream {
+         !session.secondary_game_client && !session.config.monitor.input_only && --frame_limiter_sessions == 0;
+       const bool last_rtsp_session = --running_sessions == 0;
+       host_stats::rtsp_session_ended();
++      if (last_rtsp_session) {
++        // Runs for a quit and for a client that dropped off without quitting; the app may still be running.
++        run_session_hook(config::sunshine.session_disconnect_cmd, "disconnect"sv, session);
++      }
+       bool finalized_shared_runtime = false;
+ #ifdef _WIN32
+       if (last_frame_limiter_session && !last_rtsp_session) {
+@@ -3930,6 +3972,10 @@ namespace stream {
+ 
+       // If this is the first session, invoke the platform callbacks
+       const bool first_rtsp_session = ++running_sessions == 1;
++      session.app_name = proc::proc.get_last_run_app_name();
++      if (first_rtsp_session) {
++        run_session_hook(config::sunshine.session_connect_cmd, "connect"sv, session);
++      }
+       const bool first_frame_limiter_session =
+         !session.secondary_game_client && !session.config.monitor.input_only &&
+         ++frame_limiter_sessions == 1;
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index 1805845..e33728c 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -848,6 +848,10 @@
+     "session_history_ttl_days_desc": "Automatically delete ended sessions older than this many days. Set 0 to disable age-based pruning.",
+     "session_history_db_size_limit_mb": "Session History DB Size Limit (MiB)",
+     "session_history_db_size_limit_mb_desc": "Approximate live size limit for the session history database. Oldest ended sessions are pruned when the database grows past this limit. Set 0 to disable size-based pruning.",
++    "session_connect_cmd": "Session Connect Command",
++    "session_connect_cmd_desc": "A command run in the background when the first client connects. It is not run through a shell. SUNSHINE_SESSION_EVENT, SUNSHINE_CLIENT_NAME, SUNSHINE_CLIENT_ADDRESS and SUNSHINE_APP_NAME are set in its environment.",
++    "session_disconnect_cmd": "Session Disconnect Command",
++    "session_disconnect_cmd_desc": "A command run in the background when the last client disconnects, whether it quit the app or dropped off the network. The app may still be running.",
+     "min_log_level": "Log Level",
+     "min_log_level_0": "Verbose",
+     "min_log_level_1": "Debug",
+-- 
+2.56.0
+

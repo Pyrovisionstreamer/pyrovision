@@ -1,0 +1,2046 @@
+From 100012dcb6a1bf383baf4bc2553b7f38c82f0f17 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 03:59:17 +0000
+Subject: [PATCH 172/172] tests: a simulation of the link-rate controller and
+ the latch on our own traffic
+
+N6, part 3 (test only). test_pyrovision_link_rate_sim.cpp runs 0170's controller and 0171's guard
+and latch in an extension of 0152's model of a hop, each arm against release 35 (link_rate = off,
+wifi_pacing = off): VA-API keyframes held to 0146's cap (1.0 MB, 1.29 MB on the wire with parity),
+0041's limiter, a client that asks again with every frame while it waits and reports blocks with
+loss, drop-tail queues, a policer, 0152's Wi-Fi model, reordering, rate steps, two sessions on one
+hop and the TV's tuner model. 0152's real controller paces a latched session (lifted: large frames
+at the keyframe link's pace, 0152 stopped; sustained: resumed with a fence and a fresh round-trip
+floor). In place of 0175's accessors and 0177's revoke, the test reads and sets 0152's and 0147's
+private state (a `private` define around their headers; a test-only model): N6 is told when 0152
+has a probe or a cut under test (tick_t::defer) and when 0152's pace is at its floor
+(tick_t::pacer_at_floor), and 0170 bounds the wait itself; probe_failed, send_queue and a kept
+cut are outside fences; an N6 cut discards 0152's window; while N6 has a step out, 0152's clean
+time restarts so its probe waits (a stand-in for 0175's hold_probes that leaves 0152 judging its
+windows; a restart, more conservative than the pause 0175 should make). Packets are stream.cpp's at a packetSize of 1392 (1,376 frame bytes, 1,408-byte
+datagrams); queues are in KiB, or in milliseconds of the current rate (Rubylight's sim.rs).
+
+Results, full matrix (8 seeds), frames not shown a minute against release 35's 3600 where it
+loops: a fitting unpaced stream 130.9, no cut, one provisional latch, every keyframe after the
+lift arrived; 80 Mbps into 40 Mbit/s settles at 32-38 Mbit/s; an encoder 1.5 times over its
+target under `fixed` pacing settles at 33-38 Mbit/s on a 41.1 Mbit/s link (a 5 s window with a
+probe step reaches 44.2); Rubylight's encoder floor (not taken, 0170) walked the target up to the
+ask there, and 1.5 times that with FEC and a keyframe loop put 90 Mbit/s on the wire. N6's wait
+against 0152 itself, from its first trigger to its action (64 seeds of four arms a round trip
+under PV_SIM_FULL, 4 by default): worst 2.62, 3.65, 3.02 and 3.35 s at 4, 40, 300 and 500 ms,
+pinned within 5 ms in the full matrix, asserted at 4 s by default. A constant-QP encoder (30 Mbps made on a 20 Mbps ask, 12 on 40) gets no N6 cut
+(0170's rate_controlled) and 0152's pace was never under what it made (655 and 80 s paced).
+
+Steps (decision D-8, form (a)): on Rubylight's 50 ms queues the bar is its time back to 90 %
+(an eighth 25 s, a tenth 20 s) and no latch flip-flop; the cuts are reported, not gated. The
+design takes 2-4 cuts for an eighth (2 in 5 of 8 seeds; back within 19-23 s; round A5's 2-3 and
+19-21 s came from its 2 s rule counting loss on frames inside N6's own fence, now rate evidence
+only) and 2 for a tenth (12-16 s), against
+Rubylight's 2 and 1. An eighth's first cut is the latch watch's, at half; in 3 of 8 seeds N6's
+second cut waits for 0152's test (up to 1.42 s), lands past the repeat window and is again about
+half, because the delivered estimate then still overstates the link (in the first seed 18 Mbit/s
+on 10: 29.5 Mbit/s sent at a 39 % loss share); a deep cut follows. Never deferring gives at most 3. A tenth's
+second cut is our 1 MB keyframes, paced at 0152's floor, overflowing a 50 ms queue on 30 Mbit/s,
+with or without the watch. D-8's prototype (b), a cut right after a wait counted as a repeat,
+was tried: it fired there and changed no arm's cut count (the 50 ms arms identical, the 512 KiB
+eighth 200.3 lost a minute against 198.7), so it was removed. On fixed 512 KiB queues
+the bar is re-stated (decision D-7): at most 5 cuts, back within 45 s.
+Decision numbers (each alternative behind an option; the current defaults in place; D-3 and
+D-4 pending with the owner, D-5, D-7 and D-8 (form (a)) decided by the coordinator, D-1
+confirmed): D-3, the lift's 120
+frames from the last loss (identical at the model's 60 fps); D-4, the lifted pace over a large
+frame's drain window (sustained 12 % of runs to 0, frames not shown 130.9 to 8.8 a minute; the
+host-side send delay p99 21.6 to 2.7 ms, mostly because 2-5 times fewer recovery keyframes are
+sent, each paced with frames waiting behind it; with a scene cut every 0.5 s it adds about 15 ms
+of host-side p95 while end to end improves); D-5, the startup watch exempted (decided: kept watched; on a
+fitting 80 Mbit/s link the watch's cut costs 22 % of the first 10 s's bitrate and the ask is back
+14 s after the cut, median and worst over the 7 seeds that cut, with no more frames lost; on a link too slow from
+the start the exemption loses 38 % more frames); D-6, the FEC arms' spread over seeds. No
+Rubylight constant is changed.
+
+Tests: test_component_pyrovision_link_rate_sim, 22 of 22 in 9 s (PV_SIM_FULL=1: 8 seeds of
+90-600 s, 46 s; PV_SIM_STRICT=1 with it, 22 of 22), also clean under ASan/UBSan.
+
+---
+ tests/CMakeLists.txt                         |    4 +
+ tests/unit/test_pyrovision_link_rate_sim.cpp | 1953 ++++++++++++++++++
+ 2 files changed, 1957 insertions(+)
+ create mode 100644 tests/unit/test_pyrovision_link_rate_sim.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index bd43d6f..6d9ebc3 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -966,6 +966,10 @@ sunshine_register_component(NAME test_component_pyrovision_wifi_pacing TEST_SOUR
+ sunshine_register_component(NAME test_component_pyrovision_link_rate TEST_SOURCE unit/test_pyrovision_link_rate.cpp)
+ # Pyrovision (N6): the burst guard and the pace latch
+ sunshine_register_component(NAME test_component_pyrovision_burst_latch TEST_SOURCE unit/test_pyrovision_burst_latch.cpp)
++# Pyrovision (N6): the link-rate controller and the latch on our own traffic (a model of a hop)
++sunshine_register_component(NAME test_component_pyrovision_link_rate_sim TEST_SOURCE unit/test_pyrovision_link_rate_sim.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp"
++        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_avcodec_rate.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_wlr_capture TEST_SOURCE unit/test_pyrovision_wlr_capture.cpp)
+diff --git a/tests/unit/test_pyrovision_link_rate_sim.cpp b/tests/unit/test_pyrovision_link_rate_sim.cpp
+new file mode 100644
+index 0000000..3d046ea
+--- /dev/null
++++ b/tests/unit/test_pyrovision_link_rate_sim.cpp
+@@ -0,0 +1,1953 @@
++/**
++ * @file tests/unit/test_pyrovision_link_rate_sim.cpp
++ * @brief Pyrovision (N6): the link-rate controller (pyrovision_link_rate.h, 0170) and the burst
++ *        guard and pace latch (pyrovision_burst_latch.h, 0171) on our own traffic, in a model of
++ *        a hop: each arm against release 35's behaviour (link_rate = off, wifi_pacing = off).
++ *
++ * The model extends 0152's (test_pyrovision_wifi_pacing_sim.cpp), per packet:
++ *  - Encoder: 60 fps, P-frames lognormal around the bitrate N6 (or the client's tuner) sets,
++ *    applied two frames later; optional overshoot, scene cuts and large P-frames. Keyframes on the
++ *    client's requests (0041: three within a second at once, then one per 500 ms), after 0042's
++ *    dropped backlog, and optionally every keyframe_every_s (the encoder's own). A keyframe is
++ *    VA-API's: 1.7 MB at 40 Mbps, about 1 MB below, held within full FEC by 0146's cap until the
++ *    link is proven clean (pyrovision_fec_cap.h's link_t), and by 0043's cap for twice the video
++ *    while latched (D6, following 0146's both ways).
++ *  - Sender: our blocks (pyrovision_link_rate.h's block_layout, stream.cpp's packets at a packetSize of 1392, at least two
++ *    parity); unpaced: 46-packet batches on an 800 Mbps schedule; paced: 0040's batches. Latched
++ *    provisional or sustained: every frame at 0152's pace (pyrovision_wifi_pacing.h's controller,
++ *    started with no estimate, radio or link); lifted: large frames at 0040's pace for
++ *    keyframe_link_bps, 0152 stopped. 0042's 16-frame rule only while anything is paced (§3.2);
++ *    an unpaced sender 32 frames behind is counted (the mail queue's clear).
++ *  - Link: a drop-tail queue of `buffer` bytes drained at a capacity trace (steps, 10 % wobble
++ *    every 50 ms and fades, 0152's Wi-Fi model), or a policer (a token bucket of `buffer` bytes,
++ *    no delay); random loss after it; ENet's pings wait in the same queue. Two sessions share the
++ *    queue and the PC's NIC (frames are taken in the order they are ready, a frame's packets
++ *    together: an approximation where two frames overlap).
++ *  - Client (moonlight-common-c): a block is rebuilt when no more than its parity was lost, else
++ *    the frame is lost and every frame after it isn't shown until a keyframe arrives whole; it asks
++ *    for a keyframe at the loss and again with every frame that arrives while it waits. It reports
++ *    blocks with loss (rebuilt with packets missing, given up, or lost whole) at its next 100 ms
++ *    ping tick, at most 8 a tick; on a reordering path a block rebuilt whole is reported with up to
++ *    its parity of data packets still on the way (Rubylight's 2026-10-24 Wi-Fi arm).
++ *  - The wiring (design note §3.1, §5): per frame the guard (guard_t::sent, with 0152's
++ *    large_frames_t, one classifier), the latch (sent, tick) and N6 (on_sent with the guard flag,
++ *    on_ping at each ENet acknowledgement, tick with defer); per report on_status, then
++ *    on_unrecoverable for a network loss (latch_t::network_loss), then the latch's trigger and
++ *    on_latch; per request latch_t::requested, then on_keyframe_request.
++ *  - N6 and 0152, sim-local in place of 0175's accessors: the test reads 0152's private state (a
++ *    probe out, a cut under test, its pace at its floor) through a `private` define around its
++ *    header (formally ill-formed, benign on GCC/Clang: every standard header is included first; a
++ *    test-only model). A probe or a cut under test sets tick_t::defer, 0152's pace at its floor
++ *    tick_t::pacer_at_floor (the controller waits at most max_defer, and not at all at the floor);
++ *    probe_failed, send_queue and a test resolved with no change (kept) are an outside fence;
++ *    bounds and raise_worn_off nothing; an N6 cut discards 0152's window in progress (base_,
++ *    fence, experiment). While N6 has a step out (probe_unconfirmed) 0152's clean time restarts so
++ *    its probe waits, its windows judged as usual: a stand-in for 0175's hold_probes. A sustained
++ *    latch resumes 0152 with a fence and a fresh round-trip floor.
++ *  - 0147: held at 20 % for the main arms (N6 sessions keep fec_percentage); the §6 arms add
++ *    B (the range from N6's first cut), F2 (the range while limited, revoked sim-locally:
++ *    full range off, the percentage back to at least the configured one, the decay clocks reset)
++ *    and F3 (the range from the start).
++ *
++ * Seeds and lengths: a short default (PV_SIM_FULL=1 runs the long matrix); PV_SIM_DEBUG=1 prints
++ * each run's changes.
++ */
++// Standard headers first: the `private` define below must reach only 0152's and 0147's headers
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <charconv>
++#include <chrono>
++#include <climits>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <deque>
++#include <functional>
++#include <optional>
++#include <queue>
++#include <random>
++#include <string>
++#include <string_view>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++#include "src/pyrovision_fec_cap.h"
++#include "src/pyrovision_link_pacing.h"
++// Sim-local stand-in for 0175's accessors (0152's probe and cut under test, discarding its window)
++// and for 0177's revoke_full_range: this test reads and sets their private state
++#define private public
++#include "src/pyrovision_adaptive_fec.h"
++#include "src/pyrovision_wifi_pacing.h"
++#undef private
++#include "src/pyrovision_burst_latch.h"
++#include "src/pyrovision_link_rate.h"
++#include "src/stream_protocol.h"
++
++#include <gtest/gtest.h>
++
++namespace pyrovision_link_rate {
++  /// What the model reads of N6 (a probe step out: 0152 holds its probes)
++  struct test_access {
++    /// N6 has evidence that would act now (the deferral's question)
++    static bool evidence(const controller_t &c, const time_point now, const int fec) {
++      return c.triggered(now, fec).has_value();
++    }
++  };
++}  // namespace pyrovision_link_rate
++
++namespace {
++  namespace lr = pyrovision_link_rate;
++  namespace bl = pyrovision_burst_latch;
++  namespace wp = pyrovision_wifi_pacing;
++  namespace lp = pyrovision_link_pacing;
++  namespace afec = pyrovision_adaptive_fec;
++  namespace fc = pyrovision_fec_cap;
++  using namespace std::chrono_literals;
++  using clock_t_ = std::chrono::steady_clock;
++
++  /// stream.cpp at packetSize 1392: 1,408-byte datagrams, 1,376 frame bytes in each
++  constexpr std::size_t datagram = 1392 + 16;
++  constexpr std::size_t payload = datagram - 32;
++  constexpr double wire_bytes = double(datagram + 38 + 8 + 20);
++  constexpr int fps = 60;
++  /// Queues in KiB, as the loopback's 100:256
++  constexpr double kib = 1024;
++  constexpr double period_s = 1.0 / fps;
++  const auto period = std::chrono::microseconds(16'667);
++
++  bool full_matrix() {
++    return std::getenv("PV_SIM_FULL") != nullptr;
++  }
++
++  bool debug() {
++    return std::getenv("PV_SIM_DEBUG") != nullptr;
++  }
++
++  /// A pass bar the sim showed failing on the current design or headers (reported to the
++  /// coordinator; the status file names each): printed as a finding, and a failure only with
++  /// PV_SIM_STRICT=1
++  void finding(const bool ok, const std::string &what) {
++    if (!ok) {
++      std::printf("  FINDING (bar not met): %s\n", what.c_str());
++      EXPECT_EQ(std::getenv("PV_SIM_STRICT"), nullptr) << what;
++    }
++  }
++
++  clock_t_::time_point at(const double t) {
++    return clock_t_::time_point {} + 1h + std::chrono::duration_cast<clock_t_::duration>(std::chrono::duration<double>(t));
++  }
++
++  // --- The link ---
++
++  struct link_cfg_t {
++    double capacity_mbps = 100;
++    double buffer_bytes = 256 * 1024;
++    /// > 0: the queue holds this many milliseconds of the current rate (Rubylight's sim.rs), in
++    /// place of buffer_bytes
++    double queue_ms = 0;
++    double base_rtt_ms = 4;
++    double random_loss = 0;
++    double fades_per_s = 0;
++    double fade_level = 1;
++    bool wobble = false;  ///< 10 % every 50 ms (0152's Wi-Fi model)
++    bool policer = false;  ///< drop above the rate (a token bucket of buffer_bytes), no queue
++    double reorder = 0;  ///< share of the blocks rebuilt whole that are reported with data still on the way
++    /// The capacity from a time on: {from_s, mbps}, in order
++    std::vector<std::pair<double, double>> steps;
++  };
++
++  std::vector<double> capacity_trace(const link_cfg_t &l, const double seconds, const std::uint32_t seed) {
++    std::mt19937 rng(seed * 31 + 7);
++    std::normal_distribution<double> wobble(0, 0.1);
++    std::uniform_real_distribution<double> unit(0, 1);
++    const auto ms = std::size_t(seconds * 1000) + 2000;
++    std::vector<double> c(ms);
++    double m = 1;
++    for (std::size_t i = 0; i < ms; ++i) {
++      if (l.wobble && i % 50 == 0) {
++        m = std::clamp(1 + wobble(rng), 0.7, 1.3);
++      }
++      const double t = double(i) / 1000;
++      double base = l.capacity_mbps;
++      for (const auto &[from, mbps] : l.steps) {
++        if (t >= from) {
++          base = mbps;
++        }
++      }
++      c[i] = base * m;
++    }
++    for (std::size_t i = 0; i < ms;) {
++      if (l.fades_per_s > 0 && unit(rng) < l.fades_per_s / 1000) {
++        const auto length = std::size_t(100 + unit(rng) * 200);
++        for (std::size_t j = i; j < std::min(ms, i + length); ++j) {
++          c[j] *= l.fade_level;
++        }
++        i += length;
++      } else {
++        ++i;
++      }
++    }
++    return c;
++  }
++
++  // --- A session ---
++
++  enum class pacing_e { off, adaptive, fixed };  ///< wifi_pacing (the latch's pace)
++  enum class fec_arm_e { held, b, f2, f3 };
++
++  struct session_cfg_t {
++    int ask_kbps = 40'000;
++    bool link_rate = true;  ///< link_rate = adaptive (else off)
++    pacing_e pacing = pacing_e::adaptive;
++    fec_arm_e fec = fec_arm_e::held;
++    double keyframe_every_s = 0;  ///< the encoder's own keyframes (0: none)
++    double scene_cut_every_s = 0;  ///< an unasked large P-frame of scene_cut_factor average frames
++    double scene_cut_factor = 4;
++    double big_p_share = 0;  ///< share of P-frames 1.5-2.5 times the average
++    double overshoot = 1;  ///< the encoder's output over its target...
++    double overshoot_every_s = 0;  ///< ...always (0), or for overshoot_s every overshoot_every_s
++    double overshoot_s = 0;
++    /// > 0: a constant-QP encoder, which makes about this many kbps whatever its target (VA-API's
++    /// fallback, a CQP mode); N6 is off for it (stream_t::rate_control, 0173)
++    int cqp_kbps = 0;
++    bool idr_storm = false;  ///< the client asks for a keyframe every 100 ms whatever it gets
++    bool tuner = false;  ///< the client sets its own bitrate (0152's model of the TV's tuner)
++    double offset_s = 0;  ///< when its frames start, within a frame interval
++    /// Sim-local variant for 0175: while lifted, the frames sent while a paced large frame drains
++    /// (the guard's window) go at its pace too
++    bool lifted_paces_drain = false;
++    /// A variant without the deferral (N6 never told 0152 tests a pace)
++    bool no_defer = false;
++    /// Decision D-3: the lift's 120 frames counted from the last loss (else from the latch)
++    bool lift_from_loss = false;
++    /// Decision D-5: a latch in the stream's first startup_s starts no watch (a fence only, as a lift's)
++    bool exempt_startup_watch = false;
++    double startup_s = 2;
++  };
++
++  struct report_t {
++    double at;  ///< arrival at the PC, s
++    lr::report_t block;
++    bool frame_lost;
++    bool keyframe;
++  };
++
++  struct later_t {
++    bool operator()(const report_t &a, const report_t &b) const {
++      return a.at > b.at;
++    }
++  };
++
++  struct stats_t {
++    std::uint64_t frames = 0;
++    std::uint64_t frames_lost = 0;  ///< the network's
++    std::uint64_t not_shown = 0;
++    std::uint64_t backlog_drops = 0;  ///< 0042
++    std::uint64_t clears32 = 0;  ///< an unpaced sender 32 frames behind (the mail queue's clear)
++    std::uint64_t packets = 0;
++    std::uint64_t packets_lost = 0;
++    std::uint64_t data_packets = 0;
++    std::uint64_t parity_packets = 0;
++    std::uint64_t keyframes = 0;
++    std::uint64_t periodic_after_lift = 0;  ///< the encoder's own keyframes sent while lifted...
++    std::uint64_t periodic_lost_after_lift = 0;  ///< ...and lost
++    std::vector<double> lifted_send_ms;  ///< ready to the last packet out, ordinary frames while lifted (D-4)
++    std::vector<double> cut_times;  ///< N6's step downs
++    std::vector<std::pair<std::uint32_t, std::uint32_t>> cut_kbps;  ///< ... from and to
++    // The deferral (§5): episodes of evidence N6 held while 0152 tested a pace
++    std::uint64_t deferred_episodes = 0;  ///< defer was on while N6 had evidence
++    std::uint64_t deferred_counted = 0;  ///< the evidence was still there when the deferral ended
++    std::uint64_t deferred_fenced = 0;  ///< an outside fence (0152's change was the fix) discarded it
++    std::uint64_t deferred_expired = 0;  ///< it aged out (2 s) before the deferral ended
++    double deferred_longest = 0;  ///< s, the longest deferral with evidence
++    std::uint64_t probes = 0;
++    std::uint64_t probe_failed = 0;
++    /// N6's waits: from its first trigger to its action (a cut, a failed probe, the floor); a
++    /// trigger gone for 2 s without one ends the period unacted
++    double trigger_since = -1;
++    double trigger_last = -1;
++    std::vector<double> trigger_to_action;
++    /// Seconds 0152 paced, and of those the seconds its pace was under what the encoder made (the
++    /// video payload with FEC over the last second)
++    std::uint64_t paced_seconds = 0;
++    std::uint64_t pace_under_output = 0;
++    std::uint64_t provisional = 0;
++    std::uint64_t lifts = 0;
++    std::uint64_t sustained = 0;
++    std::vector<std::pair<double, bl::state_e>> latch_log;
++    std::uint64_t send_queue_raises = 0;
++    std::uint64_t pacer_cuts = 0;
++    std::uint64_t tuner_steps = 0;
++    std::vector<double> tuner_step_times;
++    std::vector<double> wire_bits;  ///< offered, per second
++    std::vector<double> kbps;  ///< the encoder's bitrate, per second (sampled)
++    std::vector<int> n6_full;  ///< N6 at full, per second
++    double fec_sum = 0;
++    std::vector<std::string> log;
++  };
++
++  struct world_t;
++
++  struct session_t {
++    session_cfg_t cfg;
++    std::mt19937 rng;
++    std::uniform_real_distribution<double> unit {0, 1};
++    std::lognormal_distribution<double> pframe {-0.35 * 0.35 / 2, 0.35};
++    lr::controller_t n6;
++    lr::busy_t busy;
++    bl::latch_t latch;
++    bl::guard_t guard;
++    wp::large_frames_t large;
++    wp::output_rate_t output;
++    wp::fec_percent_t fec_recent;
++    wp::controller_t pacer;
++    bool pacer_running = false;
++    wp::sample_t sample;
++    afec::controller_t fec;
++    fc::link_t clean_link;
++    stats_t st;
++
++    // Encoder
++    int target_kbps;  ///< what N6 or the tuner asks
++    std::array<int, 2> pipeline;
++    int applied_kbps;
++    bool apply_pending = false;  ///< N6 changed the rate: tell it the frame it takes effect
++    // Sender
++    std::uint32_t frame = 0;
++    double sender_free = 0;
++    double backlog_dropped_until = -1;
++    bool awaiting_key_from_backlog = false;
++    std::optional<double> keyframe_due;
++    bool key_requested = false;
++    std::deque<double> serves;  // 0041
++    bool request_held = false;
++    std::uint32_t client_requests = 0;
++    std::uint64_t frames_total = 0;
++    std::uint64_t payload_total = 0;
++    // Client
++    bool broken = false;
++    double next_storm = 1;
++    std::priority_queue<report_t, std::vector<report_t>, later_t> reports;
++    std::priority_queue<double, std::vector<double>, std::greater<>> requests;
++    std::array<int, 4096> slot_reports {};
++    std::array<double, 4096> slot_time {};
++    // ENet
++    double next_ping = 0.05;
++    double ping_ack = -1;
++    std::uint32_t ping_rtt_ms = 0;
++    std::uint32_t rtt_smoothed = 0;
++    double last_ack = 0;
++    // The tuner (0152's model)
++    double tuner_rate = 1;
++    std::deque<bool> tuner_window;
++    double tuner_next = 1;
++    double tuner_hold_until = 0;
++    double tuner_clean_since = 0;
++    std::uint32_t tuner_baseline = 0;
++    int tuner_baseline_n = 0;
++    std::uint64_t second_frames = 0;
++    std::uint64_t second_lost = 0;
++    bool previous_lossy = false;
++    // The deferral's episode
++    bool deferring = false;
++    bool deferred_evidence = false;
++    bool deferred_fence = false;
++    double deferred_since = 0;
++    // The lifted pace's drain window (lifted_paces_drain)
++    double drain_until = -1;
++    int drain_pace = 0;
++
++    session_t(const session_cfg_t &c, const std::uint32_t seed):
++        cfg(c),
++        rng(seed * 7 + 1),
++        target_kbps(c.ask_kbps),
++        pipeline {c.ask_kbps, c.ask_kbps},
++        applied_kbps(c.ask_kbps) {
++      lr::stream_t s;
++      s.bitrate_kbps = std::uint32_t(c.ask_kbps);
++      s.packets.payload_bytes = payload;
++      s.packets.datagram_bytes = datagram;
++      s.packets.frame_header_bytes = 8;
++      s.packets.min_parity = 2;
++      s.packets.ipv6 = false;
++      s.fec_reports = true;
++      s.rate_control = c.cqp_kbps > 0 ? lr::rate_control_e::constant_qp : lr::rate_control_e::bitrate;
++      n6 = lr::controller_t(c.link_rate, s, 20, period);
++      if (c.tuner) {
++        n6.client_takeover();
++      }
++      latch = bl::latch_t(c.pacing != pacing_e::off, true);
++      latch.count_lift_frames_from_loss(c.lift_from_loss);
++      afec::settings_t fs;
++      fs.mode = afec::mode_e::adaptive;
++      fs.configured = 20;
++      fs.min_parity = 2;
++      fs.full_range = c.fec == fec_arm_e::f3;
++      fec.start(at(0), fs);
++      clean_link.start(at(0), true);
++    }
++
++    bool paced_every_frame() const {
++      return latch.paces_every_frame();
++    }
++
++    bool paced_any() const {
++      return latch.paces_large_frames();
++    }
++  };
++
++  struct world_t {
++    link_cfg_t link;
++    std::vector<double> capacity;
++    double ap_free = 0;  ///< the queue is empty from then on
++    double tokens = 0;  ///< the policer's bucket, bytes
++    double tokens_at = 0;
++    double nic_free = 0;
++    std::mt19937 rng;
++    std::uniform_real_distribution<double> unit {0, 1};
++
++    world_t(const link_cfg_t &l, const double seconds, const std::uint32_t seed):
++        link(l),
++        capacity(capacity_trace(l, seconds, seed)),
++        tokens(l.buffer_bytes),
++        rng(seed * 13 + 5) {
++    }
++
++    double cap_at(const double t) const {
++      return capacity[std::min(capacity.size() - 1, std::size_t(std::max(0.0, t) * 1000))];
++    }
++
++    double base() const {
++      return link.base_rtt_ms / 1000;
++    }
++
++    /// A packet reaches the hop at @p a: its arrival at the client, or nothing
++    std::optional<double> offer(const double a) {
++      const double c = cap_at(a) * 1e6;
++      if (link.policer) {
++        tokens = std::min(link.buffer_bytes, tokens + (a - tokens_at) * c / 8);
++        tokens_at = std::max(tokens_at, a);
++        if (tokens < wire_bytes) {
++          return std::nullopt;
++        }
++        tokens -= wire_bytes;
++        if (unit(rng) < link.random_loss) {
++          return std::nullopt;
++        }
++        return a + base() / 2;
++      }
++      const double backlog = std::max(0.0, ap_free - a) * c / 8;
++      const double buffer = link.queue_ms > 0 ? c / 8 * link.queue_ms / 1000 : link.buffer_bytes;
++      if (backlog + wire_bytes > buffer) {
++        return std::nullopt;
++      }
++      ap_free = std::max(a, ap_free) + wire_bytes * 8 / c;
++      if (unit(rng) < link.random_loss) {
++        return std::nullopt;
++      }
++      return ap_free + base() / 2;
++    }
++
++    /// The queueing delay a ping sent at @p t meets
++    double queued(const double t) const {
++      return link.policer ? 0 : std::max(0.0, ap_free - t);
++    }
++  };
++
++  // --- One session's frame ---
++
++  void log(session_t &s, const double t, const std::string &what) {
++    if (debug()) {
++      char line[256];
++      std::snprintf(line, sizeof(line), "%8.3f %s", t, what.c_str());
++      s.st.log.emplace_back(line);
++    }
++  }
++
++  void pump_pings(world_t &w, session_t &s, const double until) {
++    for (;;) {
++      if (s.ping_ack < 0) {
++        if (s.next_ping > until) {
++          return;
++        }
++        const double rtt = w.base() + w.queued(s.next_ping + 0.0001);
++        s.ping_ack = s.next_ping + rtt;
++        s.ping_rtt_ms = std::uint32_t(std::max(1.0, std::round(rtt * 1000)));
++      } else if (s.ping_ack <= until) {
++        const auto sample = s.ping_rtt_ms;
++        if (s.rtt_smoothed == 0) {
++          s.rtt_smoothed = sample;
++        } else if (sample >= s.rtt_smoothed) {
++          s.rtt_smoothed += (sample - s.rtt_smoothed + 7) / 8;
++        } else {
++          s.rtt_smoothed -= (s.rtt_smoothed - sample + 7) / 8;
++        }
++        s.last_ack = s.ping_ack;
++        s.next_ping = s.last_ack + 0.1;
++        s.ping_ack = -1;
++        s.n6.on_ping(at(s.last_ack));
++      } else {
++        return;
++      }
++    }
++  }
++
++  /// 0041: three keyframes within a second at once, then one per 500 ms
++  bool may_serve(const session_t &s, const double t) {
++    std::size_t recent = 0;
++    for (const auto served : s.serves) {
++      recent += t - served < 1 ? 1 : 0;
++    }
++    return recent < 3 || s.serves.empty() || t - s.serves.back() >= 0.5;
++  }
++
++  void serve(session_t &s, const double t) {
++    if (!s.keyframe_due) {
++      s.keyframe_due = t;
++      s.key_requested = true;
++      ++s.client_requests;
++      s.serves.push_back(t);
++      while (s.serves.size() > 8) {
++        s.serves.pop_front();
++      }
++    }
++  }
++
++  void latch_changed(session_t &s, const bl::change_t &c, const double t) {
++    const auto now = at(t);
++    s.st.latch_log.emplace_back(t, c.to);
++    if (c.to == bl::state_e::provisional) {
++      ++s.st.provisional;
++      if (s.cfg.exempt_startup_watch && t < s.cfg.startup_s) {
++        s.n6.on_unlatch(now, true);  // D-5's option: the pace changed (a fence), no watch
++      } else {
++        s.n6.on_latch(now, true, true);
++      }
++      if (s.cfg.pacing != pacing_e::off) {
++        const int demand = wp::demand_kbps(s.applied_kbps, 0, s.fec.percent());
++        s.pacer.start(now, 0, lp::unannounced_kbps, 0, 0, false, demand, s.cfg.pacing == pacing_e::fixed);
++        s.pacer_running = true;
++      }
++    } else if (c.to == bl::state_e::lifted) {
++      ++s.st.lifts;
++      s.n6.on_unlatch(now, true);
++      s.pacer_running = false;
++    } else if (c.to == bl::state_e::sustained) {
++      ++s.st.sustained;
++      s.n6.on_latch(now, true, true);
++      if (s.cfg.pacing != pacing_e::off) {
++        // Resumes with a fence and a fresh round-trip floor; keeps its knee, home and tolerance
++        s.pacer.rtt_floor_ = wp::rtt_floor_t {};
++        s.pacer.base_.reset();
++        s.pacer.experiment_.reset();
++        s.pacer.probing_ = false;
++        s.pacer.next_tick_ = now;
++        s.pacer.fence_until_ = now + s.pacer.fence();
++        s.pacer_running = true;
++      }
++    }
++    log(s, t, std::string("latch ") + std::string(bl::state_name(c.to)) + (c.trigger ? std::string(": ") + std::string(bl::trigger_name(*c.trigger)) : ""));
++  }
++
++  /// The FEC arms around N6's state (§6)
++  void fec_arm(session_t &s, const double t) {
++    const bool limited = s.n6.state() == lr::state_e::limited || s.n6.state() == lr::state_e::floor;
++    switch (s.cfg.fec) {
++      case fec_arm_e::held:
++      case fec_arm_e::f3:
++        break;
++      case fec_arm_e::b:
++        if (!s.st.cut_times.empty() && !s.fec.full_range_) {
++          s.fec.set_full_range(true);
++        }
++        break;
++      case fec_arm_e::f2:
++        if (limited && !s.fec.full_range_) {
++          s.fec.set_full_range(true);
++        } else if (!limited && s.fec.full_range_) {
++          // revoke_full_range: back to at least the configured percentage, the decay clocks reset
++          s.fec.set_full_range(false);
++          s.fec.percent_ = std::max(s.fec.percent_, s.fec.configured_);
++          s.fec.last_rise_ = at(t);
++          s.fec.last_decay_ = at(t);
++        }
++        break;
++    }
++  }
++
++  /// Reports and requests that reached the PC by @p t
++  void deliver(session_t &s, const double t) {
++    while (!s.reports.empty() && s.reports.top().at <= t) {
++      const auto r = s.reports.top();
++      s.reports.pop();
++      const auto now = at(r.at);
++      const auto &b = r.block;
++      const std::uint32_t total = std::uint32_t(b.data) + b.parity;
++      const std::uint32_t received = std::uint32_t(b.received_data) + b.received_parity;
++      const std::uint32_t lost = total - received;
++      // 0152's counters, 0147, 0146's proof
++      s.sample.lost_packets += lost;
++      s.sample.lost_frames += r.frame_lost ? 1 : 0;
++      const auto kind = !r.frame_lost ? afec::report_e::recovered : received == 0 ? afec::report_e::lost : afec::report_e::unrecoverable;
++      s.fec.reported(now, kind, b.data, lost, total);
++      if (r.frame_lost) {
++        s.fec.frame_lost(now);
++      }
++      s.clean_link.reported(now, lost, r.frame_lost);
++      // §3.1's order: on_status, on_unrecoverable, then the latch
++      s.n6.on_status(b, now);
++      if (r.frame_lost) {
++        if (s.latch.network_loss(b.frame, now)) {
++          s.n6.on_unrecoverable(b.frame, r.keyframe, now);
++        }
++        if (const auto c = s.latch.unrecoverable(b.frame, period, now)) {
++          latch_changed(s, *c, r.at);
++        }
++      }
++    }
++    while (!s.requests.empty() && s.requests.top() <= t) {
++      const double rt = s.requests.top();
++      s.requests.pop();
++      const auto now = at(rt);
++      const auto req = s.latch.requested(now);
++      s.n6.on_keyframe_request(req.network, now, s.guard.request_guarded(now));
++      s.clean_link.bad(now);
++      if (req.change) {
++        latch_changed(s, *req.change, rt);
++      }
++      if (may_serve(s, rt)) {
++        serve(s, rt);
++      } else {
++        s.request_held = true;
++      }
++    }
++  }
++
++  void tuner_second(session_t &s, const double ready) {
++    const double lost_share = s.second_frames ? double(s.second_lost) / double(s.second_frames) : 0;
++    const bool lossy = ready >= 15 && lost_share >= 0.01;
++    const bool loss_bad = lossy && s.previous_lossy;
++    s.previous_lossy = lossy;
++    s.second_frames = s.second_lost = 0;
++    s.tuner_next += 1;
++    if (ready >= s.tuner_hold_until && ready >= 5) {
++      if (s.tuner_baseline_n < 5 && s.rtt_smoothed) {
++        s.tuner_baseline = s.tuner_baseline_n ? std::min(s.tuner_baseline, s.rtt_smoothed) : s.rtt_smoothed;
++        ++s.tuner_baseline_n;
++      }
++      const bool bad = (s.tuner_baseline_n >= 5 && s.rtt_smoothed >= s.tuner_baseline + 4) || loss_bad;
++      s.tuner_window.push_back(bad);
++      while (s.tuner_window.size() > 4) {
++        s.tuner_window.pop_front();
++      }
++      if (bad) {
++        s.tuner_clean_since = ready;
++      }
++      if (std::count(s.tuner_window.begin(), s.tuner_window.end(), true) >= 3 && s.tuner_rate > 0.25) {
++        s.tuner_rate = std::max(0.25, s.tuner_rate * 0.8);
++        ++s.st.tuner_steps;
++        s.st.tuner_step_times.push_back(ready);
++        s.tuner_hold_until = ready + 5;
++        s.tuner_window.clear();
++        s.tuner_clean_since = ready;
++      } else if (s.tuner_rate < 1 && ready - s.tuner_clean_since >= 30) {
++        s.tuner_rate = std::min(1.0, s.tuner_rate / 0.8);
++        ++s.st.tuner_steps;
++        s.st.tuner_step_times.push_back(ready);
++        s.tuner_hold_until = ready + 2;
++        s.tuner_window.clear();
++        s.tuner_clean_since = ready;
++      }
++    }
++    s.target_kbps = int(std::lround(s.cfg.ask_kbps * s.tuner_rate));
++  }
++
++  void send_frame(world_t &w, session_t &s, const int k) {
++    const double ready = s.cfg.offset_s + double(k) * period_s;
++    const double start = std::max(ready, s.sender_free);
++    const auto now = at(start);
++    pump_pings(w, s, start);
++    deliver(s, start);
++    if (s.request_held && may_serve(s, start)) {
++      s.request_held = false;
++      serve(s, start);
++    }
++    if (s.cfg.tuner && ready >= s.tuner_next) {
++      tuner_second(s, ready);
++    }
++    // The latch's lift
++    if (const auto c = s.latch.tick(now)) {
++      latch_changed(s, *c, start);
++    }
++
++    // FEC (0147) for this frame
++    fec_arm(s, start);
++    s.fec.tick(now);
++    const int fec_percent = s.fec.percent();
++    const int fec_recent_max = s.fec_recent.add(now, fec_percent);
++    s.st.fec_sum += fec_percent;
++
++    // N6, ticked before 0152 (§5)
++    const bool busy_now = s.busy.update(now, s.frames_total, s.payload_total, period, std::uint32_t(s.applied_kbps));
++    {
++      lr::tick_t tk;
++      tk.now = now;
++      tk.rtt = std::chrono::milliseconds(s.rtt_smoothed);
++      tk.fec = fec_percent;
++      tk.period = period;
++      tk.current_kbps = std::uint32_t(s.target_kbps);
++      tk.busy = busy_now;
++      tk.defer = !s.cfg.no_defer && s.pacer_running && (s.pacer.probing_ || s.pacer.experiment_.has_value());
++      // 0175's input: 0152's pace at its floor (the controller then doesn't wait; it also waits at
++      // most max_defer once it holds evidence)
++      tk.pacer_at_floor = s.pacer_running && s.pacer.pace_ <= s.pacer.floor_;
++      // The deferral's episodes: evidence held, and what became of it
++      const bool evidence = lr::test_access::evidence(s.n6, now, fec_percent);
++      if (evidence) {
++        if (s.st.trigger_since < 0) {
++          s.st.trigger_since = start;
++        }
++        s.st.trigger_last = start;
++      } else if (s.st.trigger_since >= 0 && start - s.st.trigger_last >= 2.0) {
++        s.st.trigger_since = -1;
++      }
++      if (tk.defer && !tk.pacer_at_floor) {
++        if (!s.deferring) {
++          log(s, start, std::string("defer on: ") + (s.pacer.probing_ ? "0152 probe" : "0152 cut under test") + ", pace " + std::to_string(s.pacer.pace_));
++          s.deferring = true;
++          s.deferred_evidence = false;
++          s.deferred_fence = false;
++          s.deferred_since = start;
++        }
++        if (evidence && !s.deferred_evidence) {
++          s.deferred_evidence = true;
++          ++s.st.deferred_episodes;
++        }
++      } else if (s.deferring) {
++        log(s, start, "defer off");
++        s.deferring = false;
++        if (s.deferred_evidence) {
++          s.st.deferred_longest = std::max(s.st.deferred_longest, start - s.deferred_since);
++          if (evidence) {
++            ++s.st.deferred_counted;
++          } else if (s.deferred_fence) {
++            ++s.st.deferred_fenced;
++          } else {
++            ++s.st.deferred_expired;
++            log(s, start, "deferred evidence expired");
++          }
++        }
++      }
++      const auto kbps = s.n6.tick(tk);
++      if (!s.cfg.tuner) {
++        const int want = kbps ? int(*kbps) : s.cfg.ask_kbps;
++        if (want != s.target_kbps) {
++          s.target_kbps = want;
++        }
++      }
++      if (const auto c = s.n6.take_change()) {
++        log(s, start, std::string("N6 ") + std::string(lr::change_name(c->kind)) + " (" + std::string(c->reason) + ") " + std::to_string(c->from_kbps) + " -> " + std::to_string(c->to_kbps));
++        switch (c->kind) {
++          case lr::change_e::step_down:
++            s.st.cut_times.push_back(start);
++            s.st.cut_kbps.emplace_back(c->from_kbps, c->to_kbps);
++            break;
++          case lr::change_e::probe:
++            ++s.st.probes;
++            break;
++          case lr::change_e::probe_failed:
++            ++s.st.probe_failed;
++            break;
++          default:
++            break;
++        }
++        if ((c->kind == lr::change_e::step_down || c->kind == lr::change_e::probe_failed || c->kind == lr::change_e::floor) && s.st.trigger_since >= 0) {
++          s.st.trigger_to_action.push_back(start - s.st.trigger_since);
++          s.st.trigger_since = -1;
++        }
++        const bool cut = c->kind == lr::change_e::step_down || c->kind == lr::change_e::probe_failed;
++        if (cut) {
++          s.apply_pending = true;
++          if (s.pacer_running) {
++            // 0152 discards the window in progress (sample_t's `external`, 0175)
++            s.pacer.base_.reset();
++            s.pacer.fence_until_ = now + s.pacer.fence();
++            s.pacer.experiment_.reset();
++            if (s.pacer.probing_) {
++              s.pacer.probing_ = false;
++            }
++          }
++        } else if (c->kind == lr::change_e::probe) {
++          s.apply_pending = false;
++        }
++      }
++    }
++
++    // 0152, while latched provisional or sustained
++    int pace_kbps = lp::unannounced_kbps;
++    if (s.pacer_running) {
++      s.sample.now = now;
++      s.sample.rtt_ms = s.rtt_smoothed;
++      s.sample.ack_age_ms = std::uint32_t(std::max(0.0, start - s.last_ack) * 1000);
++      s.sample.fec_percent = fec_percent;
++      s.sample.demand_kbps = wp::demand_kbps(s.applied_kbps, s.output.kbps(now), fec_recent_max);
++      s.sample.fps = fps;
++      if (s.pacer.due(now)) {
++        const bool testing = s.pacer.experiment_.has_value();
++        // "Hold probes" while N6 has a step out (0175's sample_t field), sim-locally: 0152's clean
++        // time restarts, so its probe waits; its windows are judged as usual and it fences nothing
++        // (review A1's M-5: reverting a probe after the fact left 0152 fenced and blind). A
++        // restart, not a pause: once N6's steps clear 0152 waits a whole hold again before it
++        // probes, more conservative than a hold_probes that pauses (review A2's L3)
++        if (!s.pacer.probing_ && s.n6.probe_unconfirmed(now)) {
++          s.pacer.clean_since_.reset();
++        }
++        auto change = s.pacer.tick(s.sample);
++        bool fence = false;
++        if (change && change->reason != wp::reason_e::bounds) {
++          log(s, start, std::string("0152 ") + std::string(wp::reason_name(change->reason)) + " " + std::to_string(change->from_kbps) + " -> " + std::to_string(change->to_kbps));
++        }
++        if (change) {
++          switch (change->reason) {
++            case wp::reason_e::probe_failed:
++            case wp::reason_e::send_queue:
++              fence = true;
++              break;
++            case wp::reason_e::loss:
++            case wp::reason_e::heavy_loss:
++            case wp::reason_e::rtt:
++              ++s.st.pacer_cuts;
++              break;
++            default:
++              break;
++          }
++          if (change->reason == wp::reason_e::send_queue) {
++            ++s.st.send_queue_raises;
++          }
++        } else if (testing && !s.pacer.experiment_) {
++          fence = true;  // the test kept its cut: the pace was the cause
++        }
++        if (fence) {
++          s.n6.on_outside_fence(now);
++          s.deferred_fence = s.deferred_fence || s.deferring;
++        }
++      }
++      pace_kbps = s.pacer.pace_kbps();
++    }
++
++    // 0042, while anything is paced; an unpaced sender far behind is the mail queue's clear
++    ++s.st.frames;
++    ++s.second_frames;
++    if (s.paced_any() && (ready < s.backlog_dropped_until || start - ready > double(lp::stale_backlog_frames) / fps)) {
++      ++s.st.not_shown;
++      ++s.second_lost;
++      if (ready >= s.backlog_dropped_until) {
++        s.sample.backlog_drops += 1;
++        ++s.st.backlog_drops;
++        s.backlog_dropped_until = s.sender_free;
++      }
++      s.fec.sender_dropped(now);
++      s.awaiting_key_from_backlog = true;
++      s.broken = true;
++      return;
++    }
++    if (!s.paced_any() && start - ready > 32.0 / fps) {
++      ++s.st.clears32;
++    }
++
++    // The encoder: the rate two frames ago
++    const int previous_applied = s.applied_kbps;
++    s.applied_kbps = s.pipeline[0];
++    s.pipeline[0] = s.pipeline[1];
++    s.pipeline[1] = s.target_kbps;
++    ++s.frame;
++    if (s.apply_pending && s.applied_kbps != previous_applied) {
++      s.n6.on_applied(s.frame);
++      s.apply_pending = false;
++    }
++    const int bitrate = s.cfg.cqp_kbps > 0 ? s.cfg.cqp_kbps : s.applied_kbps;
++    const bool periodic = s.cfg.keyframe_every_s > 0 && k > 0 && std::fmod(ready, s.cfg.keyframe_every_s) < period_s * 0.999;
++    const bool requested = s.keyframe_due && ready >= *s.keyframe_due;
++    const bool key = k == 0 || requested || s.awaiting_key_from_backlog || periodic;
++    bl::keyframe_e why = bl::keyframe_e::client;
++    if (key) {
++      why = k == 0 ? bl::keyframe_e::client : requested ? bl::keyframe_e::client : s.awaiting_key_from_backlog ? bl::keyframe_e::recovery : bl::keyframe_e::host;
++      s.keyframe_due.reset();
++      s.awaiting_key_from_backlog = false;
++      ++s.st.keyframes;
++    }
++    const bool overshooting = s.cfg.overshoot_every_s <= 0 ? true : std::fmod(ready, s.cfg.overshoot_every_s) >= s.cfg.overshoot_every_s - s.cfg.overshoot_s;
++    const double factor = overshooting ? s.cfg.overshoot : 1.0;
++    const double p_mean = double(bitrate) * 1000 / 8 / fps;
++    double bytes;
++    bool scene_cut = false;
++    if (key) {
++      bytes = std::max(0.99e6, 1.7e6 * bitrate / 40000.0);
++      const bool capped = !s.clean_link.clean(now);
++      if (capped) {
++        const auto full = fc::full_fec_frame_bytes(payload, fec_percent, 8);
++        bytes = std::min(bytes, double(fc::cap_buffer_bits(full, std::int64_t(bitrate) * 1000, fps)) / 8);
++        if (s.paced_any()) {
++          // D6: 0043's cap for twice the video while latched, following 0146's
++          const auto link = wp::keyframe_link_bps(bitrate, fec_percent);
++          bytes = std::min(bytes, double(lp::paced_buffer_bits(link, fps, fec_percent, std::int64_t(bitrate) * 1000, std::int64_t(bytes * 8))) / 8);
++        }
++      }
++    } else {
++      bytes = p_mean * s.pframe(s.rng) * factor;
++      if (s.cfg.scene_cut_every_s > 0 && k > 0 && std::fmod(ready, s.cfg.scene_cut_every_s) < period_s * 0.999) {
++        bytes = p_mean * s.cfg.scene_cut_factor;
++        scene_cut = true;
++      } else if (s.cfg.big_p_share > 0 && s.unit(s.rng) < s.cfg.big_p_share) {
++        bytes = p_mean * (1.5 + s.unit(s.rng));
++      }
++    }
++    (void) scene_cut;
++    const auto frame_bytes = std::size_t(std::max(1.0, bytes));
++    const bool is_large = s.large.sent(key, frame_bytes, s.client_requests);
++    const bool unasked = is_large && !(key && why == bl::keyframe_e::client && s.key_requested);
++    if (key) {
++      s.key_requested = false;
++    }
++    s.output.add(now, frame_bytes);
++    s.sample.large_frames = s.large.count();
++    s.sample.unasked_large_frames = s.large.unasked();
++    s.latch.sent(s.frame, key, why, now);
++    s.frames_total += 1;
++    s.payload_total += frame_bytes;
++
++    // The frame's pace
++    int frame_pace = lp::unannounced_kbps;
++    std::size_t batch = 46;
++    if (s.paced_every_frame() && s.pacer_running) {
++      frame_pace = is_large && !s.pacer.fixed() ? s.pacer.large_pace_kbps() : pace_kbps;
++    } else if (s.paced_any() && is_large) {
++      frame_pace = lp::ceiling_kbps(wp::keyframe_link_bps(bitrate, fec_percent), datagram, false);
++    } else if (s.paced_any() && s.cfg.lifted_paces_drain && start < s.drain_until) {
++      frame_pace = s.drain_pace;
++    }
++    if (frame_pace != lp::unannounced_kbps) {
++      batch = lp::burst_packets(frame_pace, datagram);
++    }
++
++    // The packets, block by block
++    lr::packetizer_t pk;
++    pk.payload_bytes = payload;
++    pk.datagram_bytes = datagram;
++    pk.frame_header_bytes = 8;
++    pk.min_parity = 2;
++    pk.ipv6 = false;
++    const auto layout = lr::block_layout(pk, frame_bytes, fec_percent);
++    const auto packets = layout.total().total();
++    const std::uint64_t wire_bits = std::uint64_t(double(packets) * wire_bytes * 8);
++    const std::uint64_t rate_bps = std::max<std::uint64_t>(std::uint64_t(s.n6.snapshot().delivered_kbps) * 1000,
++                                                           std::uint64_t(bitrate) * 1000 * std::uint64_t(100 + fec_percent) / 100);
++    const bool guarded = s.guard.sent(now, is_large, unasked, wire_bits, rate_bps, period);
++    if (is_large && s.latch.state() == bl::state_e::lifted) {
++      s.drain_until = start + std::chrono::duration<double>(bl::guard_t::window_for(wire_bits, rate_bps, period)).count();
++      s.drain_pace = frame_pace;
++    }
++    s.n6.on_sent(s.frame, std::uint32_t(packets), std::uint32_t(double(packets) * wire_bytes), now, guarded);
++    s.clean_link.sent(now, packets);
++    s.st.wire_bits.resize(std::size_t(start) + 1, 0);
++    s.st.wire_bits[std::size_t(start)] += double(wire_bits);
++
++    bool frame_lost = false;
++    double last_arrival = -1;
++    std::size_t sent = 0;
++    for (std::size_t bi = 0; bi < layout.count; ++bi) {
++      const auto d = layout.blocks[bi].data;
++      const auto p = layout.blocks[bi].parity;
++      std::uint16_t lost_data = 0, lost_parity = 0;
++      double block_last = -1;
++      for (std::size_t i = 0; i < d + p; ++i, ++sent) {
++        double t;
++        if (sent % batch == 0) {
++          const auto due = start + double(stream::video_pacing_delay_ns(sent, datagram, frame_pace)) / 1e9;
++          t = std::max(due, w.nic_free);
++        } else {
++          t = w.nic_free;
++        }
++        w.nic_free = t + wire_bytes * 8 / 1e9;
++        pump_pings(w, s, t);
++        ++s.st.packets;
++        ++s.sample.packets;
++        s.sample.bytes += datagram;
++        (i < d ? s.st.data_packets : s.st.parity_packets) += 1;
++        const auto arrival = w.offer(t + 0.0001);
++        if (!arrival) {
++          ++s.st.packets_lost;
++          (i < d ? lost_data : lost_parity) += 1;
++        } else {
++          block_last = std::max(block_last, *arrival);
++        }
++      }
++      s.fec.sent(now, int(d), int(p));
++      const std::size_t lost = std::size_t(lost_data) + lost_parity;
++      const bool rebuilt = lost <= p;
++      if (!rebuilt) {
++        frame_lost = true;
++      }
++      last_arrival = std::max(last_arrival, block_last);
++      std::uint16_t report_data = std::uint16_t(d - lost_data);
++      std::uint16_t report_parity = std::uint16_t(p - lost_parity);
++      bool report = lost > 0;
++      if (!report && w.link.reorder > 0 && w.unit(w.rng) < w.link.reorder && p > 0) {
++        // Reported when data packets are in: up to the parity of data still on the way
++        const auto in_flight = std::uint16_t(1 + std::size_t(w.unit(w.rng) * double(p)) % p);
++        report_data = std::uint16_t(d - std::min<std::size_t>(in_flight, d));
++        report_parity = std::uint16_t(p);
++        report = report_data < d;
++      }
++      if (report) {
++        const double reached = block_last >= 0 ? block_last : start + w.base() / 2;
++        const double tick = std::ceil(reached * 10) / 10;
++        const auto slot = std::size_t(std::llround(tick * 10)) % s.slot_reports.size();
++        if (s.slot_time[slot] != tick) {
++          s.slot_time[slot] = tick;
++          s.slot_reports[slot] = 0;
++        }
++        if (s.slot_reports[slot] < 8) {
++          ++s.slot_reports[slot];
++          s.reports.push(report_t {tick + w.base() / 2, lr::report_t {s.frame, std::uint16_t(d), std::uint16_t(p), report_data, report_parity}, !rebuilt, key});
++        }
++      }
++    }
++    s.sample.frames += 1;
++    s.sender_free = w.nic_free;
++    if (!is_large && s.latch.state() == bl::state_e::lifted) {
++      s.st.lifted_send_ms.push_back((w.nic_free - ready) * 1000);
++    }
++    if (periodic && s.latch.state() == bl::state_e::lifted) {
++      ++s.st.periodic_after_lift;
++      s.st.periodic_lost_after_lift += frame_lost ? 1 : 0;
++    }
++
++    // The client
++    if (frame_lost) {
++      ++s.st.frames_lost;
++      ++s.second_lost;
++      s.broken = true;
++    } else if (key) {
++      s.broken = false;
++    }
++    if (s.broken) {
++      ++s.st.not_shown;
++      // It asks at the loss and again with every frame that arrives while it waits
++      if (last_arrival >= 0) {
++        s.requests.push(last_arrival + w.base() / 2);
++      }
++    }
++    if (s.cfg.idr_storm && ready >= s.next_storm) {
++      s.requests.push(ready + w.base() / 2);
++      s.next_storm = ready + 0.1;
++    }
++  }
++
++  struct result_t {
++    std::vector<stats_t> sessions;
++    double seconds = 0;
++  };
++
++  result_t simulate(const link_cfg_t &link, const std::vector<session_cfg_t> &cfgs, const double seconds, const std::uint32_t seed) {
++    world_t w(link, seconds, seed);
++    std::vector<session_t> ss;
++    ss.reserve(cfgs.size());
++    for (std::size_t i = 0; i < cfgs.size(); ++i) {
++      ss.emplace_back(cfgs[i], seed * 101 + std::uint32_t(i));
++    }
++    std::vector<int> next(cfgs.size(), 0);
++    const int frames = int(seconds * fps);
++    for (;;) {
++      std::size_t pick = cfgs.size();
++      double best = 1e300;
++      for (std::size_t i = 0; i < ss.size(); ++i) {
++        if (next[i] < frames) {
++          const double ready = ss[i].cfg.offset_s + next[i] * period_s;
++          if (ready < best) {
++            best = ready;
++            pick = i;
++          }
++        }
++      }
++      if (pick == cfgs.size()) {
++        break;
++      }
++      auto &s = ss[pick];
++      const int k = next[pick]++;
++      send_frame(w, s, k);
++      if (k % fps == 0) {
++        s.st.kbps.push_back(s.applied_kbps);
++        s.st.n6_full.push_back(s.n6.state() == lr::state_e::full ? 1 : 0);
++        if (s.pacer_running) {
++          ++s.st.paced_seconds;
++          const auto made = wp::demand_kbps(0, s.output.kbps(at(double(k) / fps)), s.fec.percent());
++          s.st.pace_under_output += s.pacer.pace_ < made;
++        }
++      }
++    }
++    result_t r;
++    r.seconds = seconds;
++    for (auto &s : ss) {
++      if (debug()) {
++        for (const auto &l : s.st.log) {
++          std::printf("    %s\n", l.c_str());
++        }
++      }
++      r.sessions.push_back(std::move(s.st));
++    }
++    return r;
++  }
++
++  // --- Summaries ---
++
++  double mean(const std::vector<double> &v, const std::size_t from, const std::size_t to) {
++    double sum = 0;
++    std::size_t n = 0;
++    for (std::size_t i = from; i < std::min(to, v.size()); ++i) {
++      sum += v[i];
++      ++n;
++    }
++    return n ? sum / double(n) : 0;
++  }
++
++  struct summary_t {
++    double lost_per_min = 0;
++    double not_shown_per_min = 0;
++    double cuts = 0;  ///< per run
++    double probe_failed = 0;
++    double provisional = 0;
++    double lifts = 0;
++    double sustained = 0;
++    double backlog_drops = 0;
++    double clears32 = 0;
++    double send_queue_raises = 0;
++    double loss_share = 0;  ///< packets
++    double fec_mean = 0;
++    double parity_share = 0;
++    std::uint64_t periodic_after_lift = 0;
++    std::uint64_t periodic_lost_after_lift = 0;
++    double tuner_steps = 0;
++    std::uint64_t deferred_episodes = 0;
++    std::uint64_t deferred_counted = 0;
++    std::uint64_t deferred_fenced = 0;
++    std::uint64_t deferred_expired = 0;
++    double deferred_longest = 0;
++    int runs = 0;
++  };
++
++  summary_t summarize(const std::vector<result_t> &runs, const std::size_t session = 0) {
++    summary_t s;
++    double minutes = 0;
++    std::uint64_t lost = 0, unshown = 0, packets = 0, plost = 0, data = 0, parity = 0, frames = 0;
++    double fec = 0;
++    for (const auto &r : runs) {
++      const auto &st = r.sessions[session];
++      minutes += r.seconds / 60;
++      lost += st.frames_lost;
++      unshown += st.not_shown;
++      packets += st.packets;
++      plost += st.packets_lost;
++      data += st.data_packets;
++      parity += st.parity_packets;
++      frames += st.frames;
++      fec += st.fec_sum;
++      s.cuts += double(st.cut_times.size());
++      s.probe_failed += double(st.probe_failed);
++      s.provisional += double(st.provisional);
++      s.lifts += double(st.lifts);
++      s.sustained += double(st.sustained);
++      s.backlog_drops += double(st.backlog_drops);
++      s.clears32 += double(st.clears32);
++      s.send_queue_raises += double(st.send_queue_raises);
++      s.periodic_after_lift += st.periodic_after_lift;
++      s.periodic_lost_after_lift += st.periodic_lost_after_lift;
++      s.tuner_steps += double(st.tuner_steps);
++      s.deferred_episodes += st.deferred_episodes;
++      s.deferred_counted += st.deferred_counted;
++      s.deferred_fenced += st.deferred_fenced;
++      s.deferred_expired += st.deferred_expired;
++      s.deferred_longest = std::max(s.deferred_longest, st.deferred_longest);
++      ++s.runs;
++    }
++    const double n = std::max(1, s.runs);
++    s.cuts /= n;
++    s.probe_failed /= n;
++    s.provisional /= n;
++    s.lifts /= n;
++    s.sustained /= n;
++    s.backlog_drops /= n;
++    s.clears32 /= n;
++    s.send_queue_raises /= n;
++    s.tuner_steps /= n;
++    s.lost_per_min = double(lost) / std::max(minutes, 1e-9);
++    s.not_shown_per_min = double(unshown) / std::max(minutes, 1e-9);
++    s.loss_share = double(plost) / double(std::max<std::uint64_t>(packets, 1));
++    s.fec_mean = fec / double(std::max<std::uint64_t>(frames, 1));
++    s.parity_share = double(parity) / double(std::max<std::uint64_t>(data + parity, 1));
++    return s;
++  }
++
++  void print_row(const std::string &name, const summary_t &s) {
++    std::printf("  %-46s lost/m %7.1f unshown/m %7.1f cuts %5.2f pfail %5.2f latch p/l/s %4.2f/%4.2f/%4.2f backlog %5.2f clr32 %5.2f sq %4.2f loss %5.2f%% FEC %4.1f%%\n",
++                name.c_str(), s.lost_per_min, s.not_shown_per_min, s.cuts, s.probe_failed, s.provisional, s.lifts, s.sustained, s.backlog_drops,
++                s.clears32, s.send_queue_raises, 100 * s.loss_share, s.fec_mean);
++    if (s.deferred_episodes) {
++      std::printf("  %-46s deferred with evidence %llu: counted %llu, fenced %llu, expired %llu; longest %.2f s\n", "", (unsigned long long) s.deferred_episodes,
++                  (unsigned long long) s.deferred_counted, (unsigned long long) s.deferred_fenced, (unsigned long long) s.deferred_expired, s.deferred_longest);
++    }
++  }
++
++  std::uint32_t seeds() {
++    return full_matrix() ? 8 : 4;
++  }
++
++  double seconds(const double fast = 60, const double full = 90) {
++    return full_matrix() ? full : fast;
++  }
++
++  std::vector<result_t> runs(const link_cfg_t &link, const std::vector<session_cfg_t> &cfgs, const double secs, const std::uint32_t n = seeds()) {
++    std::vector<result_t> out;
++    for (std::uint32_t seed = 1; seed <= n; ++seed) {
++      out.push_back(simulate(link, cfgs, secs, seed));
++    }
++    return out;
++  }
++
++  /// release 35: link_rate = off, wifi_pacing = off
++  session_cfg_t off(session_cfg_t c) {
++    c.link_rate = false;
++    c.pacing = pacing_e::off;
++    return c;
++  }
++
++  /// The arm and release 35 on the same link and seeds
++  std::pair<summary_t, summary_t> against_off(const std::string &title, const link_cfg_t &link, const session_cfg_t &cfg, const double secs,
++                                              std::vector<result_t> *n6_runs = nullptr) {
++    auto n6 = runs(link, {cfg}, secs);
++    const auto base = runs(link, {off(cfg)}, secs);
++    std::printf("\n%s (%u seeds x %.0f s)\n", title.c_str(), seeds(), secs);
++    const auto a = summarize(n6);
++    const auto b = summarize(base);
++    print_row("N6 (link_rate adaptive, latch)", a);
++    print_row("release 35 (both off)", b);
++    if (n6_runs) {
++      *n6_runs = std::move(n6);
++    }
++    return {a, b};
++  }
++
++  link_cfg_t hop(const double mbps, const double buffer, const double rtt_ms = 4) {
++    link_cfg_t l;
++    l.capacity_mbps = mbps;
++    l.buffer_bytes = buffer;
++    l.base_rtt_ms = rtt_ms;
++    return l;
++  }
++
++  /// 0152's Wi-Fi model: wobble and fades
++  link_cfg_t wifi(const double mbps, const double buffer, const double fades, const double level, const double loss) {
++    auto l = hop(mbps, buffer, 5);
++    l.wobble = true;
++    l.fades_per_s = fades;
++    l.fade_level = level;
++    l.random_loss = loss;
++    return l;
++  }
++
++  /// The first time at or after @p from (s) the encoder ran at @p kbps or more (per-second samples)
++  std::optional<double> reaches(const stats_t &st, const double from, const int kbps) {
++    for (std::size_t i = std::size_t(std::max(0.0, from)); i < st.kbps.size(); ++i) {
++      if (st.kbps[i] >= kbps) {
++        return double(i);
++      }
++    }
++    return std::nullopt;
++  }
++
++  std::optional<double> first_cut_after(const stats_t &st, const double from) {
++    for (const auto t : st.cut_times) {
++      if (t >= from) {
++        return t;
++      }
++    }
++    return std::nullopt;
++  }
++}  // namespace
++
++// --- The arms (design note §7) ---
++
++TEST(PyrovisionLinkRateSim, AFittingStreamUnpacedBehindAShallowQueue) {
++  // 100 Mbit/s, 256 KB, 40 Mbps asked; the encoder's own keyframe every 15 s: a first lost
++  // keyframe latches, the lift keeps keyframes paced, and they arrive
++  session_cfg_t c;
++  c.keyframe_every_s = 15;
++  const auto [n6, base] = against_off("Fitting stream, unpaced, 100 Mbit/s, 256 KB, 40 Mbps, a keyframe every 15 s", hop(100, 256 * kib), c, seconds(90, 150));
++  EXPECT_EQ(n6.cuts, 0);
++  EXPECT_LE(n6.provisional, 1);
++  std::printf("  keyframes every 15 s after the lift: %llu, lost %llu; sustained after the lift in %.0f %% of runs\n",
++              (unsigned long long) n6.periodic_after_lift, (unsigned long long) n6.periodic_lost_after_lift, 100 * n6.sustained);
++  EXPECT_GT(n6.periodic_after_lift, 0u);
++  EXPECT_EQ(n6.periodic_lost_after_lift, 0u);
++  EXPECT_LT(n6.not_shown_per_min, base.not_shown_per_min);
++  // Finding: once lifted, the ordinary frames sent while a paced keyframe drains go unpaced into the
++  // queue it fills, and three lost within 2 s sustain the latch. The sim-local variant paces them too
++  c.lifted_paces_drain = true;
++  const auto drain = summarize(runs(hop(100, 256 * kib), {c}, seconds(90, 150)));
++  print_row("variant: lifted paces the drain window too", drain);
++  EXPECT_LE(drain.sustained, n6.sustained);
++}
++
++TEST(PyrovisionLinkRateSim, AnIdrStormAtTheLimitersRateCutsNothing) {
++  for (const int ask : {20'000, 30'000}) {
++    session_cfg_t c;
++    c.ask_kbps = ask;
++    c.pacing = pacing_e::off;
++    c.idr_storm = true;
++    const auto [n6, base] = against_off("IDR storm at 0041's rate, wifi_pacing = off, 100:256, " + std::to_string(ask / 1000) + " Mbps", hop(100, 256 * kib), c, seconds());
++    EXPECT_EQ(n6.cuts, 0) << ask;
++    (void) base;
++  }
++}
++
++TEST(PyrovisionLinkRateSim, FittingStreamsBehindDeepQueuesCutNothing) {
++  // §7: 20 and 40 Mbit/s with 1 MB queues, wifi_pacing = off: 0 cuts. A VA-API keyframe held to
++  // 0146's cap is about 1.0 MB, 1.29 MB on the wire with its parity: a 1 MiB queue can't hold one
++  // at an unpaced burst, so release 35 itself loops there. With 2 MiB the keyframe fits
++  for (const double queue : {1024 * kib, 2048 * kib}) {
++    for (const auto &[link, ask] : std::vector<std::pair<double, int>> {{20, 13'000}, {40, 27'000}}) {
++      session_cfg_t c;
++      c.ask_kbps = ask;
++      c.pacing = pacing_e::off;
++      const auto [n6, base] = against_off("Fitting stream, " + std::to_string(int(link)) + " Mbit/s, " + std::to_string(int(queue / kib)) + " KiB, " +
++                                            std::to_string(ask / 1000) + " Mbps, wifi_pacing = off",
++                                          hop(link, queue), c, seconds());
++      if (queue > 1024 * kib) {
++        EXPECT_EQ(n6.cuts, 0) << link;
++        EXPECT_LE(n6.lost_per_min, base.lost_per_min + 1) << link;
++      } else {
++        finding(n6.cuts == 0, "a 1 MiB queue at " + std::to_string(int(link)) + " Mbit/s: release 35 loops on keyframes that can't fit, and N6 cuts " +
++                                std::to_string(n6.cuts) + " times a run");
++      }
++    }
++  }
++}
++
++TEST(PyrovisionLinkRateSim, ALinkAFewPercentTooSlowWithSceneCutsIsCut) {
++  // 40 Mbps of video with 20 % FEC is about 52 Mbit/s on the wire; the link carries 92 % of it,
++  // with a scene cut (4 average frames, unasked) every 0.5 s: the masking bound lets them count
++  session_cfg_t c;
++  c.scene_cut_every_s = 0.5;
++  const double wire = 40.0 * 1.2 * wire_bytes / payload;
++  const auto [n6, base] = against_off("Link 8 % too slow, a scene cut every 0.5 s, 256 KB", hop(wire * 0.92, 256 * kib), c, seconds());
++  EXPECT_GT(n6.cuts, 0);
++  EXPECT_LT(n6.lost_per_min, base.lost_per_min);
++}
++
++TEST(PyrovisionLinkRateSim, LargePFramesUnpacedLatchWithoutACut) {
++  // 100:256, 40 Mbps, one P-frame in ten 1.5-2.5 times the average (under 0152's large rule)
++  session_cfg_t c;
++  c.big_p_share = 0.1;
++  const auto [n6, base] = against_off("Unpaced, 256 KB, P-frames 1.5-2.5 x the average", hop(100, 256 * kib), c, seconds());
++  EXPECT_GE(n6.provisional, 1);
++  EXPECT_EQ(n6.cuts, 0);
++  (void) base;
++}
++
++TEST(PyrovisionLinkRateSim, AStreamAboveItsLinkSettlesUnderIt) {
++  // 80 Mbps asked into 40 Mbit/s: the wire rate of the last 20 s at or under the link
++  session_cfg_t c;
++  c.ask_kbps = 80'000;
++  const double secs = seconds();
++  std::vector<result_t> rs;
++  const auto [n6, base] = against_off("Above the link: 40 Mbit/s, 1 MB, 80 Mbps asked", hop(40, 1024 * kib), c, secs, &rs);
++  for (const auto &r : rs) {
++    const double mbps = mean(r.sessions[0].wire_bits, std::size_t(secs) - 20, std::size_t(secs)) / 1e6;
++    std::printf("  wire over the last 20 s: %.1f Mbit/s\n", mbps);
++    EXPECT_LE(mbps, 40 * 1.02);
++    EXPECT_GE(mbps, 40 * 0.6);
++  }
++  EXPECT_LT(n6.lost_per_min, base.lost_per_min / 4);
++  // §5's table alone (a 0152 cut tested worse and cut again keeps N6 deferred) put 48 Mbit/s on
++  // this link: 0152 at its floor cuts again every test. The controller waits at most one test
++  // (max_defer) and not at all at 0152's floor (review A1's H-1)
++}
++
++namespace {
++  struct steps_t {
++    std::size_t worst_transitions = 0;  ///< the latch's changes, the most of any seed
++    std::size_t worst_cuts = 0;  ///< cuts after the drop that lowered the rate, the most of any seed
++    std::size_t no_op = 0;
++    double worst_back = 0;  ///< 90 % of the ask again, s after the return, the latest seed
++  };
++
++  steps_t steps_row(const std::string &name, const link_cfg_t &l, const session_cfg_t &c) {
++    const auto rs = runs(l, {c}, 75);
++    print_row(name, summarize(rs));
++    steps_t out;
++    std::string line;
++    for (const auto &r : rs) {
++      const auto &st = r.sessions[0];
++      std::size_t effective = 0;
++      for (std::size_t i = 0; i < st.cut_times.size(); ++i) {
++        if (st.cut_times[i] >= 20) {
++          (st.cut_kbps[i].second < st.cut_kbps[i].first ? effective : out.no_op) += 1;
++        }
++      }
++      const auto back = reaches(st, 40, 36'000);
++      out.worst_cuts = std::max(out.worst_cuts, effective);
++      out.worst_transitions = std::max(out.worst_transitions, st.latch_log.size());
++      out.worst_back = std::max(out.worst_back, back ? *back - 40 : 1e9);
++      line += std::to_string(effective) + " cuts, back " + (back ? std::to_string(int(*back - 40)) + " s; " : "never; ");
++    }
++    std::printf("  %-46s %s\n", "", line.c_str());
++    return out;
++  }
++}  // namespace
++
++TEST(PyrovisionLinkRateSim, StepsToAnEighthAndATenthRecover) {
++  // Rubylight's bounds (its tests.rs): an eighth, at most 2 cuts and 90 % of the ask within 25 s of
++  // the link's return; a tenth, 1 cut and 20 s. Rubylight's queue is 50 ms of the current rate; on
++  // those queues the bar is Rubylight's time back to 90 % and no flip-flop of the latch (decision
++  // D-8, form (a)); the cut count is reported, not gated: a latched session takes the watch's cut
++  // at the drop, and after N6 waited for 0152 the delivered estimate still overstates the link, so
++  // the next cut is shallow and a further one follows (D-8's prototype (b), counting a cut right
++  // after the wait as a repeat, fired there and changed no cut count; it was removed). On a fixed 512 KiB
++  // queue (420 ms at 10 Mbit/s: a stale delivered rate and long fences) and our 1 MB keyframes the
++  // bar is re-stated (D-7): at most 5 cuts and back within 45 s
++  struct arm_t {
++    double from;
++    double to;
++    std::size_t cuts;
++    double back;
++  };
++
++  for (const auto &a : {arm_t {80, 10, 2, 25}, arm_t {300, 30, 1, 20}}) {
++    for (const bool scaled : {true, false}) {
++      auto l = hop(a.from, 512 * kib);
++      if (scaled) {
++        l.queue_ms = 50;
++      }
++      l.steps = {{20, a.to}, {40, a.from}};
++      std::printf("\nSteps %d -> %d -> %d Mbit/s at 20 and 40 s, %s, 40 Mbps (%u seeds x 75 s)\n", int(a.from), int(a.to), int(a.from),
++                  scaled ? "a 50 ms queue (Rubylight's)" : "512 KiB", seeds());
++      session_cfg_t latched;
++      session_cfg_t no_defer = latched;
++      no_defer.no_defer = true;
++      const auto b = steps_row("latched, N6 defers (the design)", l, latched);
++      const auto n = steps_row("latched, N6 never defers (variant)", l, no_defer);
++      print_row("release 35 (both off)", summarize(runs(l, {off(latched)}, 75)));
++      (void) n;
++      if (scaled) {
++        std::printf("  cuts (reported, D-8 (a)): worst %zu against Rubylight's %zu and the watch's 1\n", b.worst_cuts, a.cuts);
++        EXPECT_LE(b.worst_back, a.back) << "Rubylight's time back to 90 %";
++      } else {
++        EXPECT_LE(b.worst_cuts, 5u);
++        EXPECT_LE(b.worst_back, 45);
++      }
++      EXPECT_LE(b.worst_transitions, 3u) << "the latch flip-flops";
++    }
++  }
++}
++
++TEST(PyrovisionLinkRateSim, TheDeferralsCostWhenLatched) {
++  // 100 -> 20 Mbit/s at 30 s: N6's first cut and frames lost, latched (adaptive 0152, which
++  // defers N6 while it tests a pace) against unlatched (wifi_pacing = off)
++  for (const double rtt : {4.0, 40.0}) {
++  auto l = hop(100, 256 * kib, rtt);
++  l.steps = {{30, 20}};
++  session_cfg_t latched;
++  latched.keyframe_every_s = 0;
++  session_cfg_t unlatched = latched;
++  unlatched.pacing = pacing_e::off;
++  const double secs = seconds(60, 90);
++  std::printf("\nThe deferral's cost: 100 -> 20 Mbit/s at 30 s, 256 KB, 40 Mbps, base round trip %.0f ms (%u seeds x %.0f s)\n", rtt, seeds(), secs);
++  for (const auto *cfg : {&latched, &unlatched}) {
++    const auto rs = runs(l, {*cfg}, secs);
++    double first_sum = 0;
++    int n = 0;
++    std::uint64_t lost_after = 0;
++    for (const auto &r : rs) {
++      const auto &st = r.sessions[0];
++      const auto first = first_cut_after(st, 30);
++      ASSERT_TRUE(first) << (cfg == &latched ? "latched" : "unlatched");
++      first_sum += *first - 30;
++      ++n;
++      lost_after += st.frames_lost;
++    }
++    const auto s = summarize(rs);
++    std::printf("  %-12s first cut %.2f s after the drop (mean), frames lost %.1f per run, cuts %.2f, latch p/l/s %.2f/%.2f/%.2f\n",
++                cfg == &latched ? "latched" : "unlatched", first_sum / n, double(lost_after) / n, s.cuts, s.provisional, s.lifts, s.sustained);
++    print_row(cfg == &latched ? "latched" : "unlatched", s);
++    EXPECT_LT(first_sum / n, 10);
++  }
++  }
++}
++
++TEST(PyrovisionLinkRateSim, OnTheWifiModelALimitedStreamReturnsToItsCeiling) {
++  // 150 Mbps with fades; 20 Mbps for 30-60 s; ceiling within 60 s of the return
++  auto l = wifi(150, 1024 * kib, 0.4, 0.3, 0.001);
++  l.steps = {{30, 20}, {60, 150}};
++  session_cfg_t c;
++  std::vector<result_t> rs;
++  const auto [n6, base] = against_off("Wi-Fi model: 150 Mbps, fades, 20 Mbps for 30-60 s", l, c, seconds(130, 150), &rs);
++  for (const auto &r : rs) {
++    const auto &st = r.sessions[0];
++    std::optional<double> full;
++    for (std::size_t i = 60; i < st.n6_full.size(); ++i) {
++      if (st.n6_full[i] || st.kbps[i] >= c.ask_kbps) {
++        full = double(i);
++        break;
++      }
++    }
++    std::printf("  cuts %zu, back at the ceiling at %.0f s\n", st.cut_times.size(), full.value_or(-1));
++    EXPECT_GT(st.cut_times.size(), 0u);
++    ASSERT_TRUE(full);
++    EXPECT_LE(*full, 120);
++  }
++  (void) base;
++}
++
++TEST(PyrovisionLinkRateSim, FixedPacingLatchedWithAnOvershootingEncoderStaysUnderTheLink) {
++  // The encoder sends 1.5 times its target; the link carries 80 % of the stream
++  session_cfg_t c;
++  c.pacing = pacing_e::fixed;
++  c.overshoot = 1.5;
++  const double link = 0.8 * 40.0 * 1.2 * wire_bytes / payload;
++  const double secs = seconds();
++  std::vector<result_t> rs;
++  const auto [n6, base] = against_off("wifi_pacing = fixed, encoder 1.5 x, link 20 % under the stream (256 KB)", hop(link, 256 * kib), c, secs, &rs);
++  for (const auto &r : rs) {
++    const auto &st = r.sessions[0];
++    double worst = 0;
++    for (std::size_t from = 20; from + 5 <= std::size_t(secs); from += 5) {
++      worst = std::max(worst, mean(st.wire_bits, from, from + 5) / 1e6);
++    }
++    const double settled = mean(st.wire_bits, std::size_t(secs) - 20, std::size_t(secs)) / 1e6;
++    std::printf("  wire after 20 s: worst 5 s %.1f, last 20 s %.1f Mbit/s (link %.1f)\n", worst, settled, link);
++    // Review A1 (H-2): Rubylight's encoder floor walked the target up to the ask for an encoder whose
++    // output follows its target (1.5 x a target at or under 40 Mbps, with FEC and a keyframe loop,
++    // put 90 Mbit/s on the wire). Pyrovision has no encoder floor: the stream settles under the link;
++    // a 5 s window holding a probe step (an eighth, 1.5 times over) and keyframes may pass it by up
++    // to a tenth
++    EXPECT_LE(settled, link * 1.02);
++    EXPECT_LE(worst, link * 1.10);
++  }
++  (void) base;
++}
++
++TEST(PyrovisionLinkRateSim, LatchedWithAnOvershootingEncoderAtThePacersFloor) {
++  // 2.4 GHz-like fades push 0152 to its floor; the encoder makes 1.8 times its rate for 2 s every
++  // 12 s: 0042 drops backlogs and send_queue raises the pace; never the 32-frame clear
++  auto l = wifi(60, 512 * kib, 0.4, 0.3, 0.003);
++  session_cfg_t c;
++  c.ask_kbps = 20'000;
++  c.overshoot = 1.8;
++  c.overshoot_every_s = 12;
++  c.overshoot_s = 2;
++  const auto [n6, base] = against_off("Latched, encoder 1.8 x for 2 s every 12 s, 60 Mbps Wi-Fi model, 512 KB, 20 Mbps", l, c, seconds());
++  EXPECT_EQ(n6.clears32, 0);
++  std::printf("  backlogs dropped %.2f, send_queue raises %.2f, latch p/l/s %.2f/%.2f/%.2f per run\n", n6.backlog_drops, n6.send_queue_raises, n6.provisional,
++              n6.lifts, n6.sustained);
++  if (n6.backlog_drops > 0) {
++    EXPECT_GT(n6.send_queue_raises, 0);
++  }
++  (void) base;
++}
++
++TEST(PyrovisionLinkRateSim, WifiReorderingWithRandomLossCutsNothing) {
++  auto l = hop(150, 1024 * kib, 5);
++  l.random_loss = 0.005;
++  l.reorder = 0.9;
++  session_cfg_t c;
++  c.ask_kbps = 15'000;
++  const auto [n6, base] = against_off("Wi-Fi reordering (9 in 10 blocks), 0.5 % random loss, 150 Mbit/s, 15 Mbps", l, c, seconds());
++  EXPECT_EQ(n6.cuts, 0);
++  (void) base;
++}
++
++TEST(PyrovisionLinkRateSim, TwoSessionsShareALink) {
++  session_cfg_t a;
++  session_cfg_t b;
++  b.offset_s = period_s / 2;
++  const auto l = hop(60, 512 * kib);
++  const double secs = seconds();
++  const auto both = runs(l, {a, b}, secs);
++  const auto both_off = runs(l, {off(a), off(b)}, secs);
++  std::printf("\nTwo sessions of 40 Mbps on 60 Mbit/s, 512 KB (%u seeds x %.0f s)\n", seeds(), secs);
++  for (std::size_t i = 0; i < 2; ++i) {
++    print_row("N6, session " + std::to_string(i + 1), summarize(both, i));
++    print_row("release 35, session " + std::to_string(i + 1), summarize(both_off, i));
++  }
++  for (const auto &r : both) {
++    const double s1 = mean(r.sessions[0].wire_bits, std::size_t(secs) - 20, std::size_t(secs)) / 1e6;
++    const double s2 = mean(r.sessions[1].wire_bits, std::size_t(secs) - 20, std::size_t(secs)) / 1e6;
++    std::printf("  shares over the last 20 s: %.1f and %.1f Mbit/s, cuts %zu and %zu\n", s1, s2, r.sessions[0].cut_times.size(), r.sessions[1].cut_times.size());
++    // Fairness is reported, not gated: Rubylight's cuts toward each session's delivered rate aren't
++    // AIMD, and the model takes frames in ready order (review A1)
++  }
++}
++
++TEST(PyrovisionLinkRateSim, RandomLossWithTheFecRangeReturnsToTheCeiling) {
++  // Limited by a dip (15 Mbit/s for 10-25 s), then 1 % random loss on 150 Mbit/s with 0147's range
++  auto l = hop(150, 1024 * kib, 5);
++  l.random_loss = 0.01;
++  l.steps = {{10, 15}, {25, 150}};
++  session_cfg_t c;
++  c.fec = fec_arm_e::b;
++  std::vector<result_t> rs;
++  const auto [n6, base] = against_off("1 % random loss, the FEC range from the first cut, a dip to 15 Mbit/s for 10-25 s", l, c, seconds(100, 120), &rs);
++  for (const auto &r : rs) {
++    const auto &st = r.sessions[0];
++    std::optional<double> full;
++    for (std::size_t i = 25; i < st.n6_full.size(); ++i) {
++      if (st.n6_full[i]) {
++        full = double(i);
++        break;
++      }
++    }
++    std::printf("  cuts %zu, full again at %.0f s\n", st.cut_times.size(), full.value_or(-1));
++    ASSERT_TRUE(full);
++  }
++  (void) base;
++}
++
++TEST(PyrovisionLinkRateSim, FecArmsReportOnly) {
++  // §6: off (link_rate off, FEC held), held (the default), B, F2, F3
++  struct link_row_t {
++    const char *name;
++    link_cfg_t link;
++    double seconds;
++  };
++
++  auto policer = hop(35, 64 * kib);
++  policer.policer = true;
++  auto dip = hop(150, 1024 * kib, 5);
++  dip.random_loss = 0.01;
++  dip.steps = {{10, 15}, {25, 150}};
++  const std::vector<link_row_t> links {
++    {"policer 35 Mbit/s (64 KB bucket)", policer, seconds()},
++    {"1 % random loss, 150 Mbit/s, 15 for 10-25 s (F2 revokes)", dip, seconds(150, 180)},
++    {"shallow queue 100 Mbit/s, 256 KB", hop(100, 256 * kib), seconds()},
++    {"Wi-Fi model 60 Mbps, 512 KB, fades", wifi(60, 512 * kib, 0.4, 0.3, 0.003), seconds()},
++  };
++  for (const auto &row : links) {
++    const double secs = row.seconds;
++    std::printf("\n§6, %s, 40 Mbps (%u seeds x %.0f s)\n", row.name, seeds(), secs);
++    for (const auto arm : {-1, 0, 1, 2, 3}) {
++      session_cfg_t c;
++      std::string name;
++      if (arm < 0) {
++        c.link_rate = false;
++        name = "off (link_rate off, FEC held)";
++      } else {
++        c.fec = fec_arm_e(arm);
++        const char *names[] = {"held (default)", "B: the range from the first cut", "F2: the range while limited", "F3: the range from the start"};
++        name = names[arm];
++      }
++      const auto s = summarize(runs(row.link, {c}, secs));
++      std::printf("  %-36s loss %5.2f%%  parity %5.1f%%  FEC %4.1f%%  lost/m %6.1f  unshown/m %7.1f  cuts %5.2f\n", name.c_str(), 100 * s.loss_share,
++                  100 * s.parity_share, s.fec_mean, s.lost_per_min, s.not_shown_per_min, s.cuts);
++    }
++  }
++}
++
++TEST(PyrovisionLinkRateSim, AClientWithItsOwnTunerAndTheLatchDontOscillate) {
++  // A third-party client with its own tuner (N6's rate controller off, the latch on) on a link
++  // whose queue loses keyframe bursts, for 5 minutes (10 in the long matrix): one where the stream
++  // fits, one where the tuner has to step down (45 Mbit/s), one on the Wi-Fi model
++  session_cfg_t c;
++  c.tuner = true;
++  const double secs = seconds(300, 600);
++  for (const auto &[name, link] : std::vector<std::pair<std::string, link_cfg_t>> {
++         {"100 Mbit/s, 256 KB", hop(100, 256 * kib)}, {"45 Mbit/s, 256 KB", hop(45, 256 * kib)}, {"Wi-Fi model 60 Mbps, 512 KB", wifi(60, 512 * kib, 0.4, 0.3, 0.003)}}) {
++  const auto rs = runs(link, {c}, secs, full_matrix() ? 4 : 2);
++  const auto rs_off = runs(link, {off(c)}, secs, full_matrix() ? 4 : 2);
++  std::printf("\nTuner coexistence: %s, 40 Mbps, the client's tuner (%zu seeds x %.0f s)\n", name.c_str(), rs.size(), secs);
++  for (std::size_t i = 0; i < rs.size(); ++i) {
++    const auto &r = rs[i];
++    const auto &st_off = rs_off[i].sessions[0];
++    std::size_t late_off = 0;
++    for (const auto t : st_off.tuner_step_times) {
++      late_off += t >= secs * 2 / 3 ? 1 : 0;
++    }
++    const auto &st = r.sessions[0];
++    std::size_t late_steps = 0;
++    for (const auto t : st.tuner_step_times) {
++      late_steps += t >= secs * 2 / 3 ? 1 : 0;
++    }
++    std::string transitions;
++    for (const auto &[t, state] : st.latch_log) {
++      transitions += std::to_string(int(t)) + " s " + std::string(bl::state_name(state)) + "; ";
++    }
++    std::printf("  latch: %s tuner steps %llu (%zu in the last third), frames lost %llu; wifi_pacing = off: tuner steps %llu (%zu), frames lost %llu\n",
++                transitions.c_str(), (unsigned long long) st.tuner_steps, late_steps, (unsigned long long) st.frames_lost,
++                (unsigned long long) st_off.tuner_steps, late_off, (unsigned long long) st_off.frames_lost);
++    EXPECT_LE(st.provisional, 1u);
++    EXPECT_LE(st.sustained, 1u);
++    EXPECT_LE(st.latch_log.size(), 3u) << "no paced/unpaced flip-flop";
++    // The tuner settles: over the last third its rate stays within two steps of 20 % (0152's model
++    // of the TV's tuner steps up after 30 s clean and back down when that fails, latched or not;
++    // with wifi_pacing = off it sits at its lowest step in the keyframe loop)
++    int low = INT32_MAX, high = 0;
++    for (std::size_t sec = std::size_t(secs * 2 / 3); sec < st.kbps.size(); ++sec) {
++      low = std::min(low, int(st.kbps[sec]));
++      high = std::max(high, int(st.kbps[sec]));
++    }
++    std::printf("    last third: %d-%d kbps\n", low, high);
++    EXPECT_LE(double(high), double(low) * 1.57) << "the tuner moves more than two steps";
++    EXPECT_TRUE(st.cut_times.empty()) << "N6's rate controller is off for a tuner";
++  }
++  }
++}
++
++// --- Pending decisions (review A1): the alternative behind an option, numbers only ---
++
++namespace {
++  double quantile(std::vector<double> v, const double p) {
++    if (v.empty()) {
++      return -1;
++    }
++    std::sort(v.begin(), v.end());
++    return v[std::min(v.size() - 1, std::size_t(p * double(v.size() - 1) + 0.5))];
++  }
++
++  double stdev(const std::vector<double> &v) {
++    if (v.size() < 2) {
++      return 0;
++    }
++    double m = 0;
++    for (const auto x : v) {
++      m += x;
++    }
++    m /= double(v.size());
++    double q = 0;
++    for (const auto x : v) {
++      q += (x - m) * (x - m);
++    }
++    return std::sqrt(q / double(v.size() - 1));
++  }
++
++  /// Seconds from each provisional latch to its lift
++  std::vector<double> lift_times(const std::vector<result_t> &rs) {
++    std::vector<double> out;
++    for (const auto &r : rs) {
++      std::optional<double> since;
++      for (const auto &[t, state] : r.sessions[0].latch_log) {
++        if (state == bl::state_e::provisional) {
++          since = t;
++        } else if (state == bl::state_e::lifted && since) {
++          out.push_back(t - *since);
++          since.reset();
++        }
++      }
++    }
++    return out;
++  }
++}  // namespace
++
++TEST(PyrovisionLinkRateSim, DecisionD3TheLiftsFramesFromTheLatchOrFromTheLastLoss) {
++  for (const auto &[name, link, cfg] : std::vector<std::tuple<std::string, link_cfg_t, session_cfg_t>> {
++         {"fitting, 100 Mbit/s, 256 KiB, a keyframe every 15 s", hop(100, 256 * kib), [] {
++            session_cfg_t c;
++            c.keyframe_every_s = 15;
++            return c;
++          }()},
++         {"Wi-Fi model 60 Mbps, 512 KiB, 20 Mbps", wifi(60, 512 * kib, 0.4, 0.3, 0.003), [] {
++            session_cfg_t c;
++            c.ask_kbps = 20'000;
++            return c;
++          }()},
++       }) {
++    std::printf("\nD-3, %s (%u seeds x %.0f s): lift time s (min / median / p90 / max), latches sustained per run\n", name.c_str(), seeds(), seconds(90, 150));
++    for (const bool from_loss : {false, true}) {
++      auto c = cfg;
++      c.lift_from_loss = from_loss;
++      const auto rs = runs(link, {c}, seconds(90, 150));
++      const auto lifts = lift_times(rs);
++      const auto s = summarize(rs);
++      std::printf("  %-34s lifts %zu: %.1f / %.1f / %.1f / %.1f; sustained %.2f; unshown/m %.1f\n", from_loss ? "120 frames from the last loss" : "120 frames from the latch (now)",
++                  lifts.size(), quantile(lifts, 0), quantile(lifts, 0.5), quantile(lifts, 0.9), quantile(lifts, 1), s.sustained, s.not_shown_per_min);
++    }
++  }
++}
++
++TEST(PyrovisionLinkRateSim, DecisionD4TheLiftedPaceAndItsLatency) {
++  session_cfg_t c;
++  c.keyframe_every_s = 15;
++  const auto l = hop(100, 256 * kib);
++  std::printf("\nD-4, fitting, 100 Mbit/s, 256 KiB, a keyframe every 15 s (%u seeds x %.0f s): ordinary frames' send delay while lifted, ms\n", seeds(),
++              seconds(90, 150));
++  for (const bool drain : {false, true}) {
++    c.lifted_paces_drain = drain;
++    const auto rs = runs(l, {c}, seconds(90, 150));
++    std::vector<double> delay;
++    for (const auto &r : rs) {
++      delay.insert(delay.end(), r.sessions[0].lifted_send_ms.begin(), r.sessions[0].lifted_send_ms.end());
++    }
++    double m = 0;
++    for (const auto x : delay) {
++      m += x;
++    }
++    m /= double(std::max<std::size_t>(delay.size(), 1));
++    const auto s = summarize(rs);
++    std::printf("  %-38s sustained %.2f per run, unshown/m %.1f; send delay mean %.2f p95 %.2f p99 %.2f (%zu frames)\n",
++                drain ? "large frames and their drain window" : "large frames only (now)", s.sustained, s.not_shown_per_min, m, quantile(delay, 0.95),
++                quantile(delay, 0.99), delay.size());
++  }
++}
++
++TEST(PyrovisionLinkRateSim, DecisionD5TheStartupWatchsCut) {
++  // A latch in the first 2 s with or without its watch (the watch fails if the paced keyframes
++  // still lose, and cuts to half): on a link the stream fits (80 Mbit/s for 51 Mbit/s of video,
++  // 0152 starting at twice the video, over the link), and on one too slow from the start
++  for (const auto &[name, link] : std::vector<std::pair<std::string, link_cfg_t>> {
++         {"fitting: 80 Mbit/s, 512 KiB, 40 Mbps", hop(80, 512 * kib)}, {"too slow: 30 Mbit/s, 512 KiB, 40 Mbps", hop(30, 512 * kib)}}) {
++    std::printf("\nD-5, %s (%u seeds x %.0f s)\n", name.c_str(), seeds(), seconds());
++    for (const bool exempt : {false, true}) {
++      session_cfg_t c;
++      c.exempt_startup_watch = exempt;
++      const auto rs = runs(link, {c}, seconds());
++      std::string seeds_line;
++      std::vector<double> restore;
++      double first10 = 0;
++      for (const auto &r : rs) {
++        const auto &st = r.sessions[0];
++        const bool early = !st.cut_times.empty() && st.cut_times[0] < 3;
++        seeds_line += early ? "cut " : "-- ";
++        // The bitrate share lost in the first 10 s (per-second samples), and when the ask is back
++        double sum = 0;
++        for (std::size_t i = 0; i < 10 && i < st.kbps.size(); ++i) {
++          sum += st.kbps[i];
++        }
++        first10 += 1 - sum / 10 / c.ask_kbps;
++        if (early) {
++          for (std::size_t i = 1; i < st.kbps.size(); ++i) {
++            if (st.kbps[i] >= c.ask_kbps && double(i) > st.cut_times[0]) {
++              restore.push_back(double(i) - st.cut_times[0]);
++              break;
++            }
++          }
++        }
++      }
++      const auto s = summarize(rs);
++      std::printf("  %-28s a cut in the first 3 s per seed: %s; cuts %.2f, lost/m %.1f, unshown/m %.1f; bitrate lost in the first 10 s %.0f %%",
++                  exempt ? "startup watch exempted" : "watched (now)", seeds_line.c_str(), s.cuts, s.lost_per_min, s.not_shown_per_min, 100 * first10 / double(rs.size()));
++      if (!restore.empty()) {
++        std::printf("; the ask back %.0f s after the cut (median), %.0f s (worst)", quantile(restore, 0.5), quantile(restore, 1));
++      }
++      std::printf("\n");
++    }
++  }
++}
++
++TEST(PyrovisionLinkRateSim, DecisionD6TheFecArmsSpreadOverSeeds) {
++  auto dip = hop(150, 1024 * kib, 5);
++  dip.random_loss = 0.01;
++  dip.steps = {{10, 15}, {25, 150}};
++  const double secs = seconds(150, 180);
++  std::printf("\nD-6, 1 %% random loss, 150 Mbit/s, 15 for 10-25 s, 40 Mbps (%u seeds x %.0f s): frames not shown per minute, per seed\n", seeds(), secs);
++  for (const auto arm : {fec_arm_e::held, fec_arm_e::b, fec_arm_e::f2}) {
++    session_cfg_t c;
++    c.fec = arm;
++    const auto rs = runs(dip, {c}, secs);
++    std::vector<double> per;
++    std::string line;
++    for (const auto &r : rs) {
++      per.push_back(double(r.sessions[0].not_shown) / (secs / 60));
++      char v[16];
++      std::snprintf(v, sizeof(v), "%.1f ", per.back());
++      line += v;
++    }
++    double m = 0;
++    for (const auto x : per) {
++      m += x;
++    }
++    m /= double(per.size());
++    std::printf("  %-6s %s mean %.1f sd %.1f\n", arm == fec_arm_e::held ? "held" : arm == fec_arm_e::b ? "B" : "F2", line.c_str(), m, stdev(per));
++  }
++}
++
++TEST(PyrovisionLinkRateSim, TheWaitAgainstThe0152ModelStaysWithinItsBound) {
++  // Decision D-1 (round A5): fences always honoured, so N6 waits at most one 0152 test, typically
++  // max_defer + one fence wait, longer only while 0152 keeps changing its pace. Against the real
++  // 0152 here, from N6's first trigger to its action (round A5, 64 seeds an arm: 2.62, 3.65, 3.02
++  // and 3.35 s at 4, 40, 300 and 500 ms); asserted with a margin
++  // 64 seeds an arm in the full matrix (the pinned figures), 4 by default
++  const std::uint32_t n = full_matrix() ? 64 : 4;
++  for (const double rtt : {4., 40., 300., 500.}) {
++    std::vector<double> waits;
++    const auto add = [&waits](const std::vector<result_t> &rs) {
++      for (const auto &r : rs) {
++        waits.insert(waits.end(), r.sessions[0].trigger_to_action.begin(), r.sessions[0].trigger_to_action.end());
++      }
++    };
++    session_cfg_t latched;
++    {
++      auto l = hop(100, 256 * kib, rtt);
++      l.steps = {{30, 20}};
++      session_cfg_t c = latched;
++      c.keyframe_every_s = 0;
++      add(runs(l, {c}, 90, n));
++    }
++    {
++      auto l = hop(80, 512 * kib, rtt);
++      l.queue_ms = 50;
++      l.steps = {{20, 10}, {40, 80}};
++      add(runs(l, {latched}, 75, n));
++    }
++    {
++      auto l = wifi(60, 512 * kib, 0.2, 0.33, 0.0);
++      l.base_rtt_ms = rtt;
++      add(runs(l, {latched}, 150, n));
++    }
++    {
++      auto l = wifi(150, 512 * kib, 0.1, 0.13, 0.01);
++      l.base_rtt_ms = rtt;
++      add(runs(l, {latched}, 150, n));
++    }
++    std::sort(waits.begin(), waits.end());
++    const double worst = waits.empty() ? 0 : waits.back();
++    const double p99 = waits.empty() ? 0 : waits[std::min(waits.size() - 1, std::size_t(0.99 * double(waits.size())))];
++    std::printf("  round trip %3.0f ms: %zu actions, first trigger to action p99 %.2f s, worst %.2f s\n", rtt, waits.size(), p99, worst);
++    EXPECT_FALSE(waits.empty());
++    EXPECT_LE(worst, 4.0) << "rtt " << rtt;
++    if (full_matrix()) {
++      // Pinned (64 seeds, deterministic per seed): 2.62 / 3.65 / 3.02 / 3.35 s at 4 / 40 / 300 / 500 ms
++      const double pinned = rtt == 4. ? 2.62 : rtt == 40. ? 3.65 : rtt == 300. ? 3.02 : 3.35;
++      EXPECT_NEAR(worst, pinned, 0.005) << "rtt " << rtt;
++    }
++  }
++}
++
++TEST(PyrovisionLinkRateSim, AConstantQpEncoderIsPacedOnWhatItMakes) {
++  // Round A5 (3a): an encoder that ignores its target (constant QP) is not driven by N6 (0170's
++  // rate_controlled); the latch still paces it. 0152's floor and home follow the larger of the
++  // bitrate and what the encoder made (wp::demand_kbps), so its pace is never under the output
++  // for long. A 20 Mbps ask with the encoder making 30, and a 40 Mbps ask with it making 12
++  for (const auto &[ask, made] : std::vector<std::pair<int, int>> {{20'000, 30'000}, {40'000, 12'000}}) {
++    session_cfg_t c;
++    c.ask_kbps = ask;
++    c.cqp_kbps = made;
++    std::vector<result_t> rs;
++    const auto [n6, base] = against_off("Constant QP " + std::to_string(made / 1000) + " Mbps on a " + std::to_string(ask / 1000) +
++                                          " Mbps ask, 60 Mbps Wi-Fi model, 512 KB",
++                                        wifi(60, 512 * kib, 0.2, 0.33, 0.0), c, seconds(), &rs);
++    std::uint64_t paced = 0, under = 0;
++    double cuts = 0;
++    for (const auto &r : rs) {
++      paced += r.sessions[0].paced_seconds;
++      under += r.sessions[0].pace_under_output;
++      cuts += double(r.sessions[0].cut_times.size());
++    }
++    std::printf("  N6 cuts %.0f; 0152 paced %llu s, its pace under what the encoder made %llu s\n", cuts, (unsigned long long) paced, (unsigned long long) under);
++    EXPECT_EQ(cuts, 0.);
++    EXPECT_EQ(n6.clears32, 0);
++    EXPECT_LE(double(under), double(paced) * 0.02 + 2);
++    (void) base;
++  }
++}
+-- 
+2.56.0
+

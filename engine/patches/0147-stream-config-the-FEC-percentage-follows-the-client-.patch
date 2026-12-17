@@ -1,0 +1,2577 @@
+From 39cd03a4d88020bddb5bf68fa003a418d1e7f23e Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 23:27:56 +0000
+Subject: [PATCH 147/147] stream, config: the FEC percentage follows the
+ client's loss (fec_mode)
+
+Pyrovision (Phase 1, N5; owner decision 2026-11-09: adaptive now). Upstream
+sends every H.264/HEVC/AV1 frame with the configured fec_percentage (20). With
+fec_mode = adaptive (the default; fixed keeps upstream's behaviour) each session
+has a controller (src/pyrovision_adaptive_fec.h) fed by the client's FEC
+reports as 0140 counts and 0145 places them:
+
+- Loss estimate: the packets the reports show lost over the packets whose fate
+  they show: the host's own count of every data packet it sent (a block whose
+  data all arrived sends no report) plus, per reported block, the parity up to
+  its highest received packet (after a rebuild the client stops looking, so later
+  parity is unseen either way). Half-second buckets; the larger of the last
+  second's and the last ten seconds' figures, so a rise starts within about a
+  second and a fall waits.
+- Sizing (the Punktfunk review's "one unrecoverable frame per 10 minutes",
+  written anew): every 250 ms the smallest percentage at which the blocks sent in
+  the last ten seconds (their data packets, the client's minimum parity,
+  binomial loss at the estimate) would lose at most one block in 10 minutes.
+  Blocks of fewer than 10 data packets (a still picture's frames, decoder
+  nudges: their protection is the client's minimum parity) don't count, nor
+  blocks no percentage in range changes.
+- Bursts: a rebuilt or given-up block of 10 data packets or more asks at once
+  for 1.5 times the parity it used (its packets lost), remembered ten seconds.
+- Lost frames: a given-up block that lost more than the most parity could
+  rebuild, a block that never arrived or a dropped frame: at least
+  fec_percentage and 5 points up, at most every 250 ms, and by that rule alone
+  never above 30. A keyframe or reference-invalidation request counts the same
+  only with FEC failing in the reports within a second of it (a block given up
+  or lost, a dropped frame; a frame whose last blocks vanished sends no report of
+  its own): a request without that (a decoder's own; light loss the floor
+  rebuilds) raises nothing. Raising on every request made a loop on a link with
+  no room left (the review): the percentage rose, the video passed the pace,
+  0042 skipped frames, the client asked again; counting rebuilt packets as
+  evidence let a rebuilt packet every 2-5 s and a request every 1-7 s hold it at
+  25-30 % (round 2). A request within a second of the sender's own skip (0042's
+  backlog, 0141's refused frame and the frames left out after it) counts for
+  nothing: the client asks because the sender left frames out. Reports are not
+  filtered by time (round 3: hiding a second of them behind every skip hid real
+  bursts, 40.6 and 72.4 frames lost a minute with bursts every 0.9 and 0.5 s,
+  against 0 at a fixed 20 %): the client reports nothing about a frame it never
+  started, and only the reports naming the block the socket refused, or a later
+  block of its frame, are left out (the sender's log, 0145, keeps the last 16
+  refusals; the blocks before it went out whole, and their loss counts: round 4).
+  A refusal that leaves the frame whole for the client (its last block's data all
+  out) is no skip and hides nothing. A blind spot, no worse than fixed: when the
+  recovery keyframe after a refusal loses its first block whole, the client's
+  report names the refused block and nothing shows the keyframe lost.
+- Hysteresis: rises are immediate; nothing falls for 10 s after the last rise,
+  then one point a second down to what the sizing and the last ten seconds'
+  bursts ask for, and not below fec_percentage until a minute without a burst
+  (a block the floor's parity wouldn't have rebuilt) or a lost frame, nor in a
+  session's first minute: loss that comes and goes meets the configured parity.
+- Bounds: 10 to 30 (or fec_percentage when it is outside them), within the 8
+  bits fecInfo carries; a frame too large for the percentage in four blocks keeps
+  the largest that fits (0146). A new stream starts at fec_percentage. On a link
+  the client announced (0040), or under pacing_max_bitrate_kbps, a full-range
+  session never gets more than the pace has room for beside the encoder bitrate
+  and the packet headers. A client that announces no FEC reports
+  (ML_FF_FEC_STATUS) keeps fec_percentage, as fixed (logged).
+- Only for a client that adapts its bitrate (review rounds 2 and 3, decided):
+  one that asks for GET /api/abr/capabilities (the TV with Auto bitrate and live
+  changes allowed, at stream start; Moonlight V+) or GET/POST /bitrate
+  (fec_client_adapts_bitrate, matched by the paired client's uuid as
+  set_bitrate_for_sessions, under the tracker's lock; logged with the session's
+  range), or one that announced its link on a route it doesn't call wireless (a
+  wired TV, Auto bitrate or not; recorded in rtsp.cpp from the announcement itself,
+  after the last word on the route, so a link filled in for it later doesn't
+  count). Every other session without that evidence (fixed-bitrate
+  Moonlight-family clients, a TV on Wi-Fi with Auto off) is held at
+  fec_percentage, exactly as fixed ("held" in the 5 s line and /api/stats): more parity on a link short of room is load nobody
+  takes away (the review's load-dependent model without a tuner), and less costs
+  frames when loss starts on a link that was clean. Nothing goes below
+  fec_percentage in a stream's first minute (except on a paced link without room
+  for it), so a signal in it loses nothing. PyroWave sessions get no range.
+  Not covered, and no worse than fixed: a capabilities call before the session
+  runs (before ANNOUNCE) marks nothing, and a TV whose live bitrate changes were
+  turned off after failures (EXTRA_NO_LIVE) stays held.
+
+PyroWave is not driven by it: only its critical block carries parity
+(pyrowave_critical_fec_percentage), its detail parity is bought from unused
+bitrate on stable pictures (pyrowave_policy.h), a given-up block costs one frame
+shown with holes rather than a frozen picture until a keyframe, and its reports
+mean something else (frames_with_holes); no PyroWave client is on the TVs yet.
+The encoder bitrate is unchanged, so the wire share moves with the percentage
+(rtsp.cpp still takes the configured 20 % off the client's bitrate; 0043's
+keyframe buffer, the paced link's warning and pacing_max_bitrate_kbps's
+admission count the session's percentage, 0146); the TV's tuner reacts to what
+results. The ceiling is 30 (owner decision after the review, 2026-11-09): the
+wire stays within about 1.04 times what the client asked for, where 50 reached
+1.2 times and, in the review's load-dependent model with the TV's tuner,
+collapsed at 10 % headroom (2472 frames not shown in 10 minutes against 324 at a
+fixed 20 % and 317 at 30). Going above 30 needs the encoder bitrate to follow the
+percentage (budget-neutral, not done) and live Wi-Fi data.
+
+A client flooding reports gets 64 per 100 ms handled (it sends at most 8); the
+rest are dropped unread and counted (fec.throttled).
+
+Config: fec_mode = adaptive | fixed (anything else warns and keeps the default),
+docs/configuration.md and en.json. GET /api/stats sessions[].fec gains mode
+(adaptive, held, fixed or pyrowave, as the 5 s line), percent, loss_estimate,
+full_range and throttled; the 5 s timings line gains
+"FEC 14% adaptive, loss 1.23%" for H.264/HEVC/AV1 ("held" or "fixed" in place
+of "adaptive").
+
+The controller's shape (a rebuilt block raises, a lost frame puts it back up, a
+clean link decays slowly) follows Rubylight's host adaptive FEC
+(rust/core/src/adaptive_fec.rs, RamazanKara, GPL-3.0) and the sizing target
+Punktfunk's loss-sized parity (MIT/Apache-2.0); no code is taken from either.
+foundation-sunshine #1129's figure (730 of 1794 frames unrecoverable at 3 %
+loss against 0 of 1670) compared fixed 0 %, not 20 %.
+
+Default and evidence (closed-loop simulations, ~/Work/.scratch/p1-fec/fecsim2,
+built on the review's: the sender's split, minimum parity and real nanors
+parity, both clients' real RtpVideoQueue.c, their 8-per-100-ms report queue,
+0041's keyframe limiter, the tracker and this controller, 10-minute runs, three
+seeds; README "Adaptive FEC and the frame cap"), for a client that adapts its
+bitrate: on a clean or 0.1 % link 11.8 % parity per data packet instead of
+20.7 % (7 % less on the wire), no frame lost; at 1, 3 and 5 % random loss no
+more frames lost than a fixed 20 % (0 to 0.3 against 0 to 7 in 10 minutes;
+small 15 Mbps frames at 5 %: 4 against 105) at 14-30 % parity; with burst loss
+and a Wi-Fi model about a third of the frames lost (1080p60 40 Mbps, Wi-Fi
+model: 127 against 317; 3 % in bursts: 222 against 862) at 30 % parity; on the
+review's load-dependent link (a FIFO bottleneck with 10-35 % headroom over the
+fixed-20 % wire, or the Wi-Fi model on a 1.3-2x link) with its model of the TV's
+tuner fewer frames not shown than fixed 20 % at every headroom (1.10x: 136
+against 324; the Wi-Fi model on 1.3x: 2057 against 2782), also with a keyframe
+request every 20 s and no loss (143 against 389 at 1.10x). A session held at
+fec_percentage is fixed, frame for frame, in every model. Without a tuner the
+range was worse with no room (1.10x: 32 172 frames not shown against 31 077;
+the Wi-Fi model on 1.3x: 33 523 against 16 195) and better with room (1.20x: 13
+against 17 848); holding gives that up until the host adapts the bitrate
+itself. On a still desktop over a bursty link more parity for no fewer lost
+frames. The TV's queue gives the same within a few frames.
+Live on the test instance (coordinator, 2026-11-09, as reviewed): 20 % for the
+first minute, then 10 % on a clean link; 1 in 40 datagrams lost: 20-25 %, no
+frame lost; 10 % in pairs or fours: 37-42 % (now 30), one frame lost in two 45 s
+runs; fec_mode = fixed: 20 % throughout; round 2: 30 with no frame lost, keyframe
+requests without loss left it at 10 and 20 %; round 3: 20 % before the
+capabilities call, 30 % and full_range after it.
+
+Tests: test_component_pyrovision_adaptive_fec (fec_mode's values, the sender's
+parity rule, the binomial tail against a direct sum, the sizing's smallest
+percentage and its monotony, small blocks not deciding, fixed keeping the
+percentage, a new link's first minute and its fall to the floor, the bounds,
+a burst's rise and memory, tiny blocks and outages, lost frames up to 30 and
+their hold, sustained loss sized within a second, the estimate's denominator,
+and from the review: keyframe requests without loss raising nothing (the tight
+link's loop), a request with failed FEC in the reports before or after it, a
+client without reports kept at fec_percentage, a paced link's room, rebuilt
+packets that are no evidence (round 2's ratchet), the sender's skip hiding only
+the requests after it, bursts behind skips still raising (round 3's chain), a
+held session as fixed (clean, under loss, on a paced link), the range from the
+start and mid-stream, and round 4's refusal cases: a refused block hiding only
+itself and the frame's later blocks, a surviving frame hiding nothing, and the
+keyframe blind spot);
+test_component_pyrovision_stream_timings (the line); regression_adaptive_fec_wiring
+(config, docs, en.json, the controller's start with the client's reports and
+the wired link the client announced, computed in rtsp.cpp after the last
+assignment to the route's wireless flag, its percentage on
+every frame within the paced room, the blocks, reports, dropped frames and
+requests it gets, the refused frames left out, the sender's skips it is told
+of, the /api/abr/capabilities and /bitrate hooks, the ceiling, the report rate
+limit, the API and its held mode); test_component_pyrovision_fec_status (the
+refused blocks the log remembers); test_component_resource_config_catalog (documented).
+
+Review round 1 (2026-11-09): ceiling 30 (owner decision); a keyframe request
+raises only with loss in the reports around it; a client without reports keeps
+fec_percentage; never past a paced link's room; reports past 64 in 100 ms
+dropped; docs name the client's per-block FEC report, not the client.
+Review round 2 (2026-11-09): the full range only for a client that adapts its
+bitrate or an announced link; only failed FEC is evidence for a keyframe
+request; the sender's own drops are no loss; the paced room counts the packet
+headers and honours pacing_max_bitrate_kbps without an announced link.
+Review round 3 (2026-11-09): the sender's skips hide only the requests after
+them, and only the reports on a refused frame are left out; a session without a
+tuner is held at fec_percentage (floor and top), exactly as fixed; full_range
+reads false in fixed and without reports; the log names the session's range and
+reads the peer as get_all_session_info; the full range for an announced link
+needs a wired one, recorded from the announcement.
+Review round 4 (2026-11-09): a refusal records its block, and only reports on it
+and the frame's later blocks are left out; a frame that survives its refusal is
+no skip; /api/stats says held, and gives a PyroWave session no range; the wired
+flag's wiring check holds after the last wireless assignment (for N4's rebase).
+---
+ docs/configuration.md                         |  43 +-
+ src/config.cpp                                |  15 +
+ src/config.h                                  |   5 +
+ src/confighttp_pyrovision.cpp                 |  13 +-
+ src/nvhttp.cpp                                |   9 +
+ src/pyrovision_adaptive_fec.h                 | 601 +++++++++++++
+ src/pyrovision_fec_sent.h                     |  39 +
+ src/pyrovision_fec_status.h                   |   4 +
+ src/pyrovision_stream_timings.h               |  20 +-
+ src/rtsp.cpp                                  |   7 +-
+ src/stream.cpp                                | 174 +++-
+ src/stream.h                                  |  20 +
+ src/video.h                                   |   4 +
+ .../assets/web/public/assets/locale/en.json   |   2 +
+ tests/CMakeLists.txt                          |   4 +
+ tests/unit/test_pyrovision_adaptive_fec.cpp   | 796 ++++++++++++++++++
+ .../test_pyrovision_adaptive_fec_wiring.py    | 179 ++++
+ tests/unit/test_pyrovision_fec_status.cpp     |  20 +
+ tests/unit/test_pyrovision_stream_timings.cpp |   9 +
+ 19 files changed, 1953 insertions(+), 11 deletions(-)
+ create mode 100644 src/pyrovision_adaptive_fec.h
+ create mode 100644 tests/unit/test_pyrovision_adaptive_fec.cpp
+ create mode 100644 tests/unit/test_pyrovision_adaptive_fec_wiring.py
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index a3b9628..80c05d5 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -2976,7 +2976,8 @@ back to a physical output, the virtual-only promotion is not applied.
+     <tr>
+         <td>Description</td>
+         <td colspan="2">
+-            Percentage of error correcting packets per data packet in each video frame.
++            Percentage of error correcting packets per data packet in each video frame: the one every frame
++            gets with `fec_mode = fixed`, and where each stream starts with `fec_mode = adaptive`.
+             PyroWave ignores this setting; its parity is controlled by `pyrowave_critical_fec_percentage`.
+             @warning{Higher values can correct for more network packet loss,
+             but at the cost of increasing bandwidth usage.}
+@@ -3000,6 +3001,46 @@ back to a physical output, the virtual-only promotion is not applied.
+     </tr>
+ </table>
+ 
++### fec_mode
++
++<table>
++    <tr>
++        <td>Description</td>
++        <td colspan="2">
++            How the FEC percentage of H.264, HEVC and AV1 frames is chosen.
++            `adaptive`: for a client that adapts its bitrate (one that asks the host for its runtime-bitrate
++            capabilities or changes its bitrate mid-stream, in this stream) or that announced its link on a
++            route it doesn't call wireless (a wired TV, whether or not its bitrate is on Auto), each stream starts at `fec_percentage` and follows the loss in the
++            client's per-block FEC reports: sized so the loss measured over the last seconds would leave about one unrecoverable
++            frame in 10 minutes, raised at once when a block needed more parity or the reports show a frame
++            lost (a keyframe request counts only with FEC failing in the reports around it), lowered a point a second
++            only after 10 seconds without a rise, and not below `fec_percentage` until a minute has passed
++            without a block that the lowest percentage couldn't have rebuilt. Between 10 and 30 (or
++            `fec_percentage`, when it is outside them). Every other stream is held at `fec_percentage`, as with
++            `fixed` (more parity is load that only the client's bitrate tuner takes away, less costs frames when
++            loss starts), until the client shows it adapts its bitrate, or the host adapts the rate itself.
++            The encoder bitrate doesn't follow the percentage, so the video on
++            the wire grows and shrinks with it (at 30 about 4 % over what the client asked for), never past
++            the pace of a link the client announced or of `pacing_max_bitrate_kbps`. A client
++            that sends no FEC reports keeps `fec_percentage`; a link with loss that comes and goes meets it.
++            `fixed`: every frame gets `fec_percentage`.
++            PyroWave ignores this setting; its parity is controlled by `pyrowave_critical_fec_percentage`.
++        </td>
++    </tr>
++    <tr>
++        <td>Default</td>
++        <td colspan="2">@code{}
++            adaptive
++            @endcode</td>
++    </tr>
++    <tr>
++        <td>Example</td>
++        <td colspan="2">@code{}
++            fec_mode = fixed
++            @endcode</td>
++    </tr>
++</table>
++
+ ### pyrowave_critical_fec_percentage
+ 
+ <table>
+diff --git a/src/config.cpp b/src/config.cpp
+index b27019b..8c2d63f 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -54,6 +54,7 @@
+ #include "platform/common.h"
+ #include "process.h"
+ #include "process_catalog.h"
++#include "pyrovision_adaptive_fec.h"
+ #include "pyrovision_quiet_host.h"
+ #include "rtsp.h"
+ #include "session_history.h"
+@@ -1013,6 +1014,7 @@ namespace config {
+ 
+     0,  // pacing_max_bitrate_kbps (0 = legacy 1 Gbps Ethernet assumption)
+     0,  // packetsize (0 = off)
++    true,  // fec_adaptive (fec_mode = adaptive)
+     true,  // dscp_tagging
+   };
+ 
+@@ -2192,6 +2194,19 @@ namespace config {
+ #endif
+ 
+     int_between_f(vars, "fec_percentage", stream.fec_percentage, {1, 255});
++    {
++      // Pyrovision 0147: the FEC percentage follows the client's loss (adaptive) or is fixed
++      std::string fec_mode;
++      string_f(vars, "fec_mode", fec_mode);
++      if (!fec_mode.empty()) {
++        if (const auto mode = pyrovision_adaptive_fec::parse_mode(fec_mode)) {
++          stream.fec_adaptive = *mode == pyrovision_adaptive_fec::mode_e::adaptive;
++        } else {
++          BOOST_LOG(warning) << "config: fec_mode is adaptive or fixed, not ["sv << fec_mode << "]; keeping "sv
++                             << (stream.fec_adaptive ? "adaptive"sv : "fixed"sv);
++        }
++      }
++    }
+     bool_f(vars, "dscp_tagging", stream.dscp_tagging);
+     int_between_f(vars, "pacing_max_bitrate_kbps", stream.pacing_max_bitrate_kbps, {0, 10000000});
+     int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
+diff --git a/src/config.h b/src/config.h
+index bc0c71b..3c94a43 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -307,6 +307,11 @@ namespace config {
+     // Limit the packetsize to avoid fragmentation on a low MTU link. 0 = off.
+     int packetsize;
+ 
++    /// `fec_mode = adaptive` (default): the FEC percentage of H.264/HEVC/AV1 frames follows the
++    /// loss the client reports, starting at fec_percentage (pyrovision_adaptive_fec.h); `fixed`:
++    /// every frame gets fec_percentage, as upstream.
++    bool fec_adaptive;
++
+     /// Mark audio and video packets with the DSCP priority tags the client asks for (from
+     /// LizardByte Sunshine #6067). Some routers (TP-Link) lose tagged audio: off untags both;
+     /// local priority (SO_PRIORITY) stays on Linux, Windows has none without the tag. The
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index 6e88c94..f2a6b09 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -253,7 +253,12 @@ namespace confighttp {
+    *          the link is proven clean (`link_clean`) and frames are held within full FEC
+    *          (`frame_cap`, H.264, HEVC and AV1 until it is), and the frames too large for their
+    *          percentage in four blocks, sent with less parity (`frames_reduced_parity`) or none
+-   *          (`frames_without_parity`); and
++   *          (`frames_without_parity`), the FEC `mode` (`adaptive`, `held` at fec_percentage
++   *          until the client shows it adapts its bitrate, or `fixed`, as the 5 s line; or
++   *          `pyrowave`), the `percent` the next frame gets and the `loss_estimate` (the share of
++   *          packets the reports show lost over the last ten seconds), whether it follows the loss
++   *          (`full_range`: the client adapts its bitrate, or it announced its link on a route it
++   *          doesn't call wireless; `adaptive` without it is held at fec_percentage, as fixed) and the reports dropped unread past 64 in 100 ms (`throttled`); and
+    *          `send_refusals`: frames the PC's own socket refused, the keyframes the sender asked
+    *          for at once, and the frames it left out before them.
+    * @param response The HTTP response object.
+@@ -296,6 +301,12 @@ namespace confighttp {
+       fec["frame_cap"] = info.fec_frame_capped;
+       fec["frames_reduced_parity"] = info.frames_reduced_parity;
+       fec["frames_without_parity"] = info.frames_without_parity;
++      // Pyrovision (pyrovision_adaptive_fec.h): fec_mode, the percentage now, the loss estimate
++      fec["mode"] = info.fec_mode;
++      fec["percent"] = info.fec_percent;
++      fec["loss_estimate"] = std::round(info.fec_loss_estimate * 1e6) / 1e6;
++      fec["throttled"] = info.fec_reports_throttled;
++      fec["full_range"] = info.fec_full_range;
+     }
+     output_tree["encoder"] = video::active_encoder_name();
+     send_response(response, output_tree);
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index b4a13e3..1457c21 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -6671,6 +6671,10 @@ namespace nvhttp {
+       return;
+     }
+ 
++    // Pyrovision (pyrovision_adaptive_fec.h): this client adapts its bitrate, so adaptive FEC
++    // follows the loss for its streams (the others are held at fec_percentage)
++    stream::fec_client_adapts_bitrate(verified_client->uuid);
++
+     auto args = request->parse_query_string();
+     const int requested = (int) util::from_view(get_arg(args, "bitrate", "0"));
+     if (requested <= 0) {
+@@ -6726,6 +6730,11 @@ namespace nvhttp {
+       return;
+     }
+ 
++    // Pyrovision (pyrovision_adaptive_fec.h): a client asking this runs its own bitrate tuner (the
++    // TV with Auto on, at stream start; Moonlight V+), so adaptive FEC follows the loss for its
++    // streams. A session that isn't running yet (before ANNOUNCE) gets nothing from it
++    stream::fec_client_adapts_bitrate(verified_client->uuid);
++
+     // Server-side adaptive bitrate decisioning is not implemented. Reporting it unsupported makes
+     // Foundation-compatible clients (e.g. Moonlight V+) drive their own local ABR controller, which
+     // applies decisions through the runtime /bitrate endpoint above.
+diff --git a/src/pyrovision_adaptive_fec.h b/src/pyrovision_adaptive_fec.h
+new file mode 100644
+index 0000000..4fac22c
+--- /dev/null
++++ b/src/pyrovision_adaptive_fec.h
+@@ -0,0 +1,601 @@
++/**
++ * @file src/pyrovision_adaptive_fec.h
++ * @brief Pyrovision: the FEC percentage of a session's H.264, HEVC and AV1 frames follows the
++ *        loss the client reports (`fec_mode = adaptive`).
++ *
++ * Upstream sends every frame with the configured `fec_percentage` (20). The client tells the
++ * host about every FEC block it had to rebuild, gave up on or never got (0x5502,
++ * pyrovision_fec_status.h); this controller sizes the percentage from those reports and from what
++ * the host itself sent:
++ *
++ * - **Loss estimate:** packets the reports show lost over the packets whose fate they show, in
++ *   half-second buckets: the larger of the last second's figure (so a rise starts within about a
++ *   second) and the last ten seconds' (so a fall waits). The denominator is the host's own count: every
++ *   data packet sent (a block whose data all arrived sends no report) plus, for each reported
++ *   block, the parity up to its highest received packet (after a rebuild the client stops
++ *   looking, so later parity is unseen and not counted either way).
++ * - **Sizing (Punktfunk's "one unrecoverable frame per 10 minutes", re-derived):** the smallest
++ *   percentage at which the blocks sent in the window (their data packets, the client's minimum
++ *   parity, independent loss at the estimate) would lose at most one block in
++ *   seconds_per_lost_frame. Blocks of fewer than min_sizing_packets (a still picture's frames,
++ *   protected by the client's minimum parity) don't count.
++ * - **Bursts:** a rebuilt or given-up block asks for reactive_margin_percent of the parity it
++ *   used (its packets lost below the highest received, or all it never got) for the next ten
++ *   seconds, at once; a given-up block that lost more than the most parity could have rebuilt
++ *   counts as a frame lost whole instead, and a block of fewer than min_sizing_packets asks for
++ *   nothing.
++ * - **Frames lost whole:** a report that shows its frame dropped or a block that never arrived
++ *   puts the percentage back to at least the configured one and frame_loss_step above where it
++ *   was (at most every frame_loss_cooldown, and never above blind_ceiling by this rule alone:
++ *   FEC doesn't bring back a frame that vanished whole). A keyframe or reference-invalidation
++ *   request counts the same only when the reports show FEC failing (a block given up or lost, a
++ *   frame dropped) within evidence_window of it (a frame whose last blocks vanished sends no
++ *   report of its own): a request without that (a decoder's hiccup, light loss the floor
++ *   rebuilds) raises nothing, or it would add parity to a link that is short of room, and the
++ *   client would ask again. A request within evidence_window of the sender's own skip (0042's
++ *   backlog, 0141's refused frame and the frames it leaves out) counts for nothing: the client
++ *   asks because the sender left frames out. Reports are not filtered by time: the client sends
++ *   none for a frame it never started (a frame the sender skipped whole), and the caller leaves
++ *   out the reports on a frame the socket refused part of (pyrovision_fec_sent.h); real loss
++ *   reported around a skip still counts.
++ * - **Hysteresis:** rises are immediate; nothing falls for `hold` after the last rise, then one
++ *   point per `decay_step` down to what the sizing and the last ten seconds' bursts ask for, and
++ *   not below the configured percentage until `quiet_below` has passed without a burst (a block
++ *   that lost more than the floor's parity would have rebuilt) or a lost frame (nor in the
++ *   session's first `quiet_below`): loss that comes back every few tens of seconds meets the
++ *   configured parity, not the floor.
++ * - **Bounds:** between floor_percent and ceiling_percent (or the configured percentage, when it
++ *   is outside them), within the 8 bits fecInfo carries. A new session starts at the configured
++ *   percentage. The encoder bitrate doesn't follow the percentage, so the ceiling bounds the
++ *   wire: at 30 it is at most about 1.04 times what the client asked for (rtsp.cpp takes the
++ *   configured 20 % off its bitrate); going higher needs the encoder bitrate to follow, and live
++ *   Wi-Fi data (the review's load-dependent model collapsed at 50 with little headroom).
++ * - **Paced links** (0040, or pacing_max_bitrate_kbps): a full-range session never gets more
++ *   than the percentage at which the encoder bitrate, its parity and the packet headers fill the
++ *   pace (set_room); past it frames would queue and the sender skip them.
++ * - **Only clients that adapt their bitrate** get the range (full_range): a client that asked
++ *   for GET /api/abr/capabilities or changed its bitrate (/bitrate), or one that announced its
++ *   link on a route it doesn't call wireless. Every other session is held at the configured
++ *   percentage, exactly as fixed ("held"): more parity on a link short of room is load that a
++ *   client without a tuner never takes away (the review's load-dependent link: worse than fixed
++ *   without a tuner, better with one), and less parity costs frames when loss starts. Nothing
++ *   goes below the configured percentage in a stream's first minute, so a signal in it loses
++ *   nothing, except on a paced link without room for it (a full-range session's top is the
++ *   room, set_room).
++ * - **Clients without reports** (no ML_FF_FEC_STATUS) keep the configured percentage: nothing
++ *   they don't send can mean a clean link.
++ *
++ * Not measured by the reports, so not in the estimate (engine/README.md, "FEC reports"): parity
++ * after a rebuild, frames and blocks lost whole (the frame-loss rule stands in), and reports the
++ * client drops (at most 8 per 100 ms) or that never arrive. All of these make the estimate lower
++ * than the real loss under heavy loss, where the burst and frame-loss rules lead.
++ *
++ * `fec_mode = fixed` keeps the configured percentage for every frame (upstream's behaviour); the
++ * estimate is still kept for GET /api/stats. PyroWave has its own FEC policy (pyrowave_policy.h)
++ * and doesn't use this. Not thread-safe: the owner holds a lock.
++ */
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <string_view>
++
++namespace pyrovision_adaptive_fec {
++  using clock = std::chrono::steady_clock;
++  using namespace std::chrono_literals;
++
++  enum class mode_e {
++    adaptive,  ///< the percentage follows the client's loss
++    fixed,  ///< every frame gets the configured percentage
++  };
++
++  /// `fec_mode`'s values: adaptive or fixed, nothing else
++  inline std::optional<mode_e> parse_mode(const std::string_view text) {
++    if (text == "adaptive") {
++      return mode_e::adaptive;
++    }
++    if (text == "fixed") {
++      return mode_e::fixed;
++    }
++    return std::nullopt;
++  }
++
++  inline std::string_view mode_name(const mode_e mode) {
++    return mode == mode_e::adaptive ? "adaptive" : "fixed";
++  }
++
++  /// The least an adaptive session gets (the configured percentage, when lower)
++  inline constexpr int floor_percent = 10;
++  /// The most an adaptive session gets (the configured percentage, when higher)
++  inline constexpr int ceiling_percent = 30;
++  /// fecInfo carries the percentage in 8 bits
++  inline constexpr int protocol_max_percent = 255;
++  /// One Reed-Solomon code (GF(2^8)): data plus parity of a block
++  inline constexpr int max_block_packets = 255;
++  /// The sizing goal: at most one block lost in this many seconds at the estimated loss
++  inline constexpr double seconds_per_lost_frame = 600;
++  /// Blocks with fewer data packets don't size the percentage, by their loss or their bursts: a
++  /// still picture's frames (and decoder nudges), whose protection is the client's minimum
++  /// parity, where one more parity packet costs tens of points that every larger frame pays
++  inline constexpr int min_sizing_packets = 10;
++
++  /// Parity packets stream.cpp's FEC encoder gives a block of @p data packets at @p percent:
++  /// ceil(data x percent / 100), at least @p min_parity unless percent is 0; none when data and
++  /// parity would exceed one code
++  inline int parity_packets(const int data, const int percent, const int min_parity) {
++    if (data <= 0 || percent <= 0) {
++      return 0;
++    }
++    const int parity = std::max((data * percent + 99) / 100, min_parity);
++    return data + parity > max_block_packets ? 0 : parity;
++  }
++
++  /// The parity share of a block of @p data packets at @p percent, for the sizing:
++  /// ceil(data x percent / 100), at least @p min_parity unless percent is 0. At a larger
++  /// percentage the sender splits a frame into smaller blocks (each still one code); the share
++  /// of parity per data packet is what this keeps.
++  inline int parity_share(const int data, const int percent, const int min_parity) {
++    if (data <= 0 || percent <= 0) {
++      return 0;
++    }
++    return std::max((data * percent + 99) / 100, min_parity);
++  }
++
++  /// P(more than @p parity of @p data + @p parity packets lost) at independent loss @p p: the
++  /// chance the client can't rebuild the block
++  inline double block_failure(const int data, const int parity, const double p) {
++    const int n = data + parity;
++    if (data <= 0 || p <= 0) {
++      return 0;
++    }
++    if (p >= 1) {
++      return 1;
++    }
++    const int first = parity + 1;
++    if (first > n) {
++      return 0;
++    }
++    // pmf(first) from logs, then pmf(i + 1) = pmf(i) (n - i) / (i + 1) p / (1 - p)
++    const double log_term = std::lgamma(n + 1.0) - std::lgamma(first + 1.0) - std::lgamma(n - first + 1.0) +
++                            first * std::log(p) + (n - first) * std::log1p(-p);
++    double term = std::exp(log_term);
++    double sum = 0;
++    const double ratio = p / (1 - p);
++    for (int i = first; i <= n; ++i) {
++      sum += term;
++      if (i > n * p && term < sum * 1e-12) {
++        break;  // past the mode the terms only shrink
++      }
++      term *= double(n - i) / double(i + 1) * ratio;
++    }
++    return std::min(sum, 1.0);
++  }
++
++  /// Blocks sent, by their data packets
++  struct mix_t {
++    std::array<std::uint32_t, max_block_packets + 1> blocks {};  ///< index: data packets (larger counted at 255)
++    std::uint64_t total = 0;
++
++    void add(const int data, const std::uint32_t count = 1) {
++      blocks[std::size_t(std::clamp(data, 0, max_block_packets))] += count;
++      total += count;
++    }
++
++    void add(const mix_t &other) {
++      for (std::size_t k = 0; k < blocks.size(); ++k) {
++        blocks[k] += other.blocks[k];
++      }
++      total += other.total;
++    }
++  };
++
++  /// The blocks of @p mix, sent over @p seconds, expected to fail in seconds_per_lost_frame at
++  /// loss @p p, all sent at @p percent
++  inline double expected_failures(const mix_t &mix, const double seconds, const double p, const int percent, const int min_parity) {
++    if (mix.total == 0 || seconds <= 0) {
++      return 0;
++    }
++    double failures = 0;
++    for (std::size_t k = 1; k < mix.blocks.size(); ++k) {
++      if (mix.blocks[k]) {
++        failures += mix.blocks[k] * block_failure(int(k), parity_share(int(k), percent, min_parity), p);
++      }
++    }
++    return failures * seconds_per_lost_frame / seconds;
++  }
++
++  /// The smallest percentage in [@p low, @p high] at which @p mix fails at most once in
++  /// seconds_per_lost_frame (@p high when none does). Blocks of fewer than min_sizing_packets, and
++  /// blocks whose parity is the same at @p low and @p high, don't decide.
++  inline int sized_percent(const mix_t &mix, const double seconds, const double p, const int min_parity, const int low, const int high) {
++    if (high <= low) {
++      return low;
++    }
++    mix_t deciding;
++    for (std::size_t k = 1; k < mix.blocks.size(); ++k) {
++      if (mix.blocks[k] && int(k) >= min_sizing_packets && parity_share(int(k), low, min_parity) != parity_share(int(k), high, min_parity)) {
++        deciding.add(int(k), mix.blocks[k]);
++      }
++    }
++    if (expected_failures(deciding, seconds, p, low, min_parity) <= 1) {
++      return low;
++    }
++    int bad = low;  // fails too often
++    int good = high;  // assumed enough (the most there is)
++    while (good - bad > 1) {
++      const int mid = bad + (good - bad) / 2;
++      if (expected_failures(deciding, seconds, p, mid, min_parity) <= 1) {
++        good = mid;
++      } else {
++        bad = mid;
++      }
++    }
++    return good;
++  }
++
++  /// What a counted report said about its block (pyrovision_fec_status::effect_t)
++  enum class report_e {
++    recovered,  ///< rebuilt from parity
++    unrecoverable,  ///< given up
++    lost,  ///< never arrived
++  };
++
++  struct settings_t {
++    mode_e mode = mode_e::adaptive;
++    int configured = 20;  ///< `fec_percentage`
++    int min_parity = 0;  ///< the client's minRequiredFecPackets
++    bool reports = true;  ///< the client announced FEC reports (ML_FF_FEC_STATUS); without, fixed
++    /// Between the floor and the ceiling from the start: the client adapts its bitrate, or it
++    /// announced its link on a route it doesn't call wireless (set_full_range turns it on later);
++    /// otherwise held at `configured`, as fixed
++    bool full_range = false;
++  };
++
++  class controller_t {
++  public:
++    /// Loss and blocks are kept in buckets this long, over a window of `buckets` of them (ten
++    /// seconds); the estimate is also taken over the last `fast_buckets` alone (one second)
++    static constexpr clock::duration bucket = 500ms;
++    static constexpr std::size_t buckets = 20;
++    static constexpr std::size_t fast_buckets = 2;
++    /// Nothing falls for this long after the last rise
++    static constexpr clock::duration hold = 10s;
++    /// Nothing falls below the configured percentage until this long after the last burst (a
++    /// block that lost more than the floor's parity would have rebuilt) or lost frame, nor in a
++    /// session's first such stretch: loss that comes and goes meets the configured parity, not
++    /// the floor
++    static constexpr clock::duration quiet_below = 60s;
++    /// Then one point per this long
++    static constexpr clock::duration decay_step = 1s;
++    /// The sizing runs at most this often (on the sender's thread)
++    static constexpr clock::duration size_every = 250ms;
++    /// A rebuilt or given-up block asks for this share of the parity it used
++    static constexpr int reactive_margin_percent = 150;
++    /// A frame lost whole raises the percentage this much...
++    static constexpr int frame_loss_step = 5;
++    /// ...at most this often (one lost frame brings a report, a keyframe request and more)...
++    static constexpr clock::duration frame_loss_cooldown = 250ms;
++    /// ...and by that rule alone to at most this (or the configured percentage, when higher)
++    static constexpr int blind_ceiling_percent = 30;
++    /// A keyframe or invalidation request counts as a lost frame only with loss in the reports
++    /// this close to it (before or after: reports wait for the client's 100 ms queue)
++    static constexpr clock::duration evidence_window = 1s;
++
++    controller_t() = default;
++
++    controller_t(const clock::time_point now, const settings_t &settings) {
++      start(now, settings);
++    }
++
++    void start(const clock::time_point now, const settings_t &settings) {
++      settings_ = settings;
++      if (!settings.reports) {
++        settings_.mode = mode_e::fixed;  // no report can mean no loss or no reporting
++      }
++      configured_ = std::clamp(settings.configured, 1, protocol_max_percent);
++      floor_ = std::min(floor_percent, configured_);
++      ceiling_ = std::max(ceiling_percent, configured_);
++      blind_ceiling_ = std::clamp(std::max(blind_ceiling_percent, configured_), floor_, ceiling_);
++      percent_ = configured_;
++      window_ = {};
++      origin_ = now;
++      current_ = 0;
++      last_rise_ = now;
++      last_decay_ = now;
++      last_burst_ = now;
++      last_sized_ = {};
++      last_frame_loss_ = {};
++      last_loss_report_ = {};
++      pending_request_ = {};
++      room_ = protocol_max_percent;
++      full_range_ = settings.full_range;
++      last_sender_drop_ = {};
++      sized_ = floor_;
++      started_ = true;
++    }
++
++    mode_e mode() const {
++      return settings_.mode;
++    }
++
++    /// The percentage for the next frame
++    int percent() const {
++      return settings_.mode == mode_e::adaptive ? percent_ : configured_;
++    }
++
++    int floor() const {
++      return floor_;
++    }
++
++    int ceiling() const {
++      return ceiling_;
++    }
++
++    /// The last sizing's percentage (before the burst rule and the hysteresis)
++    int sized() const {
++      return sized_;
++    }
++
++    /// The window's loss estimate (a fraction of the packets whose fate the reports show)
++    double loss() const {
++      const auto sums = window_sums(buckets);
++      return sums.observed ? double(sums.lost) / double(sums.observed) : 0.0;
++    }
++
++    /// The sender sent a block of @p data data and @p parity parity packets
++    void sent(const clock::time_point now, const int data, const int parity) {
++      (void) parity;
++      auto &b = bucket_at(now);
++      b.data_sent += std::uint64_t(std::max(data, 0));
++      b.mix.add(data);
++    }
++
++    /// A counted report: @p lost of the block's @p observed packets (its data packets: @p data)
++    void reported(const clock::time_point now, const report_e kind, const std::uint32_t data, const std::uint32_t lost, const std::uint32_t observed) {
++      const bool failed = kind != report_e::recovered && lost > 0;
++      auto &b = bucket_at(now);
++      b.lost += lost;
++      if (failed) {
++        // FEC failed: evidence for a keyframe request around it (a rebuilt block is not: light
++        // loss the floor rebuilds would otherwise let every request ratchet the percentage)
++        last_loss_report_ = now;
++        if (pending_request_ != clock::time_point {} && now - pending_request_ <= evidence_window) {
++          pending_request_ = {};
++          frame_lost(now);
++        }
++      }
++      if (observed > data) {
++        b.extra_observed += observed - data;  // the parity seen, or a lost block's parity
++      }
++      if (kind == report_e::lost || data < std::uint32_t(min_sizing_packets) || data > std::uint32_t(max_block_packets)) {
++        return;  // a block lost whole is a lost frame (the caller says so); tiny blocks don't size it
++      }
++      const int k = int(data);
++      const auto low = std::uint32_t(parity_share(k, floor_, settings_.min_parity));
++      const auto high = std::uint32_t(parity_share(k, range_top(), settings_.min_parity));
++      if (low == high) {
++        return;  // no percentage in range changes this block's parity
++      }
++      // The parity it used, or would have needed (its lost packets), with a margin
++      const auto needed = (std::uint64_t(lost) * reactive_margin_percent + 99) / 100;
++      if (needed <= low) {
++        return;  // the floor covers it
++      }
++      if (lost > low) {
++        last_burst_ = now;  // the floor's parity wouldn't have rebuilt it
++      }
++      if (kind == report_e::unrecoverable && lost > high) {
++        // More than the most parity could have rebuilt (an outage, not a burst): FEC wouldn't
++        // have saved it, so it counts as a frame lost whole, not as a size to aim for
++        frame_lost(now);
++        return;
++      }
++      const int wanted = int(std::min<std::uint64_t>((100 * needed + std::uint64_t(k) - 1) / std::uint64_t(k), std::uint64_t(range_top())));
++      b.burst = std::max(b.burst, wanted);
++      if (settings_.mode == mode_e::adaptive) {
++        raise(now, wanted);
++      }
++    }
++
++    /// The client lost a frame: a report showed it dropped (a block given up or never arrived), or
++    /// a keyframe request came with loss in the reports (keyframe_requested)
++    void frame_lost(const clock::time_point now) {
++      if (settings_.mode != mode_e::adaptive) {
++        return;
++      }
++      last_loss_report_ = now;  // a lost frame is evidence for a keyframe request around it
++      last_rise_ = now;  // no fall while frames are being lost
++      last_burst_ = now;
++      if (last_frame_loss_ != clock::time_point {} && now - last_frame_loss_ < frame_loss_cooldown) {
++        return;
++      }
++      last_frame_loss_ = now;
++      raise(now, std::min(std::max(percent_ + frame_loss_step, configured_), std::max(blind_ceiling_, percent_)));
++    }
++
++    /// The most the video's FEC may add on a paced link (0040): the percentage at which the encoder
++    /// bitrate with its parity fills the pace; more would make frames queue, the sender skip them
++    /// and the client ask for keyframes. protocol_max_percent (the default) when the link isn't
++    /// paced. Never takes the percentage below the floor.
++    void set_room(const int max_percent) {
++      room_ = std::max(max_percent, 0);
++    }
++
++    /// The client showed it adapts its bitrate (GET /api/abr/capabilities, GET or POST /bitrate):
++    /// the full range from now on, from the configured percentage. Without, the percentage is held
++    /// at `configured` as fixed (more parity on a link short of room is load that a client without
++    /// a tuner never takes away; less costs frames when loss starts)
++    void set_full_range(const bool full) {
++      full_range_ = full;
++    }
++
++    /// The session follows the loss between the floor and the ceiling (adaptive, with reports,
++    /// and the full range)
++    bool full_range() const {
++      return settings_.mode == mode_e::adaptive && full_range_;
++    }
++
++    /// For the 5 s line: "adaptive" (the full range), "held" (adaptive, held at the configured
++    /// percentage until the client shows it adapts its bitrate) or "fixed" (fec_mode, or no reports)
++    std::string_view state_name() const {
++      return settings_.mode != mode_e::adaptive ? "fixed" : full_range_ ? "adaptive" : "held";
++    }
++
++    /// The sender itself left frames out (0042's backlog skip or drop, 0141's refusal and the
++    /// frames it leaves out until the keyframe): the client's keyframe or invalidation requests
++    /// within evidence_window are for those, not for the network's loss. Its reports are not
++    /// touched: it sends none for a frame it never started, and the caller leaves out those on a
++    /// frame the socket refused part of
++    void sender_dropped(const clock::time_point now) {
++      last_sender_drop_ = now;
++    }
++
++    /// The client asked for a keyframe or invalidated references: a lost frame when the reports
++    /// show loss within evidence_window of it (now, or when one arrives); otherwise nothing
++    void keyframe_requested(const clock::time_point now) {
++      if (sender_dropped_recently(now)) {
++        return;  // asked for after the sender's own skip (0042's backlog, 0141's refusal)
++      }
++      if (last_loss_report_ != clock::time_point {} && now - last_loss_report_ <= evidence_window) {
++        frame_lost(now);
++      } else {
++        pending_request_ = now;
++      }
++    }
++
++    /// Before each frame: the periodic sizing, and the fall after the hold
++    void tick(const clock::time_point now) {
++      bucket_at(now);
++      if (last_sized_ == clock::time_point {} || now - last_sized_ >= size_every) {
++        last_sized_ = now;
++        const auto sums = window_sums(buckets);
++        const auto recent = window_sums(fast_buckets);
++        const double seconds = std::max(std::chrono::duration<double>(std::min<clock::duration>(now - origin_, bucket * buckets)).count(), 0.5);
++        // Half a packet lost more than seen: a window with no loss still sizes for a little
++        const auto estimate = [](const sums_t &s) {
++          return (double(s.lost) + 0.5) / (double(s.observed) + 1.0);
++        };
++        const double p = std::max(estimate(sums), recent.observed ? estimate(recent) : 0.0);
++        sized_ = sized_percent(sums.mix, seconds, p, settings_.min_parity, floor_, range_top());
++        wanted_ = std::max(sized_, sums.burst);
++        if (settings_.mode == mode_e::adaptive) {
++          raise(now, wanted_);
++        }
++      }
++      if (settings_.mode != mode_e::adaptive) {
++        return;
++      }
++      if (percent_ > top()) {
++        percent_ = top();  // the paced link has no room for more: frames would queue
++        return;
++      }
++      const int lowest = std::min(now - last_burst_ >= quiet_below ? bottom() : configured_, top());
++      if (percent_ > std::max(wanted_, lowest) && now - last_rise_ >= hold && now - last_decay_ >= decay_step) {
++        --percent_;
++        last_decay_ = now;
++      }
++    }
++
++  private:
++    struct bucket_t {
++      std::int64_t index = -1;  ///< which bucket since the start; -1 unused
++      std::uint64_t data_sent = 0;
++      std::uint64_t extra_observed = 0;
++      std::uint64_t lost = 0;
++      int burst = 0;  ///< the most a report in it asked for
++      mix_t mix;
++    };
++
++    struct sums_t {
++      std::uint64_t observed = 0;
++      std::uint64_t lost = 0;
++      int burst = 0;
++      mix_t mix;
++    };
++
++    bucket_t &bucket_at(const clock::time_point now) {
++      const auto index = now <= origin_ ? 0 : std::int64_t((now - origin_) / bucket);
++      if (index > current_) {
++        current_ = index;
++      }
++      auto &b = window_[std::size_t(current_ % std::int64_t(buckets))];
++      if (b.index != current_) {
++        b = {};
++        b.index = current_;
++      }
++      return b;
++    }
++
++    /// The last @p count buckets, the current one included
++    sums_t window_sums(const std::size_t count) const {
++      sums_t sums;
++      for (const auto &b : window_) {
++        if (b.index < 0 || b.index + std::int64_t(count) <= current_) {
++          continue;
++        }
++        sums.observed += b.data_sent + b.extra_observed;
++        sums.lost += b.lost;
++        sums.burst = std::max(sums.burst, b.burst);
++        sums.mix.add(b.mix);
++      }
++      sums.lost = std::min(sums.lost, sums.observed);
++      return sums;
++    }
++
++    /// The most the percentage may be now: the ceiling, less on a paced link without room; held
++    /// at `configured` until the client shows it adapts its bitrate (as fixed, room or not)
++    int top() const {
++      return full_range_ ? std::max(floor_, std::min(ceiling_, room_)) : configured_;
++    }
++
++    /// The least: the floor, or `configured` until the client shows it adapts its bitrate
++    int bottom() const {
++      return full_range_ ? floor_ : configured_;
++    }
++
++    /// The ceiling, or `configured` until the client shows it adapts its bitrate
++    int range_top() const {
++      return full_range_ ? ceiling_ : configured_;
++    }
++
++    bool sender_dropped_recently(const clock::time_point now) const {
++      return last_sender_drop_ != clock::time_point {} && now - last_sender_drop_ <= evidence_window;
++    }
++
++    void raise(const clock::time_point now, const int wanted) {
++      const int target = std::clamp(wanted, floor_, top());
++      if (target > percent_) {
++        percent_ = target;
++        last_rise_ = now;
++      }
++    }
++
++    settings_t settings_;
++    int configured_ = 20;
++    int floor_ = floor_percent;
++    int ceiling_ = ceiling_percent;
++    int blind_ceiling_ = blind_ceiling_percent;
++    int percent_ = 20;
++    int sized_ = floor_percent;
++    int wanted_ = floor_percent;
++    std::array<bucket_t, buckets> window_ {};
++    clock::time_point origin_ {};
++    std::int64_t current_ = 0;
++    clock::time_point last_rise_ {};
++    clock::time_point last_decay_ {};
++    clock::time_point last_sized_ {};
++    clock::time_point last_frame_loss_ {};
++    clock::time_point last_burst_ {};
++    clock::time_point last_loss_report_ {};  ///< the last report that showed packets lost
++    clock::time_point pending_request_ {};  ///< a keyframe request still waiting for evidence
++    int room_ = protocol_max_percent;  ///< set_room's
++    bool full_range_ = false;  ///< set_full_range's
++    clock::time_point last_sender_drop_ {};  ///< sender_dropped's
++    bool started_ = false;
++  };
++}  // namespace pyrovision_adaptive_fec
+diff --git a/src/pyrovision_fec_sent.h b/src/pyrovision_fec_sent.h
+index b52ebaa..6b611f6 100644
+--- a/src/pyrovision_fec_sent.h
++++ b/src/pyrovision_fec_sent.h
+@@ -13,6 +13,13 @@
+  * report's sequence range says which block its counts belong to, with no window of frames to
+  * guess within.
+  *
++ * The log also remembers the last frames the PC's socket refused (0141), with the block it
++ * refused: the client's reports naming that block or a later one of the frame (given up, never
++ * arrived, the frame dropped over it) are the sender's doing, not the network's, and adaptive FEC
++ * leaves them out (pyrovision_adaptive_fec.h). The blocks before it went out whole, so their
++ * reports are the network's and count. A refusal that leaves the frame whole for the client (its
++ * last block's data all out) isn't recorded.
++ *
+  * Not thread-safe: the owner holds the lock it shares with the report tracker.
+  */
+ #pragma once
+@@ -48,6 +55,9 @@ namespace pyrovision_fec_sent {
+     /// About 4 s of 120 fps frames of four blocks, 17 s of single-block frames; the client's
+     /// reports arrive within about a round trip and its 100 ms report queue
+     static constexpr std::size_t capacity = 2048;
++    /// Refused frames remembered: a refusal asks for a keyframe at once and leaves the frames
++    /// before it out (0141), so each refusal is a frame or two the reports may name
++    static constexpr std::size_t refused_capacity = 16;
+ 
+     void add(const block_t &block) {
+       ring_[next_] = block;
+@@ -61,6 +71,27 @@ namespace pyrovision_fec_sent {
+       return size_;
+     }
+ 
++    /// The socket refused @p frame's block @p block (0141): that block (part or all of it) and
++    /// the frame's later blocks never left the PC
++    void refuse(const std::uint32_t frame, const std::uint8_t block) {
++      refused_[refused_next_] = {frame, block};
++      refused_next_ = (refused_next_ + 1) % refused_capacity;
++      if (refused_size_ < refused_capacity) {
++        ++refused_size_;
++      }
++    }
++
++    /// @p frame's block @p block is the block the socket refused or a later one (of one of the
++    /// last refused_capacity frames it refused)
++    bool refused(const std::uint32_t frame, const std::uint8_t block) const {
++      for (std::size_t i = 0; i < refused_size_; ++i) {
++        if (refused_[i].frame == frame && block >= refused_[i].block) {
++          return true;
++        }
++      }
++      return false;
++    }
++
+     /// The newest record of @p frame's block @p block, or none
+     const block_t *find(const std::uint32_t frame, const std::uint8_t block) const {
+       for (std::size_t age = 0; age < size_; ++age) {
+@@ -92,5 +123,13 @@ namespace pyrovision_fec_sent {
+     std::array<block_t, capacity> ring_ {};
+     std::size_t next_ = 0;
+     std::size_t size_ = 0;
++    struct refused_t {
++      std::uint32_t frame = 0;
++      std::uint8_t block = 0;
++    };
++
++    std::array<refused_t, refused_capacity> refused_ {};
++    std::size_t refused_next_ = 0;
++    std::size_t refused_size_ = 0;
+   };
+ }  // namespace pyrovision_fec_sent
+diff --git a/src/pyrovision_fec_status.h b/src/pyrovision_fec_status.h
+index b5ce1eb..fb3718e 100644
+--- a/src/pyrovision_fec_status.h
++++ b/src/pyrovision_fec_status.h
+@@ -309,6 +309,8 @@ namespace pyrovision_fec_status {
+ 
+     kind_e kind = kind_e::none;
+     bool frame_dropped = false;  ///< the frame it names was newly counted dropped
++    std::uint32_t frame = 0;  ///< the frame the report names
++    std::uint8_t block = 0;  ///< and the block
+     std::uint32_t data = 0;  ///< data packets of the block (as sent, when the record has it)
+     std::uint32_t lost = 0;  ///< the block's packets the report shows lost
+     std::uint32_t observed = 0;  ///< the block's packets whose fate it shows (up to its highest received, or all)
+@@ -365,6 +367,8 @@ namespace pyrovision_fec_status {
+         ++counters_.rejected;
+         return result_e::rejected;
+       }
++      effect.frame = report->frame;
++      effect.block = report->block;
+       const auto dropped_before = counters_.frames_unrecoverable;
+       const auto finish = [&](const result_e result) {
+         effect.frame_dropped = counters_.frames_unrecoverable > dropped_before;
+diff --git a/src/pyrovision_stream_timings.h b/src/pyrovision_stream_timings.h
+index 2c0c76c..ae01a43 100644
+--- a/src/pyrovision_stream_timings.h
++++ b/src/pyrovision_stream_timings.h
+@@ -10,8 +10,8 @@
+  *   Stream timings: "Living Room" 192.168.1.50, HEVC 1920x1080@60 20000 kbps: 59.9 fps
+  *   (59.9 new), 21.3 Mbit/s; ms p50/p95 host 4.1/6.3, encode 3.2/4.8, queue 0.1/0.4, send
+  *   0.9/2.1; last 5 s: client asked IDR 0, RFI 0; refused 0 (keyframes 0, left out 0); FEC
+- *   blocks rebuilt 2, unrecoverable 0, lost whole 0; frames lost 0; link not proven clean, frames
+- *   past full FEC 0 (0 without parity)
++ *   blocks rebuilt 2, unrecoverable 0, lost whole 0; frames lost 0; FEC 12% adaptive, loss 0.85%;
++ *   link not proven clean, frames past full FEC 0 (0 without parity)
+  *
+  * (one line). fps counts the frames sent and, in brackets, those with a new picture (the rest
+  * repeat a static one); Mbit/s is what the socket took, FEC and headers included. The stage
+@@ -23,8 +23,10 @@
+  * FEC reports (0140): blocks it rebuilt, gave up on (unrecoverable) and never got (lost whole),
+  * and the frames it dropped (on PyroWave "frames with holes N, lost N": a frame with a given-up
+  * block is shown with the lost detail blank; a frame with holes later found dropped is counted
+- * again under lost, in the interval it was found). On H.264, HEVC and AV1 it ends with whether the
+- * link is proven clean (pyrovision_fec_cap.h: until it is, the encoder holds frames within full
++ * again under lost, in the interval it was found). On H.264, HEVC and AV1 it ends with the FEC
++ * percentage the next frame gets, how it is chosen ("adaptive"; "held" at fec_percentage until
++ * the client shows it adapts its bitrate; "fixed") and the loss estimate (pyrovision_adaptive_fec.h),
++ * whether the link is proven clean (pyrovision_fec_cap.h: until it is, the encoder holds frames within full
+  * FEC) and the interval's frames too large for their percentage in four FEC blocks, sent with the
+  * largest that fits or without parity. Nothing secret: the client's name and address only.
+  */
+@@ -130,6 +132,11 @@ namespace pyrovision_stream_timings {
+     /// H.264, HEVC and AV1: frames are held within full FEC until the link proves clean
+     bool fec_frame_cap = false;
+     bool link_clean = false;  ///< the link is proven clean now
++    /// H.264, HEVC and AV1 (pyrovision_adaptive_fec.h): the FEC percentage now, how it is chosen
++    /// (adaptive, held or fixed: controller_t::state_name), and the loss estimate (a fraction)
++    int fec_percent = 0;
++    std::string_view fec_mode;
++    double fec_loss = 0;
+   };
+ 
+   /// The code point of the well-formed UTF-8 sequence at @p at (RFC 3629: no overlong forms,
+@@ -285,6 +292,11 @@ namespace pyrovision_stream_timings {
+         std::snprintf(buffer, sizeof(buffer), "lost %llu", (unsigned long long) delta.fec_frames_unrecoverable);
+       }
+       out += buffer;
++      if (!stream.fec_mode.empty()) {
++        std::snprintf(buffer, sizeof(buffer), "; FEC %d%% %.*s, loss %.2f%%", stream.fec_percent, int(stream.fec_mode.size()),
++                      stream.fec_mode.data(), stream.fec_loss * 100);
++        out += buffer;
++      }
+       if (stream.fec_frame_cap) {
+         std::snprintf(buffer, sizeof(buffer), "; link %s, frames past full FEC %llu (%llu without parity)",
+                       stream.link_clean ? "proven clean" : "not proven clean",
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index 7793882..0f95fb4 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -2531,7 +2531,8 @@ namespace rtsp_stream {
+         BOOST_LOG(warning) << "Ignoring "sv << pyrovision_link_pacing::ANNOUNCE_ATTRIBUTE << "=["sv << *ours
+                            << "], expected 1 to "sv << pyrovision_link_pacing::max_link_mbps;
+       }
+-      if (const auto mbps = pyrovision_link_pacing::announced_link_mbps(ours, alias)) {
++      const auto announced_mbps = pyrovision_link_pacing::announced_link_mbps(ours, alias);
++      if (const auto mbps = announced_mbps) {
+         config.monitor.pyrovision_peer_link_bps = std::uint64_t(*mbps) * 1'000'000;
+         const bool aliased = !ours || !pyrovision_link_pacing::parse_mbps(*ours);
+         BOOST_LOG(info) << "Client announced its link: "sv << *mbps << " Mbps"sv << (aliased ? " (pyrowaveLinkMbps)"sv : ""sv);
+@@ -2545,6 +2546,10 @@ namespace rtsp_stream {
+           BOOST_LOG(warning) << "Ignoring "sv << pyrovision_link_pacing::WIRELESS_ATTRIBUTE << "=["sv << *wireless << "], expected 0 or 1"sv;
+         }
+       }
++      // Pyrovision (pyrovision_adaptive_fec.h): a link the client announced itself, on a route it
++      // doesn't call wireless, gets adaptive FEC's full range from the start (its pace bounds the
++      // parity). Recorded here, before anything else fills pyrovision_peer_link_bps
++      config.monitor.pyrovision_wired_link_announced = announced_mbps.has_value() && !config.monitor.pyrovision_client_wireless;
+     }
+     // TEST ONLY, as 0002 for PyroWave: PYROVISION_PEER_LINK_MBPS stands in for a client that
+     // announces no link, so loopback tests can pace H.264/HEVC/AV1 like a slow client's
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 99867f0..9153b8c 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -57,6 +57,7 @@ extern "C" {
+ #include "pyrowave_policy.h"
+ #include "pyrowave_bandwidth.h"
+ #include "pyrowave_protocol.h"
++#include "pyrovision_adaptive_fec.h"
+ #include "pyrovision_control_timeout.h"
+ #include "pyrovision_control_wake.h"
+ #include "pyrovision_decoder_nudge.h"
+@@ -841,8 +842,16 @@ namespace stream {
+     /// Pyrovision, under the same lock: whether the link is proven clean; until it is, frames
+     /// are held within full FEC (pyrovision_fec_cap.h)
+     pyrovision_fec_cap::link_t fec_link;
++    /// Pyrovision, under the same lock: the FEC percentage of the session's H.264/HEVC/AV1
++    /// frames, which follows the client's loss with fec_mode = adaptive (pyrovision_adaptive_fec.h)
++    pyrovision_adaptive_fec::controller_t fec_adaptive;
+     /// Pyrovision, control thread only: the first malformed report was logged
+     bool fec_status_rejection_logged = false;
++    /// Pyrovision, control thread only: reports handled in the current 100 ms; past
++    /// fec_reports_per_100ms the rest of it are dropped unread (a client sends at most 8)
++    std::chrono::steady_clock::time_point fec_report_window {};
++    std::uint32_t fec_report_count = 0;
++    std::atomic<std::uint64_t> fec_reports_throttled {0};
+ 
+ #if defined(_WIN32) || defined(__linux__)
+     struct {
+@@ -1033,6 +1042,43 @@ namespace stream {
+     }
+   }
+ 
++  int fec_client_adapts_bitrate(const std::string &client_uuid) {
++    if (client_uuid.empty()) {
++      return 0;
++    }
++    auto ref = broadcast.ref_if_running();
++    if (!ref) {
++      return 0;
++    }
++    int widened = 0;
++    auto lg = ref->control_server._sessions.lock();
++    for (auto *session : *ref->control_server._sessions) {
++      if (!session || session->device_uuid != client_uuid || session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT) {
++        continue;
++      }
++      bool now_full = false;
++      int lowest = 0;
++      int highest = 0;
++      {
++        std::lock_guard fec_lg {session->fec_status_mutex};
++        if (session->fec_adaptive.mode() == pyrovision_adaptive_fec::mode_e::adaptive && !session->fec_adaptive.full_range()) {
++          session->fec_adaptive.set_full_range(true);
++          now_full = true;
++          lowest = session->fec_adaptive.floor();
++          highest = session->fec_adaptive.ceiling();
++        }
++      }
++      if (now_full) {
++        ++widened;
++        // The peer is set once the client's first video packet arrives (as get_all_session_info)
++        const auto who = session->video.peer.port() != 0 ? session->video.peer.address().to_string() : std::string {"the client"};
++        BOOST_LOG(info) << "FEC: "sv << who << " adapts its bitrate; adaptive FEC now follows its loss between "sv
++                        << lowest << " and "sv << highest << "%"sv;
++      }
++    }
++    return widened;
++  }
++
+   std::vector<session_info_t> get_all_session_info() {
+     std::vector<session_info_t> result;
+     auto now = std::chrono::steady_clock::now();
+@@ -1090,7 +1136,17 @@ namespace stream {
+         std::lock_guard lg {session->fec_status_mutex};
+         info.fec_status = session->fec_status.counters();
+         info.fec_link_clean = session->fec_link.clean(now);
++        if (session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT) {
++          info.fec_mode = "pyrowave";
++          info.fec_percent = config::stream.pyrowave_critical_fec_percentage;
++        } else {
++          info.fec_mode = std::string(session->fec_adaptive.state_name());  // adaptive, held or fixed, as the 5 s line
++          info.fec_percent = session->fec_adaptive.percent();
++        }
++        info.fec_loss_estimate = session->fec_adaptive.loss();
++        info.fec_full_range = session->fec_adaptive.full_range();
+       }
++      info.fec_reports_throttled = session->fec_reports_throttled.load(std::memory_order_relaxed);
+       info.fec_frame_capped = session->config.monitor.pyrovision_fec_cap && session->config.monitor.pyrovision_fec_cap->holding();
+       info.frames_reduced_parity = session->stats.frames_reduced_parity.load(std::memory_order_relaxed);
+       info.frames_without_parity = session->stats.frames_without_parity.load(std::memory_order_relaxed);
+@@ -1784,6 +1840,18 @@ namespace stream {
+     // only ever sent, never mapped here. Counted per session for GET /api/stats; nothing reacts
+     // to it yet.
+     server->map(pyrovision_fec_status::packet_type, [&](session_t *session, const std::string_view &payload) {
++      // A client queues at most 8 reports per 100 ms ping interval; one that floods them gets
++      // the first fec_reports_per_100ms of each interval handled (each one searches the sent log)
++      constexpr std::uint32_t fec_reports_per_100ms = 64;
++      const auto arrived = std::chrono::steady_clock::now();
++      if (arrived - session->fec_report_window >= 100ms) {
++        session->fec_report_window = arrived;
++        session->fec_report_count = 0;
++      }
++      if (++session->fec_report_count > fec_reports_per_100ms) {
++        session->fec_reports_throttled.fetch_add(1, std::memory_order_relaxed);
++        return;
++      }
+       pyrovision_fec_status::error_e error = pyrovision_fec_status::error_e::none;
+       pyrovision_fec_status::result_e result;
+       bool cap_back_on = false;
+@@ -1806,6 +1874,20 @@ namespace stream {
+           cap_back_on = pyrovision_fec_cap::after_report(session->fec_link, fec_cap, now, effect.lost,
+                                                          effect.kind != pyrovision_fec_status::effect_t::kind_e::recovered);
+         }
++        // Adaptive FEC (pyrovision_adaptive_fec.h) sizes the next frames' parity from it, but
++        // not from the block of a frame the PC's socket refused (0141) or a later one: they never
++        // left the PC. The frame's blocks before it went out whole: their loss is the network's
++        const bool sender_refused = session->fec_sent.refused(effect.frame, effect.block);
++        if (effect.kind != pyrovision_fec_status::effect_t::kind_e::none && !sender_refused) {
++          session->fec_adaptive.reported(now,
++                                         effect.kind == pyrovision_fec_status::effect_t::kind_e::recovered     ? pyrovision_adaptive_fec::report_e::recovered :
++                                         effect.kind == pyrovision_fec_status::effect_t::kind_e::unrecoverable ? pyrovision_adaptive_fec::report_e::unrecoverable :
++                                                                                                                 pyrovision_adaptive_fec::report_e::lost,
++                                         effect.data, effect.lost, effect.observed);
++        }
++        if (effect.frame_dropped && !sender_refused) {
++          session->fec_adaptive.frame_lost(now);
++        }
+       }
+       if (cap_back_on) {
+         log_fec_cap_back_on(*session, "the client lost a frame or block, or more than 1 packet in 100000"sv);
+@@ -1834,8 +1916,12 @@ namespace stream {
+         // Pyrovision (pyrovision_fec_cap.h): a keyframe request ends the link's clean record, and
+         // the encoder's cap is on again before it encodes the keyframe
+         std::lock_guard lg {session->fec_status_mutex};
+-        cap_back_on = pyrovision_fec_cap::end_clean(session->fec_link, session->config.monitor.pyrovision_fec_cap.get(),
+-                                                    std::chrono::steady_clock::now());
++        const auto now = std::chrono::steady_clock::now();
++        cap_back_on = pyrovision_fec_cap::end_clean(session->fec_link, session->config.monitor.pyrovision_fec_cap.get(), now);
++        // To adaptive FEC (pyrovision_adaptive_fec.h) a frame lost only when the reports show
++        // loss around it: a decoder's own request (or one after the paced sender skipped frames)
++        // is no reason for more parity
++        session->fec_adaptive.keyframe_requested(now);
+       }
+       if (cap_back_on) {
+         log_fec_cap_back_on(*session, "the client asked for a keyframe"sv);
+@@ -1880,8 +1966,10 @@ namespace stream {
+       {
+         // Pyrovision (pyrovision_fec_cap.h): so does a reference invalidation
+         std::lock_guard lg {session->fec_status_mutex};
+-        cap_back_on = pyrovision_fec_cap::end_clean(session->fec_link, session->config.monitor.pyrovision_fec_cap.get(),
+-                                                    std::chrono::steady_clock::now());
++        const auto now = std::chrono::steady_clock::now();
++        cap_back_on = pyrovision_fec_cap::end_clean(session->fec_link, session->config.monitor.pyrovision_fec_cap.get(), now);
++        // and, with loss in the reports around it, a frame lost to adaptive FEC
++        session->fec_adaptive.keyframe_requested(now);
+       }
+       if (cap_back_on) {
+         log_fec_cap_back_on(*session, "the client invalidated reference frames"sv);
+@@ -2516,6 +2604,12 @@ namespace stream {
+       stream.fec_frame_cap = true;
+       stream.link_clean = !fec_cap->capped.load(std::memory_order_relaxed);
+     }
++    if (!stream.pyrowave) {
++      std::lock_guard lg {session.fec_status_mutex};
++      stream.fec_percent = session.fec_adaptive.percent();
++      stream.fec_mode = session.fec_adaptive.state_name();
++      stream.fec_loss = session.fec_adaptive.loss();
++    }
+     return stream;
+   }
+ 
+@@ -2727,6 +2821,13 @@ namespace stream {
+           wire_timeline_state.awaiting_idr = false;
+         }
+         if (action != pyrovision_link_pacing::backlog_e::send) {
++          {
++            // Pyrovision (pyrovision_adaptive_fec.h): the sender's own skip, not the network's
++            // loss: the keyframe request it brings raises no FEC (whole frames: the client
++            // reports nothing about them, and its reports of real loss still count)
++            std::lock_guard lg {session->fec_status_mutex};
++            session->fec_adaptive.sender_dropped(packet_pop_timestamp);
++          }
+           if (action == pyrovision_link_pacing::backlog_e::drop) {
+             ++wire_timeline_state.backlogs_dropped;
+             wire_timeline_state.stale_skipped += pending;
+@@ -2777,6 +2878,12 @@ namespace stream {
+                              << " ms after a refused frame; sending the frames that follow again"sv;
+         }
+         if (pop.skip) {
++          {
++            // Pyrovision (pyrovision_adaptive_fec.h): left out by the sender, not lost; the
++            // client's request for it raises no FEC
++            std::lock_guard lg {session->fec_status_mutex};
++            session->fec_adaptive.sender_dropped(packet_pop_timestamp);
++          }
+           ++pyro_sender.left_out_since_log;
+           session->stats.refusal_frames_left_out.fetch_add(1, std::memory_order_relaxed);
+           continue;
+@@ -2865,6 +2972,33 @@ namespace stream {
+       // may also protect detail, bounded by unused bitrate and FEC block capacity.
+       const bool pyrowave_session = session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;
+       auto fecPercentage = pyrowave_session ? 0 : config::stream.fec_percentage;
++      if (!pyrowave_session) {
++        // Pyrovision (pyrovision_adaptive_fec.h): the session's percentage (fec_mode); on a link
++        // the client announced (0040) no more than its pace has room for beside the encoder
++        // bitrate, or frames would queue, be skipped and asked for again
++        int fec_room = pyrovision_adaptive_fec::protocol_max_percent;
++        if ((session->config.monitor.pyrovision_peer_link_bps || config::stream.pacing_max_bitrate_kbps > 0) &&
++            session->config.monitor.bitrate > 0) {
++          // The pace (UDP payload kbps) carries whole datagrams: each holds payload_bytes of the
++          // frame, the rest is the video header (and the encryption prefix)
++          const auto datagram = std::size_t(session->config.packetsize) + MAX_RTP_HEADER_SIZE +
++                                (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
++          const auto payload_bytes = std::size_t(session->config.packetsize) + MAX_RTP_HEADER_SIZE - sizeof(video_packet_raw_t);
++          const auto pace_kbps = pyrovision_link_pacing::combine(
++            config::stream.pacing_max_bitrate_kbps,
++            session->config.monitor.pyrovision_peer_link_bps ?
++              pyrovision_link_pacing::ceiling_kbps(session->config.monitor.pyrovision_peer_link_bps, datagram, session->video.peer.address().is_v6()) :
++              0);
++          fec_room = int(std::clamp<std::int64_t>(std::int64_t(pace_kbps) * std::int64_t(payload_bytes) * 100 /
++                                                    (std::int64_t(datagram) * session->config.monitor.bitrate) -
++                                                    100,
++                                                  0, pyrovision_adaptive_fec::protocol_max_percent));
++        }
++        std::lock_guard lg {session->fec_status_mutex};
++        session->fec_adaptive.set_room(fec_room);
++        session->fec_adaptive.tick(std::chrono::steady_clock::now());
++        fecPercentage = session->fec_adaptive.percent();
++      }
+ 
+       // Pyrovision (pyrovision_fec_cap.h): the encoder holds frames within full FEC (at the
+       // session's percentage, which the sender tells it here) until the link proves clean; the
+@@ -3273,6 +3407,9 @@ namespace stream {
+             std::lock_guard lg {session->fec_status_mutex};
+             session->fec_sent.add(sent_block);
+             session->fec_link.sent(std::chrono::steady_clock::now(), shards.size());
++            if (!pyrowave_session) {
++              session->fec_adaptive.sent(std::chrono::steady_clock::now(), int(sent_block.data), int(sent_block.parity));
++            }
+           }
+ 
+           auto peer_address = session->video.peer.address();
+@@ -3668,6 +3805,15 @@ namespace stream {
+             // record ends with it, and the keyframe asked below is capped
+             std::lock_guard lg {session->fec_status_mutex};
+             cap_back_on = pyrovision_fec_cap::end_clean(session->fec_link, session->config.monitor.pyrovision_fec_cap.get(), now);
++            // Pyrovision (pyrovision_adaptive_fec.h): the client's reports on the refused block
++            // and the frame's later ones (given up or never arrived, the frame dropped) and its
++            // keyframe request are the PC's doing, no reason for more parity; reports on the
++            // blocks before it and on other frames still count. A frame the client can still
++            // rebuild (its last block's data all out) costs it nothing: nothing to leave out
++            if (!e.frame_survives) {
++              session->fec_sent.refuse((std::uint32_t) packet->frame_index(), (std::uint8_t) e.block);
++              session->fec_adaptive.sender_dropped(now);
++            }
+           }
+           if (cap_back_on) {
+             log_fec_cap_back_on(*session, "the PC's socket refused a frame"sv);
+@@ -5126,6 +5272,26 @@ namespace stream {
+       // configured percentage) until the link proves clean, which needs the client's FEC
+       // reports; the encoder follows the flag the sender flips. PyroWave budgets its own frames.
+       session->fec_link.start(std::chrono::steady_clock::now(), (config.mlFeatureFlags & ML_FF_FEC_STATUS) != 0);
++      // Pyrovision (pyrovision_adaptive_fec.h): a new stream starts at fec_percentage; with
++      // fec_mode = adaptive it then follows the client's reports
++      // A client that announces no FEC reports keeps fec_percentage (nothing it doesn't send can
++      // mean a clean link)
++      const bool fec_reports = (config.mlFeatureFlags & ML_FF_FEC_STATUS) != 0;
++      // The range only for a client that adapts its bitrate (fec_client_adapts_bitrate, when it
++      // asks for /api/abr/capabilities or /bitrate) or that announced its link on a route it
++      // doesn't call wireless (rtsp.cpp; a wired TV, Auto bitrate or not): the others are held
++      // at fec_percentage, as fixed. PyroWave keeps its own policy (and no range in /api/stats)
++      session->fec_adaptive.start(std::chrono::steady_clock::now(), {
++        config::stream.fec_adaptive ? pyrovision_adaptive_fec::mode_e::adaptive : pyrovision_adaptive_fec::mode_e::fixed,
++        config::stream.fec_percentage,
++        std::max(config.minRequiredFecPackets, 0),
++        fec_reports,
++        config.monitor.pyrovision_wired_link_announced && config.monitor.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT,
++      });
++      if (config::stream.fec_adaptive && !fec_reports && config.monitor.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT) {
++        BOOST_LOG(info) << "FEC: the client announces no FEC reports; its stream keeps fec_percentage ("sv
++                        << config::stream.fec_percentage << "%)"sv;
++      }
+       if (config.monitor.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT &&
+           config.packetsize > int(sizeof(video_packet_raw_t) - MAX_RTP_HEADER_SIZE)) {
+         auto cap = std::make_shared<pyrovision_fec_cap::encoder_cap_t>();
+diff --git a/src/stream.h b/src/stream.h
+index 250ed0b..db205a5 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -193,6 +193,17 @@ namespace stream {
+     /// blocks, sent with the largest that fits or without parity
+     bool fec_link_clean = false;
+     bool fec_frame_capped = false;
++    /// Pyrovision (pyrovision_adaptive_fec.h): "adaptive" or "fixed" (fec_mode), or "pyrowave"
++    /// (its own policy); the percentage the next frame gets (PyroWave: its critical parity);
++    /// the loss the reports show over the last ten seconds
++    std::string fec_mode;
++    int fec_percent = 0;
++    double fec_loss_estimate = 0;
++    /// Reports dropped unread past 64 in 100 ms (a client sends at most 8)
++    std::uint64_t fec_reports_throttled = 0;
++    /// Adaptive FEC follows the loss (between 10 and 30 %): the client adapts its bitrate, or it
++    /// announced its link on a route it doesn't call wireless; without, held at fec_percentage
++    bool fec_full_range = false;
+     std::uint64_t frames_reduced_parity = 0;
+     std::uint64_t frames_without_parity = 0;
+     /// Pyrovision: frames the PC's socket refused, keyframes the sender asked for them at once,
+@@ -223,4 +234,13 @@ namespace stream {
+    * @return Number of sessions updated.
+    */
+   int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps);
++
++  /**
++   * @brief Pyrovision (pyrovision_adaptive_fec.h): the client @p client_uuid adapts its bitrate
++   *        (it asked for /api/abr/capabilities or /bitrate): its running H.264/HEVC/AV1
++   *        sessions' adaptive FEC follows the loss from now on, instead of being held at
++   *        fec_percentage. An empty uuid matches nothing; a session not yet running isn't marked.
++   * @return The sessions widened now.
++   */
++  int fec_client_adapts_bitrate(const std::string &client_uuid);
+ }  // namespace stream
+diff --git a/src/video.h b/src/video.h
+index 2c697d1..685abde 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -95,6 +95,10 @@ namespace video {
+     // Pyrovision: the client said its route to the host is wireless (x-rl-video[0].clientWireless);
+     // /api/session shows it, nothing paces by it yet
+     bool pyrovision_client_wireless = false;
++    // Pyrovision (pyrovision_adaptive_fec.h): the client announced its link itself and didn't call
++    // its route wireless; set once from the announcement, whatever later fills
++    // pyrovision_peer_link_bps. Adaptive FEC's full range from the start
++    bool pyrovision_wired_link_announced = false;
+     // Highest loss-free frame pace the client calibrated (0 = not calibrated).
+     std::uint64_t pyrowave_peer_pace_bps = 0;
+     // Pyrovision: the client asked for decoder nudges and may get them (pyrovision_decoder_nudge.h):
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index aa0f3c5..30dfc63 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -736,6 +736,8 @@
+     "csrf_allowed_origins_desc": "Comma-separated list of additional origins allowed for CSRF protection. Only add origins you trust, including protocol and host, for example https://example.com.",
+     "fec_percentage": "FEC Percentage",
+     "fec_percentage_desc": "Percentage of error correcting packets per data packet in each video frame. Higher values can correct for more network packet loss, but at the cost of increasing bandwidth usage. PyroWave always sends without FEC.",
++    "fec_mode": "FEC Mode",
++    "fec_mode_desc": "Adaptive (default): for a client that adapts its bitrate or announces a wired link, each stream starts at the FEC Percentage and follows the loss the client reports, between 10 and 30 percent: more error correction while packets are lost, less on a clean link. Other clients get the FEC Percentage, as with Fixed. Fixed: every frame gets the FEC Percentage. PyroWave has its own error correction.",
+     "frame_limiter_fps_limit": "Frame limiter FPS limit",
+     "frame_limiter_fps_limit_desc": "Optional global FPS limit for the frame limiter. MangoHUD and RTSS support up to three decimal places; NVIDIA Control Panel rounds fractional limits. Set to 0 to use the stream's requested FPS.",
+     "mangohud_limiter_method": "MangoHUD limiter timing",
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1cb24a3..7efecbe 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -954,6 +954,7 @@ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOUR
+ sunshine_register_component(NAME test_component_pyrovision_idr_limiter TEST_SOURCE unit/test_pyrovision_idr_limiter.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_fec_status TEST_SOURCE unit/test_pyrovision_fec_status.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_fec_cap TEST_SOURCE unit/test_pyrovision_fec_cap.cpp)
++sunshine_register_component(NAME test_component_pyrovision_adaptive_fec TEST_SOURCE unit/test_pyrovision_adaptive_fec.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_send_refusal TEST_SOURCE unit/test_pyrovision_send_refusal.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_stream_timings TEST_SOURCE unit/test_pyrovision_stream_timings.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
+@@ -1434,6 +1435,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: frames held within full FEC on links not proven clean
+     add_test(NAME regression_fec_cap_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_fec_cap_wiring.py")
++    # Pyrovision: the FEC percentage follows the client's loss (fec_mode)
++    add_test(NAME regression_adaptive_fec_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_adaptive_fec_wiring.py")
+     # Pyrovision: a keyframe at once when the PC's own socket refuses a frame
+     add_test(NAME regression_send_refusal_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_send_refusal_wiring.py")
+diff --git a/tests/unit/test_pyrovision_adaptive_fec.cpp b/tests/unit/test_pyrovision_adaptive_fec.cpp
+new file mode 100644
+index 0000000..41e46f5
+--- /dev/null
++++ b/tests/unit/test_pyrovision_adaptive_fec.cpp
+@@ -0,0 +1,796 @@
++/**
++ * @file tests/unit/test_pyrovision_adaptive_fec.cpp
++ * @brief Pyrovision: the FEC percentage that follows the client's loss (fec_mode = adaptive).
++ */
++#include "src/pyrovision_adaptive_fec.h"
++#include "src/pyrovision_fec_status.h"
++
++#include <algorithm>
++#include <cmath>
++#include <gtest/gtest.h>
++#include <string>
++#include <vector>
++
++namespace {
++  using namespace pyrovision_adaptive_fec;
++  using namespace std::chrono_literals;
++
++  const clock::time_point t0 = clock::time_point {} + 1h;
++
++  /// P(X > m), X ~ Binomial(n, p), summed directly
++  double reference_failure(int data, int parity, double p) {
++    const int n = data + parity;
++    double sum = 0;
++    for (int i = parity + 1; i <= n; ++i) {
++      sum += std::exp(std::lgamma(n + 1.0) - std::lgamma(i + 1.0) - std::lgamma(n - i + 1.0)) * std::pow(p, i) * std::pow(1 - p, n - i);
++    }
++    return sum;
++  }
++
++  /// A session sending @p fps frames of one block of @p data packets each, for @p seconds from
++  /// @p from, with the controller ticked before each frame; returns the time after them
++  clock::time_point stream(controller_t &fec, clock::time_point from, double seconds, int fps = 60, int data = 60) {
++    auto now = from;
++    const auto frame = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / fps));
++    for (int f = 0; f < int(seconds * fps); ++f) {
++      fec.tick(now);
++      fec.sent(now, data, parity_packets(data, fec.percent(), 2));
++      now += frame;
++    }
++    return now;
++  }
++
++  /// A client that adapts its bitrate: the full range
++  settings_t adaptive(int configured = 20) {
++    settings_t settings {mode_e::adaptive, configured, 2};
++    settings.full_range = true;
++    return settings;
++  }
++
++  /// The round-3 review's chain harness (h/chain.cpp): 90 s clean at 60 fps, one 75-packet block
++  /// a frame, then for 60 s every @p every seconds a 12-packet burst in one frame's block (the
++  /// configured 20 % gives 15 parity and rebuilds it; 10 % gives 8 and doesn't). Rebuilt: the
++  /// client's report 50-140 ms later. Given up: its reference invalidation at +30 ms and its
++  /// report (block given up, frame dropped) 60-150 ms later (the client's 100 ms report queue);
++  /// with @p skip the recovery keyframe lands behind a queued frame on a paced link and 0042
++  /// skips it at +55 ms (sender_dropped), before that report. Report delays step through 10 ms
++  /// a burst. Returns the frames lost.
++  int burst_episode(controller_t &fec, const double every, const bool skip) {
++    struct event_t {
++      double t;
++      int what;  ///< 0 rebuilt report, 1 given-up report and dropped frame, 2 request, 3 skip
++    };
++    std::vector<event_t> queue;
++    const auto at = [](const double seconds) {
++      return t0 + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(seconds));
++    };
++    int lost = 0;
++    int bursts = 0;
++    double next = 90;
++    for (long f = 0; f < 150 * 60; ++f) {
++      const double t = f / 60.0;
++      std::sort(queue.begin(), queue.end(), [](const event_t &a, const event_t &b) {
++        return a.t < b.t;
++      });
++      while (!queue.empty() && queue.front().t <= t) {
++        const auto e = queue.front();
++        queue.erase(queue.begin());
++        if (e.what == 0) {
++          fec.reported(at(e.t), report_e::recovered, 75, 12, 87);
++        } else if (e.what == 1) {
++          fec.reported(at(e.t), report_e::unrecoverable, 75, 12, 90);
++          fec.frame_lost(at(e.t));
++        } else if (e.what == 2) {
++          fec.keyframe_requested(at(e.t));
++        } else {
++          fec.sender_dropped(at(e.t));
++        }
++      }
++      fec.tick(at(t));
++      const int parity = parity_packets(75, fec.percent(), 2);
++      fec.sent(at(t), 75, parity);
++      if (t >= next) {
++        next += every;
++        const double delay = 0.01 * (bursts++ % 10);
++        if (12 <= parity) {
++          queue.push_back({t + 0.05 + delay, 0});
++        } else {
++          ++lost;
++          queue.push_back({t + 0.03, 2});
++          if (skip) {
++            queue.push_back({t + 0.055, 3});
++          }
++          queue.push_back({t + 0.06 + delay, 1});
++        }
++      }
++    }
++    return lost;
++  }
++
++  /// A report as the client sends it (21 bytes, big-endian)
++  std::string fec_report(const pyrovision_fec_status::report_t &r) {
++    std::string p(pyrovision_fec_status::payload_size, '\0');
++    const auto put16 = [&p](const int at, const std::uint16_t v) {
++      p[at] = char(v >> 8);
++      p[at + 1] = char(v & 0xff);
++    };
++    p[0] = char(r.frame >> 24);
++    p[1] = char(r.frame >> 16);
++    p[2] = char(r.frame >> 8);
++    p[3] = char(r.frame);
++    put16(4, r.highest_received);
++    put16(6, r.next_contiguous);
++    put16(8, r.missing_before_highest);
++    put16(10, r.data);
++    put16(12, r.parity);
++    put16(14, r.received_data);
++    put16(16, r.received_parity);
++    p[18] = char(r.percentage);
++    p[19] = char(r.block);
++    p[20] = char(r.blocks);
++    return p;
++  }
++
++  /// stream.cpp's side of 0141 and the reports (the round-4 review's refusal2.cpp): the tracker
++  /// places each report with the sender's log, and one naming a refused block, or a later block
++  /// of its frame, isn't handed on; the refusal catch records the block and tells the controller
++  /// of the skip, unless what got out leaves the frame whole for the client
++  struct refusal_session_t {
++    pyrovision_fec_status::tracker_t tracker;
++    pyrovision_fec_sent::log_t sent;
++    controller_t fec {t0, adaptive()};
++    clock::time_point now = t0;
++    std::uint16_t seq = 0;
++    std::uint32_t frame = 1;
++
++    void report(const pyrovision_fec_status::report_t &r) {
++      pyrovision_fec_status::effect_t effect;
++      tracker.add(fec_report(r), nullptr, &sent, &effect);
++      const bool sender_refused = sent.refused(effect.frame, effect.block);
++      if (effect.kind != pyrovision_fec_status::effect_t::kind_e::none && !sender_refused) {
++        fec.reported(now, effect.kind == pyrovision_fec_status::effect_t::kind_e::recovered ? report_e::recovered : effect.kind == pyrovision_fec_status::effect_t::kind_e::unrecoverable ? report_e::unrecoverable : report_e::lost, effect.data, effect.lost, effect.observed);
++      }
++      if (effect.frame_dropped && !sender_refused) {
++        fec.frame_lost(now);
++      }
++    }
++
++    void refused(const std::uint32_t refused_frame, const std::uint8_t block, const bool frame_survives) {
++      if (!frame_survives) {
++        sent.refuse(refused_frame, block);
++        fec.sender_dropped(now);
++      }
++    }
++
++    /// A frame of two 100-packet blocks; returns the first sequence number of each
++    std::array<std::uint16_t, 2> send_frame(const std::uint32_t index) {
++      std::array<std::uint16_t, 2> first {};
++      const int percent = fec.percent();
++      const int parity = parity_packets(100, percent, 2);
++      for (std::uint8_t b = 0; b < 2; ++b) {
++        first[b] = seq;
++        sent.add({index, seq, 100, std::uint16_t(parity), std::uint8_t(percent), b, 2});
++        fec.sent(now, 100, parity);
++        seq = std::uint16_t(seq + 100 + parity);
++      }
++      return first;
++    }
++
++    /// 90 s clean at 60 fps: the percentage at the floor
++    void clean() {
++      for (int f = 0; f < 90 * 60; ++f) {
++        now += 16667us;
++        fec.tick(now);
++        send_frame(frame++);
++      }
++    }
++  };
++
++  /// refusal2.cpp's run(): frame N's block 0 goes out whole and the network loses `parity - 1`
++  /// of its data packets (rebuilt) or `parity + 3` (given up, the frame dropped); with
++  /// @p refused_block, the socket refused that block of N. Returns the percentage after it.
++  int block0_loss(const bool given_up, const int refused_block, const bool frame_survives) {
++    refusal_session_t s;
++    s.clean();
++    s.now += 16667us;
++    s.fec.tick(s.now);
++    const int percent = s.fec.percent();
++    const int parity = parity_packets(100, percent, 2);
++    const std::uint32_t n = s.frame++;
++    const auto first = s.send_frame(n);
++    if (refused_block >= 0) {
++      s.refused(n, std::uint8_t(refused_block), frame_survives);
++    }
++    const int lost = given_up ? parity + 3 : parity - 1;
++    pyrovision_fec_status::report_t r;
++    r.frame = n;
++    r.block = 0;
++    r.blocks = 2;
++    r.data = 100;
++    r.parity = std::uint16_t(parity);
++    r.percentage = std::uint8_t(percent);
++    r.next_contiguous = std::uint16_t(first[0] + 10);
++    r.received_data = std::uint16_t(100 - lost);
++    r.missing_before_highest = std::uint16_t(lost);
++    if (given_up) {  // when block 1 began: every parity packet arrived
++      r.received_parity = std::uint16_t(parity);
++      r.highest_received = std::uint16_t(first[0] + 100 + parity - 1);
++    } else {  // rebuilt as soon as 100 arrived
++      r.received_parity = std::uint16_t(lost);
++      r.highest_received = std::uint16_t(first[0] + 100 + lost - 1);
++    }
++    s.now += 60ms;
++    s.report(r);
++    return s.fec.percent();
++  }
++}  // namespace
++
++TEST(PyrovisionAdaptiveFec, ModesParseExactly) {
++  EXPECT_EQ(parse_mode("adaptive"), mode_e::adaptive);
++  EXPECT_EQ(parse_mode("fixed"), mode_e::fixed);
++  EXPECT_FALSE(parse_mode("Adaptive"));
++  EXPECT_FALSE(parse_mode("auto"));
++  EXPECT_FALSE(parse_mode(""));
++  EXPECT_EQ(mode_name(mode_e::adaptive), "adaptive");
++  EXPECT_EQ(mode_name(mode_e::fixed), "fixed");
++}
++
++TEST(PyrovisionAdaptiveFec, ParityIsWhatTheSenderGives) {
++  EXPECT_EQ(parity_packets(60, 20, 2), 12);
++  EXPECT_EQ(parity_packets(61, 20, 2), 13);  // rounded up
++  EXPECT_EQ(parity_packets(5, 10, 2), 2);  // the client's minimum
++  EXPECT_EQ(parity_packets(5, 0, 2), 0);  // no FEC at all
++  EXPECT_EQ(parity_packets(212, 20, 2), 43);  // 255: one code
++  EXPECT_EQ(parity_packets(213, 20, 2), 0);  // past one code: no parity
++  EXPECT_EQ(parity_packets(0, 20, 2), 0);
++}
++
++TEST(PyrovisionAdaptiveFec, BlockFailureIsTheBinomialTail) {
++  for (const int data : {1, 5, 30, 61, 212}) {
++    for (const int parity : {0, 1, 2, 6, 12, 43}) {
++      if (data + parity > 255) {
++        continue;
++      }
++      for (const double p : {1e-5, 1e-3, 0.01, 0.03, 0.05, 0.2, 0.5}) {
++        const double want = reference_failure(data, parity, p);
++        EXPECT_NEAR(block_failure(data, parity, p), want, want * 1e-9 + 1e-300) << data << '+' << parity << " at " << p;
++      }
++    }
++  }
++  EXPECT_EQ(block_failure(60, 12, 0), 0);
++  EXPECT_EQ(block_failure(60, 12, 1), 1);
++  EXPECT_NEAR(block_failure(1, 0, 0.25), 0.25, 1e-15);
++  // More parity never fails more often
++  for (int parity = 0; parity < 40; ++parity) {
++    EXPECT_LE(block_failure(60, parity + 1, 0.03), block_failure(60, parity, 0.03));
++  }
++}
++
++TEST(PyrovisionAdaptiveFec, SizingIsTheSmallestPercentageForOneLossInTenMinutes) {
++  mix_t mix;
++  mix.add(61, 600);  // ten seconds of one-block frames at 60 fps
++  // No loss: the least there is
++  EXPECT_EQ(sized_percent(mix, 10, 1e-6, 2, 10, 50), 10);
++  int previous = 10;
++  for (const double p : {0.001, 0.01, 0.02, 0.03, 0.05}) {
++    const int sized = sized_percent(mix, 10, p, 2, 10, 50);
++    EXPECT_GE(sized, previous) << p;  // more loss, more parity
++    previous = sized;
++    if (sized > 10 && sized < 50) {
++      EXPECT_LE(expected_failures(mix, 10, p, sized, 2), 1.0) << p;
++      EXPECT_GT(expected_failures(mix, 10, p, sized - 1, 2), 1.0) << p;
++    }
++  }
++  // 1 % loss on 61-packet frames at 60 fps: 7 parity packets; 5 %: 13
++  EXPECT_EQ(parity_packets(61, sized_percent(mix, 10, 0.01, 2, 10, 50), 2), 7);
++  EXPECT_EQ(parity_packets(61, sized_percent(mix, 10, 0.05, 2, 10, 50), 2), 13);
++  // What can't be reached gives the most there is
++  EXPECT_EQ(sized_percent(mix, 10, 0.4, 2, 10, 50), 50);
++  // Smaller frames need a larger share
++  mix_t small;
++  small.add(15, 600);
++  EXPECT_GT(sized_percent(small, 10, 0.01, 2, 10, 50), sized_percent(mix, 10, 0.01, 2, 10, 50));
++  // A still picture's one-packet frames keep the client's minimum of 2 parity at any percentage
++  // up to 50: they don't drive it to the ceiling, however lossy the link
++  mix_t still;
++  still.add(1, 600);
++  still.add(5, 100);
++  still.add(9, 10);
++  EXPECT_GT(expected_failures(still, 10, 0.05, 50, 2), 1.0);
++  EXPECT_EQ(sized_percent(still, 10, 0.05, 2, 10, 50), 10);
++  mix_t both = mix;
++  both.add(1, 600);
++  EXPECT_EQ(sized_percent(both, 10, 0.03, 2, 10, 50), sized_percent(mix, 10, 0.03, 2, 10, 50));
++}
++
++TEST(PyrovisionAdaptiveFec, FixedKeepsTheConfiguredPercentage) {
++  settings_t settings {mode_e::fixed, 20, 2};
++  settings.full_range = true;  // a tuner seen changes nothing in fixed
++  controller_t fec(t0, settings);
++  EXPECT_EQ(fec.percent(), 20);
++  EXPECT_FALSE(fec.full_range());
++  EXPECT_EQ(fec.state_name(), "fixed");
++  auto now = stream(fec, t0, 90);
++  EXPECT_EQ(fec.percent(), 20);
++  fec.reported(now, report_e::recovered, 60, 12, 72);
++  fec.reported(now, report_e::unrecoverable, 60, 30, 72);
++  fec.frame_lost(now);
++  EXPECT_EQ(fec.percent(), 20);
++  EXPECT_GT(fec.loss(), 0);  // the estimate is still kept
++  stream(fec, now, 30);
++  EXPECT_EQ(fec.percent(), 20);
++}
++
++TEST(PyrovisionAdaptiveFec, ANewLinkStartsAtTheConfiguredPercentageAndAQuietOneFallsToTheFloor) {
++  controller_t fec(t0, adaptive());
++  EXPECT_EQ(fec.percent(), 20);
++  // Nothing goes below the configured percentage in the session's first quiet stretch
++  auto now = stream(fec, t0, 59.5);
++  EXPECT_EQ(fec.percent(), 20);
++  // Then one point a second
++  now = stream(fec, now, 2);
++  EXPECT_EQ(fec.percent(), 18);
++  now = stream(fec, now, 4);
++  EXPECT_GE(fec.percent(), 13);
++  EXPECT_LE(fec.percent(), 15);
++  now = stream(fec, now, 10);
++  EXPECT_EQ(fec.percent(), floor_percent);
++  stream(fec, now, 60);
++  EXPECT_EQ(fec.percent(), floor_percent);
++}
++
++TEST(PyrovisionAdaptiveFec, AboveTheConfiguredPercentageOnlyTheHoldCounts) {
++  controller_t fec(t0, adaptive());
++  // A small block that lost 4 of 20: 30 % wanted, at once, with no loss counted beyond the floor
++  fec.reported(t0, report_e::recovered, 20, 4, 24);
++  EXPECT_EQ(fec.percent(), 30);
++  auto now = stream(fec, t0, 9.5, 60, 20);
++  EXPECT_EQ(fec.percent(), 30);
++  // Down to the configured percentage a point a second once the window forgets it...
++  now = stream(fec, now, 12, 60, 20);
++  EXPECT_EQ(fec.percent(), 20);
++  // ...and below it a minute after the burst
++  now = stream(fec, now, 30, 60, 20);
++  EXPECT_EQ(fec.percent(), 20);
++  stream(fec, now, 30, 60, 20);
++  EXPECT_LT(fec.percent(), 20);
++}
++
++TEST(PyrovisionAdaptiveFec, BoundsFollowTheConfiguredPercentageOutsideThem) {
++  controller_t low(t0, adaptive(5));
++  EXPECT_EQ(low.floor(), 5);
++  EXPECT_EQ(low.ceiling(), ceiling_percent);
++  EXPECT_EQ(low.percent(), 5);
++  controller_t high(t0, adaptive(80));
++  EXPECT_EQ(high.floor(), floor_percent);
++  EXPECT_EQ(high.ceiling(), 80);
++  EXPECT_EQ(high.percent(), 80);
++  controller_t huge(t0, adaptive(1000));
++  EXPECT_EQ(huge.ceiling(), protocol_max_percent);
++  EXPECT_EQ(huge.percent(), protocol_max_percent);
++  controller_t zero(t0, adaptive(0));
++  EXPECT_EQ(zero.floor(), 1);
++  // Nothing goes past the ceiling, whatever is reported
++  controller_t fec(t0, adaptive());
++  fec.reported(t0, report_e::recovered, 10, 10, 20);
++  EXPECT_LE(fec.percent(), ceiling_percent);
++  for (int k = 0; k < 100; ++k) {
++    fec.frame_lost(t0 + k * 1s);
++  }
++  EXPECT_LE(fec.percent(), ceiling_percent);
++}
++
++TEST(PyrovisionAdaptiveFec, ABurstRaisesAtOnceAndIsRememberedForTheWindow) {
++  controller_t fec(t0, adaptive());
++  auto now = stream(fec, t0, 75);
++  ASSERT_EQ(fec.percent(), floor_percent);
++  // A block of 60 that lost 12 below its highest packet and was rebuilt: 18 parity wanted, 30 %
++  fec.reported(now, report_e::recovered, 60, 12, 72);
++  EXPECT_EQ(fec.percent(), 30);
++  // Held, then down to the configured percentage once the window has forgotten it, and to the
++  // floor a minute after the burst (the floor's 6 parity wouldn't have rebuilt 12)
++  now = stream(fec, now, 9.5);
++  EXPECT_EQ(fec.percent(), 30);
++  now = stream(fec, now, 3);
++  EXPECT_LT(fec.percent(), 30);
++  now = stream(fec, now, 20);
++  EXPECT_EQ(fec.percent(), 20);
++  now = stream(fec, now, 45);
++  EXPECT_EQ(fec.percent(), floor_percent);
++  // A small loss asks for less than there is and is no burst: nothing changes
++  fec.reported(now, report_e::recovered, 60, 1, 61);
++  EXPECT_EQ(fec.percent(), floor_percent);
++  now = stream(fec, now, 30);
++  EXPECT_EQ(fec.percent(), floor_percent);
++}
++
++TEST(PyrovisionAdaptiveFec, TinyBlocksAskForNothing) {
++  controller_t fec(t0, adaptive());
++  auto now = stream(fec, t0, 75);
++  ASSERT_EQ(fec.percent(), floor_percent);
++  // A still picture's 2-packet frame has the client's 2 parity at any percentage up to 50: one
++  // or two of its packets lost (rebuilt) say nothing about the percentage
++  fec.reported(now, report_e::recovered, 2, 2, 4);
++  fec.reported(now, report_e::recovered, 6, 2, 8);
++  fec.reported(now, report_e::unrecoverable, 9, 3, 11);
++  EXPECT_EQ(fec.percent(), floor_percent);
++  now = stream(fec, now, 75);
++  EXPECT_EQ(fec.percent(), floor_percent);  // and no burst kept it at the configured one
++}
++
++TEST(PyrovisionAdaptiveFec, AnOutageIsAFrameLossNotATarget) {
++  controller_t fec(t0, adaptive());
++  auto now = stream(fec, t0, 75);
++  ASSERT_EQ(fec.percent(), floor_percent);
++  // 50 of a 60-packet block's 66 lost: no parity would have rebuilt it
++  fec.reported(now, report_e::unrecoverable, 60, 50, 66);
++  EXPECT_EQ(fec.percent(), 20);  // back to the configured percentage, not to the ceiling
++  // A block that never arrived is the same
++  now += 1s;
++  fec.reported(now, report_e::lost, 60, 72, 72);
++  EXPECT_EQ(fec.percent(), 20);
++}
++
++TEST(PyrovisionAdaptiveFec, FramesLostWholeStepUpToTheBlindCeiling) {
++  controller_t fec(t0, adaptive());
++  auto now = stream(fec, t0, 75);
++  ASSERT_EQ(fec.percent(), floor_percent);
++  fec.frame_lost(now);
++  EXPECT_EQ(fec.percent(), 20);  // at least the configured percentage
++  fec.frame_lost(now + 100ms);  // the same loss's keyframe request: within the cooldown
++  EXPECT_EQ(fec.percent(), 20);
++  fec.frame_lost(now + 300ms);
++  EXPECT_EQ(fec.percent(), 25);
++  for (int k = 2; k < 20; ++k) {
++    fec.frame_lost(now + k * 300ms);
++  }
++  EXPECT_EQ(fec.percent(), controller_t::blind_ceiling_percent);
++  // Each loss holds the percentage up
++  now += 6s;
++  now = stream(fec, now, 9);
++  EXPECT_EQ(fec.percent(), controller_t::blind_ceiling_percent);
++  fec.frame_lost(now);
++  now = stream(fec, now, 9);
++  EXPECT_EQ(fec.percent(), controller_t::blind_ceiling_percent);
++  now = stream(fec, now, 40);
++  EXPECT_EQ(fec.percent(), 20);  // the configured percentage for a minute after the last loss
++  now = stream(fec, now, 40);
++  EXPECT_EQ(fec.percent(), floor_percent);
++}
++
++TEST(PyrovisionAdaptiveFec, SustainedLossIsSizedWithinASecond) {
++  controller_t fec(t0, adaptive());
++  auto now = stream(fec, t0, 75);
++  ASSERT_EQ(fec.percent(), floor_percent);
++  // One packet of every 60-packet block lost and rebuilt (1.6 %): each block's own loss asks for
++  // 3 %, so the sizing alone raises it
++  const auto frame = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / 60));
++  int reached = 0;
++  for (int f = 0; f < 120; ++f) {
++    fec.tick(now);
++    fec.sent(now, 60, parity_packets(60, fec.percent(), 2));
++    fec.reported(now, report_e::recovered, 60, 1, 61);
++    now += frame;
++    if (!reached && fec.percent() > floor_percent) {
++      reached = f + 1;
++    }
++  }
++  EXPECT_GT(reached, 0);
++  EXPECT_LE(reached, 60);  // the last second's estimate, sized four times a second
++  EXPECT_NEAR(fec.loss(), 2.0 / 10.0 / 61.0, 0.0005);  // two lossy seconds in the ten-second window
++  EXPECT_EQ(fec.percent(), fec.sized());
++  EXPECT_LE(expected_failures([] {
++    mix_t mix;
++    mix.add(60, 600);
++    return mix;
++  }(), 10, 1.0 / 61.0, fec.percent(), 2), 1.0);
++}
++
++TEST(PyrovisionAdaptiveFec, TheEstimateCountsDataSentAndTheParitySeen) {
++  controller_t fec(t0, adaptive());
++  fec.sent(t0, 100, 20);
++  fec.sent(t0, 100, 20);
++  // One block rebuilt with 2 lost below its highest (102 packets seen of it)
++  fec.reported(t0, report_e::recovered, 100, 2, 102);
++  // 200 data packets, and the 2 parity seen beyond the data of the reported block
++  EXPECT_NEAR(fec.loss(), 2.0 / 202.0, 1e-12);
++  // The window forgets after ten seconds
++  fec.tick(t0 + 11s);
++  EXPECT_EQ(fec.loss(), 0);
++}
++
++TEST(PyrovisionAdaptiveFec, KeyframeRequestsWithoutLossRaiseNothing) {
++  // The review's tight-link loop: on a clean link at the floor, a decoder's own keyframe request
++  // (or one after the paced sender skipped frames) put the percentage back to 20 and more; on a
++  // link with no room left that pushed the wire past the pace, frames were skipped, the client
++  // asked again, and so on. Without loss in the reports a request now raises nothing.
++  controller_t fec(t0, adaptive());
++  auto now = stream(fec, t0, 75);
++  ASSERT_EQ(fec.percent(), floor_percent);
++  for (int k = 0; k < 120; ++k) {
++    fec.keyframe_requested(now);
++    now = stream(fec, now, 0.5);
++  }
++  EXPECT_EQ(fec.percent(), floor_percent);
++  // and a lost frame the reports show still counts
++  fec.frame_lost(now);
++  EXPECT_EQ(fec.percent(), 20);
++}
++
++TEST(PyrovisionAdaptiveFec, AKeyframeRequestNearFailedFecInTheReportsIsALostFrame) {
++  // FEC failed (a small block given up: too small to size anything itself), then the request (a
++  // frame whose last blocks vanished sends no report of its own)
++  controller_t before(t0, adaptive());
++  auto now = stream(before, t0, 75);
++  before.reported(now, report_e::unrecoverable, 8, 3, 10);
++  EXPECT_EQ(before.percent(), floor_percent);
++  before.keyframe_requested(now + 500ms);
++  EXPECT_EQ(before.percent(), 20);
++  // The request first, the report within a second (the client's report queue drains every 100 ms)
++  controller_t after(t0, adaptive());
++  now = stream(after, t0, 75);
++  after.keyframe_requested(now);
++  EXPECT_EQ(after.percent(), floor_percent);
++  after.reported(now + 300ms, report_e::unrecoverable, 8, 3, 10);
++  EXPECT_EQ(after.percent(), 20);
++  // Further apart: unrelated
++  controller_t apart(t0, adaptive());
++  now = stream(apart, t0, 75);
++  apart.keyframe_requested(now);
++  apart.reported(now + 2s, report_e::unrecoverable, 8, 3, 10);
++  apart.keyframe_requested(now + 4s);
++  EXPECT_EQ(apart.percent(), floor_percent);
++}
++
++TEST(PyrovisionAdaptiveFec, RebuiltPacketsAreNoEvidenceForAKeyframeRequest) {
++  // The round-2 review's ratchet (harness/ratchet.cpp): one packet rebuilt every 2 or 5 s (light
++  // loss the floor's parity covers) and a loss-free keyframe request every second or every 7 s
++  // held the percentage at 25-30 %. A rebuilt block is not FEC failing.
++  for (const int request_every_ms : {1000, 7000}) {
++    for (const int rebuilt_every_ms : {2000, 5000}) {
++      controller_t fec(t0, adaptive());
++      auto now = stream(fec, t0, 75);
++      ASSERT_EQ(fec.percent(), floor_percent);
++      int most = fec.percent();
++      for (int ms = 0; ms < 120000; ms += 100) {
++        now = stream(fec, now, 0.1);
++        if (ms % rebuilt_every_ms == 0) {
++          fec.reported(now, report_e::recovered, 60, 1, 61);
++        }
++        if (ms % request_every_ms == 0) {
++          fec.keyframe_requested(now);
++        }
++        most = std::max(most, fec.percent());
++      }
++      EXPECT_EQ(most, floor_percent) << request_every_ms << ' ' << rebuilt_every_ms;
++    }
++  }
++  // A request storm with FEC really failing still steps to the blind ceiling (as intended)
++  controller_t storm(t0, adaptive());
++  auto now = stream(storm, t0, 75);
++  for (int ms = 0; ms < 5000; ms += 100) {
++    now = stream(storm, now, 0.1);
++    if (ms % 1000 == 0) {
++      storm.reported(now, report_e::unrecoverable, 8, 3, 10);
++    }
++    if (ms % 300 == 0) {
++      storm.keyframe_requested(now);
++    }
++  }
++  EXPECT_EQ(storm.percent(), controller_t::blind_ceiling_percent);
++}
++
++TEST(PyrovisionAdaptiveFec, TheSendersOwnSkipHidesOnlyTheRequestsAfterIt) {
++  // 0042's backlog skip and 0141's refusal leave frames out: the client asks for a keyframe, and
++  // that request is the sender's doing. It reports nothing about a frame it never started, so a
++  // given-up block or a dropped frame reported around a skip is the network's loss and counts
++  // (the round-3 review: hiding them for a second hid every burst behind the skip that followed
++  // it). Reports on a frame the socket refused part of are left out by the caller (stream.cpp,
++  // pyrovision_fec_sent.h).
++  controller_t fec(t0, adaptive());
++  auto now = stream(fec, t0, 75);
++  ASSERT_EQ(fec.percent(), floor_percent);
++  fec.sender_dropped(now);
++  fec.keyframe_requested(now + 30ms);
++  EXPECT_EQ(fec.percent(), floor_percent);  // the request for the skipped frames: nothing
++  fec.reported(now + 100ms, report_e::unrecoverable, 60, 40, 72);  // real loss behind the skip
++  fec.frame_lost(now + 100ms);
++  EXPECT_EQ(fec.percent(), 20);
++  EXPECT_GT(fec.loss(), 0);
++  // A request near that real loss, still within the skip's second: the skip's, nothing more
++  fec.keyframe_requested(now + 300ms);
++  EXPECT_EQ(fec.percent(), 20);
++  // After the second, requests near failed FEC count again
++  fec.reported(now + 2s, report_e::unrecoverable, 8, 3, 10);
++  fec.keyframe_requested(now + 2s + 100ms);
++  EXPECT_EQ(fec.percent(), 25);
++}
++
++TEST(PyrovisionAdaptiveFec, BurstsBehindTheSendersSkipsStillRaise) {
++  // The round-3 review's chain (h/chain.cpp): with the skip hiding a second of reports, bursts
++  // every 0.9 s lost 40.6 frames a minute and every 0.5 s 72.4 (fixed 20 %: 0), the percentage
++  // sitting near the floor. Now the skip changes nothing: the first burst is lost at the floor
++  // and the rest are rebuilt. A session held at the configured percentage loses none, as fixed.
++  for (const double every : {3.0, 0.9, 0.5}) {
++    controller_t plain(t0, adaptive());
++    const int without_skip = burst_episode(plain, every, false);
++    controller_t skipped(t0, adaptive());
++    const int with_skip = burst_episode(skipped, every, true);
++    EXPECT_EQ(with_skip, without_skip) << every;
++    EXPECT_LE(with_skip, 1) << every;
++    EXPECT_GE(skipped.percent(), 20) << every;
++    controller_t held(t0, {mode_e::adaptive, 20, 2});
++    EXPECT_EQ(burst_episode(held, every, true), 0) << every;
++    EXPECT_EQ(held.percent(), 20) << every;
++  }
++}
++
++TEST(PyrovisionAdaptiveFec, AClientThatDoesntAdaptItsBitrateIsHeldAtTheConfiguredPercentage) {
++  // Round-2 and round-3 decisions: without evidence of a tuner, adaptive is fixed exactly: never
++  // more parity (load nobody takes away on a link short of room), never less (frames lost when
++  // loss starts on a link that was clean)
++  settings_t plain {mode_e::adaptive, 20, 2};
++  controller_t fec(t0, plain);
++  EXPECT_FALSE(fec.full_range());
++  EXPECT_EQ(fec.state_name(), "held");
++  auto now = stream(fec, t0, 90);
++  EXPECT_EQ(fec.percent(), 20);  // a clean link: still 20
++  fec.reported(now, report_e::recovered, 60, 12, 72);  // a burst asking 30
++  fec.reported(now, report_e::unrecoverable, 8, 3, 10);
++  fec.frame_lost(now + 1s);
++  fec.keyframe_requested(now + 1s);
++  int least = fec.percent();
++  int most = fec.percent();
++  for (int ms = 0; ms < 30000; ms += 100) {
++    now = stream(fec, now, 0.1);
++    fec.reported(now, report_e::recovered, 60, 6, 66);  // 10 % loss, sized well past 20
++    least = std::min(least, fec.percent());
++    most = std::max(most, fec.percent());
++  }
++  EXPECT_EQ(least, 20);
++  EXPECT_EQ(most, 20);
++  fec.set_room(5);  // a paced link without room: fixed ignores it, and so does a held session
++  now = stream(fec, now, 120);
++  EXPECT_EQ(fec.percent(), 20);
++  fec.set_room(protocol_max_percent);
++  // The evidence mid-stream (the client asked for /api/abr/capabilities): the full range from
++  // the configured percentage
++  fec.set_full_range(true);
++  EXPECT_TRUE(fec.full_range());
++  EXPECT_EQ(fec.state_name(), "adaptive");
++  EXPECT_EQ(fec.percent(), 20);
++  fec.reported(now, report_e::recovered, 60, 12, 72);
++  EXPECT_EQ(fec.percent(), ceiling_percent);
++  now = stream(fec, now, 120);
++  EXPECT_EQ(fec.percent(), floor_percent);  // and the clean-link saving
++  // From the start (a wired link the client announced, or a tuner seen before the first frame)
++  controller_t full(t0, adaptive());
++  now = stream(full, t0, 5);
++  full.reported(now, report_e::recovered, 60, 12, 72);
++  EXPECT_EQ(full.percent(), ceiling_percent);
++}
++
++TEST(PyrovisionAdaptiveFec, AClientWithoutReportsKeepsTheConfiguredPercentage) {
++  // The review's noreport harness: a client that never announced FEC reports sends none, and
++  // nothing it doesn't send can mean a clean link: fec_percentage throughout, whatever happens
++  settings_t settings = adaptive();
++  settings.reports = false;
++  controller_t fec(t0, settings);
++  EXPECT_EQ(fec.mode(), mode_e::fixed);
++  EXPECT_FALSE(fec.full_range());  // a tuner seen changes nothing without reports
++  EXPECT_EQ(fec.state_name(), "fixed");
++  auto now = t0;
++  for (int k = 0; k < 10; ++k) {
++    now = stream(fec, now, 30);
++    fec.keyframe_requested(now);
++    fec.frame_lost(now);
++  }
++  EXPECT_EQ(fec.percent(), 20);
++  // A client that announced them, with the same quiet: down to the floor
++  controller_t reporting(t0, adaptive());
++  stream(reporting, t0, 300);
++  EXPECT_EQ(reporting.percent(), floor_percent);
++}
++
++TEST(PyrovisionAdaptiveFec, APacedLinkWithoutRoomCapsThePercentage) {
++  // 0040: an announced 100 Mbps link paces video at about 86 Mbps of payload. At 75 Mbps of
++  // encoder bitrate the parity has room for 14 %: a burst asking 30 gets 14, and when the room
++  // shrinks (the tuner raised the bitrate) the percentage comes down at once
++  controller_t fec(t0, adaptive());
++  fec.set_room(14);
++  auto now = stream(fec, t0, 1);
++  EXPECT_EQ(fec.percent(), 14);  // the configured 20 doesn't fit either
++  fec.reported(now, report_e::recovered, 60, 12, 72);
++  EXPECT_EQ(fec.percent(), 14);
++  fec.frame_lost(now + 1s);
++  EXPECT_EQ(fec.percent(), 14);
++  fec.set_room(5);
++  stream(fec, now + 1s, 0.1);
++  EXPECT_EQ(fec.percent(), floor_percent);  // never below the floor
++  // Room again: the bursts raise as before
++  fec.set_room(protocol_max_percent);
++  fec.reported(now + 2s, report_e::recovered, 60, 12, 72);
++  EXPECT_EQ(fec.percent(), ceiling_percent);
++}
++
++TEST(PyrovisionAdaptiveFec, ARefusedBlockHidesOnlyItselfAndTheFramesLaterBlocks) {
++  // The round-4 review (refusal2.cpp): leaving out every report on a refused frame hid the
++  // network's loss in the blocks that went out whole before the refused one, and a refusal that
++  // leaves the frame whole for the client hid the next second's requests too
++  const int rebuilt = block0_loss(false, -1, false);
++  const int given_up = block0_loss(true, -1, false);
++  ASSERT_GT(rebuilt, floor_percent);
++  ASSERT_EQ(given_up, 25);  // the burst asks 20, the dropped frame 5 more
++  EXPECT_EQ(block0_loss(false, 1, true), rebuilt);  // block 1's parity refused, the frame whole
++  EXPECT_EQ(block0_loss(false, 1, false), rebuilt);  // block 1 refused: block 0's loss still counts
++  EXPECT_EQ(block0_loss(true, 1, false), given_up);  // was 10
++  EXPECT_EQ(block0_loss(true, 0, false), floor_percent);  // block 0 itself refused: the sender's
++
++  // A report naming the refused block (it never arrived whole) is the sender's
++  refusal_session_t s;
++  s.clean();
++  s.now += 16667us;
++  s.fec.tick(s.now);
++  const int percent = s.fec.percent();
++  const int parity = parity_packets(100, percent, 2);
++  const std::uint32_t n = s.frame++;
++  const auto first = s.send_frame(n);
++  s.refused(n, 1, false);
++  pyrovision_fec_status::report_t r;
++  r.frame = n;
++  r.block = 1;
++  r.blocks = 2;
++  r.data = 100;
++  r.parity = std::uint16_t(parity);
++  r.percentage = std::uint8_t(percent);
++  r.received_data = 40;  // half its data got out before the refusal
++  r.received_parity = 0;
++  r.highest_received = std::uint16_t(first[1] + 39);
++  r.next_contiguous = std::uint16_t(first[1] + 40);
++  r.missing_before_highest = 0;
++  s.now += 40ms;
++  s.report(r);
++  s.fec.keyframe_requested(s.now + 10ms);
++  EXPECT_EQ(s.fec.percent(), floor_percent);
++}
++
++TEST(PyrovisionAdaptiveFec, AKeyframeLostRightAfterARefusalIsAKnownBlindSpot) {
++  // refusal2.cpp's keyframe_block0: the socket refused all of frame N's block 1, the frames
++  // after it were left out, and the recovery keyframe M lost its block 0 whole on the network.
++  // The client's queue still sits at (N, 1), so its report as M's block 1 arrives names the
++  // refused block (with block 0's counts) and its request follows the skip within a second:
++  // nothing says M was lost, and the percentage stays (no worse than fixed: the next loss
++  // counts). Without the refusal the same report is a block lost whole and raises.
++  for (const bool refusal : {false, true}) {
++    refusal_session_t s;
++    s.clean();
++    s.now += 16667us;
++    s.fec.tick(s.now);
++    const int percent = s.fec.percent();
++    const int parity = parity_packets(100, percent, 2);
++    const std::uint32_t n = s.frame++;
++    const auto first = s.send_frame(n);
++    if (refusal) {
++      s.refused(n, 1, false);
++    }
++    s.now += 33ms;
++    s.frame += 1;
++    s.send_frame(s.frame++);  // the keyframe M
++    pyrovision_fec_status::report_t r;
++    r.frame = n;
++    r.block = 1;
++    r.blocks = 2;
++    r.data = 100;
++    r.parity = std::uint16_t(parity);
++    r.percentage = std::uint8_t(percent);
++    r.received_data = 100;
++    r.received_parity = std::uint16_t(parity);
++    r.highest_received = std::uint16_t(first[0] + 100 + parity - 1);
++    r.next_contiguous = std::uint16_t(first[0] + 100 + parity);
++    r.missing_before_highest = 0;
++    s.now += 40ms;
++    s.report(r);
++    s.fec.keyframe_requested(s.now);
++    EXPECT_EQ(s.fec.percent(), refusal ? floor_percent : 20) << refusal;
++  }
++}
+diff --git a/tests/unit/test_pyrovision_adaptive_fec_wiring.py b/tests/unit/test_pyrovision_adaptive_fec_wiring.py
+new file mode 100644
+index 0000000..e2fbba1
+--- /dev/null
++++ b/tests/unit/test_pyrovision_adaptive_fec_wiring.py
+@@ -0,0 +1,179 @@
++#!/usr/bin/env python3
++"""Pyrovision: the FEC percentage follows the client's loss (fec_mode, pyrovision_adaptive_fec.h).
++
++Source checks (the sender, the control stream and the config are not built into a unit test):
++- fec_mode = adaptive | fixed is read with parse_mode (anything else warns and keeps the
++  default, adaptive), documented in docs/configuration.md and named in en.json.
++- Each session's controller starts with the mode, fec_percentage and the client's minimum
++  parity; the sender ticks it and takes its percentage for every H.264/HEVC/AV1 frame (PyroWave
++  keeps its own policy), and tells it every block it sends.
++- The control stream hands it every counted report's meaning, a dropped frame, and every keyframe
++  or reference-invalidation request; not the reports on a frame the PC's own socket refused
++  (more parity wouldn't help that). The sender's own skips (0042's backlog, 0141's refusal and
++  the frames it leaves out) are told to it, which hides only the requests after them.
++- Only a client that adapts its bitrate, or that announced its link on a route it doesn't call
++  wireless (recorded in rtsp.cpp before anything else fills the link), gets the range; the
++  others are held at fec_percentage.
++- /api/stats and the 5 s line show the mode, the percentage and the loss estimate.
++"""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++config = read("src/config.cpp")
++check(re.search(r"0,\s*// packetsize \(0 = off\)\n\s*true,\s*// fec_adaptive \(fec_mode = adaptive\)\n\s*true,\s*// dscp_tagging\n\s*\};", config),
++      "config.cpp: fec_mode defaults to adaptive, in its place in the initializer (before dscp_tagging, as in stream_t)")
++config_h = read("src/config.h")
++check(re.search(r"int packetsize;\n(?:\s*///[^\n]*\n)*\s*bool fec_adaptive;\n(?:\s*\n)?(?:\s*///[^\n]*\n)*\s*bool dscp_tagging;\n\s*\};", config_h),
++      "config.h: stream_t has fec_adaptive after packetsize and before dscp_tagging, as the initializer")
++parse = body(config, 'string_f(vars, "fec_mode", fec_mode);', "bool_f(vars,")
++check("pyrovision_adaptive_fec::parse_mode(fec_mode)" in parse and "stream.fec_adaptive = *mode == pyrovision_adaptive_fec::mode_e::adaptive;" in parse,
++      "config.cpp: fec_mode is read as adaptive or fixed")
++check("BOOST_LOG(warning)" in parse, "config.cpp: anything else warns and keeps the setting")
++docs = read("docs/configuration.md")
++section = body(docs, "### fec_mode", "</table>")
++check("adaptive" in section and "fixed" in section and re.search(r"Default</td>\s*<td colspan=\"2\">@code\{\}\s*adaptive", section),
++      "configuration.md: fec_mode is documented, default adaptive")
++locale = read("src_assets/common/assets/web/public/assets/locale/en.json")
++check('"fec_mode": ' in locale and '"fec_mode_desc": ' in locale, "en.json: fec_mode is named and described")
++
++stream = read("src/stream.cpp")
++alloc = body(stream, "std::shared_ptr<session_t> alloc(", "return session;")
++check(re.search(r"session->fec_adaptive\.start\(std::chrono::steady_clock::now\(\), \{\s*config::stream\.fec_adaptive \? pyrovision_adaptive_fec::mode_e::adaptive : pyrovision_adaptive_fec::mode_e::fixed,\s*config::stream\.fec_percentage,\s*std::max\(config\.minRequiredFecPackets, 0\),", alloc),
++      "stream.cpp: each session's controller starts with fec_mode, fec_percentage and the client's minimum parity")
++sender = body(stream, "void videoSendThread(", "void audioBroadcastThread(")
++pick = body(sender, "auto fecPercentage = pyrowave_session ? 0 : config::stream.fec_percentage;", "constexpr auto MAX_FEC_BLOCKS")
++check("session->fec_adaptive.set_room(fec_room);" in pick and "pyrovision_link_pacing::ceiling_kbps(session->config.monitor.pyrovision_peer_link_bps" in pick
++      and "config::stream.pacing_max_bitrate_kbps > 0" in pick
++      and re.search(r"std::int64_t\(pace_kbps\) \* std::int64_t\(payload_bytes\) \* 100 /\s*\(std::int64_t\(datagram\) \* session->config\.monitor\.bitrate\)", pick),
++      "stream.cpp: on an announced link or under pacing_max_bitrate_kbps the percentage never takes the video, headers included, past the pace")
++check("if (!pyrowave_session) {" in pick and "session->fec_adaptive.tick(std::chrono::steady_clock::now());" in pick
++      and "fecPercentage = session->fec_adaptive.percent();" in pick and "std::lock_guard lg {session->fec_status_mutex};" in pick,
++      "stream.cpp: every H.264/HEVC/AV1 frame takes the controller's percentage, under the lock")
++logged = body(sender, "pyrovision_fec_sent::block_t sent_block;", "platf::send_batch(batch_info)")
++check(re.search(r"if \(!pyrowave_session\) \{\s*session->fec_adaptive\.sent\(std::chrono::steady_clock::now\(\), int\(sent_block\.data\), int\(sent_block\.parity\)\);", logged),
++      "stream.cpp: the controller counts every block sent (not PyroWave's)")
++refusal = body(sender, "session->stats.refused_frames.fetch_add(1, std::memory_order_relaxed);", "std::string_view recovery = ")
++# review round 2: the sender's own drops (0141's refusal, 0042's skipped backlog and the frames
++# left out after a refusal) are told to the controller, which raises nothing for the requests
++# after them; round 3: the refused frame is remembered, so only the reports on it are left out
++# round 4: the refused block is remembered with its frame (the blocks before it went out whole),
++# and a refusal that leaves the frame whole for the client is no skip at all
++check(re.search(r"if \(!e\.frame_survives\) \{\s*session->fec_sent\.refuse\(\(std::uint32_t\) packet->frame_index\(\), \(std::uint8_t\) e\.block\);\s*session->fec_adaptive\.sender_dropped\(now\);\s*\}", refusal)
++      and "fec_adaptive.frame_lost" not in refusal,
++      "stream.cpp: a refused block is remembered as the sender's (unless the frame survives), no reason for more FEC")
++backlog = body(sender, "if (action != pyrovision_link_pacing::backlog_e::send) {", "continue;")
++check("session->fec_adaptive.sender_dropped(packet_pop_timestamp);" in backlog, "stream.cpp: so is 0042's skipped backlog")
++left_out = body(sender, "if (pop.skip) {", "continue;")
++check("session->fec_adaptive.sender_dropped(packet_pop_timestamp);" in left_out, "stream.cpp: and the frames left out after a refusal")
++
++control = body(stream, "void controlBroadcastThread(control_server_t *server) {", "// This thread handles latency-sensitive control messages")
++handler = body(control, "server->map(pyrovision_fec_status::packet_type,", "server->map(packetTypes[")
++check("session->fec_adaptive.reported(now," in handler and "effect.data, effect.lost, effect.observed);" in handler,
++      "stream.cpp: every counted report reaches the controller")
++check(re.search(r"if \(effect\.frame_dropped && !sender_refused\) \{\s*session->fec_adaptive\.frame_lost\(now\);", handler),
++      "stream.cpp: a dropped frame too")
++check("const bool sender_refused = session->fec_sent.refused(effect.frame, effect.block);" in handler
++      and "if (effect.kind != pyrovision_fec_status::effect_t::kind_e::none && !sender_refused) {" in handler,
++      "stream.cpp: except the reports on a frame the PC's socket refused")
++check("sender_dropped" not in handler, "stream.cpp: the reports are never hidden by time")
++idr = body(control, "server->map(packetTypes[IDX_REQUEST_IDR_FRAME]", "server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES]")
++rfi = body(control, "server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES]", "server->map(packetTypes[IDX_INPUT_DATA]")
++for name, part in (("keyframe request", idr), ("reference invalidation", rfi)):
++    # review M1: a request is a lost frame only with loss in the reports around it
++    check("session->fec_adaptive.keyframe_requested(now);" in part and part.find("fec_adaptive.keyframe_requested") < part.find("BITSTREAM_FORMAT"),
++          f"stream.cpp: every {name} reaches the controller, which counts it only with loss in the reports")
++    check("fec_adaptive.frame_lost" not in part, f"stream.cpp: a {name} alone never raises the percentage")
++# review M2: a client that announced no reports keeps fec_percentage
++check("const bool fec_reports = (config.mlFeatureFlags & ML_FF_FEC_STATUS) != 0;" in alloc
++      and re.search(r"std::max\(config\.minRequiredFecPackets, 0\),\s*fec_reports,\s*config\.monitor\.pyrovision_wired_link_announced && config\.monitor\.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT,\s*\}\);", alloc),
++      "stream.cpp: the controller knows whether the client announced FEC reports, and gets the full range for a wired link it announced")
++# round 3 (for N4): the announcement is recorded before anything else fills the link, and only
++# on a route the client doesn't call wireless
++rtsp = read("src/rtsp.cpp")
++announce = body(rtsp, "bool cmd_announce(", "bool cmd_play(")
++wired_line = "config.monitor.pyrovision_wired_link_announced = announced_mbps.has_value() && !config.monitor.pyrovision_client_wireless;"
++at_wired = announce.find(wired_line)
++# round 4 (for N4's rebase, which sets the route's wireless flag here too): the flag is computed
++# after the LAST assignment to pyrovision_client_wireless in the handler, once, from the client's
++# own announcement (announced_mbps), never from the link field something else may fill
++wireless_sets = [m.start() for m in re.finditer(r"pyrovision_client_wireless\s*(?:=|\|=|&=)(?!=)", announce)]
++check(at_wired > 0 and wireless_sets and at_wired > wireless_sets[-1] and announce.count("pyrovision_wired_link_announced") == 1,
++      "rtsp.cpp: a wired link is the client's own announcement on a route it doesn't call wireless, computed after the last wireless assignment")
++check("const auto announced_mbps = pyrovision_link_pacing::announced_link_mbps(ours, alias);" in announce
++      and "pyrovision_peer_link_bps" not in announce[at_wired:at_wired + len(wired_line)],
++      "rtsp.cpp: the wired flag reads the announcement itself, not pyrovision_peer_link_bps")
++check(stream.count("pyrovision_wired_link_announced") == 1, "stream.cpp: the full range reads the wired announcement, not the link field")
++# review round 2: the full range only for a client that adapts its bitrate
++helper = body(stream, "int fec_client_adapts_bitrate(const std::string &client_uuid) {", "std::vector<session_info_t> get_all_session_info() {")
++check("if (client_uuid.empty()) {\n      return 0;" in helper and "session->device_uuid != client_uuid" in helper
++      and "std::lock_guard fec_lg {session->fec_status_mutex};" in helper and "session->fec_adaptive.set_full_range(true);" in helper,
++      "stream.cpp: a client's sessions get the full range under the lock, matched by its uuid")
++check("session->video.peer.port() != 0 ? session->video.peer.address().to_string()" in helper and "ceiling_percent" not in helper,
++      "stream.cpp: the log reads the peer as get_all_session_info does, and names the session's own range")
++nvhttp = read("src/nvhttp.cpp")
++for name, start, end in (("GET /api/abr/capabilities", "void getAbrCapabilities(resp_https_t response, req_https_t request) {", "struct pyrowave_probe_state_t"),
++                         ("GET/POST /bitrate", "void setBitrate(resp_https_t response, req_https_t request) {", "void getAbrCapabilities(")):
++    part = body(nvhttp, start, end)
++    at = part.find("stream::fec_client_adapts_bitrate(verified_client->uuid);")
++    check(at > part.find("has_client_perm(verified_client, PERM::_allow_view)") > 0,
++          f"nvhttp.cpp: {name} from a permitted client gives its streams the full range")
++pacing_test = read("tests/unit/test_video_pacing_integration.cpp.in")
++abr_section = body(stream, "  int set_bitrate_for_sessions(", "\n  static const char *state_name")
++check("fec_client_adapts_bitrate" not in abr_section and "fec_client_adapts_bitrate" not in body(stream, "static video_pacing_reservation_t pacing_reservation_for_config(", "  int set_bitrate_for_sessions("),
++      "stream.cpp: the helper stays out of the code the video pacing test extracts")
++header = read("src/pyrovision_adaptive_fec.h")
++check(re.search(r"if \(!settings\.reports\) \{\s*settings_\.mode = mode_e::fixed;", header), "pyrovision_adaptive_fec.h: without reports, fixed")
++check("inline constexpr int ceiling_percent = 30;" in header, "pyrovision_adaptive_fec.h: the ceiling is 30 (the wire at most about 1.04x the client's ask)")
++# round 3: a session without a tuner is held at fec_percentage, as fixed; the sender's skips hide
++# only requests
++check("return full_range_ ? std::max(floor_, std::min(ceiling_, room_)) : configured_;" in header
++      and "return full_range_ ? floor_ : configured_;" in header,
++      "pyrovision_adaptive_fec.h: without the full range, floor and top are fec_percentage")
++reported = body(header, "void reported(const clock::time_point now, const report_e kind,", "void frame_lost(")
++lost_frame = body(header, "void frame_lost(const clock::time_point now) {", "void set_room(")
++check("sender_dropped_recently" not in reported and "sender_dropped_recently" not in lost_frame,
++      "pyrovision_adaptive_fec.h: reports and dropped frames are never hidden by the sender's skips")
++# optional review item: a client flooding reports gets 64 per 100 ms handled
++flood = body(handler, "constexpr std::uint32_t fec_reports_per_100ms = 64;", "pyrovision_fec_status::error_e error")
++check("session->fec_reports_throttled.fetch_add(1, std::memory_order_relaxed);\n        return;" in flood,
++      "stream.cpp: reports past 64 in 100 ms are dropped unread and counted")
++
++info = body(stream, "std::vector<session_info_t> get_all_session_info() {", "return result;")
++check("info.fec_percent = session->fec_adaptive.percent();" in info and "info.fec_loss_estimate = session->fec_adaptive.loss();" in info,
++      "stream.cpp: the session info carries the percentage and the loss estimate")
++check("info.fec_mode = std::string(session->fec_adaptive.state_name());" in info,
++      "stream.cpp: /api/stats says adaptive, held or fixed, as the 5 s line")
++api = read("src/confighttp_pyrovision.cpp")
++stats = body(api, "void getStats(", "void getPendingPairings(")
++for key in ("mode", "percent", "loss_estimate", "throttled", "full_range"):
++    check(f'fec["{key}"] = ' in stats, f"confighttp_pyrovision.cpp: /api/stats gives fec.{key}")
++identity = body(stream, "static pyrovision_stream_timings::stream_t stream_timing_identity(", "return stream;")
++check("stream.fec_percent = session.fec_adaptive.percent();" in identity and "stream.fec_loss = session.fec_adaptive.loss();" in identity
++      and "stream.fec_mode = session.fec_adaptive.state_name();" in identity,
++      "stream.cpp: the 5 s line shows the percentage, adaptive, held or fixed, and the loss estimate")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+diff --git a/tests/unit/test_pyrovision_fec_status.cpp b/tests/unit/test_pyrovision_fec_status.cpp
+index 4c52531..91b3ac8 100644
+--- a/tests/unit/test_pyrovision_fec_status.cpp
++++ b/tests/unit/test_pyrovision_fec_status.cpp
+@@ -610,6 +610,26 @@ TEST(PyrovisionFecPlacement, ABlocksOwnReportIsPlacedAndTellsWhatItSaw) {
+   EXPECT_EQ(tracker.add(queue.payload(), nullptr, &log, &effect), result_e::duplicate);
+   EXPECT_EQ(effect.kind, effect_t::kind_e::none);
+   EXPECT_FALSE(effect.frame_dropped);
++  EXPECT_EQ(effect.frame, queue.frame);  // the frame and block it names, for the refused-block check
++  EXPECT_EQ(effect.block, 0);
++}
++
++TEST(PyrovisionFecPlacement, TheLogRemembersTheFramesTheSocketRefused) {
++  // 0141: the reports naming a frame's refused block, or a later block of it, are the sender's
++  // doing; the blocks before it went out whole. The log keeps the last refused_capacity
++  pyrovision_fec_sent::log_t log;
++  EXPECT_FALSE(log.refused(0, 0));
++  log.refuse(7, 1);
++  EXPECT_FALSE(log.refused(7, 0));  // went out whole before the refusal
++  EXPECT_TRUE(log.refused(7, 1));
++  EXPECT_TRUE(log.refused(7, 3));
++  EXPECT_FALSE(log.refused(8, 1));
++  for (std::uint32_t frame = 100; frame < 100 + pyrovision_fec_sent::log_t::refused_capacity; ++frame) {
++    log.refuse(frame, 0);
++  }
++  EXPECT_FALSE(log.refused(7, 1));  // fell out
++  EXPECT_TRUE(log.refused(100, 0));
++  EXPECT_TRUE(log.refused(100 + pyrovision_fec_sent::log_t::refused_capacity - 1, 2));
+ }
+ 
+ TEST(PyrovisionFecPlacement, AnotherBlocksCountsNameABlockThatNeverArrived) {
+diff --git a/tests/unit/test_pyrovision_stream_timings.cpp b/tests/unit/test_pyrovision_stream_timings.cpp
+index b7387f6..10e58f6 100644
+--- a/tests/unit/test_pyrovision_stream_timings.cpp
++++ b/tests/unit/test_pyrovision_stream_timings.cpp
+@@ -275,6 +275,15 @@ TEST(PyrovisionStreamTimings, TheLinkAndFramesPastFullFecEndTheLine) {
+   after.fec_frames_without = 1;
+   const auto line = window.line(t0 + 5s, stream, after);
+   EXPECT_TRUE(line.ends_with("frames lost 0; link not proven clean, frames past full FEC 3 (1 without parity)")) << line;
++  // With adaptive FEC (pyrovision_adaptive_fec.h) the percentage and the loss estimate first
++  stream.fec_percent = 14;
++  stream.fec_mode = "adaptive";
++  stream.fec_loss = 0.0123;
++  window.start(t0, {});
++  const auto adaptive = window.line(t0 + 5s, stream, after);
++  EXPECT_TRUE(adaptive.ends_with("frames lost 0; FEC 14% adaptive, loss 1.23%; link not proven clean, frames past full FEC 3 (1 without parity)"))
++    << adaptive;
++  stream.fec_mode = {};
+   stream.link_clean = true;
+   const auto next = window.line(t0 + 10s, stream, after);
+   EXPECT_TRUE(next.ends_with("frames lost 0; link proven clean, frames past full FEC 0 (0 without parity)")) << next;
+-- 
+2.56.0
+

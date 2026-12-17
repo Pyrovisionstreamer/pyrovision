@@ -1,0 +1,257 @@
+From 1b7ca8ec03ca6f22640962f7b740d32a82a8a02d Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 03:56:52 +0000
+Subject: [PATCH] packaging: a refusal's reason on the setup's error page, and
+ in a log with /qn
+
+VM 0021 #8 (D7/H2): when ProgramData\Pyrovision (or its InstallerCache) belongs to another account
+or is a link, the setup refused correctly, but the window said only "Setup couldn't finish ...
+(code 1603)" (the reason was in Save report alone), and PyrovisionSetup.exe /qn left no log.
+
+EnsureAdminOwnedDirectory's refusals are SetupRefusedExceptions; the payload's failure results
+carry the message as Refusal (through the elevated child's result file too), and the error page
+shows it: "C:\ProgramData\Pyrovision belongs to another account. Delete it, then run the setup
+again (code 1603)." A quiet run the user started that failed before Windows Installer wrote a log
+writes %TEMP%\vibeshine_setup_<time>.log with the reason (the uninstall's log cleanup already
+covers vibeshine_*.log naming Pyrovision).
+---
+ .../bootstrapper/VibeshineInstaller.cs        | 77 +++++++++++++++++--
+ tests/unit/test_windows_installer_policy.py   | 13 ++++
+ 2 files changed, 83 insertions(+), 7 deletions(-)
+
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index cd95dab..e19b799 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -93,6 +93,10 @@ namespace VibepolloInstaller {
+       if (!parsed.ShowUi) {
+         var cliResult = InstallerRunner.RunCli(parsed);
+         InstallerRunner.TryWriteInternalInstallResult(parsed.InternalInstallResultPath, cliResult);
++        if (string.IsNullOrWhiteSpace(parsed.InternalInstallResultPath)) {
++          // The process the user started (an elevated child reports to it instead)
++          InstallerRunner.TryWriteQuietFailureLog(cliResult);
++        }
+         if (!string.IsNullOrWhiteSpace(cliResult.Message)) {
+           Console.WriteLine(cliResult.Message);
+         }
+@@ -1295,8 +1299,10 @@ namespace VibepolloInstaller {
+           ExitCode = 1,
+           Message = _lastFailureDetail
+         };
++        var refusal = InstallerRunner.RefusalOf(failure);
+         ShowErrorPage(uninstall ? "Uninstall couldn't finish" : "Setup couldn't finish",
+-          "Setup stopped unexpectedly. Save the report and send it to us.", false, true, true, null, null);
++          refusal == null ? "Setup stopped unexpectedly. Save the report and send it to us." : DescribeRefusal(refusal, 1),
++          false, true, true, null, null);
+         return;
+       }
+ 
+@@ -1334,7 +1340,7 @@ namespace VibepolloInstaller {
+       var started = result.ExitCode != 1223 && result.ExitCode != 1618 && result.ExitCode != 1602;
+       ShowErrorPage(
+         uninstall ? "Uninstall couldn't finish" : "Setup couldn't finish",
+-        DescribeFailure(result.ExitCode, uninstall),
++        string.IsNullOrWhiteSpace(result.Refusal) ? DescribeFailure(result.ExitCode, uninstall) : DescribeRefusal(result.Refusal, result.ExitCode),
+         !uninstall && (!started || _installedProduct == null),
+         true,
+         true,
+@@ -1342,6 +1348,11 @@ namespace VibepolloInstaller {
+         null);
+     }
+ 
++    // A refusal's line: what is in the way and what to do, then the code.
++    private static string DescribeRefusal(string refusal, int exitCode) {
++      return refusal.Trim().TrimEnd('.') + " (code " + exitCode + ").";
++    }
++
+     // The error line for an exit code (voice.md: what happened, what to do, then the code).
+     private static string DescribeFailure(int exitCode, bool uninstall) {
+       switch (exitCode) {
+@@ -3088,11 +3099,19 @@ namespace VibepolloInstaller {
+     }
+   }
+ 
++  // Pyrovision: a refusal the user can act on (a folder in the way, VM 0021 D7/H2): its message
++  // is shown on the error page as it is, and logged with /qn, not only in the report.
++  internal sealed class SetupRefusedException : InvalidOperationException {
++    public SetupRefusedException(string message) : base(message) { }
++  }
++
+   internal sealed class InstallerResult {
+     public InstallerOperation Operation { get; set; }
+     public int ExitCode { get; set; }
+     public string Message { get; set; }
+     public string UserDetail { get; set; }
++    // A SetupRefusedException's message: what is in the way and what to do (the error page's line)
++    public string Refusal { get; set; }
+     public string LogPath { get; set; }
+     public List<string> ComponentFailures { get; set; }
+     public string ProductCode { get; set; }
+@@ -3113,6 +3132,7 @@ namespace VibepolloInstaller {
+     public int ExitCode { get; set; }
+     public string Message { get; set; }
+     public string UserDetail { get; set; }
++    public string Refusal { get; set; }
+     public string LogPath { get; set; }
+     public List<string> ComponentFailures { get; set; }
+     public bool InstallDeferredForRestart { get; set; }
+@@ -4775,7 +4795,8 @@ namespace VibepolloInstaller {
+         return new InstallerResult {
+           Operation = InstallerOperation.Install,
+           ExitCode = 1603,
+-          Message = "The installer could not resolve a valid MSI payload: " + ex.Message
++          Message = "The installer could not resolve a valid MSI payload: " + ex.Message,
++          Refusal = RefusalOf(ex)
+         };
+       }
+       var recoveryDetails = new List<string>();
+@@ -4856,6 +4877,7 @@ namespace VibepolloInstaller {
+             Operation = InstallerOperation.Install,
+             ExitCode = 1603,
+             Message = "The installer could not extract a fresh MSI payload: " + ex.Message,
++            Refusal = RefusalOf(ex),
+             LogPath = initialLogPath
+           };
+           AppendRecoveryDetails(refreshFailure, recoveryDetails);
+@@ -6716,7 +6738,8 @@ namespace VibepolloInstaller {
+             ? InstallerOperation.Uninstall
+             : InstallerOperation.Install,
+           ExitCode = 1603,
+-          Message = "The installer could not resolve a valid MSI payload: " + ex.Message
++          Message = "The installer could not resolve a valid MSI payload: " + ex.Message,
++          Refusal = RefusalOf(ex)
+         };
+       }
+ 
+@@ -8246,11 +8269,11 @@ namespace VibepolloInstaller {
+         info.Refresh();
+       }
+       if ((info.Attributes & FileAttributes.ReparsePoint) != 0) {
+-        throw new InvalidOperationException(path + " is a link, not a folder. Delete it, then run the setup again.");
++        throw new SetupRefusedException(path + " is a link, not a folder. Delete it, then run the setup again.");
+       }
+       var owner = info.GetAccessControl(AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+       if (owner == null || !(owner.IsWellKnown(WellKnownSidType.LocalSystemSid) || owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid))) {
+-        throw new InvalidOperationException(path + " belongs to another account. Delete it, then run the setup again.");
++        throw new SetupRefusedException(path + " belongs to another account. Delete it, then run the setup again.");
+       }
+       info.SetAccessControl(BuildInstallerRecoveryDirectorySecurity());
+     }
+@@ -9716,6 +9739,40 @@ namespace VibepolloInstaller {
+       return LooksLikeSwitch(candidate) ? null : candidate;
+     }
+ 
++    // The message of a SetupRefusedException in an exception's chain; null when there is none.
++    internal static string RefusalOf(Exception ex) {
++      for (var current = ex; current != null; current = current.InnerException) {
++        if (current is SetupRefusedException) {
++          return current.Message;
++        }
++      }
++      return null;
++    }
++
++    // Pyrovision: a quiet run (/qn) that failed before Windows Installer wrote a log of its own (a
++    // refusal, a payload that couldn't be read) leaves its message in %TEMP%\vibeshine_setup_<time>.log
++    // (VM 0021 D7: nothing was logged anywhere). The uninstall's log cleanup knows the vibeshine_ names.
++    internal static string TryWriteQuietFailureLog(InstallerResult result) {
++      // A refusal is always written: an unelevated run's LogPath is only the newest vibeshine_cli*.log
++      // in %TEMP%, which may be an earlier run's
++      if (result == null || result.Succeeded || string.IsNullOrWhiteSpace(result.Message)
++          || (string.IsNullOrWhiteSpace(result.Refusal)
++              && !string.IsNullOrWhiteSpace(result.LogPath) && File.Exists(result.LogPath))) {
++        return null;
++      }
++      try {
++        var path = BuildLogPath("setup");
++        File.WriteAllLines(path, new[] {
++          "Pyrovision setup " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + ": exit code " + result.ExitCode,
++          string.IsNullOrWhiteSpace(result.Refusal) ? result.Message : result.Refusal,
++          string.IsNullOrWhiteSpace(result.Refusal) ? string.Empty : result.Message
++        }, Encoding.UTF8);
++        return path;
++      } catch {
++        return null;
++      }
++    }
++
+     private static string BuildLogPath(string phase) {
+       var timestamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
+       return Path.Combine(Path.GetTempPath(), "vibeshine_" + phase + "_" + timestamp + ".log");
+@@ -9928,7 +9985,8 @@ namespace VibepolloInstaller {
+           return new InstallerResult {
+             Operation = InstallerOperation.Install,
+             ExitCode = 1603,
+-            Message = "The installer could not resolve a valid MSI payload: " + ex.Message
++            Message = "The installer could not resolve a valid MSI payload: " + ex.Message,
++            Refusal = RefusalOf(ex)
+           };
+         }
+       }
+@@ -9975,6 +10033,7 @@ namespace VibepolloInstaller {
+             ? BuildResultMessage("Install", exitCode, installLogPath)
+             : snapshot.Message,
+         UserDetail = snapshot == null ? string.Empty : snapshot.UserDetail,
++        Refusal = snapshot == null ? null : snapshot.Refusal,
+         LogPath = installLogPath,
+         ComponentFailures = snapshot == null ? new List<string>() : (snapshot.ComponentFailures ?? new List<string>()),
+         InstallDeferredForRestart = snapshot != null && snapshot.InstallDeferredForRestart
+@@ -10033,6 +10092,7 @@ namespace VibepolloInstaller {
+         ExitCode = exitCode,
+         Message = resultMessage,
+         UserDetail = snapshot == null ? string.Empty : snapshot.UserDetail,
++        Refusal = snapshot == null ? null : snapshot.Refusal,
+         LogPath = cliLogPath,
+         ComponentFailures = snapshot == null ? componentWarnings : (snapshot.ComponentFailures ?? new List<string>()),
+         InstallDeferredForRestart = installDeferred
+@@ -10072,6 +10132,7 @@ namespace VibepolloInstaller {
+           ? BuildResultMessage("Uninstall", exitCode, uninstallLogPath)
+           : snapshot.Message,
+         UserDetail = snapshot == null ? string.Empty : snapshot.UserDetail,
++        Refusal = snapshot == null ? null : snapshot.Refusal,
+         LogPath = uninstallLogPath,
+         ComponentFailures = snapshot == null ? new List<string>() : (snapshot.ComponentFailures ?? new List<string>()),
+         Leftovers = snapshot == null ? new List<LeftoverItem>() : (snapshot.Leftovers ?? new List<LeftoverItem>())
+@@ -10106,6 +10167,7 @@ namespace VibepolloInstaller {
+           "ExitCode=" + result.ExitCode,
+           "MessageB64=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(result.Message ?? string.Empty)),
+           "UserDetailB64=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(result.UserDetail ?? string.Empty)),
++          "RefusalB64=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(result.Refusal ?? string.Empty)),
+           "LogPathB64=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(result.LogPath ?? string.Empty)),
+           "ComponentFailuresB64=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(failures)),
+           "LeftoversB64=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join("\n",
+@@ -10161,6 +10223,7 @@ namespace VibepolloInstaller {
+           ExitCode = parsedExitCode,
+           Message = DecodeBase64Utf8(map, "MessageB64"),
+           UserDetail = DecodeBase64Utf8(map, "UserDetailB64"),
++          Refusal = DecodeBase64Utf8(map, "RefusalB64"),
+           LogPath = DecodeBase64Utf8(map, "LogPathB64"),
+           ComponentFailures = failures,
+           InstallDeferredForRestart =
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index 673e2fa..644d7d9 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -691,6 +691,19 @@ def setup_exe():
+           and "others.AddRange(cacheStrangers);" in leftovers,
+           "the done screen lists kept cache strangers as files Pyrovision didn't make, not as a failed removal")
+     check("PYROVISION_PREVIOUS_INSTALL" not in cs, "no command-line claim property")
++    # VM 0021 #8: a refusal's reason on the error page, and a log with /qn
++    ensure = method(cs, "EnsureAdminOwnedDirectory")
++    check(ensure.count("throw new SetupRefusedException(") == 2 and "throw new InvalidOperationException(" not in ensure,
++          "the cache folder's refusals are SetupRefusedExceptions")
++    check(cs.count("Refusal = RefusalOf(ex)") == 4 and '"RefusalB64="' in cs and 'Refusal = DecodeBase64Utf8(map, "RefusalB64")' in cs
++          and cs.count("Refusal = snapshot == null ? null : snapshot.Refusal,") == 3,
++          "the refusal reaches the window through the elevated child's result")
++    check("string.IsNullOrWhiteSpace(result.Refusal) ? DescribeFailure(result.ExitCode, uninstall) : DescribeRefusal(result.Refusal, result.ExitCode)" in cs,
++          "the error page shows the refusal's reason, not only a code")
++    check(re.search(r"if \(string\.IsNullOrWhiteSpace\(parsed\.InternalInstallResultPath\)\) \{.*?InstallerRunner\.TryWriteQuietFailureLog\(cliResult\);", cs, re.S) is not None
++          and 'BuildLogPath("setup")' in method(cs, "TryWriteQuietFailureLog")
++          and "(string.IsNullOrWhiteSpace(result.Refusal)\n              && !string.IsNullOrWhiteSpace(result.LogPath)" in method(cs, "TryWriteQuietFailureLog"),
++          "a quiet run that failed before the MSI's log leaves its reason in %TEMP%")
+     owned = method(cs, "EmbeddedMsiCacheOwnedParents")
+     check("PathIsUnderDirectory(current, programData)" in owned and "!string.Equals(parent.TrimEnd(Path.DirectorySeparatorChar), top" in owned
+           and "TryDeleteEmptyParents" not in cs, "the cache cleanup never walks up to %TEMP% or ProgramData")
+-- 
+2.56.0
+

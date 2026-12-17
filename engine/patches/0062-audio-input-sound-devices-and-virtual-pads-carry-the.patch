@@ -1,0 +1,218 @@
+From 645932b3e6a54fea3c1b760c07d7cf0576379ed8 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sat, 07 Nov 2026 01:34:51 +0000
+Subject: [PATCH 62/62] audio, input: sound devices and virtual pads carry the
+ product's name
+
+The sinks show up in the desktop's sound settings as pyrovision-stereo, -surround51 and
+-surround71, and the sound server lists the engine as pyrovision. A default sink under the old name
+still counts as the stream's for one release: a crashed older engine's leftover must not be taken
+for the user's speakers (is_stream_sink).
+
+The virtual pads change their first word only, so "X-Box One (virtual) pad" and the rest stay as
+they were; they already carried names nothing else knows, and SDL and the kernel go by their ids.
+The udev rules ship with the package and match these names.
+---
+ src/audio.cpp                                 | 13 +++++++----
+ src/platform/linux/audio.cpp                  | 22 +++++++++----------
+ .../linux/input/inputtino_gamepad.cpp         |  8 +++----
+ tests/unit/test_audio.cpp                     | 14 ++++++------
+ 4 files changed, 31 insertions(+), 26 deletions(-)
+
+diff --git a/src/audio.cpp b/src/audio.cpp
+index cdd153e..449a5bb 100644
+--- a/src/audio.cpp
++++ b/src/audio.cpp
+@@ -52,13 +52,18 @@ namespace audio {
+   /// set by that thread right before its reference goes, read by stop_audio_control on it)
+   static thread_local audio::end_e releasing_end = audio::end_e::unknown;
+ 
++  /// A sink of the stream's, under this name or the one an older engine that crashed left behind
++  static bool is_stream_sink(const std::string &sink) {
++    return sink.rfind("pyrovision-", 0) == 0 || sink.rfind("sink-sunshine", 0) == 0;
++  }
++
+   /// 0045: where the desk's output is kept while the stream sink is the default (crash recovery)
+   static std::filesystem::path desk_sink_file() {
+     return platf::appdata() / "pyrovision_desk_sink";
+   }
+ 
+   static void save_desk_sink(const std::string &sink) {
+-    if (sink.empty() || sink.rfind("sink-sunshine", 0) == 0) {
++    if (sink.empty() || is_stream_sink(sink)) {
+       return;
+     }
+     // 0046: written whole or not at all (temp file, then rename)
+@@ -221,7 +226,7 @@ namespace audio {
+     // 0045: unless the default was changed meanwhile (the user picked their speakers during
+     // the grace): then this stream sets it again
+     auto current = ctx.control ? ctx.control->sink_info() : std::nullopt;
+-    const bool still_ours = current && current->host.rfind("sink-sunshine", 0) == 0;
++    const bool still_ours = current && is_stream_sink(current->host);
+     ctx.sink_flag->store(still_ours, std::memory_order_release);
+     if (current && !still_ours && !current->host.empty()) {
+       ctx.sink.host = current->host;  // 0046: the user's new choice is what comes back later
+@@ -577,7 +582,7 @@ namespace audio {
+       std::getline(in, target);
+     }
+     const auto current = pactl_line("timeout 3 pactl get-default-sink 2>/dev/null");
+-    if (current.rfind("sink-sunshine", 0) != 0) {
++    if (!is_stream_sink(current)) {
+       forget_desk_sink();  // the desk has its own output: nothing left over
+       return;
+     }
+@@ -586,7 +591,7 @@ namespace audio {
+     }
+     if (target.empty()) {
+       // the first sink that isn't one of ours
+-      target = pactl_line("timeout 3 pactl list short sinks 2>/dev/null | awk '$2 !~ /^sink-sunshine/ {print $2; exit}'");
++      target = pactl_line("timeout 3 pactl list short sinks 2>/dev/null | awk '$2 !~ /^(pyrovision-|sink-sunshine)/ {print $2; exit}'");
+     }
+     if (target.empty() || target.find_first_of("'\"\\$`;|&<>") != std::string::npos) {
+       BOOST_LOG(warning) << "The desk's default output is still the stream's ["sv << current << "], and no output to restore was found"sv;
+diff --git a/src/platform/linux/audio.cpp b/src/platform/linux/audio.cpp
+index 81b2d5e..fb2638e 100644
+--- a/src/platform/linux/audio.cpp
++++ b/src/platform/linux/audio.cpp
+@@ -276,19 +276,19 @@ namespace platf {
+         sink_t sink;
+         sink.host = trim_session_output(default_sink.stdout_text);
+         const bool stereo = ensure_null_sink(
+-          "sink-sunshine-stereo", speaker::map_stereo, sizeof(speaker::map_stereo), index_.stereo
++          "pyrovision-stereo", speaker::map_stereo, sizeof(speaker::map_stereo), index_.stereo
+         );
+         const bool surround51 = ensure_null_sink(
+-          "sink-sunshine-surround51", speaker::map_surround51, sizeof(speaker::map_surround51), index_.surround51
++          "pyrovision-surround51", speaker::map_surround51, sizeof(speaker::map_surround51), index_.surround51
+         );
+         const bool surround71 = ensure_null_sink(
+-          "sink-sunshine-surround71", speaker::map_surround71, sizeof(speaker::map_surround71), index_.surround71
++          "pyrovision-surround71", speaker::map_surround71, sizeof(speaker::map_surround71), index_.surround71
+         );
+         if (stereo && surround51 && surround71) {
+           sink.null = sink_t::null_t {
+-            "sink-sunshine-stereo",
+-            "sink-sunshine-surround51",
+-            "sink-sunshine-surround71",
++            "pyrovision-stereo",
++            "pyrovision-surround51",
++            "pyrovision-surround71",
+           };
+         }
+         return sink;
+@@ -370,7 +370,7 @@ namespace platf {
+     int status;
+ 
+     mic->mic.reset(
+-      pa_simple_new(nullptr, "sunshine", pa_stream_direction_t::PA_STREAM_RECORD, source_name.c_str(), "sunshine-record", &ss, &pa_map, &pa_attr, &status)
++      pa_simple_new(nullptr, "pyrovision", pa_stream_direction_t::PA_STREAM_RECORD, source_name.c_str(), "pyrovision-record", &ss, &pa_map, &pa_attr, &status)
+     );
+ 
+     if (!mic->mic) {
+@@ -481,7 +481,7 @@ namespace platf {
+       int init() {
+         events = std::make_unique<safe::event_t<ctx_event_e>>();
+         loop.reset(pa_mainloop_new());
+-        ctx.reset(pa_context_new(pa_mainloop_get_api(loop.get()), "sunshine"));
++        ctx.reset(pa_context_new(pa_mainloop_get_api(loop.get()), "pyrovision"));
+ 
+         events_cb = std::make_unique<std::function<void(ctx_t::pointer)>>([this](ctx_t::pointer ctx) {
+           switch (pa_context_get_state(ctx)) {
+@@ -574,9 +574,9 @@ namespace platf {
+       }
+ 
+       std::optional<sink_t> sink_info() override {
+-        constexpr auto stereo = "sink-sunshine-stereo";
+-        constexpr auto surround51 = "sink-sunshine-surround51";
+-        constexpr auto surround71 = "sink-sunshine-surround71";
++        constexpr auto stereo = "pyrovision-stereo";
++        constexpr auto surround51 = "pyrovision-surround51";
++        constexpr auto surround71 = "pyrovision-surround71";
+ 
+         auto alarm = safe::make_alarm<int>();
+ 
+diff --git a/src/platform/linux/input/inputtino_gamepad.cpp b/src/platform/linux/input/inputtino_gamepad.cpp
+index f2d18c4..c118010 100644
+--- a/src/platform/linux/input/inputtino_gamepad.cpp
++++ b/src/platform/linux/input/inputtino_gamepad.cpp
+@@ -29,7 +29,7 @@ namespace platf::gamepad {
+   };
+ 
+   auto create_xbox_one() {
+-    return inputtino::XboxOneJoypad::create({.name = inputtino_name_for_seat("Apollo X-Box One (virtual) pad"sv),
++    return inputtino::XboxOneJoypad::create({.name = inputtino_name_for_seat("Pyrovision X-Box One (virtual) pad"sv),
+                                              // https://github.com/torvalds/linux/blob/master/drivers/input/joystick/xpad.c#L147
+                                              .vendor_id = 0x045E,
+                                              .product_id = 0x02EA,
+@@ -37,7 +37,7 @@ namespace platf::gamepad {
+   }
+ 
+   auto create_switch() {
+-    return inputtino::SwitchJoypad::create({.name = inputtino_name_for_seat("Apollo Nintendo (virtual) pad"sv),
++    return inputtino::SwitchJoypad::create({.name = inputtino_name_for_seat("Pyrovision Nintendo (virtual) pad"sv),
+                                             // https://github.com/torvalds/linux/blob/master/drivers/hid/hid-ids.h#L981
+                                             .vendor_id = 0x057e,
+                                             .product_id = 0x2009,
+@@ -51,7 +51,7 @@ namespace platf::gamepad {
+     }
+ 
+     return ds4_joypad_t::create({
+-      .name = inputtino_name_for_seat("Vibepollo PS4 (virtual) pad"sv),
++      .name = inputtino_name_for_seat("Pyrovision PS4 (virtual) pad"sv),
+       .vendor_id = 0x054C,
+       .product_id = 0x05C4,
+       .version = 0x0100,
+@@ -67,7 +67,7 @@ namespace platf::gamepad {
+       device_mac = std::format("02:00:00:00:00:{:02x}", globalIndex);
+     }
+ 
+-    return inputtino::PS5Joypad::create({.name = inputtino_name_for_seat("Apollo PS5 (virtual) pad"sv), .vendor_id = 0x054C, .product_id = 0x0CE6, .version = 0x8111, .device_phys = device_mac, .device_uniq = device_mac});
++    return inputtino::PS5Joypad::create({.name = inputtino_name_for_seat("Pyrovision PS5 (virtual) pad"sv), .vendor_id = 0x054C, .product_id = 0x0CE6, .version = 0x8111, .device_phys = device_mac, .device_uniq = device_mac});
+   }
+ 
+   int alloc(input_raw_t *raw, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
+diff --git a/tests/unit/test_audio.cpp b/tests/unit/test_audio.cpp
+index 3ee83d2..cc3bde8 100644
+--- a/tests/unit/test_audio.cpp
++++ b/tests/unit/test_audio.cpp
+@@ -157,30 +157,30 @@ TEST(AudioSinkPolicy, PreservesPriorityAndEmptyFallbacks) {
+ TEST(AudioSinkPolicy, ManagedVirtualSinkOverridesHostAudioRequest) {
+   const sink_catalog_t sinks {
+     "host",
+-    "sink-sunshine-stereo",
+-    "sink-sunshine-surround51",
+-    "sink-sunshine-surround71"
++    "pyrovision-stereo",
++    "pyrovision-surround51",
++    "pyrovision-surround71"
+   };
+ 
+   EXPECT_EQ(
+     select_stream_sink(
+       sinks,
+       "host",
+-      "sink-sunshine-stereo",
++      "pyrovision-stereo",
+       2,
+       true
+     ),
+-    "sink-sunshine-stereo"
++    "pyrovision-stereo"
+   );
+   EXPECT_EQ(
+     select_stream_sink(
+       sinks,
+       "host",
+-      "sink-sunshine-stereo",
++      "pyrovision-stereo",
+       6,
+       true
+     ),
+-    "sink-sunshine-surround51"
++    "pyrovision-surround51"
+   );
+ }
+ 
+-- 
+2.56.0
+

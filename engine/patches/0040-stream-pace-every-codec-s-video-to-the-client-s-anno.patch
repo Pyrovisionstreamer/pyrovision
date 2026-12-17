@@ -1,0 +1,527 @@
+From 84ec3ebb8c0fca54586edea27bd23eb695028690 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 02 Nov 2026 00:33:17 +0000
+Subject: [PATCH 40/42] stream: pace every codec's video to the client's
+ announced link
+
+Pyrovision. H.264/HEVC/AV1 frames left the host in 64 KiB batches at about 800 Mbps
+(stream.cpp's ratecontrol for a client that announces nothing: 80% of gigabit, in 1 ms
+groups). Only PyroWave paced to the receiver (pyrowaveLinkMbps, the routed link; 0002's
+PYROVISION_PEER_LINK_MBPS stands in for it), and only inside the pyrowave_session branch.
+On 2026-11-01 the Hisense TV moved to 100 Mbps Ethernet: the switch in front of its port
+dropped part of every gigabit burst, no keyframe arrived whole, the client asked for an IDR
+with every frame (vaapi has no RFI), the PC sent ~330 Mbps of IDRs and every HEVC stream
+ended after 10 s with -101. On Wi-Fi the access point had buffered the bursts.
+
+A client now announces its link for every codec with x-ss-video[0].pyrovisionLinkMbps
+(1 to 400000; anything else is ignored with a warning, the stream goes on). For an H.264,
+HEVC or AV1 session with a link, the sender takes upstream's explicit-ceiling path
+(pacing_max_bitrate_kbps: an exact bit-time deadline before every batch,
+stream::video_pacing_delay_ns) with a per-session ceiling of 90% of the link, less the share
+Ethernet/IP/UDP headers take, never above the unannounced 800 Mbps; batches are one
+millisecond of that pace and at most 32 KiB (100 Mbps: 7 packets, about 10 KB, every
+0.94 ms). The pacing debt carries across frames as before (ratecontrol_next_frame_start, per
+session since 0025). An operator pacing_max_bitrate_kbps still applies (the slower wins);
+admission is unchanged. Without the attribute nothing changes. PyroWave sessions keep their
+own pacing and ignore it.
+
+Latency: at a bitrate the link carries, a frame still leaves within a frame interval (40
+Mbps at 60 fps on 100 Mbps: about 10 ms; it could not arrive sooner on that port). The
+bitrate is not capped to the link (owner decision 2026-11-01: the client's tuner adapts it
+from measured loss and latency); an encoder bitrate whose video with FEC needs more than the
+pace is logged once per value ("frames will queue").
+
+PYROVISION_PEER_LINK_MBPS (test only, 0002) now also stands in for a non-PyroWave client
+that announces nothing. The timing trace's kind=rtp records gain pace_kbps (0 = the
+sender's own pace) and batch_max (the largest batch, packets sent back to back).
+test_video_pacing_integration.py reads the pacer section by 'auto pacing_ceiling =' (the
+ceiling and its batch are now per session, so no longer const).
+
+Rules in src/pyrovision_link_pacing.h; test_component_pyrovision_link_pacing checks the
+attribute's parsing, the ceiling (100 Mbps: 86055 kbps of 1440-byte datagrams = 90.0 Mbps on
+the wire), the 32 KiB batch bound, the operator ceiling, and simulates a 660 KB keyframe on
+a 100 Mbps port: the switch holds at most one batch (about 10 KB) instead of more than
+500 KB unpaced, and a 40 Mbps frame leaves in under 11 ms.
+
+---
+ cmake/compile_definitions/common.cmake      |   1 +
+ src/pyrovision_link_pacing.h                |  91 +++++++++++
+ src/rtsp.cpp                                |  25 +++
+ src/stream.cpp                              |  45 +++++-
+ src/video.h                                 |   3 +
+ tests/CMakeLists.txt                        |   2 +
+ tests/unit/test_pyrovision_link_pacing.cpp  | 169 ++++++++++++++++++++
+ tests/unit/test_video_pacing_integration.py |   3 +-
+ 8 files changed, 336 insertions(+), 3 deletions(-)
+ create mode 100644 src/pyrovision_link_pacing.h
+ create mode 100644 tests/unit/test_pyrovision_link_pacing.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 0bd6fbe..2f0989d 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -143,6 +143,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_quiet_host.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_output_mode.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_probe_cache.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_link_pacing.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/pyrovision_link_pacing.h b/src/pyrovision_link_pacing.h
+new file mode 100644
+index 0000000..d7bc7f5
+--- /dev/null
++++ b/src/pyrovision_link_pacing.h
+@@ -0,0 +1,91 @@
++/**
++ * @file src/pyrovision_link_pacing.h
++ * @brief Pyrovision: pace every codec's video to the link the client announced.
++ *
++ * Without this, H.264/HEVC/AV1 frames leave in 64 KiB batches at about 800 Mbps (stream.cpp's
++ * unannounced 80% of gigabit). A client on a slower port (a TV with 100 Mbps Ethernet) sits
++ * behind a switch that has to buffer each burst; when it can't, part of every frame is lost,
++ * keyframes never complete and the client asks for IDR after IDR. A client that announces
++ * x-ss-video[0].pyrovisionLinkMbps gets its frames spread at pace_percent of that link
++ * (Ethernet, IP and UDP headers counted), at most burst_bytes back to back, and never faster
++ * than the unannounced pace. PyroWave sessions keep their own pacing (pyrowaveLinkMbps).
++ */
++#pragma once
++
++#include <algorithm>
++#include <charconv>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <string_view>
++
++namespace pyrovision_link_pacing {
++  /// SDP attribute: the client's link in Mbps (every codec)
++  inline constexpr std::string_view ANNOUNCE_ATTRIBUTE = "x-ss-video[0].pyrovisionLinkMbps";
++  /// Same bounds as pyrowaveLinkMbps and PYROVISION_PEER_LINK_MBPS
++  inline constexpr std::uint32_t max_link_mbps = 400000;
++  /// Share of the link video may use while it is being sent (audio, control and the switch's
++  /// own timing get the rest)
++  inline constexpr int pace_percent = 90;
++  /// The most video bytes that leave back to back at the host NIC's line rate
++  inline constexpr std::size_t burst_bytes = 32 * 1024;
++  /// stream.cpp's pace for a client that announces nothing: 80% of 1 Gbps of UDP payload.
++  /// An announced link never makes the sender faster than that.
++  inline constexpr int unannounced_kbps = 800000;
++  /// Ethernet preamble + header + FCS + inter-packet gap (38), UDP (8); IP is 20 or 40
++  inline constexpr std::size_t ethernet_udp_overhead = 38 + 8;
++
++  /// The announced value: a whole number of Mbps, 1 to max_link_mbps; anything else is ignored
++  inline std::optional<std::uint32_t> parse_mbps(std::string_view text) {
++    std::uint64_t value = 0;
++    const auto *end = text.data() + text.size();
++    const auto [ptr, ec] = std::from_chars(text.data(), end, value);
++    if (ec != std::errc {} || ptr != end || value == 0 || value > max_link_mbps) {
++      return std::nullopt;
++    }
++    return static_cast<std::uint32_t>(value);
++  }
++
++  /// Bytes one video datagram takes on the wire
++  inline std::size_t wire_bytes(std::size_t datagram_bytes, bool ipv6) {
++    return datagram_bytes + ethernet_udp_overhead + (ipv6 ? 40 : 20);
++  }
++
++  /**
++   * The pace, in kbps of UDP payload (the unit of pacing_max_bitrate_kbps and
++   * stream::video_pacing_delay_ns), for a link of @p link_bps: pace_percent of the link, less the
++   * share headers take, at most unannounced_kbps. 0 when no link is known (keep the sender's
++   * own pace).
++   */
++  inline int ceiling_kbps(std::uint64_t link_bps, std::size_t datagram_bytes, bool ipv6) {
++    if (link_bps == 0 || datagram_bytes == 0) {
++      return 0;
++    }
++    const auto link_kbps = std::min<std::uint64_t>(link_bps / 1000, std::uint64_t(max_link_mbps) * 1000);
++    const auto paced = link_kbps * pace_percent / 100 * datagram_bytes / wire_bytes(datagram_bytes, ipv6);
++    return static_cast<int>(std::clamp<std::uint64_t>(paced, 1, unannounced_kbps));
++  }
++
++  /// The slower of two ceilings, 0 meaning none
++  inline int combine(int operator_kbps, int link_kbps) {
++    if (operator_kbps <= 0) return std::max(link_kbps, 0);
++    if (link_kbps <= 0) return operator_kbps;
++    return std::min(operator_kbps, link_kbps);
++  }
++
++  /// Packets per send batch at a ceiling: one millisecond's worth (as stream.cpp's ceiling
++  /// batches), at most burst_bytes, at least one packet
++  inline std::size_t burst_packets(int ceiling_kbps, std::size_t datagram_bytes) {
++    if (ceiling_kbps <= 0 || datagram_bytes == 0) {
++      return 0;
++    }
++    const auto per_ms = std::uint64_t(ceiling_kbps) / 8 / datagram_bytes;
++    return static_cast<std::size_t>(std::max<std::uint64_t>(1, std::min<std::uint64_t>(per_ms, burst_bytes / datagram_bytes)));
++  }
++
++  /// The UDP payload kbps video needs at an encoder bitrate with FEC on top
++  inline std::uint64_t video_payload_kbps(int encoder_kbps, int fec_percentage) {
++    if (encoder_kbps <= 0) return 0;
++    return std::uint64_t(encoder_kbps) * (100 + std::max(fec_percentage, 0)) / 100;
++  }
++}  // namespace pyrovision_link_pacing
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index 1419a59..093b661 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -43,6 +43,7 @@ extern "C" {
+ #include "pyrowave_protocol.h"
+ #include "pyrowave_bandwidth.h"
+ #include "pyrovision_decoder_nudge.h"
++#include "pyrovision_link_pacing.h"
+ #if defined(_WIN32)
+   #include "platform/windows/misc.h"
+ #elif defined(__linux__)
+@@ -2384,6 +2385,30 @@ namespace rtsp_stream {
+                       << ", packetSize="sv << config.packetsize;
+     }
+ 
++    // Pyrovision link pacing (pyrovision_link_pacing.h): the client's link, for every codec.
++    // stream.cpp paces H.264/HEVC/AV1 video to it; PyroWave keeps pyrowaveLinkMbps.
++    if (const auto it = args.find(pyrovision_link_pacing::ANNOUNCE_ATTRIBUTE); it != args.end()) {
++      if (const auto mbps = pyrovision_link_pacing::parse_mbps(it->second)) {
++        config.monitor.pyrovision_peer_link_bps = std::uint64_t(*mbps) * 1'000'000;
++        BOOST_LOG(info) << "Client announced its link: "sv << *mbps << " Mbps"sv;
++      } else {
++        BOOST_LOG(warning) << "Ignoring "sv << pyrovision_link_pacing::ANNOUNCE_ATTRIBUTE << "=["sv << it->second
++                           << "], expected 1 to "sv << pyrovision_link_pacing::max_link_mbps;
++      }
++    }
++    // TEST ONLY, as 0002 for PyroWave: PYROVISION_PEER_LINK_MBPS stands in for a client that
++    // announces no link, so loopback tests can pace H.264/HEVC/AV1 like a slow client's
++    if (!pyrowave_session && !config.monitor.pyrovision_peer_link_bps) {
++      if (const char *env = std::getenv("PYROVISION_PEER_LINK_MBPS"); env && *env) {
++        if (const auto mbps = pyrovision_link_pacing::parse_mbps(env)) {
++          config.monitor.pyrovision_peer_link_bps = std::uint64_t(*mbps) * 1'000'000;
++          BOOST_LOG(warning) << "Link pacing: TEST ONLY peer link "sv << *mbps << " Mbps from PYROVISION_PEER_LINK_MBPS"sv;
++        } else {
++          BOOST_LOG(warning) << "Link pacing: ignoring PYROVISION_PEER_LINK_MBPS=["sv << env << "], expected 1 to 400000"sv;
++        }
++      }
++    }
++
+     // Pyrovision decoder nudge (pyrovision_decoder_nudge.h): a near-empty repeat picture after
+     // each frame, for clients whose decoder holds a frame until the next one arrives
+     {
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 81e66aa..e22dfe0 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -57,6 +57,7 @@ extern "C" {
+ #include "pyrowave_protocol.h"
+ #include "pyrovision_control_wake.h"
+ #include "pyrovision_decoder_nudge.h"
++#include "pyrovision_link_pacing.h"
+ #include "pyrovision_session_hook.h"
+ #include "remote_display_topology.h"
+ #include "rtsp.h"
+@@ -2309,6 +2310,9 @@ namespace stream {
+       std::uint64_t cached_link_bps = 0;
+       std::uint64_t cached_interface_id = 0;
+       std::string cached_link_alias = "unavailable";
++      // Pyrovision link pacing: the pace last logged, and the encoder bitrate last warned about
++      int logged_link_ceiling = -1;
++      int warned_link_bitrate = 0;
+     };
+     std::unordered_map<session_t *, wire_timeline_state_t> wire_timeline_by_session;
+ 
+@@ -2546,8 +2550,8 @@ namespace stream {
+         // Keep zero's legacy timing. Explicit ceilings count the
+         // full video datagram and are never raised to cover encoder/FEC demand:
+         // startup and bitrate admission reject demand that cannot fit instead.
+-        const auto pacing_ceiling = config::stream.pacing_max_bitrate_kbps;
+-        const auto capped_batch_packets = video_pacing_batch_packets(
++        auto pacing_ceiling = config::stream.pacing_max_bitrate_kbps;
++        auto capped_batch_packets = video_pacing_batch_packets(
+           pacing_ceiling, blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0));
+         size_t ratecontrol_packets_in_1ms = std::giga::num * 80 / 100 / 1000 / blocksize / 8;
+         ratecontrol_packets_in_1ms = std::max<size_t>(1, ratecontrol_packets_in_1ms);
+@@ -2629,6 +2633,38 @@ namespace stream {
+           }
+         }
+ 
++        // Pyrovision link pacing (pyrovision_link_pacing.h): a client that announced its link
++        // (x-ss-video[0].pyrovisionLinkMbps) gets H.264/HEVC/AV1 frames spread at 90% of it,
++        // through the ceiling path below (exact bit-time deadlines before every batch), in
++        // batches of at most 32 KiB. Without an announcement nothing changes.
++        if (!pyrowave_session && session->config.monitor.pyrovision_peer_link_bps) {
++          const auto link_datagram = blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
++          const auto link_ceiling = pyrovision_link_pacing::ceiling_kbps(
++            session->config.monitor.pyrovision_peer_link_bps, link_datagram, session->video.peer.address().is_v6());
++          pacing_ceiling = pyrovision_link_pacing::combine(pacing_ceiling, link_ceiling);
++          capped_batch_packets = pyrovision_link_pacing::burst_packets(pacing_ceiling, link_datagram);
++          if (wire_timeline_state.logged_link_ceiling != pacing_ceiling) {
++            wire_timeline_state.logged_link_ceiling = pacing_ceiling;
++            BOOST_LOG(info) << "Link pacing: "sv << session->video.peer.address() << " announced "sv
++                            << session->config.monitor.pyrovision_peer_link_bps / 1'000'000 << " Mbps; video paced at "sv
++                            << pacing_ceiling << " kbps of UDP payload ("sv << link_datagram << "-byte datagrams), "sv
++                            << capped_batch_packets << " packets ("sv << capped_batch_packets * link_datagram
++                            << " bytes) per batch"sv
++                            << (config::stream.pacing_max_bitrate_kbps > 0 ?
++                                  ", operator ceiling " + std::to_string(config::stream.pacing_max_bitrate_kbps) + " kbps" :
++                                  std::string {});
++          }
++          // A runtime bitrate (GET /bitrate) above the pace makes frames queue: say so once per value
++          const auto encoder_kbps = session->config.monitor.bitrate;
++          const auto needed_kbps = pyrovision_link_pacing::video_payload_kbps(encoder_kbps, config::stream.fec_percentage);
++          if (needed_kbps > std::uint64_t(pacing_ceiling) && wire_timeline_state.warned_link_bitrate != encoder_kbps) {
++            wire_timeline_state.warned_link_bitrate = encoder_kbps;
++            BOOST_LOG(warning) << "Link pacing: encoder bitrate "sv << encoder_kbps << " kbps needs about "sv << needed_kbps
++                               << " kbps with FEC, above the pace of "sv << pacing_ceiling
++                               << " kbps for the client's link; frames will queue (latency grows)"sv;
++          }
++        }
++
+         // Send less than 64K in a single batch.
+         // On Windows, batches above 64K seem to bypass SO_SNDBUF regardless of its size,
+         // appear in "Other I/O" and begin waiting for interrupts.
+@@ -2696,6 +2732,7 @@ namespace stream {
+         double burst_sleep_ms = 0.0;
+         double burst_send_ms = 0.0;
+         double burst_max_send_ms = 0.0;
++        std::size_t burst_max_batch_packets = 0;
+         std::size_t burst_fallback_batches = 0;
+ 
+         auto blockIndex = 0;
+@@ -2824,6 +2861,7 @@ namespace stream {
+ 
+               size_t current_batch_size = x - next_shard_to_send + 1;
+               ratecontrol_batch_packets_logger.collect_and_log((double) current_batch_size);
++              burst_max_batch_packets = std::max(burst_max_batch_packets, current_batch_size);
+               batch_info.block_offset = next_shard_to_send;
+               batch_info.block_count = current_batch_size;
+ 
+@@ -2971,6 +3009,9 @@ namespace stream {
+             if (burst_first_send) {
+               trace << " first_send_ns=" << ns(*burst_first_send);
+             }
++            // Pyrovision link pacing: the ceiling the frame was paced at (0 = the sender's own
++            // pace) and its largest batch (packets sent back to back)
++            trace << " pace_kbps=" << pacing_ceiling << " batch_max=" << burst_max_batch_packets;
+           });
+         }
+ #endif
+diff --git a/src/video.h b/src/video.h
+index d00f194..fb53f61 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -87,6 +87,9 @@ namespace video {
+     pyrowave::policy::framing_e pyrowave_framing = pyrowave::policy::framing_e::records;
+     std::size_t pyrowave_min_parity_shards = 2;
+     std::uint64_t pyrowave_peer_link_bps = 0;
++    // Pyrovision (pyrovision_link_pacing.h): the client's link (x-ss-video[0].pyrovisionLinkMbps),
++    // which H.264/HEVC/AV1 video is paced to; 0 = not announced (the sender's own pace)
++    std::uint64_t pyrovision_peer_link_bps = 0;
+     // Highest loss-free frame pace the client calibrated (0 = not calibrated).
+     std::uint64_t pyrowave_peer_pace_bps = 0;
+     // Pyrovision: the client asked for decoder nudges and may get them (pyrovision_decoder_nudge.h):
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index b3fd969..5920441 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -941,6 +941,8 @@ sunshine_register_component(NAME test_component_pyrovision_output_mode TEST_SOUR
+     LINK_LIBRARIES nlohmann_json::nlohmann_json)
+ sunshine_register_component(NAME test_component_pyrovision_probe_cache TEST_SOURCE unit/test_pyrovision_probe_cache.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_dmabuf_modifiers TEST_SOURCE unit/test_pyrovision_dmabuf_modifiers.cpp)
++sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOURCE unit/test_pyrovision_link_pacing.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp")
+ # A real hook child (sh) and waitid: Linux
+ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     sunshine_register_component(NAME test_component_pyrovision_session_hook TEST_SOURCE unit/test_pyrovision_session_hook.cpp
+diff --git a/tests/unit/test_pyrovision_link_pacing.cpp b/tests/unit/test_pyrovision_link_pacing.cpp
+new file mode 100644
+index 0000000..5b55d6e
+--- /dev/null
++++ b/tests/unit/test_pyrovision_link_pacing.cpp
+@@ -0,0 +1,169 @@
++/**
++ * @file tests/unit/test_pyrovision_link_pacing.cpp
++ * @brief Pyrovision link pacing: H.264/HEVC/AV1 video paced to the client's announced link.
++ */
++#include "src/pyrovision_link_pacing.h"
++#include "src/stream_protocol.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <gtest/gtest.h>
++#include <vector>
++
++namespace {
++  namespace lp = pyrovision_link_pacing;
++
++  constexpr std::uint64_t mbps(std::uint64_t n) {
++    return n * 1'000'000;
++  }
++
++  // HEVC with video encryption (the TV encrypts when its CPU has fast AES): 1392-byte packets,
++  // 16-byte RTP header, 32-byte encryption prefix
++  constexpr std::size_t encrypted_datagram = 1392 + 16 + 32;
++  constexpr std::size_t plain_datagram = 1392 + 16;
++
++  struct batch_t {
++    double start_us;  // first bit leaves the host NIC
++    double end_us;  // last bit leaves it (host NIC at 1 Gbps)
++    std::size_t wire_bytes;
++  };
++
++  /// stream.cpp's ceiling path for one frame of @p packets: before each batch it waits until
++  /// video_pacing_delay_ns(packets sent so far); a batch then leaves at the host's line rate
++  std::vector<batch_t> schedule(std::size_t packets, int ceiling_kbps, std::size_t batch_packets,
++                                std::size_t datagram, double host_link_mbps = 1000) {
++    std::vector<batch_t> batches;
++    const auto wire = lp::wire_bytes(datagram, false);
++    double nic_free_us = 0;
++    for (std::size_t sent = 0; sent < packets;) {
++      const auto n = std::min(batch_packets, packets - sent);
++      const double due_us = stream::video_pacing_delay_ns(sent, datagram, ceiling_kbps) / 1000.0;
++      const double start = std::max(due_us, nic_free_us);
++      const double end = start + n * wire * 8 / host_link_mbps;
++      batches.push_back({start, end, n * wire});
++      nic_free_us = end;
++      sent += n;
++    }
++    return batches;
++  }
++
++  /// The most wire bytes the host puts out in any window of @p window_us
++  std::size_t max_window_bytes(const std::vector<batch_t> &batches, double window_us) {
++    std::size_t best = 0;
++    for (std::size_t i = 0; i < batches.size(); ++i) {
++      std::size_t sum = 0;
++      for (std::size_t j = i; j < batches.size() && batches[j].start_us < batches[i].start_us + window_us; ++j) {
++        sum += batches[j].wire_bytes;
++      }
++      best = std::max(best, sum);
++    }
++    return best;
++  }
++
++  /// Bytes a switch must hold for a port of @p port_mbps fed by @p batches (fluid model)
++  double switch_backlog_bytes(const std::vector<batch_t> &batches, double port_mbps) {
++    double backlog = 0, worst = 0, t = 0;
++    for (const auto &b : batches) {
++      backlog = std::max(0.0, backlog - (b.start_us - t) * port_mbps / 8);
++      const double duration = b.end_us - b.start_us;
++      backlog = std::max(0.0, backlog + b.wire_bytes - duration * port_mbps / 8);
++      worst = std::max(worst, backlog);
++      t = b.end_us;
++    }
++    return worst;
++  }
++
++  std::size_t packets_for(std::size_t frame_bytes, int fec_percentage = 20) {
++    const std::size_t data = (frame_bytes + 1376 - 1) / 1376;
++    return data + (data * fec_percentage + 99) / 100;
++  }
++}  // namespace
++
++TEST(PyrovisionLinkPacing, TheAnnouncementIsAWholeNumberOfMbps) {
++  EXPECT_EQ(lp::parse_mbps("100"), 100u);
++  EXPECT_EQ(lp::parse_mbps("1"), 1u);
++  EXPECT_EQ(lp::parse_mbps("400000"), 400000u);
++  for (const auto *bad : {"", "0", "-1", "abc", "100x", " 100", "1.5", "400001", "99999999999999999999"}) {
++    EXPECT_FALSE(lp::parse_mbps(bad).has_value()) << bad;
++  }
++}
++
++TEST(PyrovisionLinkPacing, NothingAnnouncedKeepsTheSendersOwnPace) {
++  EXPECT_EQ(lp::ceiling_kbps(0, encrypted_datagram, false), 0);
++  EXPECT_EQ(lp::combine(0, 0), 0);
++  EXPECT_EQ(lp::combine(250000, 0), 250000);  // an operator ceiling alone is unchanged
++}
++
++TEST(PyrovisionLinkPacing, AHundredMbpsLinkIsPacedAtNinetyPercentOfItsWireRate) {
++  // The Hisense on 100 Mbps Ethernet
++  for (const auto datagram : {encrypted_datagram, plain_datagram}) {
++    for (const bool ipv6 : {false, true}) {
++      const auto ceiling = lp::ceiling_kbps(mbps(100), datagram, ipv6);
++      const double wire_kbps = double(ceiling) * lp::wire_bytes(datagram, ipv6) / datagram;
++      EXPECT_LE(wire_kbps, 90000.0) << datagram << (ipv6 ? " v6" : " v4");
++      EXPECT_GT(wire_kbps, 89900.0) << datagram << (ipv6 ? " v6" : " v4");
++    }
++  }
++  EXPECT_EQ(lp::ceiling_kbps(mbps(100), encrypted_datagram, false), 86055);  // 90000 * 1440 / 1506
++  // About a millisecond per batch: 7 packets, 10 KB back to back
++  EXPECT_EQ(lp::burst_packets(86055, encrypted_datagram), 7u);
++}
++
++TEST(PyrovisionLinkPacing, NeverFasterThanTheUnannouncedPace) {
++  EXPECT_EQ(lp::ceiling_kbps(mbps(1000), plain_datagram, false), lp::unannounced_kbps);
++  EXPECT_EQ(lp::ceiling_kbps(mbps(10000), plain_datagram, false), lp::unannounced_kbps);
++  EXPECT_EQ(lp::ceiling_kbps(mbps(400000), plain_datagram, false), lp::unannounced_kbps);
++  // and a tiny link still sends something
++  EXPECT_GE(lp::ceiling_kbps(1, plain_datagram, false), 1);
++}
++
++TEST(PyrovisionLinkPacing, BurstsStayUnderThirtyTwoKilobytes) {
++  for (const int ceiling : {1, 8000, 86055, 400000, 800000}) {
++    for (const auto datagram : {encrypted_datagram, plain_datagram, std::size_t(600)}) {
++      const auto n = lp::burst_packets(ceiling, datagram);
++      EXPECT_GE(n, 1u);
++      EXPECT_LE(n * datagram, std::max(lp::burst_bytes, datagram)) << ceiling << " " << datagram;
++    }
++  }
++  // At the unannounced pace a batch is 32 KiB, not stream.cpp's usual 64 KiB
++  EXPECT_EQ(lp::burst_packets(800000, plain_datagram), 23u);
++  EXPECT_EQ(lp::burst_packets(0, plain_datagram), 0u);
++}
++
++TEST(PyrovisionLinkPacing, TheSlowerCeilingWins) {
++  EXPECT_EQ(lp::combine(50000, 86055), 50000);
++  EXPECT_EQ(lp::combine(200000, 86055), 86055);
++  EXPECT_EQ(lp::combine(0, 86055), 86055);
++}
++
++TEST(PyrovisionLinkPacing, AHundredMbpsPortNeverHasToBufferMoreThanABatch) {
++  const auto ceiling = lp::ceiling_kbps(mbps(100), encrypted_datagram, false);
++  const auto batch = lp::burst_packets(ceiling, encrypted_datagram);
++  // A 1080p HEVC keyframe at 40 Mbps: about 8 P-frames, 660 KB, ~580 packets with FEC
++  const auto packets = packets_for(660'000);
++  const auto paced = schedule(packets, ceiling, batch, encrypted_datagram);
++  // The switch in front of the 100 Mbps port holds at most one batch's worth
++  EXPECT_LE(switch_backlog_bytes(paced, 100), double(lp::burst_bytes));
++  EXPECT_LE(switch_backlog_bytes(paced, 100), 11'000.0);
++  // Over any 10 ms the host sends no more than the pace (+ one batch)
++  const double pace_bytes_10ms = double(ceiling) * lp::wire_bytes(encrypted_datagram, false) / encrypted_datagram * 10 / 8;
++  EXPECT_LE(double(max_window_bytes(paced, 10'000)), pace_bytes_10ms + batch * lp::wire_bytes(encrypted_datagram, false));
++
++  // Today's unannounced sender for comparison: 64 KiB batches at 800 Mbps make the switch hold
++  // most of the keyframe
++  const auto unpaced = schedule(packets, lp::unannounced_kbps, 64 * 1024 / encrypted_datagram, encrypted_datagram);
++  EXPECT_GT(switch_backlog_bytes(unpaced, 100), 500'000.0);
++}
++
++TEST(PyrovisionLinkPacing, AFrameAtTheConfiguredBitrateTakesLessThanAFrameInterval) {
++  // 40 Mbps HEVC at 60 fps on the 100 Mbps link: an average frame of 83 KB with 20% FEC
++  const auto ceiling = lp::ceiling_kbps(mbps(100), encrypted_datagram, false);
++  const auto batch = lp::burst_packets(ceiling, encrypted_datagram);
++  const auto packets = packets_for(40'000'000 / 8 / 60);
++  const auto paced = schedule(packets, ceiling, batch, encrypted_datagram);
++  const double frame_us = paced.back().end_us;
++  EXPECT_LT(frame_us, 1e6 / 60);
++  EXPECT_LT(frame_us, 11'000.0);  // about 10.7 ms; unpaced it left in about 1 ms
++  // A runtime bitrate above the pace is noticed (stream.cpp warns)
++  EXPECT_GT(lp::video_payload_kbps(75000, 20), std::uint64_t(ceiling));
++}
+diff --git a/tests/unit/test_video_pacing_integration.py b/tests/unit/test_video_pacing_integration.py
+index d166a7f..a97b75e 100644
+--- a/tests/unit/test_video_pacing_integration.py
++++ b/tests/unit/test_video_pacing_integration.py
+@@ -43,7 +43,8 @@ start_at = source.index('    int start(session_t &session,')
+ publish = section('      // Insert this session into the session list', '\n      auto addr =', start_at)
+ if updated:
+     assert 'constexpr int START_PACING_REJECTED = -2;' in read('src/stream.h')
+-    pacer = section('        const auto pacing_ceiling =', '        if (pyrowave_session) {')
++    # Pyrovision link pacing makes the ceiling (and its batch) per session: 'auto', not 'const auto'
++    pacer = section('auto pacing_ceiling =', '        if (pyrowave_session) {')
+     clamp = '' if fractional else section('          // An adaptive pace may be slower', '          const std::pair pacing_source')
+ else:
+     pacer = section('        size_t pacing_bps;', '        if (pyrowave_session) {')
+-- 
+2.56.0
+

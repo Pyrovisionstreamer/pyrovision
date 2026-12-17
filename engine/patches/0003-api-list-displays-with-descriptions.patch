@@ -1,0 +1,313 @@
+From 104d70a1f5dd56ff0e6014ba77b7a69e973d60bc Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 21 Oct 2026 20:15:41 +0000
+Subject: [PATCH 03/13] api: list displays with descriptions
+
+Add GET /api/displays, which returns the display names that
+POST /api/display accepts, each with a description. On Wayland the
+description is the xdg-output description (make, model and serial), so
+API clients can map a physical monitor to the name capture uses even
+after outputs are reordered. Windows and macOS return names with an
+empty description for now.
+
+Vibepollo's /api/display-devices is not used: it reports Windows display
+identities, not the names the capture backends take.
+
+platf::display_infos() wraps display_names() on every platform; the
+Wayland lookup is a side-effect-free variant of wl_display_names() that
+neither logs nor updates the desktop size. The handler lives in the new
+src/confighttp_pyrovision.cpp, which the following API patches extend,
+and runs on the blocking-route worker because it talks to the compositor.
+
+---
+ cmake/compile_definitions/common.cmake |  1 +
+ src/confighttp.cpp                     |  5 +++
+ src/confighttp_pyrovision.cpp          | 52 ++++++++++++++++++++++++++
+ src/platform/common.h                  | 15 ++++++++
+ src/platform/linux/misc.cpp            | 22 +++++++++++
+ src/platform/linux/wlgrab.cpp          | 34 +++++++++++++++++
+ src/platform/macos/display.mm          |  8 ++++
+ src/platform/windows/display_base.cpp  |  8 ++++
+ src/video.cpp                          |  5 +++
+ src/video.h                            |  6 +++
+ 10 files changed, 156 insertions(+)
+ create mode 100644 src/confighttp_pyrovision.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index da06627..46baf37 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -120,6 +120,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/confighttp_steam.cpp"
+         "${CMAKE_SOURCE_DIR}/src/confighttp_lutris.cpp"
+         "${CMAKE_SOURCE_DIR}/src/confighttp_rtss.cpp"
++        "${CMAKE_SOURCE_DIR}/src/confighttp_pyrovision.cpp"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 120ac91..ee9babf 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -619,6 +619,9 @@ namespace confighttp {
+   void getFrameLimiterStatus(resp_https_t response, req_https_t request);
+ #endif
+ 
++  // Pyrovision Engine endpoints, implemented in confighttp_pyrovision.cpp.
++  void getDisplays(resp_https_t response, req_https_t request);
++
+   // Steam provider endpoints are available on every supported host. The
+   // handlers remain provider-local in confighttp_steam.cpp.
+   void getSteamStatus(resp_https_t response, req_https_t request);
+@@ -6335,6 +6338,8 @@ namespace confighttp {
+ #if defined(_WIN32) || defined(__linux__)
+     register_api_route("^/api/frame-limiter/status$", "GET", getFrameLimiterStatus);
+ #endif
++    // Wayland output discovery is a compositor round trip; keep it off the HTTPS event loop.
++    register_blocking_api_route("^/api/displays$", "GET", getDisplays);
+     register_api_route("^/api/steam/status$", "GET", getSteamStatus);
+     register_api_route("^/api/steam/games$", "GET", getSteamGames);
+     register_api_route("^/api/steam/force_sync$", "POST", postSteamForceSync);
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+new file mode 100644
+index 0000000..fe78930
+--- /dev/null
++++ b/src/confighttp_pyrovision.cpp
+@@ -0,0 +1,52 @@
++/**
++ * @file src/confighttp_pyrovision.cpp
++ * @brief Pyrovision Engine additions to the configuration HTTP API.
++ * @details The Pyrovision Host app drives the engine through these endpoints. They keep the
++ *          shapes the Host was written against (originally on Sunshine), so the Host does not
++ *          depend on which upstream the engine is built from.
++ */
++
++// standard includes
++#include <string>
++#include <string_view>
++
++// lib includes
++#include <nlohmann/json.hpp>
++#include <Simple-Web-Server/server_https.hpp>
++
++// local includes
++#include "confighttp.h"
++#include "video.h"
++
++namespace confighttp {
++  using resp_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response>;
++  using req_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request>;
++  bool authenticate(resp_https_t response, req_https_t request);
++  bool check_content_type(resp_https_t response, req_https_t request, const std::string_view &contentType);
++  void send_response(resp_https_t response, const nlohmann::json &output_tree);
++  void bad_request(resp_https_t response, req_https_t request, const std::string &error_message = "Bad Request");
++
++  /**
++   * @brief List the displays available for capture.
++   * @param response The HTTP response object.
++   * @param request The HTTP request object.
++   *
++   * Each entry has the `name` that POST /api/display accepts and a `description`
++   * (make, model and serial where the capture backend reports them, else empty).
++   *
++   * @api_examples{/api/displays| GET| null}
++   */
++  void getDisplays(resp_https_t response, req_https_t request) {
++    if (!authenticate(response, request)) {
++      return;
++    }
++
++    nlohmann::json output_tree;
++    output_tree["displays"] = nlohmann::json::array();
++    for (const auto &info : video::display_infos()) {
++      output_tree["displays"].push_back({{"name", info.name}, {"description", info.description}});
++    }
++    output_tree["status"] = true;
++    send_response(response, output_tree);
++  }
++}  // namespace confighttp
+diff --git a/src/platform/common.h b/src/platform/common.h
+index 567bf76..22dac73 100644
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -784,6 +784,21 @@ namespace platf {
+   // the active platform capture backend for its unfiltered/default view.
+   std::vector<std::string> display_names(mem_type_e hwdevice_type = mem_type_e::unknown);
+ 
++  /**
++   * @brief A display as listed for API clients.
++   */
++  struct display_info_t {
++    std::string name;  ///< Name accepted by display(), as returned by display_names().
++    std::string description;  ///< Human-readable identity (make, model, serial) when the backend reports one, else empty.
++  };
++
++  /**
++   * @brief List displays with their descriptions, in the order of display_names().
++   * @param hwdevice_type Hardware device type requested for capture or encode.
++   * @return One entry per name returned by display_names().
++   */
++  std::vector<display_info_t> display_infos(mem_type_e hwdevice_type = mem_type_e::unknown);
++
+   /**
+    * @brief Check if GPUs/drivers have changed since the last call to this function.
+    * @return `true` if a change has occurred or if it is unknown whether a change occurred.
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+index 98261f5..6c9de8e 100644
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -1270,6 +1270,7 @@ namespace platf {
+ 
+ #ifdef SUNSHINE_BUILD_WAYLAND
+   std::vector<std::string> wl_display_names();
++  std::vector<display_info_t> wl_display_infos();
+   std::vector<std::string> wl_display_names_for_restore(std::chrono::steady_clock::time_point deadline, const std::function<bool()> &allowed);
+   std::shared_ptr<display_t> wl_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
+ 
+@@ -1368,6 +1369,27 @@ namespace platf {
+     return {};
+   }
+ 
++  std::vector<display_info_t> display_infos(mem_type_e hwdevice_type) {
++    std::vector<display_info_t> infos;
++    for (auto &name : display_names(hwdevice_type)) {
++      infos.push_back({std::move(name), {}});
++    }
++
++#ifdef SUNSHINE_BUILD_WAYLAND
++    if (sources[source::WAYLAND]) {
++      for (const auto &wl_info : wl_display_infos()) {
++        for (auto &info : infos) {
++          if (info.name == wl_info.name) {
++            info.description = wl_info.description;
++          }
++        }
++      }
++    }
++#endif
++
++    return infos;
++  }
++
+   std::vector<std::string> display_names_for_restore(
+     mem_type_e hwdevice_type,
+     std::chrono::steady_clock::time_point deadline,
+diff --git a/src/platform/linux/wlgrab.cpp b/src/platform/linux/wlgrab.cpp
+index d4b3e9a..147dacc 100644
+--- a/src/platform/linux/wlgrab.cpp
++++ b/src/platform/linux/wlgrab.cpp
+@@ -499,6 +499,40 @@ namespace platf {
+     return wl_display_names_impl(std::nullopt, {});
+   }
+ 
++  /**
++   * @brief Describe the outputs reported by the Wayland compositor.
++   * @details Unlike wl_display_names(), this neither logs nor updates the desktop size.
++   */
++  std::vector<display_info_t> wl_display_infos() {
++    wl::display_t display;
++    if (display.init()) {
++      return {};
++    }
++
++    wl::interface_t interface;
++    interface.listen(display.registry());
++
++    display.roundtrip();
++
++    if (!interface[wl::interface_t::XDG_OUTPUT]) {
++      return {};
++    }
++
++    for (auto &monitor : interface.monitors) {
++      monitor->listen(interface.output_manager);
++    }
++
++    display.roundtrip();
++
++    std::vector<display_info_t> infos;
++    for (int x = 0; x < interface.monitors.size(); ++x) {
++      auto monitor = interface.monitors[x].get();
++      infos.push_back({monitor->name.empty() ? std::to_string(x) : monitor->name, monitor->description});
++    }
++
++    return infos;
++  }
++
+   std::vector<std::string> wl_display_names_for_restore(
+     std::chrono::steady_clock::time_point deadline,
+     const std::function<bool()> &allowed
+diff --git a/src/platform/macos/display.mm b/src/platform/macos/display.mm
+index 0f64cf7..6065e39 100644
+--- a/src/platform/macos/display.mm
++++ b/src/platform/macos/display.mm
+@@ -199,6 +199,14 @@ namespace platf {
+     return display;
+   }
+ 
++  std::vector<display_info_t> display_infos(mem_type_e hwdevice_type) {
++    std::vector<display_info_t> infos;
++    for (auto &name : display_names(hwdevice_type)) {
++      infos.push_back({std::move(name), {}});
++    }
++    return infos;
++  }
++
+   std::vector<std::string> display_names(mem_type_e hwdevice_type) {
+     __block std::vector<std::string> display_names;
+ 
+diff --git a/src/platform/windows/display_base.cpp b/src/platform/windows/display_base.cpp
+index b143e82..dbaed01 100644
+--- a/src/platform/windows/display_base.cpp
++++ b/src/platform/windows/display_base.cpp
+@@ -1586,6 +1586,14 @@ namespace platf {
+     return nullptr;
+   }
+ 
++  std::vector<display_info_t> display_infos(mem_type_e hwdevice_type) {
++    std::vector<display_info_t> infos;
++    for (auto &name : display_names(hwdevice_type)) {
++      infos.push_back({std::move(name), {}});
++    }
++    return infos;
++  }
++
+   std::vector<std::string> display_names(mem_type_e) {
+     std::vector<std::string> display_names;
+ 
+diff --git a/src/video.cpp b/src/video.cpp
+index 6f8f754..c0d9296 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -2699,6 +2699,11 @@ namespace video {
+     return state.failure_cache_key.has_value() && state.failure_count > 0;
+   }
+ 
++  std::vector<platf::display_info_t> display_infos() {
++    const auto *encoder = chosen_encoder;
++    return platf::display_infos(encoder ? encoder->platform_formats->dev_type : platf::mem_type_e::unknown);
++  }
++
+ #ifdef _WIN32
+   encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(const LUID &adapter_luid) {
+     auto &state = encoder_probe_cache_state();
+diff --git a/src/video.h b/src/video.h
+index 330c4ed..be21bb4 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -453,6 +453,12 @@ namespace video {
+   bool has_successful_encoder_probe();
+   bool last_encoder_probe_failed();
+ 
++  /**
++   * @brief List the displays available for capture with the encoder in use.
++   * @return Display names and descriptions, as accepted by the display switch API.
++   */
++  std::vector<platf::display_info_t> display_infos();
++
+   struct advertised_encoder_capabilities_t {
+     int hevc_mode = 0;
+     int av1_mode = 0;
+-- 
+2.56.0
+

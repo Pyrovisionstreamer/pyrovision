@@ -1,0 +1,238 @@
+From b29c649f354761d6d1f15ad3955ea0ea6b716309 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 02 Nov 2026 01:49:02 +0000
+Subject: [PATCH] stream: paced-link keyframe buffer only where it pays,
+ one-step backlog trim
+
+Pyrovision. Review round 2 of link pacing (0040-0042).
+
+- Rate-control buffer (0042's keyframe cap): at least 6 average frames of the encoder
+  bitrate (upstream keeps AMD's one-second CBR buffer "for encoding quality reasons"), never
+  above the encoder's own, and only when the video with FEC needs more than a third of the
+  pace (pyrovision_link_pacing::paced_buffer_bits). Quality A/B on the RX 9000-series GPU (hevc_vaapi,
+  announced 100 Mbps, capped vs PYROVISION_TEST_KEYFRAME_CAP=off back to back, the desktop's
+  detailed wallpaper; ~/Work/.scratch/link-pacing/quality): P-frame sizes are the same (radeonsi
+  CBR pads them: 65 KB at 40 Mbps, 140 KB at 85); keyframes 504 KB vs 1.7 MB (1080p60 40),
+  911 KB vs 1.7 MB (1080p60 85), 500 KB vs 2.7 MB (4K60 40), 952 KB vs 4.3 MB (4K60 85). The
+  capped keyframes are visibly softer at 2-4x zoom (4K60 40 most: smeared fine stripes; PSNR
+  capped vs uncapped 34.6 dB on the crop), and on a static picture the softness lasts until
+  the P-frames refine it (frame 420, 7 s in, still softer). Uncapped, the 4K keyframes took
+  254-473 ms and the client asked for twice as many. Hence the threshold: under a third of the
+  pace (100 Mbps: about 25 Mbps encoder) an uncapped keyframe still leaves in about a third of
+  a second and the buffer is left alone; above it the cap applies (the 4K120 and 4K60 cases
+  that overflowed the queue). PYROVISION_TEST_KEYFRAME_CAP=off (test only, logged) leaves the
+  buffer alone.
+- The backlog check and the trim are one operation under the queue's lock (queue_t::locked):
+  only what is before the first queued keyframe is erased, so a keyframe the encoder adds in
+  between keeps the frames after it. Decoder nudges don't count toward the 16-frame backlog.
+
+Notes, no change: FFmpeg NVENC (nvenc_legacy) applies a runtime bitrate in place and
+recomputes rc_buffer_size as one frame of the new rate (pyrovision_avcodec_rate), replacing
+this buffer with a smaller one; VA-API rebuilds the encoder on a change, which applies the
+rule again (L5). L4: noted.
+
+Loopback (announced 100 Mbps, an IDR asked every 3 s, 25 s): 4K120 at 40 Mbps 120 fps,
+0 "Network dropped", keyframes 462 KB in 52 ms; 4K60 at 40 Mbps 0 dropped; 1080p60 at 20 Mbps
+(under a third: not capped) 60 fps, 0 dropped, keyframes 1.7 MB in 163 ms; asking 150 Mbps
+at 1080p60: no termination, 36 fps, 2 IDRs a second at most. Unit tests: the buffer rule
+(floor, threshold, never raised).
+
+---
+ src/pyrovision_link_pacing.h               | 32 ++++++++++++++++++++++
+ src/stream.cpp                             | 28 +++++++++++++------
+ src/thread_safe.h                          | 13 ++++++---
+ src/video.cpp                              | 22 +++++++++------
+ tests/unit/test_pyrovision_link_pacing.cpp | 22 +++++++++++++++
+ 5 files changed, 97 insertions(+), 20 deletions(-)
+
+diff --git a/src/pyrovision_link_pacing.h b/src/pyrovision_link_pacing.h
+index 11ac6d1..ed6174e 100644
+--- a/src/pyrovision_link_pacing.h
++++ b/src/pyrovision_link_pacing.h
+@@ -111,6 +111,38 @@ namespace pyrovision_link_pacing {
+     return static_cast<std::int64_t>(std::min<std::uint64_t>(bits, std::uint64_t(INT32_MAX)));
+   }
+ 
++  /// The rate-control buffer never goes under this many average frames (upstream keeps AMD's
++  /// one-second buffer "for encoding quality reasons"; review 2026-11-01)
++  inline constexpr int min_buffer_frames = 6;
++
++  /// The buffer is only capped when the video (with FEC) needs more than this share of the
++  /// pace, in percent: below it a keyframe from the encoder's own buffer (radeonsi: 0.3 to
++  /// 0.8 s of bitrate) still leaves in about a third of a second, and the cap's softer
++  /// keyframes (visible at 4K60 40 Mbps, 0043) aren't worth it
++  inline constexpr int cap_above_pace_percent = 33;
++
++  /**
++   * The rate-control buffer (bits) for a paced link: keyframe_buffer_bits, but at least
++   * min_buffer_frames average frames at @p bitrate_bps, and never above @p current_bits (the
++   * encoder's own; 0 = unknown, then no cap). Only when the video with FEC
++   * (@p fec_percentage) needs more than cap_above_pace_percent of the pace. Returns
++   * @p current_bits when nothing changes.
++   */
++  inline std::int64_t paced_buffer_bits(std::uint64_t link_bps, int fps, int fec_percentage,
++                                        std::int64_t bitrate_bps, std::int64_t current_bits) {
++    const auto cap = keyframe_buffer_bits(link_bps, fps, fec_percentage);
++    if (cap <= 0 || current_bits <= 0) {
++      return current_bits;
++    }
++    const auto paced_bps = std::min<std::uint64_t>(link_bps, std::uint64_t(max_link_mbps) * 1'000'000) * pace_percent / 100;
++    const auto video_bps = std::uint64_t(std::max<std::int64_t>(bitrate_bps, 0)) * std::uint64_t(100 + std::max(fec_percentage, 0)) / 100;
++    if (video_bps * 100 <= paced_bps * cap_above_pace_percent) {
++      return current_bits;
++    }
++    const auto floor = bitrate_bps > 0 ? bitrate_bps * min_buffer_frames / fps : 0;
++    return std::min(current_bits, std::max(cap, floor));
++  }
++
+   /// Frames queued for one paced session past which the queued ones are stale (a quarter
+   /// second at 60 fps; the mail queue clears itself at 32)
+   inline constexpr std::size_t stale_backlog_frames = 16;
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 2ffe989..f5912d6 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -6,6 +6,7 @@
+ 
+ // standard includes
+ #include <algorithm>
++#include <tuple>
+ #include <array>
+ #include <atomic>
+ #include <cmath>
+@@ -2376,19 +2377,30 @@ namespace stream {
+       // needs nothing before it), or the whole backlog with a keyframe asked of the encoder.
+       if (session->config.monitor.pyrovision_peer_link_bps &&
+           session->config.monitor.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT) {
+-        const auto [pending, idr_pending] = packets->inspect([](const video::packet_t &queued) {
+-          return queued && queued->is_idr();
++        // One look under the queue's lock (0043): the frames waiting (decoder nudges don't
++        // count), whether a keyframe is among them, and on a drop only what is before the first
++        // keyframe goes, so a keyframe the encoder adds meanwhile keeps what follows it
++        const bool awaiting = wire_timeline_state.awaiting_idr;
++        const bool popped_idr = packet->is_idr();
++        const auto [pending, idr_pending, action] = packets->locked([&](std::vector<video::packet_t> &queue) {
++          const auto first_idr = std::find_if(queue.begin(), queue.end(), [](const video::packet_t &queued) {
++            return queued && queued->is_idr();
++          });
++          const auto frames = static_cast<std::size_t>(std::count_if(queue.begin(), queue.end(), [](const video::packet_t &queued) {
++            return queued && !queued->decoder_nudge;
++          }));
++          const bool idr = first_idr != queue.end();
++          const auto act = pyrovision_link_pacing::backlog_action(popped_idr, frames, idr, awaiting);
++          if (act == pyrovision_link_pacing::backlog_e::drop) {
++            queue.erase(queue.begin(), first_idr);
++          }
++          return std::tuple {frames, idr, act};
+         });
+-        const auto action = pyrovision_link_pacing::backlog_action(packet->is_idr(), pending, idr_pending,
+-                                                                   wire_timeline_state.awaiting_idr);
+-        if (packet->is_idr()) {
++        if (popped_idr) {
+           wire_timeline_state.awaiting_idr = false;
+         }
+         if (action != pyrovision_link_pacing::backlog_e::send) {
+           if (action == pyrovision_link_pacing::backlog_e::drop) {
+-            packets->discard_if([](const video::packet_t &queued) {
+-              return !queued || !queued->is_idr();
+-            });
+             ++wire_timeline_state.backlogs_dropped;
+             wire_timeline_state.stale_skipped += pending;
+             wire_timeline_state.awaiting_idr = true;
+diff --git a/src/thread_safe.h b/src/thread_safe.h
+index 16281fd..1e2eb34 100644
+--- a/src/thread_safe.h
++++ b/src/thread_safe.h
+@@ -392,11 +392,16 @@ namespace safe {
+       return true;
+     }
+ 
+-    // Pyrovision: the number of pending items and whether one of them matches, in one look
+-    template<class Predicate>
+-    std::pair<std::size_t, bool> inspect(Predicate matches) {
++    // Pyrovision: run f on the pending items under the queue's lock; f may look at them and
++    // erase some in the same step (no producer can add one in between)
++    template<class F>
++    auto locked(F &&f) {
+       std::lock_guard ul {_lock};
+-      return {_queue.size(), std::any_of(_queue.begin(), _queue.end(), matches)};
++      auto result = f(_queue);
++      if (_poll_state.running()) {
++        _poll_state.set_ready(!_queue.empty());
++      }
++      return result;
+     }
+ 
+     // Remove one producer's stale messages without disturbing other items
+diff --git a/src/video.cpp b/src/video.cpp
+index aeec33e..270a818 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -4535,17 +4535,23 @@ namespace video {
+       // Pyrovision link pacing (0042): on a paced link a keyframe must leave within a few frame
+       // intervals, or the frames behind it queue for hundreds of ms. Cap the rate-control
+       // buffer (VA-API's default is one second of bitrate) at keyframe_intervals at the pace.
+-      if (config.pyrovision_peer_link_bps) {
+-        const auto cap = pyrovision_link_pacing::keyframe_buffer_bits(
+-          config.pyrovision_peer_link_bps, config.framerate, config::stream.fec_percentage);
++      // 0043: at least 6 average frames. TEST ONLY: PYROVISION_TEST_KEYFRAME_CAP=off leaves the
++      // encoder's own buffer (quality comparisons).
++      const char *keyframe_cap_env = std::getenv("PYROVISION_TEST_KEYFRAME_CAP");
++      const bool keyframe_cap_off = keyframe_cap_env && std::string_view {keyframe_cap_env} == "off";
++      if (config.pyrovision_peer_link_bps && keyframe_cap_off) {
++        BOOST_LOG(warning) << "Link pacing: TEST ONLY rate-control buffer left as is (PYROVISION_TEST_KEYFRAME_CAP=off)"sv;
++      } else if (config.pyrovision_peer_link_bps) {
+         const std::int64_t current = ctx->rc_buffer_size > 0 ? ctx->rc_buffer_size :
+                                      ctx->rc_max_rate > 0    ? ctx->rc_max_rate :
+                                                                ctx->bit_rate;
+-        if (cap > 0 && cap < current) {
+-          ctx->rc_buffer_size = static_cast<int>(cap);
+-          BOOST_LOG(info) << "Link pacing: rate-control buffer "sv << cap / 1000 << " kbit (was "sv << current / 1000
+-                          << "), so a keyframe leaves within "sv << pyrovision_link_pacing::keyframe_intervals
+-                          << " frame intervals on the client's "sv << config.pyrovision_peer_link_bps / 1'000'000 << " Mbps link"sv;
++        const auto capped = pyrovision_link_pacing::paced_buffer_bits(
++          config.pyrovision_peer_link_bps, config.framerate, config::stream.fec_percentage, ctx->bit_rate, current);
++        if (capped < current) {
++          ctx->rc_buffer_size = static_cast<int>(capped);
++          BOOST_LOG(info) << "Link pacing: rate-control buffer "sv << capped / 1000 << " kbit (was "sv << current / 1000
++                          << "), so a keyframe leaves within a few frame intervals on the client's "sv
++                          << config.pyrovision_peer_link_bps / 1'000'000 << " Mbps link"sv;
+         }
+       }
+ 
+diff --git a/tests/unit/test_pyrovision_link_pacing.cpp b/tests/unit/test_pyrovision_link_pacing.cpp
+index a5efda1..b556541 100644
+--- a/tests/unit/test_pyrovision_link_pacing.cpp
++++ b/tests/unit/test_pyrovision_link_pacing.cpp
+@@ -189,6 +189,28 @@ TEST(PyrovisionLinkPacing, AKeyframeLeavesWithinThreeFrameIntervals) {
+   EXPECT_LE(lp::keyframe_buffer_bits(mbps(400000), 1, 0), std::int64_t(INT32_MAX));
+ }
+ 
++TEST(PyrovisionLinkPacing, TheBufferKeepsSixAverageFrames) {
++  // 40 Mbps at 1080p60 on 100 Mbps: the 3-interval cap (3.75 Mbit) is under 6 frames (4 Mbit)
++  EXPECT_EQ(lp::paced_buffer_bits(mbps(100), 60, 20, 40'000'000, 40'000'000), 4'000'000);
++  // 27 Mbps (32.4 with FEC, just over a third of the 90 Mbps pace): the pace's cap wins
++  EXPECT_EQ(lp::paced_buffer_bits(mbps(100), 60, 20, 27'000'000, 27'000'000), 3'750'000);
++  // 20 Mbps (24 with FEC, under a third of the pace): the encoder's own buffer (0043's
++  // quality A/B: the cap's keyframes are visibly softer)
++  EXPECT_EQ(lp::paced_buffer_bits(mbps(100), 60, 20, 20'000'000, 20'000'000), 20'000'000);
++  // a fast link: a typical bitrate is far under a third of the pace, nothing is capped
++  EXPECT_EQ(lp::paced_buffer_bits(mbps(1000), 60, 20, 40'000'000, 40'000'000), 40'000'000);
++  // 85 Mbps: 8.5 Mbit (6 frames), still far under the one-second default
++  EXPECT_EQ(lp::paced_buffer_bits(mbps(100), 60, 20, 85'000'000, 85'000'000), 8'500'000);
++  // 4K120 at 40 Mbps: 2 Mbit
++  EXPECT_EQ(lp::paced_buffer_bits(mbps(100), 120, 20, 40'000'000, 40'000'000), 2'000'000);
++  // never above the encoder's own buffer (AV1 on VA-API: one frame)
++  EXPECT_EQ(lp::paced_buffer_bits(mbps(100), 60, 20, 40'000'000, 666'666), 666'666);
++  // no link, no fps or an unknown buffer: unchanged
++  EXPECT_EQ(lp::paced_buffer_bits(0, 60, 20, 40'000'000, 40'000'000), 40'000'000);
++  EXPECT_EQ(lp::paced_buffer_bits(mbps(100), 0, 20, 40'000'000, 40'000'000), 40'000'000);
++  EXPECT_EQ(lp::paced_buffer_bits(mbps(100), 60, 20, 40'000'000, 0), 0);
++}
++
+ TEST(PyrovisionLinkPacing, StaleFramesBeforeAQueuedKeyframeAreSkipped) {
+   using lp::backlog_e;
+   EXPECT_EQ(lp::backlog_action(false, 3, true), backlog_e::skip);
+-- 
+2.56.0
+

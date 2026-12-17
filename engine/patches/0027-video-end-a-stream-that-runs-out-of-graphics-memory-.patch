@@ -1,0 +1,2411 @@
+From 0d9e40d53bc70ec2ef0c0e0fba76b458f82c1303 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 21:51:59 +0000
+Subject: [PATCH 27/29] video: end a stream that runs out of graphics memory
+ with 0x8007000E, and check first
+
+Pyrovision (research/vram/2026-10-24-vram-startup-research.md). With Diablo IV holding 6.5-6.7
+of the RTX 30-series GPU's 8 GB, native NVENC failed at the CUDA context retain, NvEncInitializeEncoder
+or the first NvEncEncodePicture (CUDA_ERROR_OUT_OF_MEMORY, NV_ENC_ERR_OUT_OF_MEMORY), retried
+three times in 0.3 s, and the session ended with no termination packet at all (the video
+thread's stop is "abrupt"; only a graceful stop sent one, always 0x80030023), so the client
+saw "connection terminated -1". Later retains in the same process returned
+CUDA_ERROR_ALREADY_ACQUIRED (210).
+
+Classification (src/pyrovision_gpu_memory.{h,cpp}, data only, unit-tested):
+- Every out-of-memory result the engine sees is recorded on the failing thread and for the
+  process: CUDA (cuda.cpp check(), which every CU_CHECK uses, and the NVENC input surface's
+  cuMemAllocPitch), NVENC (nvenc_failed()), PyroWave's Vulkan device creation and its EGL copy
+  (GBM ENOMEM, EGL_BAD_ALLOC, GL_OUT_OF_MEMORY, through an observer so the isolated
+  pyrowave-linux library links nothing of the engine's), the native path's EGL import, and the
+  wlr capture's gbm_bo_create (ENOMEM). CUDA_ERROR_ALREADY_ACQUIRED counts as one within
+  5 minutes of an out-of-memory in the process.
+- A session whose encoder fails on its own thread (device creation, initialization, the first
+  frame or mid-stream) after one was recorded ends at once, without the quick retries, with
+  stream::session::error_stop_channel() (called at the failure: once the encode loop returns,
+  its shutdown event lets the audio thread stop the session abruptly first, and the first stop
+  reason wins). A PyroWave failure while NVML's free memory
+  is below the stream's need counts too (NVIDIA's Vulkan rarely reports one: it allocated with
+  a 4 MiB budget under the game). Three out-of-memory capture reinits within 30 s
+  end the capture's streams; a session that stops within 10 s of a capture-path one, or that
+  has no encoder because the probe failed for memory, ends the same way.
+- stream.cpp: the new error stop reason carries the session's code; the control thread sends
+  it in the extended IDX_TERMINATION form (32-bit HRESULT, big-endian), 0x8007000E
+  (E_OUTOFMEMORY), which moonlight-common-c passes to connectionTerminated() unchanged. The
+  upstream graceful packet and STOPPING branch are unchanged (test_stream_disconnect_lifecycle
+  compiles them). The control peer is then kept for up to 300 ms, or until
+  the client disconnects (Moonlight does as soon as it reads the code): sent right behind the
+  packet, our disconnect arrived in the same receive and the client's ENet dropped the packet
+  ("unexpected disconnect", -1) in 2 of 3 fast failures on loopback; with the wait 8 of 8 got
+  the code. An error stop whose control stream has not connected yet is kept for up to 3 s,
+  so the client still gets it (moonlight-common-c connects the control stream before it pings
+  video, so encoder failures are normally past that).
+
+Pre-check (src/pyrovision_vram_check.{h,cpp}): free memory of the encode GPU from NVML
+(dlopen libnvidia-ml.so.1, nvmlDeviceGetMemoryInfo_v2, which excludes the driver's reserved
+321 MiB; the device whose PCI domain/bus/device equals CUDA device 0's; any NVML error passes)
+against need_mib(codec, resolution, CUDA primary context already held
+(cuDevicePrimaryCtxGetState), capture already running). A stream is refused only below 75 %
+of its need plus vram_check_margin:
+- /launch and /resume, before anything touches the GPU (and before the encoder probe): when
+  even the smallest stream this host can serve at the requested resolution cannot fit, the
+  launch XML answers status_code 507 with "Not enough graphics memory on the PC: about N MB
+  free, a stream needs about M MB. Lower the game's texture quality or close other programs,
+  then try again." on HTTP 200, as 503 is sent. A probe that failed for lack of memory also
+  answers 507 instead of 503.
+- Stream start, before the capture source or the encoder exists: the 0x8007000E termination
+  without trying.
+- The encoder probe (encoder = nvenc or nvenc_legacy): no CUDA context or encoder is built
+  when an HEVC 1080p session clearly cannot fit. After a probe failed for memory, /serverinfo
+  re-probes after 60 s instead of 10 s (every client poll used to rebuild contexts).
+- Each refusal logs one line: "GPU memory check: refusing the stream start (HEVC 1920x1080):
+  about 150 MiB free (NVML 00000000:01:00.0), it needs about 281 MiB; refused below 210 MiB".
+
+Need, steady MiB above the idle engine (RTX 30-series GPU, 615.78, wlr capture of 2560x1440, game
+closed; research/vram/calib-1): HEVC 1080p 268, 720p 258, 4K 337; H.264 1080p 278; a second
+HEVC 1080p next to one 69; PyroWave 1080p 155, 4K 281, next to HEVC 133. Model: CUDA context
+177 (once per process), NVENC session 46 + 11/Mpixel (+10 for H.264), PyroWave 92 + 20/Mpixel,
+capture 22 (the first stream), times 1.05. Under the game HEVC 1080p started with about 270 MB
+really free (need 281, refused below 210) and nothing started at about 80.
+
+Encoder probe (0012): a probe that hit an out-of-memory never has its negative codec results
+trusted (they are probed again at the next launch), and a failed one is recorded as failed for
+memory. The explicit-NVENC failure path now records its failure like the others.
+
+Config: vram_check = enabled|disabled (default enabled), vram_check_margin (MiB, -4096..4096,
+default 0), in docs/configuration.md and en.json.
+
+Test only: PYROVISION_TEST_VRAM_FREE_MB=<MiB> replaces NVML's free figure (logs TEST ONLY);
+PYROVISION_TEST_OOM=site[:times|:*][@after],... injects failures: retain (OOM), acquired (210),
+init, encode, vulkan count on stream session threads only, probe_retain / probe_generic on
+other threads (the probe), so the startup probe cannot use up a session's fault. Injected
+failures prove the engine's own recovery, not the driver's: they cannot reproduce the driver
+state behind a real 210.
+
+Tested on the test instance with the headless client (research/vram/oomtest.sh; pvclient
+prints connectionTerminated's code, -2147024882 = 0x8007000E):
+- PYROVISION_TEST_VRAM_FREE_MB=50: /launch answered status_code 507 on HTTP 200 with "Not
+  enough graphics memory on the PC: about 50 MB free, a stream needs about 139 MB. ..."; the
+  probe built no encoder.
+- =200: the launch passed, an HEVC 1080p stream got 0x8007000E without an encoder being built,
+  then a PyroWave 1080p stream in the same process streamed (465 frames in 8 s).
+- PYROVISION_TEST_OOM=retain / init / encode@120 / vulkan: the session got 0x8007000E (encode:
+  after 120 frames of video), no retries; the next session in the same process streamed (465 to
+  474 frames in 8 s). retain,acquired: the second session's CUDA_ERROR_ALREADY_ACQUIRED counted
+  as out of memory (0x8007000E), the third streamed.
+- An OOM-tainted probe was not trusted: the next launch probed again.
+---
+ cmake/compile_definitions/common.cmake        |   4 +
+ docs/configuration.md                         |  57 ++++
+ src/config.cpp                                |   5 +
+ src/config.h                                  |   6 +
+ src/nvenc/nvenc_base.cpp                      |  22 +-
+ src/nvenc/nvenc_cuda.cpp                      |  21 +-
+ src/nvhttp.cpp                                |  68 ++++
+ src/platform/linux/cuda.cpp                   |  57 +++-
+ src/platform/linux/cuda.h                     |  14 +
+ src/platform/linux/graphics.cpp               |  11 +-
+ src/platform/linux/pyrowave_core.cpp          |  21 +-
+ src/platform/linux/pyrowave_core.h            |  14 +
+ src/platform/linux/pyrowave_egl_blit.cpp      |  44 ++-
+ src/platform/linux/pyrowave_encode.cpp        |  30 ++
+ src/platform/linux/wayland.cpp                |  11 +-
+ src/pyrovision_gpu_memory.cpp                 | 296 ++++++++++++++++++
+ src/pyrovision_gpu_memory.h                   | 189 +++++++++++
+ src/pyrovision_vram_check.cpp                 | 253 +++++++++++++++
+ src/pyrovision_vram_check.h                   |  53 ++++
+ src/stream.cpp                                |  79 +++++
+ src/stream.h                                  |   8 +
+ src/video.cpp                                 | 198 +++++++++++-
+ src/video.h                                   |   2 +
+ .../assets/web/public/assets/locale/en.json   |   4 +
+ tests/CMakeLists.txt                          |   2 +
+ tests/unit/test_pyrovision_gpu_memory.cpp     | 149 +++++++++
+ 26 files changed, 1599 insertions(+), 19 deletions(-)
+ create mode 100644 src/pyrovision_gpu_memory.cpp
+ create mode 100644 src/pyrovision_gpu_memory.h
+ create mode 100644 src/pyrovision_vram_check.cpp
+ create mode 100644 src/pyrovision_vram_check.h
+ create mode 100644 tests/unit/test_pyrovision_gpu_memory.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 17af629..945b923 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -131,6 +131,10 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_cancel_scope.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_decoder_nudge.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_decoder_nudge.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_gpu_memory.cpp"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_gpu_memory.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_vram_check.cpp"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_vram_check.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/docs/configuration.md b/docs/configuration.md
+index b8dbe26..cadb03a 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -2253,6 +2253,63 @@ back to a physical output, the virtual-only promotion is not applied.
+     </tr>
+ </table>
+ 
++### vram_check
++
++<table>
++    <tr>
++        <td>Description</td>
++        <td colspan="2">
++            The graphics memory check (NVIDIA on Linux). A game can hold nearly all of the GPU's
++            memory; the stream's encoder then fails inside the driver. Before a launch or resume and
++            before each stream's encoder starts, the engine reads the free memory of the encode GPU
++            through NVML (`nvmlDeviceGetMemoryInfo_v2`, which accounts for the driver's reserved
++            memory) and compares it with a calibrated estimate of what the stream needs (codec,
++            resolution, whether a CUDA context and the capture already exist). It refuses only when
++            the memory is clearly short (below 75% of the estimate): a launch gets status 507 and a
++            "Not enough graphics memory" message, a stream ends with the extended termination
++            `0x8007000E`. A stream that starts and then runs out of graphics memory ends the same
++            way, without the usual quick retries. When NVML is unavailable the check passes.
++            Disable to always try.
++        </td>
++    </tr>
++    <tr>
++        <td>Default</td>
++        <td colspan="2">@code{}
++            enabled
++            @endcode</td>
++    </tr>
++    <tr>
++        <td>Example</td>
++        <td colspan="2">@code{}
++            vram_check = disabled
++            @endcode</td>
++    </tr>
++</table>
++
++### vram_check_margin
++
++<table>
++    <tr>
++        <td>Description</td>
++        <td colspan="2">
++            MiB added to the free-memory level below which the graphics memory check refuses
++            (`vram_check`). Positive values refuse earlier, negative values later. -4096 to 4096.
++        </td>
++    </tr>
++    <tr>
++        <td>Default</td>
++        <td colspan="2">@code{}
++            0
++            @endcode</td>
++    </tr>
++    <tr>
++        <td>Example</td>
++        <td colspan="2">@code{}
++            vram_check_margin = 64
++            @endcode</td>
++    </tr>
++</table>
++
+ ## Network
+ 
+ ### upnp
+diff --git a/src/config.cpp b/src/config.cpp
+index e87dc37..1ef1579 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -977,6 +977,8 @@ namespace config {
+     false,  // ignore_encoder_probe_failure
+     true,  // decoder_nudge
+     true,  // gpu_priority_high (gpu_priority = high)
++    true,  // vram_check
++    0,  // vram_check_margin_mib
+   };
+ 
+   audio_t audio {
+@@ -2032,6 +2034,9 @@ namespace config {
+       string_restricted_f(vars, "gpu_priority", gpu_priority, {"high"sv, "default"sv});
+       video.gpu_priority_high = gpu_priority == "high";
+     }
++    // Pyrovision: the graphics memory check at launch and stream start
++    bool_f(vars, "vram_check", video.vram_check);
++    int_between_f(vars, "vram_check_margin", video.vram_check_margin_mib, {-4096, 4096});
+ 
+     // Cross-platform frame limiter options. Provider-specific RTSS settings below remain Windows-only.
+     bool_f(vars, "frame_limiter_enable", frame_limiter.enable);
+diff --git a/src/config.h b/src/config.h
+index f1a05ee..5f6a724 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -262,6 +262,12 @@ namespace config {
+     /// colour conversion and encode (EGL context, CUDA streams, PyroWave's Vulkan queues),
+     /// falling back to the default where the driver refuses; `default` never asks.
+     bool gpu_priority_high;
++    /// `vram_check = enabled` (default): refuse a launch or a stream whose graphics memory is
++    /// clearly short (pyrovision_gpu_memory.h) instead of trying; disabled always tries.
++    bool vram_check;
++    /// `vram_check_margin` (MiB, default 0): raises (or, negative, lowers) the free figure below
++    /// which the check refuses.
++    int vram_check_margin_mib;
+   };
+ 
+   struct audio_t {
+diff --git a/src/nvenc/nvenc_base.cpp b/src/nvenc/nvenc_base.cpp
+index 1e13b5f..d0d7cf0 100644
+--- a/src/nvenc/nvenc_base.cpp
++++ b/src/nvenc/nvenc_base.cpp
+@@ -28,6 +28,7 @@
+ #include "src/drm_timing_trace.h"
+ #include "src/logging.h"
+ #include "src/pyrovision_decoder_nudge.h"
++#include "src/pyrovision_gpu_memory.h"
+ #include "src/utility.h"
+ 
+ namespace {
+@@ -753,8 +754,14 @@ namespace nvenc {
+ 
+     init_params.encodeConfig = &enc_config;
+ 
+-    bool initialized = !nvenc_failed(nvenc->nvEncInitializeEncoder(encoder, &init_params));
+-    if (!initialized && encoder_params.nudge) {
++    // PYROVISION_TEST_OOM=init (test only): the encoder session is open but cannot initialize,
++    // as under a game; its teardown is the normal half-built one
++    const bool inject_init_oom = pyrovision_gpu_memory::inject(pyrovision_gpu_memory::fault_site_e::init);
++    if (inject_init_oom) {
++      BOOST_LOG(warning) << "TEST ONLY (PYROVISION_TEST_OOM): failing NvEncInitializeEncoder() with NV_ENC_ERR_OUT_OF_MEMORY";
++    }
++    bool initialized = !nvenc_failed(inject_init_oom ? NV_ENC_ERR_OUT_OF_MEMORY : nvenc->nvEncInitializeEncoder(encoder, &init_params));
++    if (!initialized && encoder_params.nudge && last_nvenc_status != NV_ENC_ERR_OUT_OF_MEMORY) {
+       // Pyrovision decoder nudge: a driver that refuses QP delta maps streams without nudges.
+       // NvEncInitializeEncoder can only be called once per session: open a new one.
+       BOOST_LOG(warning) << "NvEnc: QP delta map refused (" << last_nvenc_error_string << "); no decoder nudges for this session";
+@@ -1085,7 +1092,12 @@ namespace nvenc {
+     }
+ #endif
+ 
+-    if (nvenc_failed(nvenc->nvEncEncodePicture(encoder, &pic_params))) {
++    // PYROVISION_TEST_OOM=encode[@n] (test only): a frame fails as the first frame did under a game
++    const bool inject_encode_oom = !nudge && pyrovision_gpu_memory::inject(pyrovision_gpu_memory::fault_site_e::encode);
++    if (inject_encode_oom) {
++      BOOST_LOG(warning) << "TEST ONLY (PYROVISION_TEST_OOM): failing NvEncEncodePicture() with NV_ENC_ERR_OUT_OF_MEMORY";
++    }
++    if (nvenc_failed(inject_encode_oom ? NV_ENC_ERR_OUT_OF_MEMORY : nvenc->nvEncEncodePicture(encoder, &pic_params))) {
+       BOOST_LOG(error) << "NvEnc: NvEncEncodePicture() failed: " << last_nvenc_error_string;
+       return {};
+     }
+@@ -1288,6 +1300,10 @@ namespace nvenc {
+     };
+ 
+     last_nvenc_error_string.clear();
++    if (status == NV_ENC_ERR_OUT_OF_MEMORY) {
++      // Pyrovision GPU memory check: ends the session with the memory termination
++      pyrovision_gpu_memory::note(pyrovision_gpu_memory::source_e::nvenc);
++    }
+     if (status != NV_ENC_SUCCESS) {
+       /* This API function gives broken strings more often than not
+       if (nvenc && encoder) {
+diff --git a/src/nvenc/nvenc_cuda.cpp b/src/nvenc/nvenc_cuda.cpp
+index 95a93b5..e1f35c3 100644
+--- a/src/nvenc/nvenc_cuda.cpp
++++ b/src/nvenc/nvenc_cuda.cpp
+@@ -12,6 +12,7 @@
+ 
+   #include "nvenc_api.h"
+   #include "src/logging.h"
++  #include "src/pyrovision_gpu_memory.h"
+ 
+ namespace nvenc {
+ 
+@@ -231,14 +232,18 @@ namespace nvenc {
+ 
+     if (!cuda_input_buffer) {
+       const auto allocation_height = encoder_params.height + (encoder_params.height / 2);
+-      if (cuda_functions->cuMemAllocPitch(
+-            &cuda_input_buffer,
+-            &cuda_input_pitch,
+-            static_cast<std::size_t>(encoder_params.width) * bytes_per_sample,
+-            allocation_height,
+-            16
+-          ) != CUDA_SUCCESS) {
+-        BOOST_LOG(error) << "NvEnc: couldn't allocate the CUDA input surface";
++      const auto allocated = cuda_functions->cuMemAllocPitch(
++        &cuda_input_buffer,
++        &cuda_input_pitch,
++        static_cast<std::size_t>(encoder_params.width) * bytes_per_sample,
++        allocation_height,
++        16
++      );
++      if (allocated != CUDA_SUCCESS) {
++        if (allocated == static_cast<CUresult>(2)) {  // CUDA_ERROR_OUT_OF_MEMORY
++          pyrovision_gpu_memory::note(pyrovision_gpu_memory::source_e::cuda);
++        }
++        BOOST_LOG(error) << "NvEnc: couldn't allocate the CUDA input surface (CUresult " << static_cast<int>(allocated) << ')';
+         cuda_input_buffer = {};
+         cuda_input_pitch = {};
+         return false;
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 96b8502..f221b77 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -52,6 +52,8 @@
+ #include "httpcommon.h"
+ #include "http_pairing_policy.h"
+ #include "pyrovision_cancel_scope.h"
++#include "pyrovision_gpu_memory.h"
++#include "pyrovision_vram_check.h"
+ #include "pyrovision_pairing.h"
+ #include "tls_client_identity_native.h"
+ #include "hdr_request_policy.h"
+@@ -4473,6 +4475,58 @@ namespace nvhttp {
+     }
+ 
+     void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, bool normal_app_transition = true, bool launched_from_applist = false);
++
++    /**
++     * Pyrovision GPU memory check (pyrovision_gpu_memory.h), before `/launch` or `/resume`
++     * touches the GPU: when even the smallest stream this host can serve cannot fit, the
++     * launch XML answers 507 with a message the user can act on (HTTP 200 carries it, as 503).
++     */
++    bool refuse_launch_for_graphics_memory(pt::ptree &tree, const rtsp_stream::launch_session_t &launch_session,
++                                           const bool streams_running, const bool resume) {
++      if (launch_session.input_only) {
++        return false;
++      }
++      const bool pyrowave_available = config::video.pyrowave && video::active_pyrowave_mode.load() != 1;
++      const auto message = pyrovision_vram::launch_refusal(launch_session.width, launch_session.height, pyrowave_available,
++                                                           true, streams_running, resume ? "resume"sv : "launch"sv);
++      if (!message) {
++        return false;
++      }
++      if (resume) {
++        tree.put("root.resume", 0);
++      }
++      tree.put("root.<xmlattr>.status_code", pyrovision_gpu_memory::LAUNCH_STATUS_OUT_OF_MEMORY);
++      tree.put("root.<xmlattr>.status_message", *message);
++      if (!resume) {
++        tree.put("root.gamesession", 0);
++      }
++      return true;
++    }
++
++    /// The launch XML for an encoder probe that failed for lack of graphics memory.
++    void put_probe_out_of_memory(pt::ptree &tree, const rtsp_stream::launch_session_t &launch_session, const bool resume) {
++      std::string message = "Not enough graphics memory on the PC to start the video encoder. Lower the game's texture "
++                            "quality or close other programs, then try again.";
++      if (const auto reading = pyrovision_vram::read_free()) {
++        const pyrovision_gpu_memory::stream_t stream {
++          pyrovision_gpu_memory::codec_e::hevc,
++          launch_session.width > 0 ? launch_session.width : 1920,
++          launch_session.height > 0 ? launch_session.height : 1080,
++          pyrovision_vram::cuda_context_held(),
++          false,
++        };
++        message = pyrovision_gpu_memory::refusal_message(reading->free_mib, pyrovision_gpu_memory::need_mib(stream));
++      }
++      BOOST_LOG(error) << "Encoder probe failed for lack of graphics memory; answering 507: " << message;
++      if (resume) {
++        tree.put("root.resume", 0);
++      }
++      tree.put("root.<xmlattr>.status_code", pyrovision_gpu_memory::LAUNCH_STATUS_OUT_OF_MEMORY);
++      tree.put("root.<xmlattr>.status_message", message);
++      if (!resume) {
++        tree.put("root.gamesession", 0);
++      }
++    }
+     void cancel(resp_https_t response, req_https_t request);
+ 
+     void launch(bool &host_audio, resp_https_t response, req_https_t request, int current_appid) {
+@@ -5108,6 +5162,9 @@ namespace nvhttp {
+         }
+       });
+       no_active_sessions = !has_stream_session_activity();
++      if (refuse_launch_for_graphics_memory(tree, *launch_session, !no_active_sessions, false)) {
++        return;
++      }
+       if (no_active_sessions) {
+         config::set_runtime_output_name_override(std::nullopt);
+ #ifdef _WIN32
+@@ -5303,6 +5360,10 @@ namespace nvhttp {
+       bool encoder_probe_failed = video::probe_encoders();
+ #endif
+ 
++      if (encoder_probe_failed && !is_input_only && video::last_encoder_probe_failed_out_of_memory()) {
++        put_probe_out_of_memory(tree, *launch_session, false);
++        return;
++      }
+       if (encoder_probe_failed && !is_input_only) {
+         const std::string status_message = "Failed to initialize a video encoder on the selected adapter.";
+         BOOST_LOG(error) << status_message;
+@@ -5806,6 +5867,9 @@ namespace nvhttp {
+       launch_session->client_uuid, display_owner.client_uuid, display_owner.normal_vdd_identity_token
+     );
+ #endif
++    if (refuse_launch_for_graphics_memory(tree, *launch_session, !no_active_sessions, true)) {
++      return;
++    }
+     std::optional<std::string> pending_output_override;
+     auto output_override_guard = util::fail_guard([&]() {
+       if (pending_output_override) {
+@@ -6028,6 +6092,10 @@ namespace nvhttp {
+       bool encoder_probe_failed = video::probe_encoders();
+ #endif
+ 
++      if (encoder_probe_failed && !launch_session->input_only && video::last_encoder_probe_failed_out_of_memory()) {
++        put_probe_out_of_memory(tree, *launch_session, true);
++        return;
++      }
+       if (encoder_probe_failed && !launch_session->input_only) {
+         const std::string status_message = "Failed to initialize a video encoder on the selected adapter.";
+         tree.put("root.resume", 0);
+diff --git a/src/platform/linux/cuda.cpp b/src/platform/linux/cuda.cpp
+index 9d70012..b774ec9 100644
+--- a/src/platform/linux/cuda.cpp
++++ b/src/platform/linux/cuda.cpp
+@@ -4,8 +4,10 @@
+  */
+ // standard includes
+ #include <algorithm>
++#include <array>
+ #include <bitset>
+ #include <chrono>
++#include <cstdio>
+ #include <dlfcn.h>
+ #include <limits>
+ #include <mutex>
+@@ -30,6 +32,7 @@ extern "C" {
+ #include "src/logging.h"
+ #include "src/nvenc/nvenc_cuda.h"
+ #include "src/nvenc/nvenc_utils.h"
++#include "src/pyrovision_gpu_memory.h"
+ #include "src/utility.h"
+ #include "src/video.h"
+ #include "wayland.h"
+@@ -47,6 +50,9 @@ extern "C" {
+ using namespace std::literals;
+ 
+ namespace cuda {
++  // Pyrovision GPU memory check: CUresult values the bundled ffnvcodec enum doesn't name
++  constexpr auto CUDA_ERROR_OUT_OF_MEMORY = static_cast<CUresult>(2);
++  constexpr auto CUDA_ERROR_ALREADY_ACQUIRED = static_cast<CUresult>(210);
+   constexpr auto cudaDevAttrMaxThreadsPerBlock = (CUdevice_attribute) 1;
+   constexpr auto cudaDevAttrMaxThreadsPerMultiProcessor = (CUdevice_attribute) 39;
+ 
+@@ -75,6 +81,15 @@ namespace cuda {
+       const char *name;
+       const char *description;
+ 
++      // Pyrovision GPU memory check: every CUDA out-of-memory the engine sees ends its session
++      // with the memory termination; ALREADY_ACQUIRED after one in this process counts too
++      if (result == CUDA_ERROR_OUT_OF_MEMORY) {
++        pyrovision_gpu_memory::note(pyrovision_gpu_memory::source_e::cuda);
++      } else if (result == CUDA_ERROR_ALREADY_ACQUIRED && pyrovision_gpu_memory::note_already_acquired()) {
++        BOOST_LOG(warning) << "CUDA_ERROR_ALREADY_ACQUIRED within "sv << pyrovision_gpu_memory::ALREADY_ACQUIRED_WINDOW.count()
++                           << " minutes of an out-of-memory in this process: counted as out of memory"sv;
++      }
++
+       cdf->cuGetErrorName(result, &name);
+       cdf->cuGetErrorString(result, &description);
+ 
+@@ -168,6 +183,31 @@ namespace cuda {
+     return 0;
+   }
+ 
++  std::optional<encode_device_state_t> encode_device_state() {
++    if (init()) {
++      return std::nullopt;
++    }
++    CUdevice device {};
++    if (cdf->cuDeviceGet(&device, 0) != CUDA_SUCCESS) {
++      return std::nullopt;
++    }
++    std::array<char, 32> bus_id {};
++    if (!cdf->cuDeviceGetPCIBusId || cdf->cuDeviceGetPCIBusId(bus_id.data(), bus_id.size(), device) != CUDA_SUCCESS) {
++      return std::nullopt;
++    }
++    encode_device_state_t state;
++    unsigned function = 0;
++    if (std::sscanf(bus_id.data(), "%x:%x:%x.%x", &state.domain, &state.bus, &state.device, &function) != 4) {
++      return std::nullopt;
++    }
++    unsigned int flags = 0;
++    int active = 0;
++    if (cdf->cuDevicePrimaryCtxGetState && cdf->cuDevicePrimaryCtxGetState(device, &flags, &active) == CUDA_SUCCESS) {
++      state.primary_context_active = active != 0;
++    }
++    return state;
++  }
++
+   class cuda_t: public platf::avcodec_encode_device_t {
+   public:
+     int init(int in_width, int in_height) {
+@@ -661,7 +701,22 @@ namespace cuda {
+       ctx = std::move(*ctx_opt);
+ 
+       CU_CHECK(cdf->cuDeviceGet(&cuda_device, 0), "Couldn't get native NVENC CUDA device");
+-      CU_CHECK(cdf->cuDevicePrimaryCtxRetain(&cuda_context, cuda_device), "Couldn't retain native NVENC CUDA context");
++      {
++        // PYROVISION_TEST_OOM=retain / acquired (test only): the retain fails as under a game
++        using pyrovision_gpu_memory::fault_site_e;
++        const bool oom = pyrovision_gpu_memory::inject(fault_site_e::retain) ||
++                         pyrovision_gpu_memory::inject(fault_site_e::probe_retain);
++        const bool acquired = !oom && pyrovision_gpu_memory::inject(fault_site_e::acquired);
++        const bool generic = !oom && !acquired && pyrovision_gpu_memory::inject(fault_site_e::probe_generic);
++        if (oom || acquired || generic) {
++          BOOST_LOG(warning) << "TEST ONLY (PYROVISION_TEST_OOM): failing the native NVENC CUDA context retain"sv;
++        }
++        CU_CHECK(oom      ? CUDA_ERROR_OUT_OF_MEMORY :
++                 acquired ? CUDA_ERROR_ALREADY_ACQUIRED :
++                 generic  ? CUDA_ERROR_UNKNOWN :
++                            cdf->cuDevicePrimaryCtxRetain(&cuda_context, cuda_device),
++                 "Couldn't retain native NVENC CUDA context");
++      }
+       primary_context_retained = true;
+ 
+       context_guard_t guard {cuda_context};
+diff --git a/src/platform/linux/cuda.h b/src/platform/linux/cuda.h
+index 5c710f7..1c50976 100644
+--- a/src/platform/linux/cuda.h
++++ b/src/platform/linux/cuda.h
+@@ -62,6 +62,20 @@ namespace cuda {
+   std::shared_ptr<platf::display_t> make_black_display(const video::config_t &config);
+ 
+   int init();
++
++  /**
++   * Pyrovision GPU memory check: the PCI address of CUDA device 0 (the device native NVENC
++   * uses) and whether this process holds its primary context (another native NVENC session or
++   * the encoder probe). Never creates a context; nullopt when CUDA is unavailable.
++   */
++  struct encode_device_state_t {
++    unsigned domain = 0;
++    unsigned bus = 0;
++    unsigned device = 0;
++    bool primary_context_active = false;
++  };
++
++  std::optional<encode_device_state_t> encode_device_state();
+ }  // namespace cuda
+ 
+ typedef struct cudaArray *cudaArray_t;
+diff --git a/src/platform/linux/graphics.cpp b/src/platform/linux/graphics.cpp
+index 0931135..055d050 100644
+--- a/src/platform/linux/graphics.cpp
++++ b/src/platform/linux/graphics.cpp
+@@ -11,6 +11,7 @@
+ // local includes
+ #include "graphics.h"
+ #include "src/file_handler.h"
++#include "src/pyrovision_gpu_memory.h"
+ #include "src/logging.h"
+ #include "src/video.h"
+ #if !defined(__FreeBSD__)
+@@ -769,7 +770,12 @@ namespace egl {
+     };
+ 
+     if (!rgb->xrgb8) {
+-      BOOST_LOG(error) << "Couldn't import RGB Image: "sv << util::hex(eglGetError()).to_string_view();
++      const auto egl_error = eglGetError();
++      if (egl_error == EGL_BAD_ALLOC) {
++        // Pyrovision GPU memory check: the session ends with the memory termination
++        pyrovision_gpu_memory::note(pyrovision_gpu_memory::source_e::egl);
++      }
++      BOOST_LOG(error) << "Couldn't import RGB Image: "sv << util::hex(egl_error).to_string_view();
+ 
+       return std::nullopt;
+     }
+@@ -788,6 +794,9 @@ namespace egl {
+     gl::ctx.BindTexture(GL_TEXTURE_2D, 0);
+ 
+     if (import_error != GL_NO_ERROR) {
++      if (import_error == GL_OUT_OF_MEMORY) {
++        pyrovision_gpu_memory::note(pyrovision_gpu_memory::source_e::gl);
++      }
+       static std::atomic_bool warned {false};
+       if (!warned.exchange(true, std::memory_order_relaxed)) {
+         BOOST_LOG(warning) << "GL rejected imported RGB DMA-BUF texture (fourcc="
+diff --git a/src/platform/linux/pyrowave_core.cpp b/src/platform/linux/pyrowave_core.cpp
+index 0fd83e6..bf5e6da 100644
+--- a/src/platform/linux/pyrowave_core.cpp
++++ b/src/platform/linux/pyrowave_core.cpp
+@@ -11,6 +11,7 @@
+ #include "pyrowave_encoder.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cerrno>
+ #include <cstdio>
+ #include <cstring>
+@@ -24,6 +25,13 @@
+ 
+ namespace pyrowave::linux_gpu {
+   namespace {
++    std::atomic<void (*)(oom_source_e)> out_of_memory_observer {nullptr};
++
++    void note_vulkan_result(VkResult result) {
++      if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
++        notify_out_of_memory(oom_source_e::vulkan);
++      }
++    }
+     const std::vector<std::uint32_t> shader
+ #include "shaders/pyrowave.spv.inc"
+       ;
+@@ -140,7 +148,8 @@ namespace pyrowave::linux_gpu {
+           device = VK_NULL_HANDLE;
+           granted = "default (HIGH refused: " + vk_result_name(result) + ")";
+         }
+-        if (vkCreateDevice(gpu, info, nullptr, &device) != VK_SUCCESS) {
++        if (const auto result = vkCreateDevice(gpu, info, nullptr, &device); result != VK_SUCCESS) {
++          note_vulkan_result(result);
+           return VK_NULL_HANDLE;
+         }
+         return device;
+@@ -148,6 +157,16 @@ namespace pyrowave::linux_gpu {
+     };
+   }  // namespace
+ 
++  void set_out_of_memory_observer(void (*observer)(oom_source_e)) {
++    out_of_memory_observer.store(observer);
++  }
++
++  void notify_out_of_memory(oom_source_e source) {
++    if (auto *observer = out_of_memory_observer.load()) {
++      observer(source);
++    }
++  }
++
+   struct core_t::impl_t {
+     // Destruction order matters: every GPU resource must die before the device.
+     // The device factory is declared first so it outlives the Context that holds it.
+diff --git a/src/platform/linux/pyrowave_core.h b/src/platform/linux/pyrowave_core.h
+index 4478299..5043c5d 100644
+--- a/src/platform/linux/pyrowave_core.h
++++ b/src/platform/linux/pyrowave_core.h
+@@ -46,6 +46,20 @@ namespace pyrowave::linux_gpu {
+     std::chrono::steady_clock::time_point import_start, import_end, submitted, gpu_done, packetized;
+   };
+ 
++  /// Where an out-of-memory result came from.
++  enum class oom_source_e {
++    vulkan,  ///< VK_ERROR_OUT_OF_DEVICE_MEMORY / VK_ERROR_OUT_OF_HOST_MEMORY
++    gbm,  ///< The EGL copy's GBM buffer (ENOMEM)
++    egl,  ///< EGL_BAD_ALLOC
++    gl,  ///< GL_OUT_OF_MEMORY
++  };
++
++  /// Pyrovision GPU memory check: @p observer is called, on the failing thread, for every
++  /// out-of-memory result the core sees (the engine records it; this library links nothing of
++  /// the engine's). nullptr: none.
++  void set_out_of_memory_observer(void (*observer)(oom_source_e source));
++  void notify_out_of_memory(oom_source_e source);
++
+   class core_t {
+   public:
+     static std::unique_ptr<core_t> create(const config_t &config, std::string &error);
+diff --git a/src/platform/linux/pyrowave_egl_blit.cpp b/src/platform/linux/pyrowave_egl_blit.cpp
+index 5ad1c9b..b1ac707 100644
+--- a/src/platform/linux/pyrowave_egl_blit.cpp
++++ b/src/platform/linux/pyrowave_egl_blit.cpp
+@@ -25,6 +25,8 @@
+ #include <poll.h>
+ #include <unistd.h>
+ 
++#include "pyrowave_core.h"
++
+ namespace pyrowave::linux_gpu {
+   namespace {
+     std::string hex(std::uint64_t v) {
+@@ -344,8 +346,14 @@ namespace pyrowave::linux_gpu {
+         error = "no DMA-BUF modifier is both EGL-renderable and Vulkan-importable for fourcc " + hex(fourcc);
+         return false;
+       }
++      errno = 0;
+       s.bo = gbm_bo_create_with_modifiers2(gbm, width, height, fourcc, mods.data(), mods.size(), GBM_BO_USE_RENDERING);
+       if (!s.bo) {
++        // Pyrovision GPU memory check (set_out_of_memory_observer): the session ends with the
++        // memory termination
++        if (errno == ENOMEM) {
++          notify_out_of_memory(oom_source_e::gbm);
++        }
+         error = "GBM could not allocate an intermediate capture buffer";
+         return false;
+       }
+@@ -370,13 +378,27 @@ namespace pyrowave::linux_gpu {
+       auto attribs = image_attribs(s.sd);
+       s.image = api.CreateImage(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs.data());
+       if (s.image == EGL_NO_IMAGE) {
+-        error = "EGL cannot import the intermediate DMA-BUF (" + hex(api.GetError()) + ")";
++        const auto egl_error = api.GetError();
++        if (egl_error == EGL_BAD_ALLOC) {
++          notify_out_of_memory(oom_source_e::egl);
++        }
++        error = "EGL cannot import the intermediate DMA-BUF (" + hex(egl_error) + ")";
+         return false;
+       }
++      while (api.GetGLError() != GL_NO_ERROR) {
++      }
+       api.GenTextures(1, &s.tex);
+       api.BindTexture(GL_TEXTURE_2D, s.tex);
+       api.EGLImageTargetTexture2DOES(GL_TEXTURE_2D, s.image);
+       api.BindTexture(GL_TEXTURE_2D, 0);
++      // Pyrovision: a texture the driver could not bind is never rendered into
++      if (const auto gl_error = api.GetGLError(); gl_error != GL_NO_ERROR) {
++        if (gl_error == GL_OUT_OF_MEMORY) {
++          notify_out_of_memory(oom_source_e::gl);
++        }
++        error = "GL cannot bind the intermediate DMA-BUF (" + hex(gl_error) + ")";
++        return false;
++      }
+       api.GenFramebuffers(1, &s.fbo);
+       api.BindFramebuffer(GL_DRAW_FRAMEBUFFER, s.fbo);
+       api.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.tex, 0);
+@@ -429,7 +451,11 @@ namespace pyrowave::linux_gpu {
+       auto attribs = image_attribs(src);
+       EGLImage image = api.CreateImage(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs.data());
+       if (image == EGL_NO_IMAGE) {
+-        error = "EGL cannot import capture DMA-BUF (fourcc " + hex(src.fourcc) + ", modifier " + hex(src.modifier) + ", error " + hex(api.GetError()) + ")";
++        const auto egl_error = api.GetError();
++        if (egl_error == EGL_BAD_ALLOC) {
++          notify_out_of_memory(oom_source_e::egl);
++        }
++        error = "EGL cannot import capture DMA-BUF (fourcc " + hex(src.fourcc) + ", modifier " + hex(src.modifier) + ", error " + hex(egl_error) + ")";
+         return nullptr;
+       }
+       GLuint tex = 0;
+@@ -437,6 +463,17 @@ namespace pyrowave::linux_gpu {
+       api.BindTexture(GL_TEXTURE_2D, tex);
+       api.EGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
+       api.BindTexture(GL_TEXTURE_2D, 0);
++      // Pyrovision: never blit from a capture texture the driver could not bind (the one
++      // SIGSEGV under a game was inside glBlitFramebuffer on the first frame)
++      if (const auto bind_error = api.GetGLError(); bind_error != GL_NO_ERROR) {
++        if (bind_error == GL_OUT_OF_MEMORY) {
++          notify_out_of_memory(oom_source_e::gl);
++        }
++        api.DeleteTextures(1, &tex);
++        api.DestroyImage(display, image);
++        error = "GL cannot bind the capture DMA-BUF (" + hex(bind_error) + ")";
++        return nullptr;
++      }
+       api.BindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+       api.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+       auto status = api.CheckFramebufferStatus(GL_READ_FRAMEBUFFER);
+@@ -449,6 +486,9 @@ namespace pyrowave::linux_gpu {
+       api.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+       api.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+       auto gl_error = api.GetGLError();
++      if (gl_error == GL_OUT_OF_MEMORY) {
++        notify_out_of_memory(oom_source_e::gl);
++      }
+       if (!ok || gl_error != GL_NO_ERROR) {
+         api.DeleteTextures(1, &tex);
+         api.DestroyImage(display, image);
+diff --git a/src/platform/linux/pyrowave_encode.cpp b/src/platform/linux/pyrowave_encode.cpp
+index 7073769..5360238 100644
+--- a/src/platform/linux/pyrowave_encode.cpp
++++ b/src/platform/linux/pyrowave_encode.cpp
+@@ -5,7 +5,9 @@
+ #include "pyrowave_core.h"
+ #include "src/config.h"
+ #include "src/drm_timing_trace.h"
++#include "src/logging.h"
+ #include "src/platform/common.h"
++#include "src/pyrovision_gpu_memory.h"
+ #include "src/pyrowave_host.h"
+ #include "src/pyrowave_protocol.h"
+ 
+@@ -15,6 +17,26 @@
+ 
+ namespace pyrowave::host {
+   namespace {
++    /// Pyrovision GPU memory check: the core's out-of-memory results (Vulkan, the EGL copy's
++    /// GBM/EGL/GL) end the session with the memory termination
++    void record_out_of_memory(linux_gpu::oom_source_e source) {
++      using pyrovision_gpu_memory::source_e;
++      switch (source) {
++        case linux_gpu::oom_source_e::vulkan:
++          pyrovision_gpu_memory::note(source_e::vulkan);
++          break;
++        case linux_gpu::oom_source_e::gbm:
++          pyrovision_gpu_memory::note(source_e::gbm);
++          break;
++        case linux_gpu::oom_source_e::egl:
++          pyrovision_gpu_memory::note(source_e::egl);
++          break;
++        case linux_gpu::oom_source_e::gl:
++          pyrovision_gpu_memory::note(source_e::gl);
++          break;
++      }
++    }
++
+     linux_gpu::config_t core_config(const session_params_t &p) {
+       linux_gpu::config_t c;
+       c.width = p.width;
+@@ -91,6 +113,14 @@ namespace pyrowave::host {
+           if (!capture_device.empty()) {
+             config.render_device = capture_device;
+           }
++          linux_gpu::set_out_of_memory_observer(record_out_of_memory);
++          // PYROVISION_TEST_OOM=vulkan (test only): the encoder's Vulkan setup runs out of memory
++          if (pyrovision_gpu_memory::inject(pyrovision_gpu_memory::fault_site_e::vulkan)) {
++            BOOST_LOG(warning) << "TEST ONLY (PYROVISION_TEST_OOM): failing the PyroWave encoder setup with VK_ERROR_OUT_OF_DEVICE_MEMORY";
++            pyrovision_gpu_memory::note(pyrovision_gpu_memory::source_e::test);
++            BOOST_LOG(error) << "PyroWave: plane allocation failed (VK_ERROR_OUT_OF_DEVICE_MEMORY, injected)";
++            return -1;
++          }
+           core = linux_gpu::core_t::create(config, detail);
+           if (!core) {
+             BOOST_LOG(error) << "PyroWave: " << detail;
+diff --git a/src/platform/linux/wayland.cpp b/src/platform/linux/wayland.cpp
+index 3717567..860dca6 100644
+--- a/src/platform/linux/wayland.cpp
++++ b/src/platform/linux/wayland.cpp
+@@ -3,7 +3,9 @@
+  * @brief Definitions for Wayland capture.
+  */
+ // standard includes
++#include <cerrno>
+ #include <cstdlib>
++#include <cstring>
+ 
+ // platform includes
+ #include <drm_fourcc.h>
+@@ -19,6 +21,7 @@
+ #include "graphics.h"
+ #include "src/logging.h"
+ #include "src/platform/common.h"
++#include "src/pyrovision_gpu_memory.h"
+ #include "src/round_robin.h"
+ #include "src/utility.h"
+ #include "wayland.h"
+@@ -367,9 +370,15 @@ namespace wl {
+     }
+ 
+     // Create GBM buffer
++    errno = 0;
+     current_bo = gbm_bo_create(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
+     if (!current_bo) {
+-      BOOST_LOG(error) << "Failed to create GBM buffer"sv;
++      const int gbm_errno = errno;
++      if (gbm_errno == ENOMEM) {
++        // Pyrovision GPU memory check: three in a row end the streams with the memory termination
++        pyrovision_gpu_memory::note_capture(pyrovision_gpu_memory::source_e::gbm);
++      }
++      BOOST_LOG(error) << "Failed to create GBM buffer ("sv << (gbm_errno ? std::strerror(gbm_errno) : "no errno") << ')';
+       zwlr_screencopy_frame_v1_destroy(frame);
+       status = REINIT;
+       return;
+diff --git a/src/pyrovision_gpu_memory.cpp b/src/pyrovision_gpu_memory.cpp
+new file mode 100644
+index 0000000..1b82074
+--- /dev/null
++++ b/src/pyrovision_gpu_memory.cpp
+@@ -0,0 +1,296 @@
++/**
++ * @file src/pyrovision_gpu_memory.cpp
++ * @brief Pyrovision Engine: out-of-memory classification and the stream need estimate.
++ */
++#include "pyrovision_gpu_memory.h"
++
++// standard includes
++#include <algorithm>
++#include <atomic>
++#include <charconv>
++#include <cstdlib>
++#include <memory>
++#include <mutex>
++
++namespace pyrovision_gpu_memory {
++  namespace {
++    std::atomic<std::uint64_t> oom_count {0};
++    /// clock_t ticks of the last out-of-memory in the process, 0 = none yet
++    std::atomic<clock_t::rep> last_oom {0};
++    std::atomic<clock_t::rep> last_capture_oom {0};
++    thread_local std::uint64_t thread_oom_count = 0;
++    thread_local bool thread_is_stream = false;
++
++    clock_t::rep ticks(clock_t::time_point t) {
++      // never 0, which means "none"
++      return std::max<clock_t::rep>(t.time_since_epoch().count(), 1);
++    }
++
++    bool within(const std::atomic<clock_t::rep> &at, clock_t::time_point now, clock_t::duration window) {
++      const auto t = at.load(std::memory_order_acquire);
++      return t != 0 && now.time_since_epoch().count() - t <= window.count();
++    }
++
++    struct fault_state_t {
++      fault_spec_t spec;
++      std::atomic<int> calls {0};
++    };
++
++    std::mutex faults_mutex;
++    std::vector<std::unique_ptr<fault_state_t>> faults;
++    bool faults_read = false;
++
++    void arm_locked(std::string_view value) {
++      faults.clear();
++      for (const auto &spec : parse_faults(value)) {
++        auto state = std::make_unique<fault_state_t>();
++        state->spec = spec;
++        faults.push_back(std::move(state));
++      }
++      faults_read = true;
++    }
++
++    bool stream_site(fault_site_e site) {
++      return site != fault_site_e::probe_retain && site != fault_site_e::probe_generic;
++    }
++  }  // namespace
++
++  const char *source_name(source_e source) {
++    switch (source) {
++      case source_e::cuda:
++        return "CUDA";
++      case source_e::nvenc:
++        return "NVENC";
++      case source_e::vulkan:
++        return "Vulkan";
++      case source_e::gbm:
++        return "GBM";
++      case source_e::egl:
++        return "EGL";
++      case source_e::gl:
++        return "GL";
++      case source_e::check:
++        return "memory check";
++      case source_e::test:
++        return "test injection";
++    }
++    return "?";
++  }
++
++  void note(source_e, clock_t::time_point now) {
++    ++thread_oom_count;
++    oom_count.fetch_add(1, std::memory_order_acq_rel);
++    last_oom.store(ticks(now), std::memory_order_release);
++  }
++
++  void note_capture(source_e source, clock_t::time_point now) {
++    note(source, now);
++    last_capture_oom.store(ticks(now), std::memory_order_release);
++  }
++
++  bool note_already_acquired(clock_t::time_point now) {
++    if (!within(last_oom, now, ALREADY_ACQUIRED_WINDOW)) {
++      return false;
++    }
++    note(source_e::cuda, now);
++    return true;
++  }
++
++  std::uint64_t thread_mark() {
++    return thread_oom_count;
++  }
++
++  bool thread_oom_since(std::uint64_t mark) {
++    return thread_oom_count != mark;
++  }
++
++  std::uint64_t process_count() {
++    return oom_count.load(std::memory_order_acquire);
++  }
++
++  bool recent_capture_oom(clock_t::time_point now) {
++    return within(last_capture_oom, now, CAPTURE_OOM_WINDOW);
++  }
++
++  void reset_for_tests() {
++    thread_oom_count = 0;
++    oom_count = 0;
++    last_oom = 0;
++    last_capture_oom = 0;
++  }
++
++  codec_e codec_from_video_format(int video_format) {
++    switch (video_format) {
++      case 0:
++        return codec_e::h264;
++      case 2:
++        return codec_e::av1;
++      case 3:
++        return codec_e::pyrowave;
++      default:
++        return codec_e::hevc;
++    }
++  }
++
++  const char *codec_name(codec_e codec) {
++    switch (codec) {
++      case codec_e::h264:
++        return "H.264";
++      case codec_e::hevc:
++        return "HEVC";
++      case codec_e::av1:
++        return "AV1";
++      case codec_e::pyrowave:
++        return "PyroWave";
++    }
++    return "?";
++  }
++
++  std::uint32_t need_mib(const stream_t &stream) {
++    // Calibration: research/vram/calib-1 (memtest-dev.sh, RTX 30-series GPU, 615.78, native NVENC, wlr
++    // capture of a 2560x1440 output, game closed), steady use above the idle engine, MiB:
++    //   HEVC 1080p 268, 720p 258, 4K 337; H.264 1080p 278; a second HEVC 1080p next to one 69;
++    //   PyroWave 1080p 155, 4K 281, next to HEVC 133.
++    // NVENC: the CUDA primary context, once per process, then per session a fixed part
++    // (encoder, bitstream, GL/EGL conversion) and a per-pixel part (DPB, input surface, NV12).
++    constexpr double cuda_context = 177;
++    constexpr double nvenc_session = 46;
++    constexpr double nvenc_per_mpix = 11;
++    constexpr double h264_extra = 10;
++    // PyroWave: its own Vulkan device per session, wavelet images per pixel.
++    constexpr double pyrowave_session = 92;
++    constexpr double pyrowave_per_mpix = 20;
++    // The capture buffers, paid by the first stream (shared by the others).
++    constexpr double capture = 22;
++    constexpr double margin = 1.05;
++
++    const double mpix = std::max(0, stream.width) * double(std::max(0, stream.height)) / 1e6;
++    double need = !stream.capture || stream.capture_running ? 0 : capture;
++    if (stream.codec == codec_e::pyrowave) {
++      need += pyrowave_session + pyrowave_per_mpix * mpix;
++    } else {
++      need += (stream.cuda_context_held ? 0 : cuda_context) + nvenc_session + nvenc_per_mpix * mpix;
++      if (stream.codec == codec_e::h264) {
++        need += h264_extra;
++      }
++    }
++    return static_cast<std::uint32_t>(need * margin + 0.5);
++  }
++
++  std::uint64_t refuse_below_mib(std::uint32_t need, int margin_mib) {
++    const std::int64_t below = std::int64_t(need) * CLEARLY_SHORT_PERCENT / 100 + margin_mib;
++    return below > 0 ? std::uint64_t(below) : 0;
++  }
++
++  bool clearly_short(std::uint64_t free_mib, std::uint32_t need, int margin_mib) {
++    return free_mib < refuse_below_mib(need, margin_mib);
++  }
++
++  std::string refusal_message(std::uint64_t free_mib, std::uint32_t need) {
++    return "Not enough graphics memory on the PC: about " + std::to_string(free_mib) +
++           " MB free, a stream needs about " + std::to_string(need) +
++           " MB. Lower the game's texture quality or close other programs, then try again.";
++  }
++
++  std::optional<std::uint64_t> parse_test_free_mb(const char *value) {
++    if (!value || !*value) {
++      return std::nullopt;
++    }
++    std::uint64_t mb = 0;
++    const std::string_view text {value};
++    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), mb);
++    if (ec != std::errc {} || end != text.data() + text.size() || mb > 1048576) {
++      return std::nullopt;
++    }
++    return mb;
++  }
++
++  std::vector<fault_spec_t> parse_faults(std::string_view value) {
++    static constexpr std::pair<std::string_view, fault_site_e> sites[] {
++      {"retain", fault_site_e::retain},
++      {"acquired", fault_site_e::acquired},
++      {"init", fault_site_e::init},
++      {"encode", fault_site_e::encode},
++      {"vulkan", fault_site_e::vulkan},
++      {"probe_retain", fault_site_e::probe_retain},
++      {"probe_generic", fault_site_e::probe_generic},
++    };
++    auto number = [](std::string_view text, int &out) {
++      const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), out);
++      return ec == std::errc {} && end == text.data() + text.size() && out >= 0;
++    };
++    std::vector<fault_spec_t> out;
++    while (!value.empty()) {
++      const auto comma = value.find(',');
++      auto entry = value.substr(0, comma);
++      value = comma == std::string_view::npos ? std::string_view {} : value.substr(comma + 1);
++
++      fault_spec_t spec {};
++      if (const auto at = entry.find('@'); at != std::string_view::npos) {
++        if (!number(entry.substr(at + 1), spec.after)) {
++          continue;
++        }
++        entry = entry.substr(0, at);
++      }
++      if (const auto colon = entry.find(':'); colon != std::string_view::npos) {
++        const auto times = entry.substr(colon + 1);
++        if (times == "*") {
++          spec.times = -1;
++        } else if (!number(times, spec.times) || spec.times == 0) {
++          continue;
++        }
++        entry = entry.substr(0, colon);
++      }
++      const auto site = std::find_if(std::begin(sites), std::end(sites), [&](const auto &s) {
++        return s.first == entry;
++      });
++      if (site == std::end(sites)) {
++        continue;
++      }
++      spec.site = site->second;
++      out.push_back(spec);
++    }
++    return out;
++  }
++
++  void arm_faults_for_tests(std::string_view value) {
++    std::lock_guard lock {faults_mutex};
++    arm_locked(value);
++  }
++
++  bool inject(fault_site_e site) {
++    std::lock_guard lock {faults_mutex};
++    if (!faults_read) {
++      const char *env = std::getenv("PYROVISION_TEST_OOM");
++      arm_locked(env ? env : "");
++    }
++    if (faults.empty() || stream_site(site) != thread_is_stream) {
++      return false;
++    }
++    bool fire = false;
++    for (auto &fault : faults) {
++      if (fault->spec.site != site) {
++        continue;
++      }
++      const int call = fault->calls.fetch_add(1);
++      const int n = call - fault->spec.after;
++      if (n >= 0 && (fault->spec.times < 0 || n < fault->spec.times)) {
++        fire = true;
++      }
++    }
++    return fire;
++  }
++
++  stream_thread_t::stream_thread_t():
++      previous(thread_is_stream) {
++    thread_is_stream = true;
++  }
++
++  stream_thread_t::~stream_thread_t() {
++    thread_is_stream = previous;
++  }
++
++  bool stream_thread_t::current() {
++    return thread_is_stream;
++  }
++}  // namespace pyrovision_gpu_memory
+diff --git a/src/pyrovision_gpu_memory.h b/src/pyrovision_gpu_memory.h
+new file mode 100644
+index 0000000..ba81c2b
+--- /dev/null
++++ b/src/pyrovision_gpu_memory.h
+@@ -0,0 +1,189 @@
++/**
++ * @file src/pyrovision_gpu_memory.h
++ * @brief Pyrovision Engine: graphics memory at stream start (research/vram, 2026-10-24).
++ * @details With a game holding most of an 8 GB card, native NVENC failed at the CUDA context,
++ *          the encoder or its first frame (CUDA_ERROR_OUT_OF_MEMORY, NV_ENC_ERR_OUT_OF_MEMORY),
++ *          and the client saw the stream vanish. Two parts:
++ *          - **Classification.** Every out-of-memory result the engine sees (CUDA, NVENC,
++ *            Vulkan, GBM, EGL, GL) is recorded here, per thread and per process. A session whose
++ *            encoder fails on its own thread with one recorded ends at once, without the
++ *            three quick retries, and the client gets the extended termination
++ *            TERMINATION_OUT_OF_MEMORY (E_OUTOFMEMORY). CUDA_ERROR_ALREADY_ACQUIRED counts as
++ *            out of memory within ALREADY_ACQUIRED_WINDOW of one in the same process (seen after
++ *            a failed context retain). Capture-thread failures are process-wide and end the
++ *            sessions that stop within CAPTURE_OOM_WINDOW.
++ *          - **A conservative pre-check.** need_mib() estimates what a stream allocates
++ *            (measured, research/vram/memtest-dev.sh); a stream is refused only when the free
++ *            memory is clearly short of it (below CLEARLY_SHORT_PERCENT of the need), so the GPU
++ *            is not touched when it would fail anyway. A stream that fits by a narrow margin is
++ *            tried and, if it fails, reported as above.
++ *          Data and arithmetic only, so it can be tested without a GPU; the NVML reading and the
++ *          logging live in pyrovision_vram_check.cpp.
++ */
++#pragma once
++
++// standard includes
++#include <chrono>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace pyrovision_gpu_memory {
++  using clock_t = std::chrono::steady_clock;
++
++  /// Extended GameStream termination code for "not enough graphics memory" (E_OUTOFMEMORY).
++  /// moonlight-common-c passes codes it does not know to connectionTerminated() unchanged.
++  constexpr std::uint32_t TERMINATION_OUT_OF_MEMORY = 0x8007000E;
++
++  /// HTTP status of a `/launch` or `/resume` refused for graphics memory (507 Insufficient Storage).
++  constexpr int LAUNCH_STATUS_OUT_OF_MEMORY = 507;
++
++  /// CUDA_ERROR_ALREADY_ACQUIRED (210) this soon after an out-of-memory in the same process
++  /// counts as one: after an OOM inside cuDevicePrimaryCtxRetain, later retains in the process
++  /// returned 210 (4 of 6 rounds on 2026-10-24).
++  constexpr std::chrono::minutes ALREADY_ACQUIRED_WINDOW {5};
++
++  /// A session that stops within this time of a capture-path out-of-memory (GBM or EGL on the
++  /// shared capture thread) ends with the memory termination.
++  constexpr std::chrono::seconds CAPTURE_OOM_WINDOW {10};
++
++  /// Where an out-of-memory result came from (for the log).
++  enum class source_e {
++    cuda,  ///< CUDA_ERROR_OUT_OF_MEMORY, or CUDA_ERROR_ALREADY_ACQUIRED after one
++    nvenc,  ///< NV_ENC_ERR_OUT_OF_MEMORY
++    vulkan,  ///< VK_ERROR_OUT_OF_DEVICE_MEMORY / VK_ERROR_OUT_OF_HOST_MEMORY
++    gbm,  ///< gbm_bo_create failed with ENOMEM
++    egl,  ///< EGL_BAD_ALLOC
++    gl,  ///< GL_OUT_OF_MEMORY
++    check,  ///< Refused by the pre-check (nothing was allocated)
++    test,  ///< Injected by PYROVISION_TEST_OOM
++  };
++  const char *source_name(source_e source);
++
++  // --- Classification -------------------------------------------------------------------------
++
++  /// Record an out-of-memory result seen on the calling thread (counted for the process too).
++  void note(source_e source, clock_t::time_point now = clock_t::now());
++
++  /// Record one seen on the shared capture thread: also process-wide "recent capture OOM".
++  void note_capture(source_e source, clock_t::time_point now = clock_t::now());
++
++  /// A CUDA_ERROR_ALREADY_ACQUIRED: when an out-of-memory was recorded in this process within
++  /// ALREADY_ACQUIRED_WINDOW, record it as one (on this thread) and answer true.
++  bool note_already_acquired(clock_t::time_point now = clock_t::now());
++
++  /// The calling thread's out-of-memory count. Take one before a step; thread_oom_since() after.
++  std::uint64_t thread_mark();
++  bool thread_oom_since(std::uint64_t mark);
++
++  /// Out-of-memory results recorded in this process (any thread).
++  std::uint64_t process_count();
++
++  /// A capture-path out-of-memory was recorded within CAPTURE_OOM_WINDOW of @p now.
++  bool recent_capture_oom(clock_t::time_point now = clock_t::now());
++
++  /// Forget everything (unit tests).
++  void reset_for_tests();
++
++  // --- Need model -----------------------------------------------------------------------------
++
++  enum class codec_e {
++    h264,
++    hevc,
++    av1,
++    pyrowave,
++  };
++
++  /// GameStream videoFormat (0 H.264, 1 HEVC, 2 AV1, 3 PyroWave).
++  codec_e codec_from_video_format(int video_format);
++  const char *codec_name(codec_e codec);
++
++  /// What a stream about to start looks like to the estimate.
++  struct stream_t {
++    codec_e codec = codec_e::hevc;
++    int width = 1920;
++    int height = 1080;
++    /// This process already holds the CUDA primary context (another native NVENC session, or
++    /// the probe): the new session does not pay for it again. Ignored for PyroWave.
++    bool cuda_context_held = false;
++    /// Another stream session is running: the capture buffers already exist.
++    bool capture_running = false;
++    /// false: the encoder probe, which captures nothing
++    bool capture = true;
++  };
++
++  /**
++   * @brief Calibrated estimate, MiB above the idle engine, of what a stream allocates on the GPU
++   *        to reach steady state: the CUDA context (NVENC, when not held), the encoder session
++   *        and its surfaces, the capture buffers (when no stream runs yet).
++   * @details Measured on an RTX 30-series GPU (615.78, wlr capture of a 2560x1440 output) with the game
++   *          closed (research/vram/memtest-dev.sh), steady use; a small margin is included.
++   *          H.264 uses the HEVC figures; AV1 too (untested). Scaled by output pixels.
++   */
++  std::uint32_t need_mib(const stream_t &stream);
++
++  /// A stream is refused only below this share of its need (and the margin): HEVC 1080p
++  /// started with about 270 MB really free against a measured +279 steady, and nothing
++  /// started at about 80.
++  constexpr int CLEARLY_SHORT_PERCENT = 75;
++
++  /// The free figure below which a stream with @p need_mib is refused. @p margin_mib
++  /// (vram_check_margin) raises it (refuse earlier) or, negative, lowers it.
++  std::uint64_t refuse_below_mib(std::uint32_t need_mib, int margin_mib);
++
++  /// @p free_mib is clearly short of @p need_mib.
++  bool clearly_short(std::uint64_t free_mib, std::uint32_t need_mib, int margin_mib);
++
++  /// The text a refused `/launch` shows the user.
++  std::string refusal_message(std::uint64_t free_mib, std::uint32_t need_mib);
++
++  // --- Test-only overrides --------------------------------------------------------------------
++
++  /// PYROVISION_TEST_VRAM_FREE_MB: a free figure in MiB (0..1048576) that replaces NVML's.
++  std::optional<std::uint64_t> parse_test_free_mb(const char *value);
++
++  /// Where PYROVISION_TEST_OOM injects a failure.
++  enum class fault_site_e {
++    retain,  ///< cuDevicePrimaryCtxRetain -> CUDA_ERROR_OUT_OF_MEMORY (stream sessions only)
++    acquired,  ///< cuDevicePrimaryCtxRetain -> CUDA_ERROR_ALREADY_ACQUIRED (stream sessions only)
++    init,  ///< NvEncInitializeEncoder -> NV_ENC_ERR_OUT_OF_MEMORY (stream sessions only)
++    encode,  ///< NvEncEncodePicture -> NV_ENC_ERR_OUT_OF_MEMORY (stream sessions only)
++    vulkan,  ///< PyroWave encoder setup -> VK_ERROR_OUT_OF_DEVICE_MEMORY (stream sessions only)
++    probe_retain,  ///< cuDevicePrimaryCtxRetain -> CUDA_ERROR_OUT_OF_MEMORY (other threads: the probe)
++    probe_generic,  ///< cuDevicePrimaryCtxRetain -> CUDA_ERROR_UNKNOWN (other threads: the probe)
++  };
++
++  struct fault_spec_t {
++    fault_site_e site;
++    int times = 1;  ///< How many calls fail; -1 every one
++    int after = 0;  ///< Calls that succeed first (per site, counted on matching threads)
++  };
++
++  /// `site[:times|:*][@after]`, comma-separated, e.g. `retain`, `encode@120`, `probe_retain:*`.
++  /// Unknown or malformed entries are skipped.
++  std::vector<fault_spec_t> parse_faults(std::string_view value);
++
++  /// Whether this call at @p site fails (PYROVISION_TEST_OOM, read once). Stream-session sites
++  /// count only on threads marked by stream_thread_t, probe sites only on other threads, so the
++  /// startup probe cannot use up a fault meant for a session.
++  bool inject(fault_site_e site);
++
++  /// Arm faults from a spec (unit tests; production reads PYROVISION_TEST_OOM once).
++  void arm_faults_for_tests(std::string_view value);
++
++  /// Marks the calling thread as a stream session's encode thread while alive.
++  class stream_thread_t {
++  public:
++    stream_thread_t();
++    ~stream_thread_t();
++    stream_thread_t(const stream_thread_t &) = delete;
++    stream_thread_t &operator=(const stream_thread_t &) = delete;
++
++    static bool current();
++
++  private:
++    bool previous;
++  };
++}  // namespace pyrovision_gpu_memory
+diff --git a/src/pyrovision_vram_check.cpp b/src/pyrovision_vram_check.cpp
+new file mode 100644
+index 0000000..7e519c4
+--- /dev/null
++++ b/src/pyrovision_vram_check.cpp
+@@ -0,0 +1,253 @@
++/**
++ * @file src/pyrovision_vram_check.cpp
++ * @brief Pyrovision Engine: the graphics memory pre-check against NVML.
++ */
++#include "pyrovision_vram_check.h"
++
++// standard includes
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <mutex>
++#include <sstream>
++
++#ifdef __linux__
++  #include <dlfcn.h>
++#endif
++
++// local includes
++#include "config.h"
++#include "logging.h"
++
++#if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
++  #include "platform/linux/cuda.h"
++#endif
++
++using namespace std::literals;
++
++namespace pyrovision_vram {
++  namespace {
++#ifdef __linux__
++    // NVML, as declared in /opt/cuda/targets/x86_64-linux/include/nvml.h (CUDA 13.x)
++    using nvml_return_t = int;
++    constexpr nvml_return_t NVML_OK = 0;
++    using nvml_device_t = void *;
++
++    struct nvml_pci_info_t {
++      char bus_id_legacy[16];
++      unsigned int domain;
++      unsigned int bus;
++      unsigned int device;
++      unsigned int pci_device_id;
++      unsigned int pci_sub_system_id;
++      char bus_id[32];
++    };
++
++    struct nvml_memory_v2_t {
++      unsigned int version;
++      unsigned long long total;
++      unsigned long long reserved;
++      unsigned long long free;
++      unsigned long long used;
++    };
++
++    // NVML_STRUCT_VERSION(Memory, 2)
++    constexpr unsigned int nvml_memory_v2_version = static_cast<unsigned int>(sizeof(nvml_memory_v2_t)) | (2u << 24);
++
++    struct nvml_t {
++      void *handle = nullptr;
++      nvml_return_t (*init)() = nullptr;
++      nvml_return_t (*count)(unsigned int *) = nullptr;
++      nvml_return_t (*by_index)(unsigned int, nvml_device_t *) = nullptr;
++      nvml_return_t (*pci_info)(nvml_device_t, nvml_pci_info_t *) = nullptr;
++      nvml_return_t (*memory_v2)(nvml_device_t, nvml_memory_v2_t *) = nullptr;
++      bool ready = false;
++    };
++
++    /// NVML, initialized once and kept for the process (nvmlInit is reference counted, so the
++    /// host stats sampler's own init/shutdown doesn't affect it). nullptr when unavailable.
++    nvml_t *nvml() {
++      static std::once_flag once;
++      static nvml_t lib;
++      std::call_once(once, [] {
++        static constexpr std::array<const char *, 8> candidates {
++          "/usr/lib/libnvidia-ml.so.1",
++          "/usr/lib64/libnvidia-ml.so.1",
++          "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
++          "/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
++          "/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1",
++          "/lib/aarch64-linux-gnu/libnvidia-ml.so.1",
++          "/usr/lib/wsl/lib/libnvidia-ml.so.1",
++          "libnvidia-ml.so.1",
++        };
++        for (const char *candidate : candidates) {
++          if (candidate[0] == '/' && !std::filesystem::exists(candidate)) {
++            continue;
++          }
++          lib.handle = dlopen(candidate, RTLD_LAZY | RTLD_LOCAL);
++          if (lib.handle) {
++            break;
++          }
++        }
++        if (!lib.handle) {
++          BOOST_LOG(info) << "GPU memory check: NVML (libnvidia-ml.so.1) is unavailable; the check passes every stream"sv;
++          return;
++        }
++        lib.init = reinterpret_cast<decltype(lib.init)>(dlsym(lib.handle, "nvmlInit_v2"));
++        lib.count = reinterpret_cast<decltype(lib.count)>(dlsym(lib.handle, "nvmlDeviceGetCount_v2"));
++        lib.by_index = reinterpret_cast<decltype(lib.by_index)>(dlsym(lib.handle, "nvmlDeviceGetHandleByIndex_v2"));
++        lib.pci_info = reinterpret_cast<decltype(lib.pci_info)>(dlsym(lib.handle, "nvmlDeviceGetPciInfo_v3"));
++        lib.memory_v2 = reinterpret_cast<decltype(lib.memory_v2)>(dlsym(lib.handle, "nvmlDeviceGetMemoryInfo_v2"));
++        if (!lib.init || !lib.count || !lib.by_index || !lib.pci_info || !lib.memory_v2) {
++          BOOST_LOG(info) << "GPU memory check: this NVML has no nvmlDeviceGetMemoryInfo_v2; the check passes every stream"sv;
++          return;
++        }
++        if (lib.init() != NVML_OK) {
++          BOOST_LOG(info) << "GPU memory check: nvmlInit_v2 failed; the check passes every stream"sv;
++          return;
++        }
++        lib.ready = true;
++      });
++      return lib.ready ? &lib : nullptr;
++    }
++
++    std::optional<reading_t> read_nvml() {
++      auto *lib = nvml();
++      if (!lib) {
++        return std::nullopt;
++      }
++      unsigned int count = 0;
++      if (lib->count(&count) != NVML_OK || count == 0) {
++        return std::nullopt;
++      }
++  #if defined(SUNSHINE_BUILD_CUDA)
++      const auto cuda_device = cuda::encode_device_state();
++  #endif
++      for (unsigned int i = 0; i < count; ++i) {
++        nvml_device_t device {};
++        nvml_pci_info_t pci {};
++        if (lib->by_index(i, &device) != NVML_OK || lib->pci_info(device, &pci) != NVML_OK) {
++          continue;
++        }
++  #if defined(SUNSHINE_BUILD_CUDA)
++        if (cuda_device) {
++          // Numeric match: CUDA ("0000:01:00.0") and NVML ("00000000:01:00.0") pad the domain differently
++          if (pci.domain != cuda_device->domain || pci.bus != cuda_device->bus || pci.device != cuda_device->device) {
++            continue;
++          }
++        } else
++  #endif
++          if (count != 1) {
++          // Without CUDA's device there's no telling which GPU encodes
++          return std::nullopt;
++        }
++        nvml_memory_v2_t memory {};
++        memory.version = nvml_memory_v2_version;
++        if (lib->memory_v2(device, &memory) != NVML_OK) {
++          return std::nullopt;
++        }
++        std::array<char, 48> name {};
++        std::snprintf(name.data(), name.size(), "NVML %08X:%02X:%02X.0", pci.domain, pci.bus, pci.device);
++        return reading_t {memory.free / (1024ull * 1024ull), name.data()};
++      }
++      return std::nullopt;
++    }
++#endif
++  }  // namespace
++
++  std::optional<reading_t> read_free() {
++    if (const auto test = pyrovision_gpu_memory::parse_test_free_mb(std::getenv("PYROVISION_TEST_VRAM_FREE_MB"))) {
++      static std::atomic_bool warned {false};
++      if (!warned.exchange(true)) {
++        BOOST_LOG(warning) << "TEST ONLY: PYROVISION_TEST_VRAM_FREE_MB=" << *test
++                           << " replaces the free graphics memory NVML reports for the GPU memory check"sv;
++      }
++      return reading_t {*test, "PYROVISION_TEST_VRAM_FREE_MB"};
++    }
++#ifdef __linux__
++    return read_nvml();
++#else
++    return std::nullopt;
++#endif
++  }
++
++  bool cuda_context_held() {
++#if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
++    const auto state = cuda::encode_device_state();
++    return state && state->primary_context_active;
++#else
++    return false;
++#endif
++  }
++
++  namespace {
++    std::optional<verdict_t> check_with(const pyrovision_gpu_memory::stream_t &stream, std::string_view where,
++                                        const std::optional<reading_t> &reading) {
++      if (!config::video.vram_check || !reading) {
++        return std::nullopt;
++      }
++      verdict_t verdict;
++      verdict.free_mib = reading->free_mib;
++      verdict.need_mib = pyrovision_gpu_memory::need_mib(stream);
++      verdict.below_mib = pyrovision_gpu_memory::refuse_below_mib(verdict.need_mib, config::video.vram_check_margin_mib);
++      verdict.refuse = verdict.free_mib < verdict.below_mib;
++      std::ostringstream line;
++      line << "GPU memory check: " << (verdict.refuse ? "refusing the "sv : "passing the "sv) << where << " ("
++           << pyrovision_gpu_memory::codec_name(stream.codec) << ' ' << stream.width << 'x' << stream.height
++           << (stream.codec != pyrovision_gpu_memory::codec_e::pyrowave && stream.cuda_context_held ? ", CUDA context held"sv : ""sv)
++           << (!stream.capture ? ", captures nothing"sv : stream.capture_running ? ", capture running"sv : ""sv) << "): about "
++           << verdict.free_mib << " MiB free ("
++           << reading->device << "), it needs about " << verdict.need_mib << " MiB; refused below " << verdict.below_mib << " MiB";
++      if (verdict.refuse) {
++        BOOST_LOG(warning) << line.str();
++      } else {
++        BOOST_LOG(debug) << line.str();
++      }
++      return verdict;
++    }
++  }  // namespace
++
++  std::optional<verdict_t> check(const pyrovision_gpu_memory::stream_t &stream, std::string_view where) {
++    if (!config::video.vram_check) {
++      return std::nullopt;
++    }
++    return check_with(stream, where, read_free());
++  }
++
++  std::optional<std::string> launch_refusal(int width, int height, bool pyrowave_available, bool nvenc_available,
++                                            bool stream_running, std::string_view where) {
++    if (!config::video.vram_check) {
++      return std::nullopt;
++    }
++    const auto reading = read_free();
++    if (!reading) {
++      return std::nullopt;
++    }
++    using namespace pyrovision_gpu_memory;
++    // The smallest stream this host can serve at this resolution
++    std::optional<stream_t> smallest;
++    auto consider = [&](codec_e codec) {
++      stream_t stream {codec, width > 0 ? width : 1920, height > 0 ? height : 1080, false, stream_running};
++      if (codec != codec_e::pyrowave) {
++        stream.cuda_context_held = cuda_context_held();
++      }
++      if (!smallest || need_mib(stream) < need_mib(*smallest)) {
++        smallest = stream;
++      }
++    };
++    if (pyrowave_available) {
++      consider(codec_e::pyrowave);
++    }
++    if (nvenc_available || !pyrowave_available) {
++      consider(codec_e::hevc);
++    }
++    const auto verdict = check_with(*smallest, where, reading);
++    if (!verdict || !verdict->refuse) {
++      return std::nullopt;
++    }
++    return refusal_message(verdict->free_mib, verdict->need_mib);
++  }
++}  // namespace pyrovision_vram
+diff --git a/src/pyrovision_vram_check.h b/src/pyrovision_vram_check.h
+new file mode 100644
+index 0000000..22a5d34
+--- /dev/null
++++ b/src/pyrovision_vram_check.h
+@@ -0,0 +1,53 @@
++/**
++ * @file src/pyrovision_vram_check.h
++ * @brief Pyrovision Engine: the graphics memory pre-check (pyrovision_gpu_memory.h) against the
++ *        encode GPU's real free memory, with its config and its log line.
++ */
++#pragma once
++
++// standard includes
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++
++// local includes
++#include "pyrovision_gpu_memory.h"
++
++namespace pyrovision_vram {
++  struct reading_t {
++    std::uint64_t free_mib = 0;
++    std::string device;  ///< "NVML 00000000:01:00.0", or the test override
++  };
++
++  /// Free graphics memory of the encode GPU (CUDA device 0, matched in NVML by PCI address):
++  /// nvmlDeviceGetMemoryInfo_v2's free, which excludes the driver's reserved memory. Or
++  /// PYROVISION_TEST_VRAM_FREE_MB (test only). nullopt when unknown: the check then passes.
++  std::optional<reading_t> read_free();
++
++  /// This process holds the CUDA primary context of the encode GPU (never creates one).
++  bool cuda_context_held();
++
++  struct verdict_t {
++    bool refuse = false;
++    std::uint64_t free_mib = 0;
++    std::uint32_t need_mib = 0;
++    std::uint64_t below_mib = 0;
++  };
++
++  /**
++   * @brief Check one stream, unless `vram_check = disabled` (nullopt) or the free memory is
++   *        unknown (nullopt). Logs one line when it refuses.
++   * @param where What is refused, for the log ("launch", "stream start").
++   */
++  std::optional<verdict_t> check(const pyrovision_gpu_memory::stream_t &stream, std::string_view where);
++
++  /**
++   * @brief The `/launch` and `/resume` check: refuse only when even the smallest stream this host
++   *        can serve at the requested resolution cannot fit (PyroWave when it is available, else
++   *        H.264/HEVC). Logs one line when it refuses.
++   * @return The message for the launch XML when refused.
++   */
++  std::optional<std::string> launch_refusal(int width, int height, bool pyrowave_available, bool nvenc_available,
++                                            bool stream_running, std::string_view where);
++}  // namespace pyrovision_vram
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 0a28070..2d10511 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -593,8 +593,18 @@ namespace stream {
+     none,
+     abrupt,
+     graceful,
++    error,  ///< Pyrovision: the host ended it with session_t::termination_code (session::error_stop)
+   };
+ 
++  /// Pyrovision: an error stop waits this long for a control stream that hasn't connected yet,
++  /// so the client still gets its termination code
++  constexpr auto error_termination_grace = std::chrono::seconds(3);
++  /// Pyrovision: after an error termination is sent, the control peer is kept this long (or until
++  /// the client disconnects, which Moonlight does as soon as it reads the code). A disconnect
++  /// right behind the packet can arrive in the same receive and make the client's ENet drop the
++  /// packet ("unexpected disconnect", -1): seen in 2 of 3 fast failures on loopback.
++  constexpr auto error_termination_linger = std::chrono::milliseconds(300);
++
+   struct session_t {
+     std::shared_ptr<void> display_power_guard;
+     std::shared_ptr<void> normal_display_capture;
+@@ -697,6 +707,11 @@ namespace stream {
+ 
+     std::atomic<session::state_e> state;
+     std::atomic<stop_reason_e> stop_reason {stop_reason_e::none};
++    /// Pyrovision: the extended termination code of an error stop, and when it stopped
++    std::atomic<std::uint32_t> termination_code {0};
++    std::atomic<std::chrono::steady_clock::rep> error_stop_at {0};
++    /// Pyrovision, control thread only: when the error termination went out
++    std::optional<std::chrono::steady_clock::time_point> termination_sent_at;
+ 
+     // Real-time performance counters (updated by broadcast/control threads)
+     struct {
+@@ -1187,6 +1202,16 @@ namespace stream {
+         case ENET_EVENT_TYPE_DISCONNECT:
+           BOOST_LOG(info) << "CLIENT DISCONNECTED"sv;
+           session->client_disconnected.store(true, std::memory_order_release);
++          // Pyrovision: a session lingering after its error termination lets go of the peer now
++          // (ENet may hand the slot to the next connection); the control thread is the owner here
++          if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING &&
++              session->termination_sent_at && session->control.peer == event.peer) {
++            {
++              auto ptslg = _peer_to_session.lock();
++              _peer_to_session->erase(event.peer);
++            }
++            session->control.peer = nullptr;
++          }
+           // No more clients to send video data to ^_^
+           if (session->state == session::state_e::RUNNING) {
+             session::stop(*session);
+@@ -1828,6 +1853,18 @@ namespace stream {
+         BOOST_LOG(warning) << "Couldn't send termination code to ["sv << addr << ':' << port << ']';
+       }
+     };
++    // Pyrovision: an error stop's own code (session::error_stop, e.g. 0x8007000E), in the same
++    // extended form: a 32-bit HRESULT, big-endian
++    control_terminate_t error_termination_plaintext = termination_plaintext;
++    auto send_error_termination = [&](session_t *session) {
++      const auto code = session->termination_code.load(std::memory_order_relaxed);
++      BOOST_LOG(info) << "Sending termination 0x"sv << util::hex(code).to_string_view() << " to the client"sv;
++      error_termination_plaintext.ec = util::endian::big<uint32_t>(code);
++      auto payload = encode_control(session, util::view(error_termination_plaintext), termination_encrypted_payload);
++      if (payload.empty() || server->send(payload, session->control.peer)) {
++        BOOST_LOG(warning) << "Couldn't send the termination code"sv;
++      }
++    };
+ 
+     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
+       // running() performs synchronous process cleanup when it observes an
+@@ -1859,6 +1896,31 @@ namespace stream {
+           auto session = *pos;
+           haptics_client |= (session->config.mlFeatureFlags & ML_FF_HAPTICS_PCM) != 0;
+ 
++          // Pyrovision: an error stop (session::error_stop) sends its code first, then keeps the
++          // peer for error_termination_linger or until the client disconnects; one whose control
++          // stream hasn't connected yet waits for it (error_termination_grace). Then the
++          // STOPPING branch below ends it as any other stop.
++          if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING &&
++              session->stop_reason.load(std::memory_order_relaxed) == stop_reason_e::error) {
++            if (!session->termination_sent_at && session->control.peer) {
++              send_error_termination(session);
++              server->flush();
++              session->termination_sent_at = now;
++              ++pos;
++              continue;
++            }
++            const bool waiting_for_peer =
++              !session->termination_sent_at &&
++              now.time_since_epoch().count() - session->error_stop_at.load(std::memory_order_relaxed) <
++                std::chrono::duration_cast<std::chrono::steady_clock::duration>(error_termination_grace).count();
++            const bool lingering = session->termination_sent_at && session->control.peer &&
++                                   now - *session->termination_sent_at < error_termination_linger;
++            if (waiting_for_peer || lingering) {
++              ++pos;
++              continue;
++            }
++          }
++
+           if (now > session->pingTimeout) {
+             auto address = session->control.peer ? platf::from_sockaddr((sockaddr *) &session->control.peer->address.address) : session->control.expected_peer_address;
+             BOOST_LOG(info) << address << ": Ping Timeout"sv;
+@@ -3760,6 +3822,23 @@ namespace stream {
+       request_stop(session, stop_reason_e::graceful);
+     }
+ 
++    void error_stop(session_t &session, const std::uint32_t termination_code) {
++      // Published before the reason: the control thread reads it once it sees the error stop.
++      // The first stop reason wins (request_stop), so a later abrupt stop doesn't relabel it.
++      session.termination_code.store(termination_code, std::memory_order_relaxed);
++      session.error_stop_at.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
++      request_stop(session, stop_reason_e::error);
++    }
++
++    void error_stop_channel(void *channel_data, const std::uint32_t termination_code) {
++      if (!channel_data) {
++        return;
++      }
++      auto &session = *static_cast<session_t *>(channel_data);
++      BOOST_LOG(info) << "Stopping the session with termination 0x"sv << util::hex(termination_code).to_string_view();
++      error_stop(session, termination_code);
++    }
++
+     void join(session_t &session, const bool lifecycle_lock_held) {
+       bool teardown_reserved = true;
+       teardown_sessions.fetch_add(1, std::memory_order_acq_rel);
+diff --git a/src/stream.h b/src/stream.h
+index de0ab6d..0ecc094 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -136,6 +136,14 @@ namespace stream {
+     int start(session_t &session, const std::string &addr_string);
+     void stop(session_t &session);
+     void graceful_stop(session_t &session);
++    /// Pyrovision: stop the session and send the client this extended termination code (e.g.
++    /// 0x8007000E, not enough graphics memory). Waits up to a few seconds for a control stream
++    /// that has not connected yet, so the client always gets the code.
++    void error_stop(session_t &session, std::uint32_t termination_code);
++    /// The same for the session a video encode loop runs for (its channel_data); nullptr (a
++    /// WebRTC capture) is ignored. Called at the failure, before the encoder's shutdown event
++    /// lets the audio thread stop the session abruptly.
++    void error_stop_channel(void *channel_data, std::uint32_t termination_code);
+     void join(session_t &session, bool lifecycle_lock_held = false);
+     state_e state(session_t &session);
+     inline bool send(session_t &session, const std::string_view &payload);
+diff --git a/src/video.cpp b/src/video.cpp
+index 06ae556..3614a62 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -49,7 +49,10 @@ extern "C" {
+ #include "process.h"
+ #include "pyrovision_avcodec_rate.h"
+ #include "pyrovision_decoder_nudge.h"
++#include "pyrovision_gpu_memory.h"
++#include "pyrovision_vram_check.h"
+ #include "pyrowave_host.h"
++#include "stream.h"
+ #include "sync.h"
+ #include "video.h"
+ #include "video_encoder_probe_policy.h"
+@@ -422,6 +425,13 @@ namespace video {
+       // Track failed probe attempts per cache key for diagnostics.
+       std::optional<probe_cache_key_t> failure_cache_key;
+       int failure_count = 0;
++
++      /// Pyrovision: the cached probe hit an out-of-memory (a game held the GPU's memory). Its
++      /// negative codec results are temporary and never trusted (0012's 30 minutes).
++      bool oom_tainted = false;
++      /// Pyrovision: the last probe failed, and an out-of-memory was the cause
++      bool failure_out_of_memory = false;
++      std::chrono::steady_clock::time_point failed_at {};
+     };
+ 
+     EncoderProbeCacheState &encoder_probe_cache_state() {
+@@ -783,7 +793,8 @@ namespace video {
+           constexpr auto auto_negative_ttl = std::chrono::minutes {30};
+           const bool only_auto_gaps = (!hevc_gap || config::video.hevc_mode == 0) &&
+                                       (!av1_gap || config::video.av1_mode == 0);
+-          if (only_auto_gaps && std::chrono::steady_clock::now() - state.probed_at < auto_negative_ttl) {
++          // A codec that failed while the GPU was out of memory isn't absent: probe again
++          if (only_auto_gaps && !state.oom_tainted && std::chrono::steady_clock::now() - state.probed_at < auto_negative_ttl) {
+             return true;
+           }
+           // Never trust a cached negative codec result; force a fresh probe.
+@@ -837,6 +848,8 @@ namespace video {
+         // Clear failure tracking on success
+         state.failure_cache_key.reset();
+         state.failure_count = 0;
++        state.oom_tainted = false;
++        state.failure_out_of_memory = false;
+       } else {
+         state.valid = false;
+         state.cache_key.reset();
+@@ -847,6 +860,10 @@ namespace video {
+         state.av1_hdr_supported = false;
+         state.advertised_capabilities = {};
+ 
++        state.oom_tainted = false;
++        state.failure_out_of_memory = false;
++        state.failed_at = std::chrono::steady_clock::now();
++
+         // Track failures, but never permanently lock out future probes.
+         if (state.failure_cache_key && *state.failure_cache_key == key) {
+           state.failure_count++;
+@@ -859,6 +876,18 @@ namespace video {
+       }
+     }
+ 
++    /// Pyrovision: the probe that just finished hit an out-of-memory (see oom_tainted /
++    /// failure_out_of_memory). Called after update_probe_cache().
++    void mark_probe_out_of_memory(const bool succeeded) {
++      auto &state = encoder_probe_cache_state();
++      std::lock_guard<std::mutex> lock(state.mutex);
++      if (succeeded) {
++        state.oom_tainted = true;
++      } else {
++        state.failure_out_of_memory = true;
++      }
++    }
++
+     void mark_probe_attempted(const probe_cache_key_t &key) {
+       auto &state = encoder_probe_cache_state();
+       std::lock_guard<std::mutex> lock(state.mutex);
+@@ -2772,6 +2801,12 @@ namespace video {
+     return state.failure_cache_key.has_value() && state.failure_count > 0;
+   }
+ 
++  bool last_encoder_probe_failed_out_of_memory() {
++    auto &state = encoder_probe_cache_state();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    return !state.valid && state.failure_out_of_memory;
++  }
++
+   std::vector<platf::display_info_t> display_infos() {
+     const auto *encoder = chosen_encoder;
+     return platf::display_infos(encoder ? encoder->platform_formats->dev_type : platf::mem_type_e::unknown);
+@@ -2854,7 +2889,14 @@ namespace video {
+       const auto now = std::chrono::steady_clock::now();
+       const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+       const auto last_ns = last_negative_hdr_advertisement_probe_ns.load(std::memory_order_acquire);
+-      const auto retry_interval = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::seconds(10)).count();
++      // Pyrovision: after a probe that failed for graphics memory (a game holds it), every
++      // client's /serverinfo poll would build CUDA contexts and encoders again every 10 s; a
++      // failed context retain can leave the process returning CUDA_ERROR_ALREADY_ACQUIRED.
++      // Wait a minute instead; a launch still probes at once.
++      const auto retry_interval = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                    last_encoder_probe_failed_out_of_memory() ? std::chrono::seconds(60) : std::chrono::seconds(10)
++      )
++                                    .count();
+       if (last_ns <= 0 || now_ns - last_ns >= retry_interval) {
+         last_negative_hdr_advertisement_probe_ns.store(now_ns, std::memory_order_release);
+         BOOST_LOG(info) << "Encoder capabilities lack a successful probe for the current adapter identity; re-probing before advertisement.";
+@@ -3396,6 +3438,8 @@ namespace video {
+     // Capture takes place on this thread
+     platf::set_thread_name("video::capture");
+     platf::adjust_thread_priority(platf::thread_priority_e::critical);
++    int capture_oom_reinits = 0;
++    std::chrono::steady_clock::time_point last_capture_oom_reinit {};
+ 
+     while (capture_ctx_queue->running()) {
+       bool artificial_reinit = false;
+@@ -3470,8 +3514,24 @@ namespace video {
+         return true;
+       };
+ 
++      const auto capture_oom_mark = pyrovision_gpu_memory::thread_mark();
+       auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
+ 
++      // Pyrovision GPU memory check: a capture that keeps failing for lack of graphics memory
++      // (GBM/EGL, pyrovision_gpu_memory::note_capture) ends its sessions, which then send the
++      // memory termination, instead of rebuilding every encoder in a loop
++      if (status == platf::capture_e::reinit && pyrovision_gpu_memory::thread_oom_since(capture_oom_mark)) {
++        const auto now = std::chrono::steady_clock::now();
++        if (now - last_capture_oom_reinit > 30s) {
++          capture_oom_reinits = 0;
++        }
++        last_capture_oom_reinit = now;
++        if (++capture_oom_reinits >= 3) {
++          BOOST_LOG(error) << "Capture failed 3 times in a row for lack of graphics memory; ending its streams"sv;
++          return;
++        }
++      }
++
+       if (artificial_reinit && status != platf::capture_e::error) {
+         BOOST_LOG(debug) << "Capture restart: source=explicit-display-switch";
+         status = platf::capture_e::reinit;
+@@ -6568,6 +6628,27 @@ namespace video {
+     }
+   }
+ 
++  namespace {
++    /// Pyrovision GPU memory check: stream sessions whose video is running in this process
++    /// (the first one pays for the capture buffers)
++    std::atomic<int> running_video_sessions {0};
++
++    /// Pyrovision: end this session (channel_data, stream.cpp's session) with the "not enough
++    /// graphics memory" termination, now: before the encode loop's exit raises its shutdown
++    void end_for_graphics_memory(void *channel_data, std::string_view why) {
++      BOOST_LOG(error) << "Ending the stream: not enough graphics memory ("sv << why
++                       << "); the client gets termination 0x8007000E, no retries"sv;
++      stream::session::error_stop_channel(channel_data, pyrovision_gpu_memory::TERMINATION_OUT_OF_MEMORY);
++    }
++
++    bool uses_gpu_memory_check(const config_t &config, const encoder_t *encoder) {
++      if (config.videoFormat == 3) {
++        return true;  // PyroWave (Vulkan)
++      }
++      return encoder && (encoder->name == "nvenc"sv || encoder->name == "nvenc_legacy"sv);
++    }
++  }  // namespace
++
+   void capture_async(
+     safe::mail_t mail,
+     config_t &config,
+@@ -6575,6 +6656,35 @@ namespace video {
+   ) {
+     auto shutdown_event = mail->event<bool>(mail::shutdown);
+ 
++    // Pyrovision: this thread is a stream session's encode thread (PYROVISION_TEST_OOM counts
++    // its session faults here only), and the GPU memory check runs before the capture or the
++    // encoder allocates anything
++    pyrovision_gpu_memory::stream_thread_t stream_thread;
++    if (!config.input_only && uses_gpu_memory_check(config, chosen_encoder)) {
++      const auto codec = pyrovision_gpu_memory::codec_from_video_format(config.videoFormat);
++      const pyrovision_gpu_memory::stream_t stream {
++        codec,
++        config.width,
++        config.height,
++        codec != pyrovision_gpu_memory::codec_e::pyrowave && pyrovision_vram::cuda_context_held(),
++        running_video_sessions.load() > 0,
++      };
++      if (const auto verdict = pyrovision_vram::check(stream, "stream start"sv); verdict && verdict->refuse) {
++        end_for_graphics_memory(channel_data, "refused before starting: about " + std::to_string(verdict->free_mib) + " MiB free, " +
++                                        std::to_string(verdict->need_mib) + " MiB needed");
++        return;
++      }
++    }
++    ++running_video_sessions;
++    auto running_guard = util::fail_guard([]() {
++      --running_video_sessions;
++    });
++    bool ended_for_memory = false;
++    auto end_for_memory = [&](std::string_view why) {
++      ended_for_memory = true;
++      end_for_graphics_memory(channel_data, why);
++    };
++
+     auto images = std::make_shared<img_event_t::element_type>();
+     // DXGI allows only one duplication per process/output. Normal mirror
+     // clients must share that producer, including WGC's secure-desktop fallback.
+@@ -6603,6 +6713,15 @@ namespace video {
+       return;
+     }
+ 
++    // Pyrovision: the shared capture thread gave up for lack of graphics memory (GBM/EGL on the
++    // capture thread, wayland.cpp): this session ends with the memory termination too
++    auto capture_memory_guard = util::fail_guard([&]() {
++      if (!ended_for_memory && !shutdown_event->peek() && !images->running() &&
++          pyrovision_gpu_memory::recent_capture_oom()) {
++        end_for_graphics_memory(channel_data, "the capture could not allocate its buffers");
++      }
++    });
++
+     int frame_nr = 1;
+ 
+     // Suppress duplicate client HDR messages across capture reinitialization.
+@@ -6648,8 +6767,20 @@ namespace video {
+ 
+         // absolute mouse coordinates require that the dimensions of the screen are known
+         touch_port_event->raise(make_port(display.get(), config));
++        const auto oom_mark = pyrovision_gpu_memory::thread_mark();
+         if (!encode_run_pyrowave(frame_nr, mail, images, config, display, colorspace, source_ctx.reinit_event, channel_data, std::move(hdr_info), last_hdr_info)) {
+           // Shutdown, or an encoder failure: end the session either way.
++          if (!shutdown_event->peek() && pyrovision_gpu_memory::thread_oom_since(oom_mark)) {
++            end_for_memory("PyroWave encoder");
++          } else if (!shutdown_event->peek() && !source_ctx.reinit_event.peek() && images->running() && config::video.vram_check) {
++            // NVIDIA's Vulkan rarely reports an out-of-memory (it went ahead with a 4 MiB budget
++            // under a game); a PyroWave failure while the free memory is below what the stream
++            // needs is reported as one
++            const pyrovision_gpu_memory::stream_t stream {pyrovision_gpu_memory::codec_e::pyrowave, config.width, config.height, false, true};
++            if (const auto reading = pyrovision_vram::read_free(); reading && reading->free_mib < pyrovision_gpu_memory::need_mib(stream)) {
++              end_for_memory("PyroWave encoder failed with about " + std::to_string(reading->free_mib) + " MiB free");
++            }
++          }
+           return;
+         }
+         continue;
+@@ -6674,6 +6805,8 @@ namespace video {
+ 
+       std::unique_ptr<platf::encode_device_t> encode_device;
+       std::unique_ptr<encode_session_t> prepared_session;
++      // Pyrovision: out-of-memory results this thread records from here on end the session
++      const auto oom_mark = pyrovision_gpu_memory::thread_mark();
+       bool session_hdr_metadata_valid = false;
+       SS_HDR_METADATA session_hdr_metadata {};
+       bool initialization_was_cancelled = false;
+@@ -6753,6 +6886,12 @@ namespace video {
+           session_hdr_metadata = encode_device->hdr_metadata;
+         }
+       }
++      if (!encode_device && !prepared_session && pyrovision_gpu_memory::thread_oom_since(oom_mark)) {
++        // Pyrovision: retrying an out-of-memory 0.1 s later fails the same way and risks a
++        // poisoned CUDA context (CUDA_ERROR_ALREADY_ACQUIRED)
++        end_for_memory("encode device creation");
++        return;
++      }
+ #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
+       if (!encode_device && !prepared_session && &encoder == &nvenc) {
+         ++consecutive_encoder_initialization_failures;
+@@ -6820,6 +6959,15 @@ namespace video {
+         continue;
+       }
+ #endif
++      // Pyrovision: the encoder failed (at init, its first frame or mid-stream) with an
++      // out-of-memory: end now instead of rebuilding it. A run that ended for shutdown or a
++      // capture reinit is not a failure.
++      if ((encode_result == encode_run_result_e::initialization_failed ||
++           (!shutdown_event->peek() && !source_ctx.reinit_event.peek() && images->running())) &&
++          pyrovision_gpu_memory::thread_oom_since(oom_mark)) {
++        end_for_memory(encode_result == encode_run_result_e::initialization_failed ? "encoder initialization" : "encoding");
++        return;
++      }
+       if (encode_result == encode_run_result_e::initialization_failed) {
+ #ifdef _WIN32
+         if (&session_encoder != &amdvce_experimental && &session_encoder != &amdvce_ffmpeg) {
+@@ -6877,6 +7025,10 @@ namespace video {
+     auto *encoder = chosen_encoder;
+     if (!encoder) {
+       BOOST_LOG(error) << "No encoder available for capture"sv;
++      // Pyrovision: the probe found none because a game holds the GPU's memory
++      if (last_encoder_probe_failed_out_of_memory()) {
++        end_for_graphics_memory(channel_data, "the encoder probe could not allocate");
++      }
+       return;
+     }
+ 
+@@ -7481,6 +7633,44 @@ namespace video {
+       update_probe_cache(cache_key, false, false, false, false, false, false);
+       return -1;
+     }
++
++    // Pyrovision GPU memory check (pyrovision_gpu_memory.h): a probe that hits an out-of-memory
++    // is temporary, not "this GPU can't": its negative codec results are never trusted, and a
++    // failed one is reported as out of memory (launch 507, the stream's memory termination).
++    const auto oom_before_probe = pyrovision_gpu_memory::process_count();
++    bool probe_gated_for_memory = false;
++    bool probe_succeeded = false;
++    auto probe_oom_guard = util::fail_guard([&]() {
++      if (!probe_gated_for_memory && pyrovision_gpu_memory::process_count() == oom_before_probe) {
++        return;
++      }
++      if (probe_succeeded) {
++        BOOST_LOG(warning) << "Encoder probe hit an out-of-memory (a game may hold the GPU's memory): codecs it found "
++                              "unavailable are probed again at the next launch"sv;
++      } else {
++        BOOST_LOG(warning) << "Encoder probe failed for lack of graphics memory; it runs again at the next launch"sv;
++      }
++      mark_probe_out_of_memory(probe_succeeded);
++    });
++#if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
++    // Native or FFmpeg NVENC selected (as shipped): don't build CUDA contexts and encoders that
++    // clearly cannot fit; a failed context retain can poison the process (CUDA_ERROR_ALREADY_ACQUIRED)
++    if (config::video.encoder == "nvenc"sv || config::video.encoder == "nvenc_legacy"sv) {
++      const pyrovision_gpu_memory::stream_t probe_stream {
++        pyrovision_gpu_memory::codec_e::hevc,
++        1920,
++        1080,
++        pyrovision_vram::cuda_context_held(),
++        false,
++        false,  // the probe captures nothing
++      };
++      if (const auto verdict = pyrovision_vram::check(probe_stream, "encoder probe"sv); verdict && verdict->refuse) {
++        probe_gated_for_memory = true;
++        update_probe_cache(cache_key, false, false, false, false, false, false);
++        return -1;
++      }
++    }
++#endif
+     const auto previous_active_hevc_mode = active_hevc_mode;
+     const auto previous_active_av1_mode = active_av1_mode;
+     const auto previous_active_pyrowave_mode = active_pyrowave_mode.load();
+@@ -7581,6 +7771,9 @@ namespace video {
+ #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
+         if (nvenc_selection_policy.fail_closed) {
+           BOOST_LOG(error) << "Native NVENC was explicitly selected; refusing automatic fallback to legacy FFmpeg NVENC or another encoder"sv;
++          // Pyrovision: record the failure (and so whether it was for graphics memory) as the
++          // other failure paths do
++          update_probe_cache(cache_key, false, false, false, false, false, false);
+           return -1;
+         }
+ #endif
+@@ -7809,6 +8002,7 @@ namespace video {
+     // so concurrent capture threads never observe a null chosen_encoder.
+     chosen_encoder = new_encoder;
+     restore_previous_probe_state.disable();
++    probe_succeeded = true;
+     return 0;
+   }
+ 
+diff --git a/src/video.h b/src/video.h
+index a04e3a7..d00f194 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -458,6 +458,8 @@ namespace video {
+   bool has_attempted_encoder_probe();
+   bool has_successful_encoder_probe();
+   bool last_encoder_probe_failed();
++  /// Pyrovision: the last encoder probe failed, for lack of graphics memory (pyrovision_gpu_memory.h)
++  bool last_encoder_probe_failed_out_of_memory();
+ 
+   /**
+    * @brief List the displays available for capture with the encoder in use.
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index 3b60f16..0aa8f14 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -826,6 +826,10 @@
+     "decoder_nudge_desc": "For clients that ask for it (TV decoders that output a frame only when the next one arrives): right after each new frame, send the same image again as a nearly empty frame that the client never shows, so its decoder outputs the real frame a frame period sooner. H.264 and HEVC with the native NVENC encoder only. Disable to refuse every client.",
+     "gpu_priority": "GPU Priority",
+     "gpu_priority_desc": "High (default): the stream's capture import, colour conversion and encode ask the GPU driver for high priority (EGL context, CUDA streams, PyroWave's Vulkan queues), so a game loading the GPU slows them less. A driver that refuses keeps the default priority. Default: ask for none.",
++    "vram_check": "Graphics Memory Check",
++    "vram_check_desc": "Before a stream starts, compare the graphics memory free on the GPU (NVIDIA, through NVML) with what the stream needs, and refuse it with a clear \"not enough graphics memory\" message only when it clearly cannot fit, instead of failing inside the driver. A stream that runs out of graphics memory anyway ends with the same message. Disable to always try.",
++    "vram_check_margin": "Graphics Memory Check Margin",
++    "vram_check_margin_desc": "MiB added to the free-memory level below which the graphics memory check refuses a stream (negative values refuse later). 0 uses the calibrated level.",
+     "rtx_hdr_title": "RTX HDR (AI SDR → HDR)",
+     "rtx_hdr_intro": "Default tuning values for app-enabled RTX HDR conversion. During an RTX HDR stream, desktop and non-matching frames use SDR Brightness with neutral contrast and saturation.",
+     "rtx_hdr": "RTX HDR",
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 0ec2881..cbd06b7 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -928,6 +928,8 @@ sunshine_register_component(NAME test_component_pyrovision_cancel_scope TEST_SOU
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_cancel_scope.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_decoder_nudge TEST_SOURCE unit/test_pyrovision_decoder_nudge.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_decoder_nudge.cpp")
++sunshine_register_component(NAME test_component_pyrovision_gpu_memory TEST_SOURCE unit/test_pyrovision_gpu_memory.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_gpu_memory.cpp")
+ sunshine_register_component(NAME test_component_tls_client_identity TEST_SOURCE unit/test_tls_client_identity.cpp
+     PRODUCT_SOURCES
+         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/tls_client_identity.cpp"
+diff --git a/tests/unit/test_pyrovision_gpu_memory.cpp b/tests/unit/test_pyrovision_gpu_memory.cpp
+new file mode 100644
+index 0000000..1fd5045
+--- /dev/null
++++ b/tests/unit/test_pyrovision_gpu_memory.cpp
+@@ -0,0 +1,149 @@
++/**
++ * @file tests/unit/test_pyrovision_gpu_memory.cpp
++ * @brief Out-of-memory classification, the stream need estimate and the test-only overrides.
++ */
++#include <gtest/gtest.h>
++#include <src/pyrovision_gpu_memory.h>
++
++#include <thread>
++
++namespace {
++  namespace mem = pyrovision_gpu_memory;
++  using namespace std::chrono_literals;
++
++  class PyrovisionGpuMemory: public ::testing::Test {
++  protected:
++    void SetUp() override {
++      mem::reset_for_tests();
++      mem::arm_faults_for_tests("");
++    }
++  };
++}  // namespace
++
++TEST_F(PyrovisionGpuMemory, AnOutOfMemoryIsSeenByItsOwnThreadOnly) {
++  const auto mark = mem::thread_mark();
++  EXPECT_FALSE(mem::thread_oom_since(mark));
++  std::thread other([] {
++    mem::note(mem::source_e::cuda);
++  });
++  other.join();
++  // Another session's failure is not this session's
++  EXPECT_FALSE(mem::thread_oom_since(mark));
++  EXPECT_EQ(mem::process_count(), 1u);
++  mem::note(mem::source_e::nvenc);
++  EXPECT_TRUE(mem::thread_oom_since(mark));
++  EXPECT_EQ(mem::process_count(), 2u);
++}
++
++TEST_F(PyrovisionGpuMemory, AlreadyAcquiredCountsOnlySoonAfterAnOutOfMemory) {
++  const auto t0 = mem::clock_t::now();
++  // No out-of-memory yet in this process: a 210 is something else
++  EXPECT_FALSE(mem::note_already_acquired(t0));
++  EXPECT_EQ(mem::process_count(), 0u);
++
++  mem::note(mem::source_e::cuda, t0);
++  const auto mark = mem::thread_mark();
++  EXPECT_TRUE(mem::note_already_acquired(t0 + 4min));
++  EXPECT_TRUE(mem::thread_oom_since(mark));
++  // The 210 counts as one, so it extends the window
++  EXPECT_TRUE(mem::note_already_acquired(t0 + 8min));
++  EXPECT_FALSE(mem::note_already_acquired(t0 + 8min + mem::ALREADY_ACQUIRED_WINDOW + 1s));
++}
++
++TEST_F(PyrovisionGpuMemory, CaptureOutOfMemoryIsRecentForTenSeconds) {
++  const auto t0 = mem::clock_t::now();
++  mem::note(mem::source_e::cuda, t0);
++  EXPECT_FALSE(mem::recent_capture_oom(t0));
++  mem::note_capture(mem::source_e::gbm, t0);
++  EXPECT_TRUE(mem::recent_capture_oom(t0 + 9s));
++  EXPECT_FALSE(mem::recent_capture_oom(t0 + 11s));
++}
++
++TEST_F(PyrovisionGpuMemory, NeedFollowsTheCalibration) {
++  using mem::codec_e;
++  // research/vram/calib-1, steady MiB above the idle engine, plus 5 %
++  const auto hevc1080 = mem::need_mib({codec_e::hevc, 1920, 1080, false, false});
++  EXPECT_NEAR(hevc1080, 268 * 1.05, 6);
++  EXPECT_NEAR(mem::need_mib({codec_e::hevc, 1280, 720, false, false}), 258 * 1.05, 6);
++  EXPECT_NEAR(mem::need_mib({codec_e::hevc, 3840, 2160, false, false}), 337 * 1.05, 6);
++  EXPECT_NEAR(mem::need_mib({codec_e::h264, 1920, 1080, false, false}), 278 * 1.05, 6);
++  // A second HEVC next to one: no context, no capture
++  EXPECT_NEAR(mem::need_mib({codec_e::hevc, 1920, 1080, true, true}), 69 * 1.05, 6);
++  EXPECT_NEAR(mem::need_mib({codec_e::pyrowave, 1920, 1080, false, false}), 155 * 1.05, 6);
++  EXPECT_NEAR(mem::need_mib({codec_e::pyrowave, 3840, 2160, false, false}), 281 * 1.05, 6);
++  EXPECT_NEAR(mem::need_mib({codec_e::pyrowave, 1920, 1080, false, true}), 133 * 1.05, 6);
++  // A held CUDA context means nothing to PyroWave
++  EXPECT_EQ(mem::need_mib({codec_e::pyrowave, 1920, 1080, true, false}), mem::need_mib({codec_e::pyrowave, 1920, 1080, false, false}));
++}
++
++TEST_F(PyrovisionGpuMemory, RefusesOnlyWhenClearlyShort) {
++  const auto hevc1080 = mem::need_mib({mem::codec_e::hevc, 1920, 1080, false, false});
++  // Under Diablo IV on 2026-10-24: HEVC 1080p started with about 270 MB really free...
++  EXPECT_FALSE(mem::clearly_short(270, hevc1080, 0));
++  EXPECT_FALSE(mem::clearly_short(hevc1080 * 3 / 4 + 1, hevc1080, 0));
++  // ...and nothing started with about 80
++  EXPECT_TRUE(mem::clearly_short(80, hevc1080, 0));
++  EXPECT_TRUE(mem::clearly_short(80, mem::need_mib({mem::codec_e::pyrowave, 1920, 1080, false, false}), 0));
++  // The margin moves the line
++  EXPECT_TRUE(mem::clearly_short(270, hevc1080, 70));
++  EXPECT_FALSE(mem::clearly_short(150, hevc1080, -100));
++  EXPECT_EQ(mem::refuse_below_mib(100, -1000), 0u);
++}
++
++TEST_F(PyrovisionGpuMemory, MessageNamesBothFigures) {
++  const auto text = mem::refusal_message(80, 281);
++  EXPECT_NE(text.find("about 80 MB free"), std::string::npos);
++  EXPECT_NE(text.find("needs about 281 MB"), std::string::npos);
++  EXPECT_NE(text.find("texture quality"), std::string::npos);
++}
++
++TEST_F(PyrovisionGpuMemory, TestFreeOverride) {
++  EXPECT_EQ(mem::parse_test_free_mb("150"), 150u);
++  EXPECT_EQ(mem::parse_test_free_mb("0"), 0u);
++  EXPECT_FALSE(mem::parse_test_free_mb(nullptr));
++  EXPECT_FALSE(mem::parse_test_free_mb(""));
++  EXPECT_FALSE(mem::parse_test_free_mb("12a"));
++  EXPECT_FALSE(mem::parse_test_free_mb("-5"));
++  EXPECT_FALSE(mem::parse_test_free_mb("99999999"));
++}
++
++TEST_F(PyrovisionGpuMemory, FaultSpecs) {
++  const auto faults = mem::parse_faults("retain,encode@120,probe_retain:*,init:2,bogus,vulkan@x,acquired:0");
++  ASSERT_EQ(faults.size(), 4u);
++  EXPECT_EQ(faults[0].site, mem::fault_site_e::retain);
++  EXPECT_EQ(faults[0].times, 1);
++  EXPECT_EQ(faults[0].after, 0);
++  EXPECT_EQ(faults[1].site, mem::fault_site_e::encode);
++  EXPECT_EQ(faults[1].after, 120);
++  EXPECT_EQ(faults[2].site, mem::fault_site_e::probe_retain);
++  EXPECT_EQ(faults[2].times, -1);
++  EXPECT_EQ(faults[3].site, mem::fault_site_e::init);
++  EXPECT_EQ(faults[3].times, 2);
++}
++
++TEST_F(PyrovisionGpuMemory, SessionFaultsFireOnStreamThreadsOnly) {
++  mem::arm_faults_for_tests("retain,encode@2,probe_retain");
++  // The engine-start probe (not a stream thread) cannot use up the session's fault
++  EXPECT_FALSE(mem::inject(mem::fault_site_e::retain));
++  EXPECT_TRUE(mem::inject(mem::fault_site_e::probe_retain));
++  EXPECT_FALSE(mem::inject(mem::fault_site_e::probe_retain));
++  {
++    mem::stream_thread_t stream;
++    EXPECT_TRUE(mem::stream_thread_t::current());
++    EXPECT_FALSE(mem::inject(mem::fault_site_e::probe_retain));
++    EXPECT_TRUE(mem::inject(mem::fault_site_e::retain));
++    EXPECT_FALSE(mem::inject(mem::fault_site_e::retain));  // once
++    EXPECT_FALSE(mem::inject(mem::fault_site_e::encode));
++    EXPECT_FALSE(mem::inject(mem::fault_site_e::encode));
++    EXPECT_TRUE(mem::inject(mem::fault_site_e::encode));  // the third encode
++    EXPECT_FALSE(mem::inject(mem::fault_site_e::encode));
++  }
++  EXPECT_FALSE(mem::stream_thread_t::current());
++}
++
++TEST_F(PyrovisionGpuMemory, CodecFromVideoFormat) {
++  EXPECT_EQ(mem::codec_from_video_format(0), mem::codec_e::h264);
++  EXPECT_EQ(mem::codec_from_video_format(1), mem::codec_e::hevc);
++  EXPECT_EQ(mem::codec_from_video_format(2), mem::codec_e::av1);
++  EXPECT_EQ(mem::codec_from_video_format(3), mem::codec_e::pyrowave);
++}
+-- 
+2.56.0
+

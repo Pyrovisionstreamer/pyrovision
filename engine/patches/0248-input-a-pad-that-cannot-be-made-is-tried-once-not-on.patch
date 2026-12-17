@@ -1,0 +1,403 @@
+From c20681601951894e0b77947ccedbe114b897e7db Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 06 Dec 2026 20:59:43 +0000
+Subject: [PATCH] input: a pad that cannot be made is tried once, not on every
+ packet; the TV is told
+
+With no virtual pad driver on the PC (a Windows build without ViGEmBus or
+the virtual gamepad driver), a pad's first packets tried to make its
+device, failed, and every later gamepad packet tried again: the Windows
+test PC logged 1778 "Couldn't setup connection to ViGEm" warnings in 183 s
+of one stream, and each engine start logged about ten "Gamepad <type> is
+disabled" warnings besides the two lines that already say it.
+
+- input.cpp: each controller slot of a session remembers a failed
+  creation (pyrovision_pad_alloc::slot_t). A multi-controller packet for a
+  slot that failed tries again only after a 3 s backoff, so a short
+  failure (a device of another kind not yet torn down) still recovers,
+  and not at all while the startup probe found no backend; until then its
+  input is dropped silently. A controller arrival, or the client's mask
+  dropping the slot (unplugged), clears it. The failure logs one warning
+  ("Controller N: no virtual pad could be made; ...") until a pad is made.
+  On Windows the backends are probed at engine start: a driver installed
+  later needs an engine restart (the tag below stays 0 until then).
+- windows/input.cpp: supported_gamepads logs every unavailable type at
+  debug, also when no backend is present; ViGEm's probe and main's "No
+  gamepad input is available" still warn once per start.
+- nvhttp.cpp: on Windows, a paired client's serverinfo carries
+  PyrovisionPadDriver: 0 when the startup probe found no backend and no
+  pad has been made since, else 1; absent when controllers are off in the
+  config, and on other platforms (a Linux probe can miss a uinput that
+  opens later). The Pyrovision TV reads it and says once per stream, when
+  a pad has been used and the PC is known to have no driver (whichever
+  comes last), that the PC cannot make a controller.
+
+The virtual gamepad driver's own code (vhf_gamepad) is not changed.
+Tested on Linux: test_component_pyrovision_pad_alloc (new); the Windows
+file is not built on Linux.
+---
+ cmake/compile_definitions/common.cmake   |  1 +
+ src/input.cpp                            | 35 ++++++++-
+ src/nvhttp.cpp                           | 10 +++
+ src/platform/windows/input.cpp           | 14 ++--
+ src/pyrovision_pad_alloc.h               | 92 ++++++++++++++++++++++++
+ tests/CMakeLists.txt                     |  2 +
+ tests/unit/test_pyrovision_pad_alloc.cpp | 66 +++++++++++++++++
+ 7 files changed, 210 insertions(+), 10 deletions(-)
+ create mode 100644 src/pyrovision_pad_alloc.h
+ create mode 100644 tests/unit/test_pyrovision_pad_alloc.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 555f2e5..b4e9a35 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -151,6 +151,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_wifi_pacing.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_idr_limiter.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_input_grace.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_pad_alloc.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_text_input.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_end.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_reconnect_guard.h"
+diff --git a/src/input.cpp b/src/input.cpp
+index 1823b4d..5758e9f 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -32,6 +32,7 @@ extern "C" {
+ #include "mouse_input.h"
+ #include "platform/common.h"
+ #include "pyrovision_input_grace.h"
++#include "pyrovision_pad_alloc.h"
+ #include "thread_pool.h"
+ #include "utility.h"
+ 
+@@ -183,6 +184,8 @@ namespace input {
+     std::uint16_t capabilities = 0;
+     // Pyrovision (0045): an adopted device the client hasn't used (no arrival, no state) yet
+     bool adopted_unused = false;
++    // Pyrovision (0248): a device this session could not make is not tried on every packet
++    pyrovision_pad_alloc::slot_t alloc;
+ 
+     // When emulating the HOME button, we may need to artificially release the back button.
+     // Afterwards, the gamepad state on sunshine won't match the state on Moonlight.
+@@ -1114,11 +1117,20 @@ namespace input {
+       return;
+     }
+ 
+-    // Allocate a new gamepad
++    // Allocate a new gamepad (Pyrovision, 0248: an arrival always gets one try, and a failure
++    // is logged once until a device is made)
++    auto &slot = input->gamepads[packet->controllerNumber].alloc;
++    slot.clear();
+     if (platf::alloc_gamepad(platf_input, {id, packet->controllerNumber}, arrival, input->feedback_queue)) {
+       free_id(gamepadMask, id);
++      if (slot.on_result(false, pyrovision_pad_alloc::clock::now())) {
++        BOOST_LOG(warning) << "Controller "sv << (int) packet->controllerNumber
++                           << ": no virtual pad could be made; its input is dropped"sv;
++      }
+       return;
+     }
++    slot.on_result(true, pyrovision_pad_alloc::clock::now());
++    pyrovision_pad_alloc::backend().created();
+ 
+     input->gamepads[packet->controllerNumber].id = id;
+     input->gamepads[packet->controllerNumber].type = packet->type;
+@@ -1398,6 +1410,10 @@ namespace input {
+           (input->gamepads[i].id >= 0 || input->gamepads[i].back_timeout_id)) {
+         reset_gamepad(input->gamepads[i]);
+       }
++      // Pyrovision (0248): an unplugged slot whose device could not be made starts afresh
++      if (!(packet->activeGamepadMask & (1 << i))) {
++        input->gamepads[i].alloc.clear();
++      }
+     }
+ 
+     auto &gamepad = input->gamepads[packet->controllerNumber];
+@@ -1405,7 +1421,15 @@ namespace input {
+ 
+     // If this is an event for a new gamepad, create the gamepad now. Ideally, the client would
+     // send a controller arrival instead of this but it's still supported for legacy clients.
++    // Pyrovision (0248): a slot whose device could not be made is not tried again on every
++    // packet (with no pad driver that was a warning per packet): it waits a backoff, and with no
++    // backend at all only an arrival or an unplug tries again.
+     if ((packet->activeGamepadMask & (1 << packet->controllerNumber)) && gamepad.id < 0) {
++      const auto now = pyrovision_pad_alloc::clock::now();
++      if (!gamepad.alloc.should_try(now, pyrovision_pad_alloc::backend().none())) {
++        return;
++      }
++
+       auto id = alloc_id(gamepadMask);
+       if (id < 0) {
+         return;
+@@ -1413,9 +1437,15 @@ namespace input {
+ 
+       if (platf::alloc_gamepad(platf_input, {id, (uint8_t) packet->controllerNumber}, {0, 0, 0, input->persist_gamepads}, input->feedback_queue)) {
+         free_id(gamepadMask, id);
++        if (gamepad.alloc.on_result(false, now)) {
++          BOOST_LOG(warning) << "Controller "sv << (int) packet->controllerNumber
++                             << ": no virtual pad could be made; its input is dropped"sv;
++        }
+         return;
+       }
+ 
++      gamepad.alloc.on_result(true, now);
++      pyrovision_pad_alloc::backend().created();
+       gamepad.id = id;
+     }
+ 
+@@ -2158,9 +2188,12 @@ namespace input {
+     const auto gamepads = platf::supported_gamepads(input);
+     for (auto &gamepad : gamepads) {
+       if (gamepad.is_enabled && gamepad.name != "auto") {
++        pyrovision_pad_alloc::backend().probed(true);
+         return false;
+       }
+     }
++    // Pyrovision (0248): kept for the clients (serverinfo PyrovisionPadDriver)
++    pyrovision_pad_alloc::backend().probed(false);
+     return true;
+   }
+ 
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 8f4501f..dc588ca 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -58,6 +58,7 @@
+ #include "pyrovision_cancel_scope.h"
+ #include "pyrovision_close_app.h"
+ #include "pyrovision_gpu_memory.h"
++#include "pyrovision_pad_alloc.h"
+ #include "pyrovision_pair_expiry.h"
+ #include "pyrovision_quiet_host.h"
+ #include "pyrovision_reconnect_guard.h"
+@@ -4157,6 +4158,15 @@ namespace nvhttp {
+       tree.put("root.ServerCodecModeSupport", codec_mode_flags);
+ 
+       tree.put("root.PairStatus", pair_status);
++      // Pyrovision (0248): 0 when this PC cannot make a virtual pad (no driver), so a Pyrovision
++      // TV can say once that its pad does nothing; absent when controllers are off in the config.
++      // Windows only: its backends are probed at engine start and fixed until a restart; a Linux
++      // probe can miss a uinput that opens later, so there the state is not known well enough.
++#ifdef _WIN32
++      if (pair_status && config::input.controller) {
++        tree.put("root.PyrovisionPadDriver", pyrovision_pad_alloc::backend().none() ? 0 : 1);
++      }
++#endif
+     // This is the host's outbound physical link, not measured end-to-end
+     // throughput. Unknown, wireless, and virtual routes report zero.
+     if (pair_status && advertised_video.pyrowave_mode >= 2) {
+diff --git a/src/platform/windows/input.cpp b/src/platform/windows/input.cpp
+index a32a552..6db858b 100644
+--- a/src/platform/windows/input.cpp
++++ b/src/platform/windows/input.cpp
+@@ -2060,19 +2060,15 @@ namespace platf {
+       supported_gamepad_t {"vhf_switch", vhf_enabled, vhf_reason}
+     };
+ 
+-    // A gamepad type that is unavailable only because its backend is not installed is not
+-    // worth a warning when another backend is providing controllers; it is just an option the
+-    // user is not using.
+-    const bool any_backend = enabled || vhf_enabled || usbip_enabled;
++    // A gamepad type that is unavailable only because its backend is not installed is just an
++    // option the user is not using. Pyrovision (0248): also with no backend at all, as ViGEm's
++    // probe (vigem_t::init) and main ("No gamepad input is available") already say that once per
++    // start, and a warning per type made about ten more.
+     for (auto &[name, is_enabled, reason_disabled] : gps) {
+       if (is_enabled) {
+         continue;
+       }
+-      if (any_backend) {
+-        BOOST_LOG(debug) << "Gamepad " << name << " is unavailable (" << reason_disabled << ')';
+-      } else {
+-        BOOST_LOG(warning) << "Gamepad " << name << " is disabled due to " << reason_disabled;
+-      }
++      BOOST_LOG(debug) << "Gamepad " << name << " is unavailable (" << reason_disabled << ')';
+     }
+ 
+     return gps;
+diff --git a/src/pyrovision_pad_alloc.h b/src/pyrovision_pad_alloc.h
+new file mode 100644
+index 0000000..6d019b8
+--- /dev/null
++++ b/src/pyrovision_pad_alloc.h
+@@ -0,0 +1,92 @@
++/**
++ * @file src/pyrovision_pad_alloc.h
++ * @brief Pyrovision: a virtual pad that cannot be made is not tried again on every packet.
++ *
++ * With no virtual pad driver on the PC (a Windows build without ViGEmBus or the virtual
++ * gamepad driver, a Linux user without access to uinput), every gamepad packet of a pad the
++ * client had not announced with an arrival tried to make the device again and logged a warning
++ * each time: 1778 warnings in 183 s of one stream on Windows. Now a controller slot that failed
++ * is tried again only after a backoff (a short failure, such as a device of another kind not yet
++ * torn down, still recovers), and not at all while the PC is known to have no backend; a new
++ * arrival or an unplug of that slot clears it. The failure is logged once until a pad is made.
++ *
++ * Whether the PC can make a pad at all is kept for the clients (serverinfo PyrovisionPadDriver,
++ * Windows only), so a Pyrovision TV can say once that its pad does nothing. On Windows the
++ * backends are probed when the engine starts: a driver installed later needs an engine restart.
++ */
++#pragma once
++
++#include <atomic>
++#include <chrono>
++
++namespace pyrovision_pad_alloc {
++
++  using clock = std::chrono::steady_clock;
++
++  /// How long a slot whose device could not be made waits before a packet tries again.
++  inline constexpr std::chrono::seconds retry_backoff {3};
++
++  /// One controller slot of one session. Input worker only.
++  struct slot_t {
++    bool failed = false;
++    bool logged = false;  ///< a failure was logged and no pad has been made since
++    clock::time_point retry_at {};
++
++    /**
++     * Whether a packet for this slot, which has no device, should try to make one.
++     * @param backend_none The PC is known to have no backend: only an arrival or unplug retries.
++     */
++    [[nodiscard]] bool should_try(clock::time_point now, bool backend_none) const {
++      return !failed || (!backend_none && now >= retry_at);
++    }
++
++    /// The outcome of a try. True when the failure is worth a log line (the first since a success).
++    bool on_result(bool ok, clock::time_point now) {
++      if (ok) {
++        failed = false;
++        logged = false;
++        return false;
++      }
++      failed = true;
++      retry_at = now + retry_backoff;
++      const bool first = !logged;
++      logged = true;
++      return first;
++    }
++
++    /// The client announced this slot's pad again (an arrival) or removed it: try again next time.
++    void clear() {
++      failed = false;
++    }
++  };
++
++  /**
++   * Process-wide: whether this PC can make a virtual pad. The startup probe says so; a pad made
++   * later proves it can. Any thread.
++   */
++  class backend_t {
++  public:
++    void probed(bool any_backend) {
++      probed_none.store(!any_backend, std::memory_order_relaxed);
++    }
++
++    void created() {
++      made.store(true, std::memory_order_relaxed);
++    }
++
++    /// True when the probe found no backend and no pad has been made since.
++    [[nodiscard]] bool none() const {
++      return probed_none.load(std::memory_order_relaxed) && !made.load(std::memory_order_relaxed);
++    }
++
++  private:
++    std::atomic<bool> probed_none {false};
++    std::atomic<bool> made {false};
++  };
++
++  inline backend_t &backend() {
++    static backend_t b;
++    return b;
++  }
++
++}  // namespace pyrovision_pad_alloc
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 00233b1..f5f0b18 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1003,6 +1003,8 @@ sunshine_register_component(NAME test_component_pyrovision_latch_pace TEST_SOURC
+ # empty uuid's /bitrate, never above the client's rate, the encoder slot, the record, external)
+ sunshine_register_component(NAME test_component_pyrovision_link_rate_actuator TEST_SOURCE unit/test_pyrovision_link_rate_actuator.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
++# Pyrovision (0248): a pad that cannot be made is tried once per slot and arrival; the serverinfo answer
++sunshine_register_component(NAME test_component_pyrovision_pad_alloc TEST_SOURCE unit/test_pyrovision_pad_alloc.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_wlr_capture TEST_SOURCE unit/test_pyrovision_wlr_capture.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_session_end TEST_SOURCE unit/test_pyrovision_session_end.cpp)
+diff --git a/tests/unit/test_pyrovision_pad_alloc.cpp b/tests/unit/test_pyrovision_pad_alloc.cpp
+new file mode 100644
+index 0000000..7a1fd6e
+--- /dev/null
++++ b/tests/unit/test_pyrovision_pad_alloc.cpp
+@@ -0,0 +1,66 @@
++/**
++ * @file tests/unit/test_pyrovision_pad_alloc.cpp
++ * @brief Pyrovision 0248: a virtual pad that cannot be made is not tried again on every packet.
++ */
++#include "src/pyrovision_pad_alloc.h"
++
++#include <gtest/gtest.h>
++
++namespace a = pyrovision_pad_alloc;
++using namespace std::chrono_literals;
++
++namespace {
++  const a::clock::time_point t0 {};
++}
++
++TEST(PyrovisionPadAlloc, WithNoBackendAFailedSlotIsNotTriedByTheNextPackets) {
++  a::slot_t slot;
++  EXPECT_TRUE(slot.should_try(t0, true));
++  EXPECT_TRUE(slot.on_result(false, t0));  // the first failure is logged
++  // the 1778 packets of 183 s after it neither try nor log
++  for (int i = 0; i < 1778; ++i) {
++    EXPECT_FALSE(slot.should_try(t0 + i * 103ms, true));
++  }
++}
++
++TEST(PyrovisionPadAlloc, WithABackendAShortFailureIsTriedAgainAfterTheBackoffAndLoggedOnce) {
++  a::slot_t slot;
++  EXPECT_TRUE(slot.on_result(false, t0));
++  EXPECT_FALSE(slot.should_try(t0 + 1s, false));
++  EXPECT_FALSE(slot.should_try(t0 + a::retry_backoff - 1ms, false));
++  EXPECT_TRUE(slot.should_try(t0 + a::retry_backoff, false));
++  EXPECT_FALSE(slot.on_result(false, t0 + a::retry_backoff));  // not logged again
++  EXPECT_FALSE(slot.should_try(t0 + a::retry_backoff + 1s, false));
++  EXPECT_TRUE(slot.should_try(t0 + 2 * a::retry_backoff, false));
++  EXPECT_FALSE(slot.on_result(true, t0 + 2 * a::retry_backoff));  // it recovers
++  EXPECT_TRUE(slot.should_try(t0 + 2 * a::retry_backoff, true));
++}
++
++TEST(PyrovisionPadAlloc, AnArrivalOrUnplugTriesOnceMoreAndLogsNoSecondTime) {
++  a::slot_t slot;
++  EXPECT_TRUE(slot.on_result(false, t0));
++  slot.clear();  // an arrival, or the mask without this slot
++  EXPECT_TRUE(slot.should_try(t0, true));
++  EXPECT_FALSE(slot.on_result(false, t0));
++  EXPECT_FALSE(slot.should_try(t0, true));
++}
++
++TEST(PyrovisionPadAlloc, ASuccessClearsTheSlotAndTheLog) {
++  a::slot_t slot;
++  EXPECT_TRUE(slot.on_result(false, t0));
++  slot.clear();
++  EXPECT_FALSE(slot.on_result(true, t0));
++  EXPECT_TRUE(slot.should_try(t0, true));
++  EXPECT_TRUE(slot.on_result(false, t0));  // a later failure is a new one
++}
++
++TEST(PyrovisionPadAlloc, TheBackendIsNoneOnlyWhenTheProbeFoundNoneAndNoPadWasMade) {
++  a::backend_t b;
++  EXPECT_FALSE(b.none());  // before the probe: never tell a client it has no driver
++  b.probed(true);
++  EXPECT_FALSE(b.none());
++  b.probed(false);
++  EXPECT_TRUE(b.none());
++  b.created();
++  EXPECT_FALSE(b.none());
++}
+-- 
+2.56.0
+

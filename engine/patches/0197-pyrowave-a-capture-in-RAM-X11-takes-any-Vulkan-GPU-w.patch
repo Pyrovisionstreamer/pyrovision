@@ -1,0 +1,504 @@
+From a7f9d07391280f02dee524b633dfd68e45ebadeb Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 02:22:10 +0000
+Subject: [PATCH] pyrowave: a capture in RAM (X11) takes any Vulkan GPU when
+ none reports the engine's DRM node
+
+The Linux PyroWave core took config.render_device (resolve_render_device(): adapter_name, the
+node with a connected display, else /dev/dri/renderD128) as a hard filter on the devices'
+VK_EXT_physical_device_drm numbers. X11 capture on NVIDIA (a headless card, the engine
+container) has no such match, so the probe said "no compatible Vulkan GPU for capture device"
+although NVIDIA's Vulkan device encodes (the GPU test, without a node, passes).
+
+A DMA-BUF capture (KMS, wlr) still needs the device with its node; a capture in RAM is
+uploaded, so the node becomes a preference there: the matching device first, then any GPU in
+enumeration order, never a CPU device (pyrowave_device_select.h). The probe relaxes only with
+an explicit `capture = x11` that display() takes (platf::pyrowave_capture_in_ram): with capture
+empty, display() sends a private output to KMS, whose DMA-BUF images the fallback device could
+not import. A session decides by its images.
+A fallback is logged with every device the loader lists; VK_EXT_physical_device_drm is
+chained only where the driver has it.
+---
+ src/platform/linux/misc.cpp                   |  22 ++++
+ src/platform/linux/misc.h                     |   4 +
+ src/platform/linux/pyrowave_core.cpp          |  90 +++++++++++---
+ src/platform/linux/pyrowave_core.h            |   4 +
+ src/platform/linux/pyrowave_device_select.h   | 112 ++++++++++++++++++
+ src/platform/linux/pyrowave_encode.cpp        |  10 +-
+ tests/CMakeLists.txt                          |   1 +
+ .../linux/test_pyrowave_device_select.cpp     | 111 +++++++++++++++++
+ 8 files changed, 338 insertions(+), 16 deletions(-)
+ create mode 100644 src/platform/linux/pyrowave_device_select.h
+ create mode 100644 tests/unit/platform/linux/test_pyrowave_device_select.cpp
+
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+index 2a0b11c..a79a75e 100644
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -54,6 +54,7 @@
+ // local includes
+ #include "graphics.h"
+ #include "misc.h"
++#include "pyrowave_device_select.h"
+ #include "render_device.h"
+ #include "src/platform/common_services.h"
+ #include "src/boost_process_shim.h"
+@@ -1299,6 +1300,27 @@ namespace platf {
+ #endif
+   }
+ 
++  bool pyrowave_capture_in_ram() {
++    // Pyrovision: display()'s order; X11 is enumerated beside the others, so it is the
++    // capture only when no source before it is, and only an explicit x11 keeps a private
++    // output off KMS (pyrowave_device_select.h)
++#ifdef SUNSHINE_BUILD_X11
++    bool before = false;
++#ifdef SUNSHINE_BUILD_GAMESCOPE
++    before = before || sources[source::GAMESCOPE];
++#endif
++#ifdef SUNSHINE_BUILD_DRM
++    before = before || sources[source::KMS];
++#endif
++#ifdef SUNSHINE_BUILD_WAYLAND
++    before = before || sources[source::WAYLAND];
++#endif
++    return pyrowave::linux_gpu::device_select::capture_in_ram(sources[source::X11] && !before, config::video.capture);
++#else
++    return false;
++#endif
++  }
++
+   std::vector<std::string> display_names(mem_type_e hwdevice_type) {
+ #ifdef SUNSHINE_BUILD_GAMESCOPE
+     if (sources[source::GAMESCOPE]) {
+diff --git a/src/platform/linux/misc.h b/src/platform/linux/misc.h
+index 7f4194b..c1178d9 100644
+--- a/src/platform/linux/misc.h
++++ b/src/platform/linux/misc.h
+@@ -36,4 +36,8 @@ namespace dyn {
+ namespace platf {
+   /// CUDA-only NvFBC images cannot be imported by the Linux PyroWave encoder.
+   bool pyrowave_capture_supported();
++  /// Pyrovision: the capture display() picks is X11's, whose images are in RAM (any GPU can
++  /// encode them; a DMA-BUF capture needs the GPU that owns it). Only with `capture = x11`:
++  /// an automatic capture sends a private output to KMS.
++  bool pyrowave_capture_in_ram();
+ }
+diff --git a/src/platform/linux/pyrowave_core.cpp b/src/platform/linux/pyrowave_core.cpp
+index 7a673c2..64a8727 100644
+--- a/src/platform/linux/pyrowave_core.cpp
++++ b/src/platform/linux/pyrowave_core.cpp
+@@ -2,6 +2,7 @@
+  * @brief GPU capture conversion and synchronous wavelet encoding.
+  */
+ #include "pyrowave_core.h"
++#include "pyrowave_device_select.h"
+ 
+ #include "pyrowave_egl_blit.h"
+ #include "pyrovision_dmabuf_modifiers.h"
+@@ -238,35 +239,94 @@ namespace pyrowave::linux_gpu {
+         return false;
+       }
+       struct stat node {};
+-      const bool exact = !c.render_device.empty();
++      bool exact = !c.render_device.empty();
+       if (exact && (stat(c.render_device.c_str(), &node) || !S_ISCHR(node.st_mode))) {
+-        error = "capture render device is not a DRM node: " + c.render_device;
+-        return false;
++        if (c.render_device_required) {
++          error = "capture render device is not a DRM node: " + c.render_device;
++          return false;
++        }
++        // Pyrovision: a capture in RAM needs no node (a container without /dev/dri)
++        notice = c.render_device + " is not a DRM node; any Vulkan GPU, the capture is in RAM";
++        exact = false;
+       }
+-      bool found = false;
+-      for (auto gpu : gpus) {
++      // Pyrovision: the capture's node decides only for a DMA-BUF capture; a capture in RAM
++      // takes any GPU when no device reports that node (pyrowave_device_select.h)
++      namespace dsel = device_select;
++      dsel::node_t wanted;
++      if (exact) {
++        wanted = {true, major(node.st_rdev), minor(node.st_rdev)};
++      }
++      std::vector<dsel::candidate_t> candidates(count);
++      std::vector<std::string> names(count);
++      for (std::uint32_t i = 0; i < count; ++i) {
++        // Chained only where the driver has VK_EXT_physical_device_drm (else all false)
++        std::uint32_t extension_count = 0;
++        vkEnumerateDeviceExtensionProperties(gpus[i], nullptr, &extension_count, nullptr);
++        std::vector<VkExtensionProperties> device_extensions(extension_count);
++        vkEnumerateDeviceExtensionProperties(gpus[i], nullptr, &extension_count, device_extensions.data());
++        const bool has_drm = std::any_of(device_extensions.begin(), device_extensions.begin() + extension_count, [](const VkExtensionProperties &e) {
++          return !std::strcmp(e.extensionName, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME);
++        });
+         VkPhysicalDeviceDrmPropertiesEXT drm {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
+-        VkPhysicalDeviceProperties2 properties {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drm};
+-        vkGetPhysicalDeviceProperties2(gpu, &properties);
+-        if (exact && !((drm.hasRender && drm.renderMajor == major(node.st_rdev) && drm.renderMinor == minor(node.st_rdev)) || (drm.hasPrimary && drm.primaryMajor == major(node.st_rdev) && drm.primaryMinor == minor(node.st_rdev)))) {
+-          continue;
++        VkPhysicalDeviceProperties2 properties {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, has_drm ? &drm : nullptr};
++        vkGetPhysicalDeviceProperties2(gpus[i], &properties);
++        auto &candidate = candidates[i];
++        switch (properties.properties.deviceType) {
++          case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
++            candidate.type = dsel::type_e::integrated;
++            break;
++          case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
++            candidate.type = dsel::type_e::discrete;
++            break;
++          case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
++            candidate.type = dsel::type_e::virtual_gpu;
++            break;
++          case VK_PHYSICAL_DEVICE_TYPE_CPU:
++            candidate.type = dsel::type_e::cpu;
++            break;
++          default:
++            candidate.type = dsel::type_e::other;
++            break;
+         }
+-        if (properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+-          continue;
++        candidate.has_primary = has_drm && drm.hasPrimary;
++        candidate.has_render = has_drm && drm.hasRender;
++        candidate.primary_major = drm.primaryMajor;
++        candidate.primary_minor = drm.primaryMinor;
++        candidate.render_major = drm.renderMajor;
++        candidate.render_minor = drm.renderMinor;
++        names[i] = properties.properties.deviceName;
++      }
++      const auto describe_all = [&] {
++        std::string text;
++        for (std::uint32_t i = 0; i < count; ++i) {
++          text += (i ? "; " : "") + names[i] + " (" + dsel::describe(candidates[i]) + ")";
+         }
++        return text;
++      };
++      bool found = false;
++      for (const auto i : dsel::order(candidates, wanted, c.render_device_required)) {
+         const char *extensions[] = {VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME};
+-        if (context.init_device(gpu, VK_NULL_HANDLE, extensions, 1)) {
+-          if (drm.hasRender) {
+-            render_node = "/dev/dri/renderD" + std::to_string(drm.renderMinor);
+-          } else if (exact) {
++        if (context.init_device(gpus[i], VK_NULL_HANDLE, extensions, 1)) {
++          const bool matched = dsel::matches(candidates[i], wanted);
++          if (candidates[i].has_render) {
++            render_node = "/dev/dri/renderD" + std::to_string(candidates[i].render_minor);
++          } else if (matched) {
+             render_node = c.render_device;
+           }
++          if (!c.render_device_required && !matched) {
++            // A fallback only (a matching device is as before, without a line)
++            notice = (notice.empty() ? "" : notice + "; ") + "Vulkan device " + names[i] + " (" + dsel::describe(candidates[i]) + ")" +
++                     (exact ? ": none reports " + c.render_device + ", the capture is in RAM" : "") + "; devices: " + describe_all();
++          }
+           found = true;
+           break;
+         }
+       }
+       if (!found) {
+         error = "no compatible Vulkan GPU for capture device";
++        if (exact) {
++          error += " " + c.render_device + (c.render_device_required ? " (DMA-BUF capture)" : "") + "; devices: " + describe_all();
++        }
+         return false;
+       }
+       Vulkan::ContextOptions options {};
+diff --git a/src/platform/linux/pyrowave_core.h b/src/platform/linux/pyrowave_core.h
+index 51891d9..0650712 100644
+--- a/src/platform/linux/pyrowave_core.h
++++ b/src/platform/linux/pyrowave_core.h
+@@ -17,6 +17,10 @@ namespace pyrowave::linux_gpu {
+     bool yuv444 = false, ten_bit = false, hdr = false;
+     std::array<float, 12> matrix {};
+     std::string render_device;
++    /// Pyrovision: only a Vulkan device whose DRM node is @ref render_device (a DMA-BUF capture
++    /// is imported there). false (a capture in RAM): that device first, else any GPU, never a
++    /// CPU device (pyrowave_device_select.h). Nothing when @ref render_device is empty.
++    bool render_device_required = true;
+     /// Pyrovision `gpu_priority = high`: create the Vulkan queues at
+     /// VK_QUEUE_GLOBAL_PRIORITY_HIGH (and the EGL copy context at HIGH) when the driver allows,
+     /// else at the default priority.
+diff --git a/src/platform/linux/pyrowave_device_select.h b/src/platform/linux/pyrowave_device_select.h
+new file mode 100644
+index 0000000..63cf48b
+--- /dev/null
++++ b/src/platform/linux/pyrowave_device_select.h
+@@ -0,0 +1,112 @@
++/**
++ * @file src/platform/linux/pyrowave_device_select.h
++ * @brief Pyrovision: which Vulkan device the Linux PyroWave encoder tries, and in what order.
++ *
++ * A DMA-BUF capture (KMS, wlr) can only be imported on the GPU that owns it, so the capture's
++ * render node must match a device's DRM numbers. A capture in RAM (X11 SHM) is uploaded, so any
++ * GPU can encode it: the node is a preference there. X11 on NVIDIA (a headless card, a
++ * container) has no node with a connected display, so the engine's node is a guess
++ * (renderD128) that NVIDIA's Vulkan device need not report. A CPU device (lavapipe, llvmpipe)
++ * is never chosen: it would encode at a few frames per second.
++ */
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace pyrowave::linux_gpu::device_select {
++  /// VkPhysicalDeviceType, without the Vulkan headers.
++  enum class type_e {
++    other,
++    integrated,
++    discrete,
++    virtual_gpu,
++    cpu,
++  };
++
++  /// One Vulkan physical device, in the loader's enumeration order. The DRM numbers are those
++  /// of VkPhysicalDeviceDrmPropertiesEXT (all false when the driver reports none).
++  struct candidate_t {
++    type_e type = type_e::other;
++    bool has_primary = false, has_render = false;
++    std::int64_t primary_major = 0, primary_minor = 0, render_major = 0, render_minor = 0;
++  };
++
++  /// Whether a session's capture will be in RAM, so the probe may take any GPU. Only an explicit
++  /// `capture = x11` with X11 first in display()'s order (@p x11_is_capture): with `capture`
++  /// empty, display() sends a private (virtual) output to KMS whatever sources[] holds, and a
++  /// session would then get DMA-BUF images the fallback device cannot import (the stream would
++  /// end at its first frame), so an automatic X11 keeps the node required, as before.
++  inline bool capture_in_ram(bool x11_is_capture, std::string_view capture) {
++    return x11_is_capture && capture == "x11";
++  }
++
++  /// The capture's DRM node (a stat()'d character device); set false when there is none.
++  struct node_t {
++    bool set = false;
++    std::uint64_t major = 0, minor = 0;
++  };
++
++  inline bool matches(const candidate_t &c, const node_t &node) {
++    if (!node.set) {
++      return false;
++    }
++    const auto same = [&](std::int64_t major, std::int64_t minor) {
++      return major >= 0 && minor >= 0 && std::uint64_t(major) == node.major && std::uint64_t(minor) == node.minor;
++    };
++    return (c.has_render && same(c.render_major, c.render_minor)) || (c.has_primary && same(c.primary_major, c.primary_minor));
++  }
++
++  /// The devices to try (indexes into @p candidates), first to last; never a CPU device.
++  /// No node: every device, in enumeration order. A node: the devices matching it first; when
++  /// @p required (a DMA-BUF capture) nothing else, otherwise the others follow in enumeration
++  /// order.
++  inline std::vector<std::size_t> order(const std::vector<candidate_t> &candidates, const node_t &node, bool required) {
++    std::vector<std::size_t> matched, others;
++    for (std::size_t i = 0; i < candidates.size(); ++i) {
++      if (candidates[i].type == type_e::cpu) {
++        continue;
++      }
++      if (!node.set || matches(candidates[i], node)) {
++        matched.push_back(i);
++      } else if (!required) {
++        others.push_back(i);
++      }
++    }
++    matched.insert(matched.end(), others.begin(), others.end());
++    return matched;
++  }
++
++  inline const char *type_name(type_e type) {
++    switch (type) {
++      case type_e::integrated:
++        return "integrated";
++      case type_e::discrete:
++        return "discrete";
++      case type_e::virtual_gpu:
++        return "virtual";
++      case type_e::cpu:
++        return "CPU";
++      default:
++        return "other";
++    }
++  }
++
++  /// "<type> DRM render 226:128 primary 226:0" or "<type> no DRM node", for the log.
++  inline std::string describe(const candidate_t &c) {
++    std::string text = type_name(c.type);
++    if (!c.has_render && !c.has_primary) {
++      return text + " no DRM node";
++    }
++    if (c.has_render) {
++      text += " DRM render " + std::to_string(c.render_major) + ":" + std::to_string(c.render_minor);
++    }
++    if (c.has_primary) {
++      text += std::string(c.has_render ? "" : " DRM") + " primary " + std::to_string(c.primary_major) + ":" + std::to_string(c.primary_minor);
++    }
++    return text;
++  }
++}  // namespace pyrowave::linux_gpu::device_select
+diff --git a/src/platform/linux/pyrowave_encode.cpp b/src/platform/linux/pyrowave_encode.cpp
+index 654c61a..e2ad1cb 100644
+--- a/src/platform/linux/pyrowave_encode.cpp
++++ b/src/platform/linux/pyrowave_encode.cpp
+@@ -114,6 +114,8 @@ namespace pyrowave::host {
+           if (!capture_device.empty()) {
+             config.render_device = capture_device;
+           }
++          // Pyrovision: a capture in RAM is uploaded, so any GPU can encode it
++          config.render_device_required = source.surface != nullptr;
+           linux_gpu::set_out_of_memory_observer(record_out_of_memory);
+           // Pyrovision 0039: imports and rejections of the wlr capture's explicit buffers
+           linux_gpu::set_import_observer([](std::uint32_t fourcc, std::uint64_t modifier, int fd, bool ok, const char *what) {
+@@ -218,10 +220,16 @@ namespace pyrowave::host {
+     session_params_t p;
+     p.width = p.height = 128;
+     p.colorspace = {video::colorspace_e::rec709, false, 8};
+-    auto core = linux_gpu::core_t::create(core_config(p), detail);
++    auto config = core_config(p);
++    // Pyrovision: as the session will (encode()): X11's capture is in RAM
++    config.render_device_required = !platf::pyrowave_capture_in_ram();
++    auto core = linux_gpu::core_t::create(config, detail);
+     if (!core) {
+       return false;
+     }
++    if (auto notice = core->take_notice(); !notice.empty()) {
++      BOOST_LOG(info) << "PyroWave: " << notice;
++    }
+     std::vector<std::uint8_t> pixels(128 * 128 * 4, 128), bits;
+     std::vector<linux_gpu::packet_t> packets;
+     linux_gpu::source_t source;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 4861126..221061a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -674,6 +674,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     sunshine_register_component(NAME test_component_linux_display_restore_dispatcher TEST_SOURCE unit/platform/linux/test_display_restore_dispatcher.cpp
+         LINK_LIBRARIES Threads::Threads)
+     sunshine_register_component(NAME test_component_linux_render_device TEST_SOURCE unit/platform/linux/test_render_device.cpp)
++    sunshine_register_component(NAME test_component_linux_pyrowave_device_select TEST_SOURCE unit/platform/linux/test_pyrowave_device_select.cpp)
+     sunshine_register_component(NAME test_component_linux_dmabuf_surface TEST_SOURCE unit/platform/linux/test_dmabuf_surface.cpp)
+     sunshine_register_component(NAME test_component_linux_hdr_policy TEST_SOURCE unit/platform/linux/test_hdr_policy.cpp)
+     sunshine_register_component(NAME test_component_linux_wayland_hdr_compatibility TEST_SOURCE unit/platform/linux/test_wayland_hdr_compatibility.cpp)
+diff --git a/tests/unit/platform/linux/test_pyrowave_device_select.cpp b/tests/unit/platform/linux/test_pyrowave_device_select.cpp
+new file mode 100644
+index 0000000..70953c2
+--- /dev/null
++++ b/tests/unit/platform/linux/test_pyrowave_device_select.cpp
+@@ -0,0 +1,111 @@
++/**
++ * @file tests/unit/platform/linux/test_pyrowave_device_select.cpp
++ * @brief Pyrovision: the Vulkan devices the Linux PyroWave encoder tries (pyrowave_device_select.h).
++ */
++#include "../../../tests_common.h"
++
++#include <src/platform/linux/pyrowave_device_select.h>
++
++namespace dsel = pyrowave::linux_gpu::device_select;
++using dsel::type_e;
++
++namespace {
++  dsel::candidate_t gpu(type_e type, std::int64_t render_minor, std::int64_t primary_minor) {
++    dsel::candidate_t c;
++    c.type = type;
++    c.has_render = render_minor >= 0;
++    c.render_major = 226;
++    c.render_minor = render_minor;
++    c.has_primary = primary_minor >= 0;
++    c.primary_major = 226;
++    c.primary_minor = primary_minor;
++    return c;
++  }
++
++  dsel::candidate_t no_drm(type_e type) {
++    dsel::candidate_t c;
++    c.type = type;
++    return c;
++  }
++
++  const dsel::node_t render128 {true, 226, 128};
++  const dsel::node_t none {};
++  using order_t = std::vector<std::size_t>;
++}  // namespace
++
++// The AMD (wlr, KMS) and any DMA-BUF capture: the device with the node, nothing else
++TEST(PyrowaveDeviceSelect, RequiredNodeTakesOnlyTheMatchingDevice) {
++  const std::vector<dsel::candidate_t> amd {gpu(type_e::discrete, 128, 0), gpu(type_e::cpu, -1, -1)};
++  EXPECT_EQ(dsel::order(amd, render128, true), (order_t {0}));
++  // The match comes first whether required or not: the same device as before on a matching host
++  EXPECT_EQ(dsel::order(amd, render128, false), (order_t {0}));
++  // Matched by the primary node (card0) as well
++  EXPECT_EQ(dsel::order(amd, dsel::node_t {true, 226, 0}, true), (order_t {0}));
++  // A second GPU in front of the capture's: still only the capture's
++  const std::vector<dsel::candidate_t> two {gpu(type_e::integrated, 129, 1), gpu(type_e::discrete, 128, 0)};
++  EXPECT_EQ(dsel::order(two, render128, true), (order_t {1}));
++}
++
++TEST(PyrowaveDeviceSelect, RequiredNodeWithoutAMatchFails) {
++  const std::vector<dsel::candidate_t> nvidia {no_drm(type_e::discrete)};
++  EXPECT_TRUE(dsel::order(nvidia, render128, true).empty());
++  const std::vector<dsel::candidate_t> other_node {gpu(type_e::discrete, 129, 1)};
++  EXPECT_TRUE(dsel::order(other_node, render128, true).empty());
++}
++
++// X11 (RAM) on NVIDIA in a container: the driver reports no DRM node, or another one
++TEST(PyrowaveDeviceSelect, RamCaptureFallsBackToAnyGpu) {
++  const std::vector<dsel::candidate_t> nvidia {no_drm(type_e::discrete)};
++  EXPECT_EQ(dsel::order(nvidia, render128, false), (order_t {0}));
++  const std::vector<dsel::candidate_t> other_node {gpu(type_e::discrete, 129, 1)};
++  EXPECT_EQ(dsel::order(other_node, render128, false), (order_t {0}));
++  // The matching device first, then the others in enumeration order
++  const std::vector<dsel::candidate_t> three {gpu(type_e::discrete, 130, 2), gpu(type_e::integrated, 128, 0), no_drm(type_e::virtual_gpu)};
++  EXPECT_EQ(dsel::order(three, render128, false), (order_t {1, 0, 2}));
++  // No match: enumeration order (deterministic)
++  const std::vector<dsel::candidate_t> two {gpu(type_e::integrated, 130, 2), gpu(type_e::discrete, 129, 1)};
++  EXPECT_EQ(dsel::order(two, render128, false), (order_t {0, 1}));
++}
++
++TEST(PyrowaveDeviceSelect, NeverACpuDevice) {
++  const std::vector<dsel::candidate_t> lavapipe {no_drm(type_e::cpu)};
++  EXPECT_TRUE(dsel::order(lavapipe, render128, false).empty());
++  EXPECT_TRUE(dsel::order(lavapipe, render128, true).empty());
++  EXPECT_TRUE(dsel::order(lavapipe, none, true).empty());
++  // Even one claiming the node
++  const std::vector<dsel::candidate_t> claims {gpu(type_e::cpu, 128, 0), no_drm(type_e::discrete)};
++  EXPECT_EQ(dsel::order(claims, render128, false), (order_t {1}));
++  EXPECT_TRUE(dsel::order(claims, render128, true).empty());
++  // lavapipe enumerated first: the GPU still
++  const std::vector<dsel::candidate_t> first {no_drm(type_e::cpu), gpu(type_e::discrete, 128, 0)};
++  EXPECT_EQ(dsel::order(first, none, true), (order_t {1}));
++}
++
++// No node (the GPU test without an argument): every GPU in enumeration order, as before
++TEST(PyrowaveDeviceSelect, NoNodeTakesEveryGpuInOrder) {
++  const std::vector<dsel::candidate_t> devices {gpu(type_e::integrated, 129, 1), no_drm(type_e::cpu), no_drm(type_e::discrete)};
++  EXPECT_EQ(dsel::order(devices, none, true), (order_t {0, 2}));
++  EXPECT_EQ(dsel::order(devices, none, false), (order_t {0, 2}));
++}
++
++TEST(PyrowaveDeviceSelect, MatchesNeedTheReportedNumbers) {
++  EXPECT_FALSE(dsel::matches(no_drm(type_e::discrete), dsel::node_t {true, 0, 0}));
++  EXPECT_FALSE(dsel::matches(gpu(type_e::discrete, 128, 0), none));
++  auto negative = gpu(type_e::discrete, 128, 0);
++  negative.render_major = -1;
++  EXPECT_FALSE(dsel::matches(negative, render128));
++  EXPECT_EQ(dsel::describe(gpu(type_e::discrete, 128, 0)), "discrete DRM render 226:128 primary 226:0");
++  EXPECT_EQ(dsel::describe(no_drm(type_e::cpu)), "CPU no DRM node");
++}
++
++// The probe relaxes only for an explicit capture = x11 that display() takes
++TEST(PyrowaveDeviceSelect, CaptureInRamOnlyForExplicitX11) {
++  EXPECT_TRUE(dsel::capture_in_ram(true, "x11"));
++  // Automatic capture: a private output goes to KMS (DMA-BUF), so the node stays required
++  EXPECT_FALSE(dsel::capture_in_ram(true, ""));
++  // A source before X11 (Gamescope, KMS, wlr) is the capture
++  EXPECT_FALSE(dsel::capture_in_ram(false, "x11"));
++  EXPECT_FALSE(dsel::capture_in_ram(false, ""));
++  EXPECT_FALSE(dsel::capture_in_ram(false, "kms"));
++  EXPECT_FALSE(dsel::capture_in_ram(true, "wlr"));
++}
+-- 
+2.56.0
+

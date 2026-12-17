@@ -1,0 +1,93 @@
+#!/bin/bash
+# A PyroWave stream of the test-x desktop without a TV (home tests only, engine-container.md §5.4).
+# Runs in test-x as uid 99 beside the engine's container (both --network host, engine ports from
+# 48989, its config volume read-only at /config). Registers a headless client through the API
+# (no PIN), streams Desktop with pvclient (engine/scripts/loopback: counts frames, no decoder or
+# window), then closes the app and unpairs the client.
+#   pyrovision-test-stream [seconds]      (default 60, from 10 to 600)
+# Environment (defaults are the test-x image's):
+#   PV_LOOPBACK        engine/scripts/test-loopback.sh (/opt/pv-loopback/scripts/test-loopback.sh);
+#                      uses work/loopback/build-pyro/pvclient beside it, built against the TV's
+#                      moonlight-common-c (the PyroWave client)
+#   PYRO_TEST_DIR      the engine's folder with pyrovision-control.json (/config/pyrovision/engine)
+#   PV_STREAM_OUT      where pvclient's log and frame trace go (/tmp/pv-stream)
+#   PV_STREAM_SIZE     WIDTHxHEIGHT asked for (1920x1080), at 60 fps, 150 Mbit/s
+# Prints the registration, the engine's session (codec, size) and what the client received.
+# Exit 0 when the session was PyroWave at that size with 10 frames a second or more (the stream
+# runs about 8 s longer than asked: test-loopback.sh's start).
+set -uo pipefail
+
+secs=${1:-60}
+if [[ ! $secs =~ ^[0-9]+$ ]] || ((secs < 10 || secs > 600)); then
+  echo "usage: pyrovision-test-stream [seconds, 10 to 600]" >&2
+  exit 2
+fi
+size=${PV_STREAM_SIZE:-1920x1080}
+[[ $size =~ ^([0-9]{3,4})x([0-9]{3,4})$ ]] || { echo "PV_STREAM_SIZE is '$size', not WIDTHxHEIGHT" >&2; exit 2; }
+loop=${PV_LOOPBACK:-/opt/pv-loopback/scripts/test-loopback.sh}
+out=${PV_STREAM_OUT:-/tmp/pv-stream}
+export PYRO_TEST_DIR=${PYRO_TEST_DIR:-/config/pyrovision/engine}
+L=$(cd "$(dirname "$loop")/.." && pwd)/work/loopback
+mkdir -p "$out" "$L"
+say() { echo "test-stream: $*"; }
+
+API=https://127.0.0.1:48990
+# Read at each call: each engine start writes a new control file
+key() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["key"])' "$PYRO_TEST_DIR/pyrovision-control.json" 2>/dev/null; }
+# The key goes to curl in a config pipe, never on its command line
+api() { curl -sk --max-time 10 --config <(printf 'header = "Authorization: Bearer %s"\n' "$(key)") "$@"; }
+
+# Ready: the API answers with the engine's certificate (a fresh engine answers 503 first)
+ready=0
+for ((n = 0; n < 60; n++)); do
+  if [[ -r $PYRO_TEST_DIR/pyrovision-control.json ]] &&
+    api "$API/api/pyrovision/identity" 2>/dev/null | python3 -I -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("server_cert") else 1)' 2>/dev/null; then
+    ready=1
+    break
+  fi
+  sleep 2
+done
+((ready)) || { say "the engine's API did not answer with its identity in 120 s (is the engine up?)"; exit 1; }
+
+# A set PYRO_MCC makes test-loopback.sh use the PyroWave build (work/loopback/build-pyro); nothing
+# is built here, so the value is not read
+export PYRO_MCC=${PYRO_MCC:-tv-moonlight-common-c}
+name="Sitting test client"
+export PYRO_KEEP_CLIENTS=1 PYRO_REGISTER_DIR=$L/sitting PYRO_REGISTER_NAME=$name PYRO_CLIENT_DIR=$L/sitting
+say "registering \"$name\" through the API (the paired clients are kept)"
+"$loop" register >"$out/register.log" 2>&1 || { cat "$out/register.log"; say "register failed"; exit 1; }
+grep -E '^engine uniqueid' "$out/register.log" | sed 's/^/test-stream: /'
+
+export PYRO_CODEC_MASK=0x10000 PVCLIENT_WIDTH=${BASH_REMATCH[1]} PVCLIENT_HEIGHT=${BASH_REMATCH[2]} \
+  PVCLIENT_FPS=60 PVCLIENT_BITRATE=150000 PVCLIENT_PYROWAVE_LINK_MBPS=1000 PVCLIENT_TRACE=$out/pvclient.trace
+say "streaming Desktop as PyroWave ${size}@60 for $secs s"
+"$loop" hold "$secs" >"$out/hold.log" 2>&1
+rc=$?
+cp -f "$L/pvclient.log" "$out/pvclient.log" 2>/dev/null || true
+session=$(grep -m1 '^display=' "$out/hold.log" || true)
+received=$(grep -m1 '^client received:' "$out/hold.log" || true)
+say "session: ${session:-none (log: $out/hold.log)}"
+say "${received:-client received: nothing}"
+frames=$(grep -vc '^#' "$out/pvclient.trace" 2>/dev/null || true)
+say "frames in the trace: ${frames:-0}"
+
+say "closing the app and unpairing \"$name\""
+api -X POST -H 'Content-Type: application/json' -d '{}' "$API/api/apps/close" >>"$out/hold.log" 2>&1 || true
+api "$API/api/clients/list" | python3 -I -c '
+import json, sys
+for c in json.load(sys.stdin)["named_certs"]:
+    if c["name"] == sys.argv[1]:
+        print(c["uuid"])' "$name" 2>>"$out/hold.log" | while read -r uuid; do
+  api -X POST -H 'Content-Type: application/json' -d "{\"uuid\":\"$uuid\"}" "$API/api/clients/unpair" >>"$out/hold.log" 2>&1
+done
+
+ok=1
+((rc == 0)) || { say "hold exited $rc"; ok=0; }
+[[ $session == *"'${size}@60'"* ]] || { say "FAILED: the session is not ${size}@60"; ok=0; }
+[[ ${session,,} == *pyrowave* ]] || { say "FAILED: the session's codec is not PyroWave"; ok=0; }
+# The engine also sends repeats of a still picture at a lower rate (19.5 a second for a still
+# desktop on one test PC), so 10 a second counts as a stream; the engine's "Stream timings" lines
+# tell new pictures from repeats
+((${frames:-0} >= secs * 10)) || { say "FAILED: ${frames:-0} frames, fewer than 10 a second"; ok=0; }
+((ok)) && say "ok: PyroWave ${size}@60, ${frames} frames in about $((secs + 8)) s"
+((ok)) && exit 0 || exit 1

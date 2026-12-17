@@ -1,0 +1,327 @@
+From 6c2c557b13fc5b5c44984f74f6728771ba1c1105 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 17:04:05 +0000
+Subject: [PATCH] packaging: the setup's done page asks to start Pyrovision
+ when the user signs in
+
+Owner decision 2026-11-12 (VM 0021 #19: after an install nothing turned Start at login on, so a TV
+couldn't pair after a restart until the app was opened).
+- The done page has "Start Pyrovision when I sign in" under "Open Pyrovision now", ticked by
+  default. Leaving the page applies it whichever way (Done, the title bar's X, Restart now, the
+  last before the restart), then the app starts as before: ticked turns Start at login on;
+  unticked turns it off, except after a fresh install, where there's nothing to turn off.
+- It is the app's own switch, the code behind Settings' Start at login: pyrovision.exe
+  start-at-login on|off (a logon task for the account, else its Run value; never both), run as
+  the window's account and waited for, off the UI thread. Only when that account is the one
+  signed in to the session (not SYSTEM, not another account) and the window isn't elevated (the
+  usual case: the setup elevates the install alone); otherwise it is left to Settings, and the
+  setup log says so. Whether a logon task made from an elevated process stays the user's to
+  change is for the VM.
+- Quiet installs keep today's behaviour; with STARTATLOGIN=1, an install (no operation switch, or
+  /i) started unelevated turns it on in the process the user started, once it succeeded. The
+  setup's help lists it. A bare msiexec ignores the property.
+---
+ .../bootstrapper/VibeshineInstaller.cs        | 162 +++++++++++++++++-
+ tests/unit/test_windows_installer_policy.py   |  44 +++++
+ 2 files changed, 204 insertions(+), 2 deletions(-)
+
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index ba164302..f6c75dc3 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -97,6 +97,7 @@ namespace VibepolloInstaller {
+         if (string.IsNullOrWhiteSpace(parsed.InternalInstallResultPath)) {
+           // The process the user started (an elevated child reports to it instead)
+           InstallerRunner.TryWriteQuietFailureLog(cliResult);
++          InstallerRunner.ApplyQuietStartAtLogin(parsed, cliResult);
+         }
+         if (!string.IsNullOrWhiteSpace(cliResult.Message)) {
+           Console.WriteLine(cliResult.Message);
+@@ -233,6 +234,8 @@ namespace VibepolloInstaller {
+ 
+     private readonly CheckBox _acceptLicenceCheckBox;
+     private readonly CheckBox _openNowCheckBox;
++    // The done page's "Start Pyrovision when I sign in" (owner, 2026-11-12): ticked by default
++    private readonly CheckBox _startAtLoginCheckBox;
+ 
+     // Frame: title bar, the page body (scrolls when the window is small), the footer.
+     private readonly Button _titleCloseButton;
+@@ -556,6 +559,7 @@ namespace VibepolloInstaller {
+ 
+       // Done page
+       _openNowCheckBox = MakeCheckBox("Open Pyrovision now", true);
++      _startAtLoginCheckBox = MakeCheckBox("Start Pyrovision when I sign in", true);
+ 
+       // Driver choices, as before (the display driver and its fallback, the gamepad driver,
+       // DualSense USB), behind Welcome or Update › Driver options.
+@@ -1009,6 +1013,9 @@ namespace VibepolloInstaller {
+       Detach(_openNowCheckBox);
+       _openNowCheckBox.Margin = new Thickness(0, 22, 0, 0);
+       body.Children.Add(_openNowCheckBox);
++      Detach(_startAtLoginCheckBox);
++      _startAtLoginCheckBox.Margin = new Thickness(0, 10, 0, 0);
++      body.Children.Add(_startAtLoginCheckBox);
+ 
+       if (warning) {
+         var warningDetail = BuildComponentFailureDetail(result.ComponentFailures);
+@@ -1022,7 +1029,18 @@ namespace VibepolloInstaller {
+         AddFooterButton(_footerRight, MakeButton("Restart now", ButtonKind.Secondary, (sender, e) => RestartNow()));
+       }
+       _appStartOwed = true;
+-      var done = MakeButton("Done", ButtonKind.Primary, (sender, e) => {
++      _startAtLoginOwed = true;
++      _startAtLoginFresh = fresh;
++      _startAtLoginLog = result == null ? null : result.LogPath;
++      Button done = null;
++      done = MakeButton("Done", ButtonKind.Primary, async (sender, e) => {
++        // The app's own switch takes a few seconds (it makes a logon task): not on the UI thread
++        done.IsEnabled = false;
++        var on = _startAtLoginCheckBox.IsChecked == true;
++        if (_startAtLoginOwed) {
++          _startAtLoginOwed = false;
++          await Task.Run(() => ApplyStartAtLogin(on));
++        }
+         StartOwedApp(_openNowCheckBox.IsChecked == true);
+         Close();
+       });
+@@ -1647,6 +1665,10 @@ namespace VibepolloInstaller {
+     }
+ 
+     private void RestartNow() {
++      if (_startAtLoginOwed) {
++        _startAtLoginOwed = false;
++        ApplyStartAtLogin(_startAtLoginCheckBox.IsChecked == true);
++      }
+       try {
+         var shutdown = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "shutdown.exe");
+         Process.Start(new ProcessStartInfo(shutdown, "/r /t 0") {
+@@ -2337,13 +2359,34 @@ namespace VibepolloInstaller {
+     protected override void OnClosed(EventArgs e) {
+       StopOverlayAutoClose();
+       StopProgressWatch();
+-      // Closed from the done page another way (the title bar's X): the app still runs, to the tray
++      // Closed from the done page another way (the title bar's X): the box applies as shown, and
++      // the app still runs, to the tray
++      if (_startAtLoginOwed) {
++        _startAtLoginOwed = false;
++        ApplyStartAtLogin(_startAtLoginCheckBox.IsChecked == true);
++      }
+       StartOwedApp(false);
+       base.OnClosed(e);
+     }
+ 
+     // Set by the done page of an install: the app is started once, when the page is left.
+     private bool _appStartOwed;
++    // Likewise "Start Pyrovision when I sign in": applied once when the done page is left, whichever
++    // way (Done, the title bar's X, Restart now), before the app starts.
++    private bool _startAtLoginOwed;
++    private bool _startAtLoginFresh;
++    private string _startAtLoginLog;
++
++    // Ticked: on. Unticked: off, except after a fresh install, where nothing is there to turn off.
++    private void ApplyStartAtLogin(bool on) {
++      if (!on && _startAtLoginFresh) {
++        return;
++      }
++      var outcome = InstallerRunner.SetStartAtLoginAsUser(InstallerRunner.DefaultInstallDirectory, on);
++      if (!string.IsNullOrWhiteSpace(_startAtLoginLog)) {
++        InstallerRunner.LogSetupLine(_startAtLoginLog, "Start Pyrovision when I sign in (" + (on ? "ticked" : "unticked") + "): " + outcome + ".");
++      }
++    }
+ 
+     private void StartOwedApp(bool showWindow) {
+       if (!_appStartOwed) {
+@@ -3386,6 +3429,8 @@ namespace VibepolloInstaller {
+       Console.WriteLine("  INSTALL_SUDOVDA=1  Also install the SudoVDA fallback display driver (off by default)");
+       Console.WriteLine("  INSTALL_USBIP_TRANSPORT=1  Install the optional signed USB/IP driver for DualSense USB waveform haptics (off by default)");
+       Console.WriteLine("                            Requires a compatible Moonlight client; shared driver is retained on uninstall");
++      Console.WriteLine("  STARTATLOGIN=1  Start Pyrovision when this account signs in (a quiet install started unelevated;");
++      Console.WriteLine("                  the window asks on its done page)");
+       Console.WriteLine();
+       UninstallChoices.WriteHelp("PyrovisionSetup.exe /uninstall");
+       Console.WriteLine();
+@@ -3396,6 +3441,7 @@ namespace VibepolloInstaller {
+       Console.WriteLine("  PyrovisionSetup.exe /qn INSTALL_VIRTUAL_DISPLAY_DRIVER=0");
+       Console.WriteLine("  PyrovisionSetup.exe /qn INSTALL_VIRTUAL_GAMEPAD_DRIVER=1");
+       Console.WriteLine("  PyrovisionSetup.exe /qn INSTALL_USBIP_TRANSPORT=1");
++      Console.WriteLine("  PyrovisionSetup.exe /qn STARTATLOGIN=1");
+       Console.WriteLine("  PyrovisionSetup.exe /uninstall");
+       Console.WriteLine("  PyrovisionSetup.exe /uninstall /quiet");
+       Console.WriteLine("  PyrovisionSetup.exe --msi C:\\temp\\Pyrovision.msi /passive");
+@@ -4964,6 +5010,118 @@ namespace VibepolloInstaller {
+       }
+     }
+ 
++    internal const string StartAtLoginProperty = "STARTATLOGIN";
++
++    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
++    private static extern bool WTSQuerySessionInformationW(IntPtr server, int sessionId, int infoClass, out IntPtr buffer, out int bytes);
++
++    [DllImport("wtsapi32.dll")]
++    private static extern void WTSFreeMemory(IntPtr memory);
++
++    // WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION; WTSUserName = 5, WTSDomainName = 7
++    private static string QueryOwnSessionText(int infoClass) {
++      IntPtr buffer;
++      int bytes;
++      if (!WTSQuerySessionInformationW(IntPtr.Zero, -1, infoClass, out buffer, out bytes) || buffer == IntPtr.Zero) {
++        return null;
++      }
++      try {
++        return Marshal.PtrToStringUni(buffer);
++      } finally {
++        WTSFreeMemory(buffer);
++      }
++    }
++
++    // This process runs as the account signed in to its session: not SYSTEM, not another
++    // account (an administrator's, typed into a prompt, or Run as different user).
++    internal static bool RunsAsSessionUser() {
++      try {
++        using (var identity = WindowsIdentity.GetCurrent()) {
++          if (identity.IsSystem || identity.User == null) {
++            return false;
++          }
++          var user = QueryOwnSessionText(5);
++          if (string.IsNullOrWhiteSpace(user)) {
++            return false;
++          }
++          var domain = QueryOwnSessionText(7);
++          var account = new NTAccount(string.IsNullOrWhiteSpace(domain) ? user : domain + "\\" + user);
++          return identity.User.Equals(account.Translate(typeof(SecurityIdentifier)));
++        }
++      } catch {
++        return false;
++      }
++    }
++
++    // Start at login (owner, 2026-11-12): the installed app's own switch, the code behind Settings'
++    // Start at login (pyrovision.exe start-at-login on|off: a logon task for this account, else its
++    // Run value; never both), run as this process's account and waited for. Only when that is the
++    // account signed in here (another account's setting would be set instead), and only unelevated
++    // (the usual window: the setup asks for elevation for the install alone). What happened, for
++    // the log.
++    internal static string SetStartAtLoginAsUser(string installDirectory, bool on) {
++      if (!RunsAsSessionUser()) {
++        return "left as it is: this setup doesn't run as the account signed in here (Pyrovision's Settings can turn it on)";
++      }
++      // Elevated, the app would make the logon task from an elevated process; whether the user's
++      // own (unelevated) app can then read and remove it isn't known yet (VM), so not from here
++      if (IsProcessElevated()) {
++        return "left as it is: this setup runs elevated (Pyrovision's Settings can turn it on)";
++      }
++      var app = Path.Combine(installDirectory ?? DefaultInstallDirectory, "pyrovision.exe");
++      if (!File.Exists(app)) {
++        return "left as it is: " + app + " isn't there";
++      }
++      try {
++        using (var process = Process.Start(new ProcessStartInfo(app, "start-at-login " + (on ? "on" : "off")) {
++          UseShellExecute = false,
++          CreateNoWindow = true
++        })) {
++          if (!process.WaitForExit(60000)) {
++            return "the app didn't finish within 60 s";
++          }
++          return process.ExitCode == 0 ? (on ? "on" : "off") : "the app didn't change it (code " + process.ExitCode + ")";
++        }
++      } catch (Exception ex) {
++        return "the app couldn't be started (" + ex.Message + ")";
++      }
++    }
++
++    // A quiet install keeps Start at login as it is unless STARTATLOGIN=1 is given (the last one
++    // counts); then, once it succeeded, the process the user started turns it on for them.
++    internal static bool QuietStartAtLoginRequested(IEnumerable<string> arguments) {
++      string value = null;
++      foreach (var argument in arguments ?? Enumerable.Empty<string>()) {
++        var trimmed = (argument ?? string.Empty).Trim();
++        if (trimmed.StartsWith(StartAtLoginProperty + "=", StringComparison.OrdinalIgnoreCase)) {
++          value = trimmed.Substring(StartAtLoginProperty.Length + 1).Trim().Trim('"');
++        }
++      }
++      return value == "1";
++    }
++
++    // A line in the setup's log, for the window
++    internal static void LogSetupLine(string logPath, string line) {
++      AppendInstallerLogMessage(logPath, line);
++    }
++
++    internal static void ApplyQuietStartAtLogin(InstallerArguments arguments, InstallerResult result) {
++      if (arguments == null || result == null || result.Operation != InstallerOperation.Install || !result.Succeeded
++          || !QuietStartAtLoginRequested(arguments.ForwardedArguments)) {
++        return;
++      }
++      // An install only: no operation switch (the setup's own install) or /i; never /x, a repair or another
++      var operation = arguments.ForwardedArguments.FirstOrDefault(IsOperationSwitch);
++      if (operation != null && !string.Equals(operation, "/i", StringComparison.OrdinalIgnoreCase)) {
++        return;
++      }
++      var outcome = SetStartAtLoginAsUser(DefaultInstallDirectory, true);
++      Console.WriteLine("Start at login: " + outcome + ".");
++      if (!string.IsNullOrWhiteSpace(result.LogPath)) {
++        AppendInstallerLogMessage(result.LogPath, "STARTATLOGIN=1: Start at login " + outcome + ".");
++      }
++    }
++
+     internal static void StartAppForSignedInUser(string installDirectory) {
+       try {
+         var app = Path.Combine(installDirectory ?? DefaultInstallDirectory, "pyrovision.exe");
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index 14f5ea08..bb9e0437 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -2077,6 +2077,50 @@ def update_page_over_separate_parts():
+           "the Update page offers Uninstall only for a one-install Pyrovision")
+ 
+ 
++@section
++def start_at_login_on_the_done_page():
++    """Owner decision 2026-11-12: the done page's "Start Pyrovision when I sign in", ticked by
++    default, sets the app's own Start at login (pyrovision.exe start-at-login on|off, the code
++    behind Settings' switch) as the signed-in account; a quiet install only with STARTATLOGIN=1."""
++    cs = read("packaging", "windows", "bootstrapper", "VibeshineInstaller.cs")
++    check('_startAtLoginCheckBox = MakeCheckBox("Start Pyrovision when I sign in", true);' in cs,
++          "the owner's words, ticked by default")
++    done = cs[cs.index("    private void ShowDonePage(InstallerResult result) {"):cs.index("    private void ShowErrorPage(")]
++    check("body.Children.Add(_startAtLoginCheckBox);" in done and "_startAtLoginOwed = true;" in done
++          and done.index("await Task.Run(() => ApplyStartAtLogin(on));") < done.index("StartOwedApp(_openNowCheckBox.IsChecked == true);"),
++          "Done applies the box (off the UI thread), then starts the app")
++    closed = cs[cs.index("    protected override void OnClosed(EventArgs e) {"):]
++    closed = closed[:closed.index("\n    }\n")]
++    restart = cs[cs.index("    private void RestartNow() {"):]
++    restart = restart[:restart.index("\n    }\n")]
++    for where, text in (("closing the window", closed), ("Restart now", restart)):
++        check("if (_startAtLoginOwed) {" in text and "ApplyStartAtLogin(_startAtLoginCheckBox.IsChecked == true);" in text,
++              f"{where} applies the box too")
++    check(restart.index("ApplyStartAtLogin(") < restart.index("shutdown.exe"), "before the restart starts")
++    apply = cs[cs.index("    private void ApplyStartAtLogin(bool on) {"):]
++    apply = apply[:apply.index("\n    }\n")]
++    check("if (!on && _startAtLoginFresh) {\n        return;" in apply
++          and "InstallerRunner.SetStartAtLoginAsUser(InstallerRunner.DefaultInstallDirectory, on)" in apply,
++          "ticked: on; unticked: off, but nothing to do after a fresh install")
++    setter = method(cs, "SetStartAtLoginAsUser")
++    check(setter.index("if (!RunsAsSessionUser()) {") < setter.index("if (IsProcessElevated()) {") < setter.index("Process.Start(")
++          and '"start-at-login " + (on ? "on" : "off")' in setter and "WaitForExit(60000)" in setter
++          and "UseShellExecute = false" in setter,
++          "the installed app's own switch, run only unelevated as the account signed in to this session, waited for")
++    session = method(cs, "RunsAsSessionUser")
++    check("identity.IsSystem" in session and "QueryOwnSessionText(5)" in session and "QueryOwnSessionText(7)" in session
++          and "identity.User.Equals(account.Translate(typeof(SecurityIdentifier)))" in session,
++          "not SYSTEM, and the process's account is the session's user")
++    quiet = method(cs, "ApplyQuietStartAtLogin")
++    check("result.Operation != InstallerOperation.Install || !result.Succeeded" in quiet
++          and "QuietStartAtLoginRequested(arguments.ForwardedArguments)" in quiet
++          and "SetStartAtLoginAsUser(DefaultInstallDirectory, true)" in quiet
++          and 'operation != null && !string.Equals(operation, "/i", StringComparison.OrdinalIgnoreCase)' in quiet
++          and "InstallerRunner.TryWriteQuietFailureLog(cliResult);\n          InstallerRunner.ApplyQuietStartAtLogin(parsed, cliResult);" in cs,
++          "a quiet install: only with STARTATLOGIN=1, after it succeeded, in the process the user started")
++    check('return value == "1";' in method(cs, "QuietStartAtLoginRequested"), "STARTATLOGIN=1 only")
++
++
+ @section
+ def public_properties_on_system_command_lines():
+     """Track W5: every public property in a PowerShell or cmd command line sits inside double
+-- 
+2.56.0
+

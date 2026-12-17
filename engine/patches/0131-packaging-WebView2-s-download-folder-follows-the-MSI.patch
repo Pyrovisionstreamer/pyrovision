@@ -1,0 +1,85 @@
+From f176d3a77ad5293fd4f9344c66b8198181dca397 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 16:51:41 +0000
+Subject: [PATCH] packaging: WebView2's download folder follows the MSI
+ extraction's rule: admin-only whenever the setup is elevated
+
+Track W3 (deep dive 2026-11-12). The folder was ProgramData\Pyrovision\InstallerCache only as
+SYSTEM, and the account's %TEMP% otherwise; the MSI's extraction already used the admin-only
+folder whenever elevated. It now takes GetEmbeddedMsiExtractRoot(), the MSI extraction's parent:
+whenever elevated, both ProgramData levels checked by EnsureAdminOwnedDirectory and the new
+random folder made with the SYSTEM-and-Administrators list; unelevated, %TEMP% as before.
+---
+ .../windows/bootstrapper/VibeshineInstaller.cs | 18 ++++++++++--------
+ tests/unit/test_windows_installer_policy.py    | 13 ++++++++++---
+ 2 files changed, 20 insertions(+), 11 deletions(-)
+
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index 612c700b..bc2f2ebf 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -4807,19 +4807,21 @@ namespace VibepolloInstaller {
+       }
+     }
+ 
+-    // A new folder of a random name for the WebView2 bootstrapper, never one that was there.
++    // A new folder of a random name for the WebView2 bootstrapper, never one that was there. The
++    // same parent as the MSI's extraction (GetEmbeddedMsiExtractRoot): whenever the setup is
++    // elevated (as SYSTEM or as an administrator), ProgramData\Pyrovision\InstallerCache, both
++    // levels real folders owned by SYSTEM or Administrators with their list only; unelevated, the
++    // account's own %TEMP%.
+     private static string CreateWebView2DownloadFolder() {
+-      string parent;
+-      if (IsRunningAsSystem()) {
+-        var programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+-        if (string.IsNullOrWhiteSpace(programData)) {
++      var elevated = IsProcessElevated();
++      var parent = GetEmbeddedMsiExtractRoot();
++      if (elevated) {
++        if (!IsProgramDataCache(parent, Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData))) {
+           throw new IOException("ProgramData couldn't be found");
+         }
+-        parent = Path.Combine(programData, "Pyrovision", "InstallerCache");
+         EnsureAdminOwnedDirectory(Path.GetDirectoryName(parent));
+         EnsureAdminOwnedDirectory(parent);
+       } else {
+-        parent = Path.Combine(Path.GetTempPath(), "PyrovisionInstaller");
+         Directory.CreateDirectory(parent);
+       }
+       var folder = Path.Combine(parent, "webview2_" + Guid.NewGuid().ToString("N"));
+@@ -4827,7 +4829,7 @@ namespace VibepolloInstaller {
+       if (info.Exists) {
+         throw new IOException(folder + " already exists");
+       }
+-      if (IsProcessElevated()) {
++      if (elevated) {
+         info.Create(BuildInstallerRecoveryDirectorySecurity());
+         info.SetAccessControl(BuildInstallerRecoveryDirectorySecurity());
+       } else {
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index 42c47929..e8325d0b 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -721,9 +721,16 @@ def setup_exe():
+           and webview.index("MicrosoftSignatureProblem(setup)") < webview.index("Process.Start("),
+           "WebView2's bootstrapper: a new folder, and Microsoft's signature checked before it runs")
+     folder = method(cs, "CreateWebView2DownloadFolder")
+-    check("IsRunningAsSystem()" in folder and '"Pyrovision", "InstallerCache"' in folder and "Guid.NewGuid()" in folder
+-          and "BuildInstallerRecoveryDirectorySecurity()" in folder and "already exists" in folder,
+-          "as SYSTEM under ProgramData\\Pyrovision\\InstallerCache, a new random folder with the admin-only list")
++    check("Guid.NewGuid()" in folder and "BuildInstallerRecoveryDirectorySecurity()" in folder and "already exists" in folder,
++          "a new random folder, with the admin-only list when elevated")
++    # Track W3: the MSI extraction's folder rule (elevated at all, not only as SYSTEM: an elevated
++    # administrator's %TEMP% is also writable by that account's unelevated processes)
++    extract_root = method(cs, "GetEmbeddedMsiExtractRoot")
++    check("var elevated = IsProcessElevated();" in folder and "var parent = GetEmbeddedMsiExtractRoot();" in folder
++          and "IsRunningAsSystem()" not in folder
++          and folder.count("EnsureAdminOwnedDirectory(") == 2
++          and "if (IsProcessElevated()) {" in extract_root and '"Pyrovision", "InstallerCache"' in extract_root,
++          "WebView2's folder: the MSI extraction's parent, ProgramData\\Pyrovision\\InstallerCache whenever elevated")
+     sig = method(cs, "MicrosoftSignatureProblem")
+     check("WinVerifyTrust(" in sig and '"Microsoft Corporation"' in sig and "CreateFromSignedFile" in sig,
+           "the signature: Windows trusts it, and Microsoft Corporation signed it")
+-- 
+2.56.0
+

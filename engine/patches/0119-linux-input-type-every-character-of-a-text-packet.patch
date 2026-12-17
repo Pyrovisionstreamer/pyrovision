@@ -1,0 +1,335 @@
+From ae2c84352f3b670563fc44a7f9360129309a6176 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 14:43:50 +0000
+Subject: [PATCH 119/120] linux input: type every character of a text packet
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Pyrovision. A text packet (NV_UNICODE_PACKET) carries up to 32 bytes of UTF-8,
+and moonlight-common-c packs several characters into one ("Pack
+NV_UNICODE_PACKET densely for Sunshine"). The Linux keyboard typed the whole
+packet as one Ctrl+Shift+U sequence with every character's hex run together:
+"hé" typed U+68E9.
+
+src/pyrovision_text_input.h decodes the packet's UTF-8 strictly (a stray or
+missing continuation byte, an overlong form, a surrogate or a code point past
+U+10FFFF refuses the packet, as Windows' MB_ERR_INVALID_CHARS does; Boost.Locale
+dropped such bytes), and each code point is typed as its own sequence:
+Ctrl+Shift+U, its hex digits through upstream's to_hex and key table, release
+of Ctrl+Shift.
+
+Test: test_component_pyrovision_text_input (ASCII, accented letters, a euro sign
+and a CJK character, an emoji, 32-byte packets, invalid sequences, the limits
+of each length).
+
+---
+ cmake/compile_definitions/common.cmake        |   1 +
+ .../linux/input/inputtino_keyboard.cpp        |  65 ++++++-----
+ src/pyrovision_text_input.h                   |  71 ++++++++++++
+ tests/CMakeLists.txt                          |   1 +
+ tests/unit/test_pyrovision_text_input.cpp     | 105 ++++++++++++++++++
+ 5 files changed, 214 insertions(+), 29 deletions(-)
+ create mode 100644 src/pyrovision_text_input.h
+ create mode 100644 tests/unit/test_pyrovision_text_input.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index c9be099..1cb6317 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -148,6 +148,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_link_pacing.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_idr_limiter.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_input_grace.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_text_input.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_end.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+diff --git a/src/platform/linux/input/inputtino_keyboard.cpp b/src/platform/linux/input/inputtino_keyboard.cpp
+index 1fb4d0c..4761544 100644
+--- a/src/platform/linux/input/inputtino_keyboard.cpp
++++ b/src/platform/linux/input/inputtino_keyboard.cpp
+@@ -13,6 +13,7 @@
+ #include "src/config.h"
+ #include "src/logging.h"
+ #include "src/platform/common.h"
++#include "src/pyrovision_text_input.h"
+ #include "src/utility.h"
+ 
+ using namespace std::literals;
+@@ -171,37 +172,43 @@ namespace platf::keyboard {
+   }
+ 
+   void unicode(input_raw_t *raw, char *utf8, int size) {
+-    if (raw->keyboard) {
+-      /* Reading input text as UTF-8 */
+-      auto utf8_str = boost::locale::conv::to_utf<wchar_t>(utf8, utf8 + size, "UTF-8");
+-      /* Converting to UTF-32 */
+-      auto utf32_str = boost::locale::conv::utf_to_utf<char32_t>(utf8_str);
+-      /* To HEX string */
+-      auto hex_unicode = to_hex(utf32_str);
+-      BOOST_LOG(verbose) << "Unicode, typing U+"sv << hex_unicode;
+-
+-      /* pressing <CTRL> + <SHIFT> + U */
+-      (*raw->keyboard).press(0xA2);  // LEFTCTRL
+-      (*raw->keyboard).press(0xA0);  // LEFTSHIFT
+-      (*raw->keyboard).press(0x55);  // U
+-      (*raw->keyboard).release(0x55);  // U
+-
+-      /* input each HEX character */
+-      for (auto &ch : hex_unicode) {
+-        auto key_str = "KEY_"s + ch;
+-        auto keycode = libevdev_event_code_from_name(EV_KEY, key_str.c_str());
+-        auto wincode = key_mappings.find(keycode);
+-        if (keycode == -1 || wincode == key_mappings.end()) {
+-          BOOST_LOG(warning) << "Unicode, unable to find keycode for: "sv << ch;
+-        } else {
+-          (*raw->keyboard).press(wincode->second);
+-          (*raw->keyboard).release(wincode->second);
+-        }
++    if (raw->keyboard && utf8 && size > 0) {
++      /* Pyrovision: a packet holds up to 32 bytes of UTF-8, often several characters: each one is
++       * typed as its own Ctrl+Shift+U sequence (pyrovision_text_input.h), and text that isn't
++       * UTF-8 is not typed */
++      const auto code_points = pyrovision_text_input::decode_utf8({utf8, static_cast<std::size_t>(size)});
++      if (!code_points) {
++        BOOST_LOG(debug) << "Unicode, ignoring a text packet that isn't UTF-8"sv;
++        return;
+       }
++      for (const auto code_point : *code_points) {
++        /* To HEX string */
++        auto hex_unicode = to_hex(std::basic_string<char32_t>(1, code_point));
++        BOOST_LOG(verbose) << "Unicode, typing U+"sv << hex_unicode;
+ 
+-      /* releasing <SHIFT> and <CTRL> */
+-      (*raw->keyboard).release(0xA0);  // LEFTSHIFT
+-      (*raw->keyboard).release(0xA2);  // LEFTCTRL
++        /* pressing <CTRL> + <SHIFT> + U */
++        (*raw->keyboard).press(0xA2);  // LEFTCTRL
++        (*raw->keyboard).press(0xA0);  // LEFTSHIFT
++        (*raw->keyboard).press(0x55);  // U
++        (*raw->keyboard).release(0x55);  // U
++
++        /* input each HEX character */
++        for (auto &ch : hex_unicode) {
++          auto key_str = "KEY_"s + ch;
++          auto keycode = libevdev_event_code_from_name(EV_KEY, key_str.c_str());
++          auto wincode = key_mappings.find(keycode);
++          if (keycode == -1 || wincode == key_mappings.end()) {
++            BOOST_LOG(warning) << "Unicode, unable to find keycode for: "sv << ch;
++          } else {
++            (*raw->keyboard).press(wincode->second);
++            (*raw->keyboard).release(wincode->second);
++          }
++        }
++
++        /* releasing <SHIFT> and <CTRL> */
++        (*raw->keyboard).release(0xA0);  // LEFTSHIFT
++        (*raw->keyboard).release(0xA2);  // LEFTCTRL
++      }
+     }
+   }
+ }  // namespace platf::keyboard
+diff --git a/src/pyrovision_text_input.h b/src/pyrovision_text_input.h
+new file mode 100644
+index 0000000..f85f257
+--- /dev/null
++++ b/src/pyrovision_text_input.h
+@@ -0,0 +1,71 @@
++/**
++ * @file src/pyrovision_text_input.h
++ * @brief Pyrovision: the characters of a client's text packet, one Unicode code point at a time.
++ *
++ * A text packet (NV_UNICODE_PACKET) carries up to 32 bytes of UTF-8; moonlight-common-c packs
++ * several characters into one since its "Pack NV_UNICODE_PACKET densely" change, and Moonlight
++ * clients send them so. The Linux keyboard types a character as Ctrl+Shift+U, its hex digits and
++ * the release of Ctrl+Shift, and it ran every character's hex together into one such sequence:
++ * "hé" typed U+68E9. The packet is now decoded into code points, each typed on its own, and text
++ * that isn't UTF-8 is not typed at all (as on Windows: MB_ERR_INVALID_CHARS).
++ */
++#pragma once
++
++#include <cstddef>
++#include <optional>
++#include <string_view>
++#include <vector>
++
++namespace pyrovision_text_input {
++  /**
++   * @brief UTF-8 to code points.
++   * @return Nothing when @p text isn't UTF-8: a byte that starts no character, a sequence cut
++   *         short or with a byte that doesn't continue it, an overlong form, a surrogate
++   *         (U+D800 to U+DFFF), or a code point beyond U+10FFFF.
++   */
++  inline std::optional<std::vector<char32_t>> decode_utf8(const std::string_view text) {
++    std::vector<char32_t> code_points;
++    code_points.reserve(text.size());
++    for (std::size_t i = 0; i < text.size();) {
++      const auto lead = static_cast<unsigned char>(text[i]);
++      std::size_t length;
++      char32_t code_point;
++      char32_t smallest;
++      if (lead < 0x80) {
++        code_points.push_back(lead);
++        ++i;
++        continue;
++      } else if ((lead & 0xE0) == 0xC0) {
++        length = 2;
++        code_point = lead & 0x1F;
++        smallest = 0x80;
++      } else if ((lead & 0xF0) == 0xE0) {
++        length = 3;
++        code_point = lead & 0x0F;
++        smallest = 0x800;
++      } else if ((lead & 0xF8) == 0xF0) {
++        length = 4;
++        code_point = lead & 0x07;
++        smallest = 0x10000;
++      } else {
++        return std::nullopt;  // a continuation byte, or 0xF8 to 0xFF
++      }
++      if (text.size() - i < length) {
++        return std::nullopt;
++      }
++      for (std::size_t k = 1; k < length; ++k) {
++        const auto next = static_cast<unsigned char>(text[i + k]);
++        if ((next & 0xC0) != 0x80) {
++          return std::nullopt;
++        }
++        code_point = (code_point << 6) | (next & 0x3F);
++      }
++      if (code_point < smallest || code_point > 0x10FFFF || (code_point >= 0xD800 && code_point <= 0xDFFF)) {
++        return std::nullopt;
++      }
++      code_points.push_back(code_point);
++      i += length;
++    }
++    return code_points;
++  }
++}  // namespace pyrovision_text_input
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 66a1ce0..6a1b6f7 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -952,6 +952,7 @@ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOUR
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_idr_limiter TEST_SOURCE unit/test_pyrovision_idr_limiter.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
++sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_session_end TEST_SOURCE unit/test_pyrovision_session_end.cpp)
+ # A real hook child (sh) and waitid: Linux
+ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+diff --git a/tests/unit/test_pyrovision_text_input.cpp b/tests/unit/test_pyrovision_text_input.cpp
+new file mode 100644
+index 0000000..f07618a
+--- /dev/null
++++ b/tests/unit/test_pyrovision_text_input.cpp
+@@ -0,0 +1,105 @@
++/**
++ * @file tests/unit/test_pyrovision_text_input.cpp
++ * @brief A text packet's UTF-8, one code point at a time, as the Linux keyboard types it.
++ */
++#include "../tests_common.h"
++
++#include "src/pyrovision_text_input.h"
++
++#include <cstdint>
++#include <format>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++using pyrovision_text_input::decode_utf8;
++
++namespace {
++  /// Every code point of text as the hex the keyboard types after Ctrl+Shift+U (the Linux
++  /// keyboard's to_hex: upper case, no leading zeros), one sequence each
++  std::optional<std::vector<std::string>> typed(std::string_view text) {
++    const auto code_points = decode_utf8(text);
++    if (!code_points) {
++      return std::nullopt;
++    }
++    std::vector<std::string> hex;
++    for (const auto code_point : *code_points) {
++      hex.push_back(std::format("{:X}", static_cast<std::uint32_t>(code_point)));
++    }
++    return hex;
++  }
++
++  using hex_t = std::vector<std::string>;
++}  // namespace
++
++TEST(PyrovisionTextInput, EachCharacterIsTypedOnItsOwn) {
++  EXPECT_EQ(typed("a"), (hex_t {"61"}));
++  EXPECT_EQ(typed("Hi!"), (hex_t {"48", "69", "21"}));
++  // Accented letters: two bytes each (the old code typed U+68E9 for "hé")
++  EXPECT_EQ(typed("h\xC3\xA9"), (hex_t {"68", "E9"}));
++  EXPECT_EQ(typed("\xC3\xA7\xC3\xA0 \xC3\xBC"), (hex_t {"E7", "E0", "20", "FC"}));
++  // Three bytes: the euro sign, a CJK character
++  EXPECT_EQ(typed("\xE2\x82\xAC\xE4\xB8\xAD"), (hex_t {"20AC", "4E2D"}));
++  // An emoji, four bytes, between letters
++  EXPECT_EQ(typed("a\xF0\x9F\x91\xB1z"), (hex_t {"61", "1F471", "7A"}));
++  EXPECT_EQ(typed(""), (hex_t {}));
++}
++
++TEST(PyrovisionTextInput, AFullPacketOfThirtyTwoBytes) {
++  // moonlight-common-c packs up to 32 bytes of whole characters into one packet
++  const std::string ascii(32, 'x');
++  const auto ascii_typed = typed(ascii);
++  ASSERT_TRUE(ascii_typed);
++  EXPECT_EQ(ascii_typed->size(), 32u);
++  EXPECT_EQ(ascii_typed->front(), "78");
++
++  std::string emoji;
++  for (int i = 0; i < 8; ++i) {
++    emoji += "\xF0\x9F\x98\x80";  // U+1F600
++  }
++  ASSERT_EQ(emoji.size(), 32u);
++  EXPECT_EQ(typed(emoji), hex_t(8, "1F600"));
++
++  std::string mixed = "Caf\xC3\xA9 \xE2\x82\xAC" "5 \xF0\x9F\x8E\x89 ok\xC3\xB1\xC3\xB1\xC3\xB1\xC3\xB1\xC3\xB1\xC3\xB1\xC3\xB1";  // 32 bytes
++  ASSERT_EQ(mixed.size(), 32u);
++  EXPECT_EQ(typed(mixed), (hex_t {"43", "61", "66", "E9", "20", "20AC", "35", "20", "1F389", "20", "6F", "6B", "F1", "F1", "F1", "F1", "F1", "F1", "F1"}));
++}
++
++TEST(PyrovisionTextInput, TextThatIsntUtf8IsNotTyped) {
++  for (const std::string_view text : {
++         std::string_view {"\x80"},  // a continuation byte first
++         std::string_view {"a\xBF"},
++         std::string_view {"\xC3"},  // cut short
++         std::string_view {"\xE2\x82"},
++         std::string_view {"ok\xF0\x9F\x91"},
++         std::string_view {"\xC3\x28"},  // a byte that doesn't continue it
++         std::string_view {"\xE2\x28\xA1"},
++         std::string_view {"\xC0\xAF"},  // overlong '/'
++         std::string_view {"\xC1\xBF"},
++         std::string_view {"\xE0\x80\xAF"},
++         std::string_view {"\xF0\x80\x80\xAF"},
++         std::string_view {"\xED\xA0\x80"},  // U+D800, a surrogate
++         std::string_view {"\xED\xBF\xBF"},
++         std::string_view {"\xF4\x90\x80\x80"},  // U+110000
++         std::string_view {"\xF5\x80\x80\x80"},
++         std::string_view {"\xF8\x88\x80\x80\x80"},  // five-byte forms
++         std::string_view {"\xFF"},
++         std::string_view {"\xFE"},
++       }) {
++    EXPECT_EQ(decode_utf8(text), std::nullopt) << testing::PrintToString(std::string {text});
++  }
++}
++
++TEST(PyrovisionTextInput, TheLimitsOfEachLength) {
++  EXPECT_EQ(typed(std::string_view {"\x00", 1}), (hex_t {"0"}));
++  EXPECT_EQ(typed("\x7F"), (hex_t {"7F"}));
++  EXPECT_EQ(typed("\xC2\x80"), (hex_t {"80"}));
++  EXPECT_EQ(typed("\xDF\xBF"), (hex_t {"7FF"}));
++  EXPECT_EQ(typed("\xE0\xA0\x80"), (hex_t {"800"}));
++  EXPECT_EQ(typed("\xED\x9F\xBF"), (hex_t {"D7FF"}));
++  EXPECT_EQ(typed("\xEE\x80\x80"), (hex_t {"E000"}));
++  EXPECT_EQ(typed("\xEF\xBF\xBF"), (hex_t {"FFFF"}));
++  EXPECT_EQ(typed("\xF0\x90\x80\x80"), (hex_t {"10000"}));
++  EXPECT_EQ(typed("\xF4\x8F\xBF\xBF"), (hex_t {"10FFFF"}));
++}
+-- 
+2.56.0
+

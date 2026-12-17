@@ -1,0 +1,451 @@
+From: Pyrovision
+Subject: [PATCH] Granite: no wait without a bound; a GPU that stops answering is a lost device
+
+Granite waits with no timeout in PerFrame::begin() (every frame context it reuses),
+Fence::wait(), SemaphoreHolder::wait_timeline(), QueryPool::begin() (vkGetQueryPoolResults
+with WAIT_BIT), Device::wait_idle() and Context::destroy_device() (vkDeviceWaitIdle and,
+through the driver, vkDestroyDevice). When the GPU hangs, or a submit fails and the timeline
+value Granite already recorded is never signalled, those waits never return: pwprobe 0.2's bench children sat in PerFrame::begin()
+until the parent killed them after 12 minutes (Adreno X1-85, vkQueueSubmit2 returned -3), and
+the client can block the same way, for example after the decoder self-test's own 2 s timeout.
+
+- Device::bounded_wait_ns(): 5 s, or GRANITE_BOUNDED_WAIT_MS. Every wait above that asked for
+  "forever" waits this long at most. A legitimate decode wait is under 100 ms.
+- Device::mark_lost() / is_lost(): such a timeout, any failed wait, or a failed vkQueueSubmit2
+  marks the device lost (logged once). Once lost, the frame-context, fence and timeline waits
+  return at once. The caller should drop the device and its decoder and make new ones (a
+  5 s stall that wasn't a real loss, after a sleep or another app's TDR, then costs a recreate).
+- PerFrame::begin() on a failed wait or a lost device reads no queries, resets no command
+  pools and frees nothing (it leaks this frame context's objects: the GPU may still own them).
+- On the loss, the device table's destroy, free and reset entry points become no-ops
+  (Device::pv_keep_objects_alive()), so teardown (PerFrame and CommandPool destructors, the
+  memory allocator, garbage collection) frees nothing a lost device might still execute; in a
+  stall that recovers (standby, another app's TDR) late work can't hit freed objects. Each loss
+  leaks the device and everything under it (about 100 kB and a driver thread on RADV), which
+  the client's cap on resets bounds.
+- QueryPool::begin() reads results without WAIT_BIT (they are available after the frame
+  context's wait); unavailable results leave the queries unsignalled instead of blocking.
+- Device::wait_idle() waits for each queue's own timeline first, bounded, and skips
+  vkDeviceWaitIdle on a lost device; Context::destroy_device() skips it too, and doesn't
+  call vkDestroyDevice on a lost device (it leaks it): RADV's vkDestroyDevice joins a submit
+  thread that can wait forever for a semaphore that will never signal.
+- With GRANITE_VULKAN_POST_MORTEM's own 1 s waits, behaviour is unchanged (plus mark_lost).
+
+Granite (b6cffd5, vendored in pyrowave). Applied after 0015 by the client (moonlight 0009) and
+by pwprobe (tools/win-probe/build.sh). New code (c) 2026 Pyrovision Inc., MIT.
+
+diff --git a/Granite/vulkan/context.hpp b/Granite/vulkan/context.hpp
+index 889c8e2..e3949cc 100644
+--- a/Granite/vulkan/context.hpp
++++ b/Granite/vulkan/context.hpp
+@@ -25,6 +25,7 @@
+ #include "vulkan_headers.hpp"
+ #include "logging.hpp"
+ #include "vulkan_common.hpp"
++#include <atomic>
+ #include <memory>
+ #include <functional>
+ 
+@@ -254,6 +255,11 @@ class Context
+ 	, public Fossilize::DeviceQueryInterface
+ #endif
+ {
++public:
++	// Pyrovision (patch 0018): set by Device::mark_lost(); destroy_device() then skips
++	// vkDeviceWaitIdle, which has no timeout.
++	mutable std::atomic<bool> pv_device_lost{false};
++
+ public:
+ 	// If these interface are set, factory->create() calls are used instead of global vkCreateInstance and vkCreateDevice.
+ 	// For deeper API interop scenarios.
+diff --git a/Granite/vulkan/context.cpp b/Granite/vulkan/context.cpp
+index 2624780..90e57b0 100644
+--- a/Granite/vulkan/context.cpp
++++ b/Granite/vulkan/context.cpp
+@@ -294,7 +294,8 @@ bool Context::init_device_from_instance(VkInstance instance_, VkPhysicalDevice g
+ 
+ void Context::destroy_device()
+ {
+-	if (device != VK_NULL_HANDLE)
++	// Pyrovision (patch 0018): not on a lost device (vkDeviceWaitIdle has no timeout).
++	if (device != VK_NULL_HANDLE && !pv_device_lost.load())
+ 		device_table.vkDeviceWaitIdle(device);
+ 
+ #if defined(ANDROID) && defined(HAVE_SWAPPY)
+@@ -308,7 +309,13 @@ void Context::destroy_device()
+ 
+ 	if (owned_device && device != VK_NULL_HANDLE)
+ 	{
+-		device_table.vkDestroyDevice(device, nullptr);
++		// Pyrovision (patch 0018): a lost device may still have a submission the driver waits
++		// on (RADV's vkDestroyDevice joins its submit thread, which waits for a semaphore that
++		// will never signal): leak it rather than block. The caller makes a new device.
++		if (pv_device_lost.load())
++			LOGE("Pyrovision: not destroying the lost VkDevice (it is leaked).\n");
++		else
++			device_table.vkDestroyDevice(device, nullptr);
+ 		device = VK_NULL_HANDLE;
+ 		owned_device = false;
+ 	}
+diff --git a/Granite/vulkan/device.hpp b/Granite/vulkan/device.hpp
+index 3b856be..a952a2a 100644
+--- a/Granite/vulkan/device.hpp
++++ b/Granite/vulkan/device.hpp
+@@ -289,6 +289,21 @@ public:
+ 	void wait_idle();
+ 	void end_frame_context();
+ 
++	// Pyrovision (patch 0018): no wait without a bound. The waits Granite makes with no timeout
++	// (a frame context's, Fence::wait(), wait_timeline(), wait_idle()) give up after
++	// bounded_wait_ns() (5 s; GRANITE_BOUNDED_WAIT_MS overrides it), and such a timeout or a
++	// failed submit marks the device lost (logged once). A lost device never comes back: the
++	// caller should drop it. Before, a GPU hang or a lost device that the driver didn't report
++	// blocked the caller in PerFrame::begin() forever.
++	static uint64_t bounded_wait_ns();
++	bool is_lost() const { return pv_lost.load(std::memory_order_relaxed); }
++	void mark_lost(const char *why, int vk_result);
++	std::atomic<bool> pv_lost{false};
++	// Called by mark_lost(): the device table's destroy, free and reset entry points become
++	// no-ops, so nothing a lost device might still execute is ever freed (its command pools,
++	// memory, images...: everything under the leaked VkDevice is leaked with it).
++	void pv_keep_objects_alive();
++
+ 	// RenderDoc integration API for app-guided captures.
+ 	static bool init_renderdoc_capture();
+ 	// Calls next_frame_context() and begins a renderdoc capture.
+diff --git a/Granite/vulkan/device.cpp b/Granite/vulkan/device.cpp
+index 11aeadb..83d7ef3 100644
+--- a/Granite/vulkan/device.cpp
++++ b/Granite/vulkan/device.cpp
+@@ -1474,7 +1474,10 @@ void Device::submit_empty_inner(QueueIndices physical_type, InternalFence *fence
+ 	emit_implicit_sync_to_queues(physical_type);
+ 
+ 	if (result != VK_SUCCESS)
++	{
+ 		LOGE("vkQueueSubmit2 failed (code: %d).\n", int(result));
++		mark_lost("vkQueueSubmit2 failed", int(result));
++	}
+ 
+ 	if (result == VK_ERROR_DEVICE_LOST)
+ 		managers.breadcrumbs.notify_device_hung();
+@@ -1894,7 +1897,10 @@ void Device::submit_queue(QueueIndices physical_type, InternalFence *fence,
+ 	register_time_interval_nolock("CPU", std::move(start_ts), std::move(end_ts), "submit");
+ 
+ 	if (result != VK_SUCCESS)
++	{
+ 		LOGE("vkQueueSubmit2 failed (code: %d).\n", int(result));
++		mark_lost("vkQueueSubmit2 failed", int(result));
++	}
+ 
+ 	if (result == VK_ERROR_DEVICE_LOST)
+ 		managers.breadcrumbs.notify_device_hung();
+@@ -2577,9 +2583,28 @@ void Device::wait_idle_nolock()
+ 	{
+ 		if (queue_lock_callback)
+ 			queue_lock_callback();
+-		auto result = table->vkDeviceWaitIdle(device);
+-		if (result != VK_SUCCESS)
+-			LOGE("vkDeviceWaitIdle failed with code: %d\n", result);
++		// Pyrovision (patch 0018): vkDeviceWaitIdle has no timeout, and on a hung GPU some drivers
++		// never return from it. Wait for each queue's own timeline first, bounded; on a lost
++		// device skip vkDeviceWaitIdle.
++		for (int i = 0; i < QUEUE_INDEX_COUNT && !is_lost(); i++)
++		{
++			auto &q = queue_data[i];
++			if (q.timeline_semaphore == VK_NULL_HANDLE || q.current_timeline == 0)
++				continue;
++			VkSemaphoreWaitInfo wait_info = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
++			wait_info.semaphoreCount = 1;
++			wait_info.pSemaphores = &q.timeline_semaphore;
++			wait_info.pValues = &q.current_timeline;
++			VkResult vr = table->vkWaitSemaphores(device, &wait_info, bounded_wait_ns());
++			if (vr != VK_SUCCESS)
++				mark_lost("wait_idle: a queue did not finish in time", vr);
++		}
++		if (!is_lost())
++		{
++			auto result = table->vkDeviceWaitIdle(device);
++			if (result != VK_SUCCESS)
++				LOGE("vkDeviceWaitIdle failed with code: %d\n", result);
++		}
+ 		if (queue_unlock_callback)
+ 			queue_unlock_callback();
+ 	}
+@@ -2882,6 +2907,13 @@ bool Device::PerFrame::wait(uint64_t timeout)
+ {
+ 	VkDevice vkdevice = device.get_device();
+ 	bool has_timeline = true;
++	// Pyrovision (patch 0018): "forever" is bounded_wait_ns(), and running out of it is a lost device.
++	const bool unbounded = timeout == UINT64_MAX;
++	if (unbounded && !device.ext.supports_post_mortem)
++		timeout = Device::bounded_wait_ns();
++	// A lost device never finishes anything: don't wait for it again.
++	if (device.is_lost())
++		return false;
+ 
+ 	for (auto &sem : timeline_semaphores)
+ 	{
+@@ -2924,14 +2956,20 @@ bool Device::PerFrame::wait(uint64_t timeout)
+ 				// If GPU doesn't complete in 2 seconds, something has gone very wrong.
+ 				if (vr != VK_SUCCESS)
+ 				{
++					device.mark_lost("frame context wait (post-mortem)", vr);
+ 					managers.breadcrumbs.notify_device_hung();
+ 					return false;
+ 				}
+ 			}
+ 			else
+ 			{
+-				if (table.vkWaitSemaphores(vkdevice, &info, timeout) != VK_SUCCESS)
++				VkResult vr = table.vkWaitSemaphores(vkdevice, &info, timeout);
++				if (vr != VK_SUCCESS)
++				{
++					if (unbounded || vr != VK_TIMEOUT)
++						device.mark_lost("frame context wait: the GPU did not finish in time", vr);
+ 					return false;
++				}
+ 			}
+ 		}
+ 	}
+@@ -2951,13 +2989,19 @@ bool Device::PerFrame::wait(uint64_t timeout)
+ 			// If GPU doesn't complete in 2 seconds, something has gone very wrong.
+ 			if (vr != VK_SUCCESS)
+ 			{
++				device.mark_lost("frame context fence wait (post-mortem)", vr);
+ 				managers.breadcrumbs.notify_device_hung();
+ 				return false;
+ 			}
+ 		}
+ 
+-		if (table.vkWaitForFences(vkdevice, wait_and_recycle_fences.size(), wait_and_recycle_fences.data(), VK_TRUE, timeout) != VK_SUCCESS)
++		VkResult fvr = table.vkWaitForFences(vkdevice, wait_and_recycle_fences.size(), wait_and_recycle_fences.data(), VK_TRUE, timeout);
++		if (fvr != VK_SUCCESS)
++		{
++			if (unbounded || fvr != VK_TIMEOUT)
++				device.mark_lost("frame context fence wait: the GPU did not finish in time", fvr);
+ 			return false;
++		}
+ 		table.vkResetFences(vkdevice, wait_and_recycle_fences.size(), wait_and_recycle_fences.data());
+ 		for (auto &fence : wait_and_recycle_fences)
+ 			managers.fence.recycle_fence(fence);
+@@ -2967,6 +3011,88 @@ bool Device::PerFrame::wait(uint64_t timeout)
+ 	return true;
+ }
+ 
++uint64_t Device::bounded_wait_ns()
++{
++	static const uint64_t ns = [] {
++		uint64_t ms = 5000;
++		if (const char *env = getenv("GRANITE_BOUNDED_WAIT_MS"))
++		{
++			long long v = strtoll(env, nullptr, 10);
++			if (v > 0)
++				ms = uint64_t(v);
++		}
++		return ms * 1000ull * 1000ull;
++	}();
++	return ns;
++}
++
++namespace
++{
++template <typename F> struct PvNoop;
++template <typename... A> struct PvNoop<void (VKAPI_PTR *)(A...)>
++{
++	static void VKAPI_PTR fn(A...) {}
++};
++template <typename... A> struct PvNoop<VkResult (VKAPI_PTR *)(A...)>
++{
++	static VkResult VKAPI_PTR fn(A...) { return VK_SUCCESS; }
++};
++}
++
++void Device::pv_keep_objects_alive()
++{
++	if (!table)
++		return;
++	auto *t = const_cast<VolkDeviceTable *>(table);
++#define PV_NOOP(name) do { if (t->name) t->name = PvNoop<decltype(t->name)>::fn; } while (0)
++	PV_NOOP(vkDestroyAccelerationStructureKHR);
++	PV_NOOP(vkDestroyBuffer);
++	PV_NOOP(vkDestroyBufferView);
++	PV_NOOP(vkDestroyCommandPool);
++	PV_NOOP(vkDestroyDescriptorPool);
++	PV_NOOP(vkDestroyDescriptorSetLayout);
++	PV_NOOP(vkDestroyDescriptorUpdateTemplate);
++	PV_NOOP(vkDestroyEvent);
++	PV_NOOP(vkDestroyFence);
++	PV_NOOP(vkDestroyFramebuffer);
++	PV_NOOP(vkDestroyImage);
++	PV_NOOP(vkDestroyImageView);
++	PV_NOOP(vkDestroyIndirectCommandsLayoutEXT);
++	PV_NOOP(vkDestroyIndirectExecutionSetEXT);
++	PV_NOOP(vkDestroyPipeline);
++	PV_NOOP(vkDestroyPipelineBinaryKHR);
++	PV_NOOP(vkDestroyPipelineCache);
++	PV_NOOP(vkDestroyPipelineLayout);
++	PV_NOOP(vkDestroyQueryPool);
++	PV_NOOP(vkDestroyRenderPass);
++	PV_NOOP(vkDestroySampler);
++	PV_NOOP(vkDestroySamplerYcbcrConversion);
++	PV_NOOP(vkDestroySemaphore);
++	PV_NOOP(vkDestroyShaderModule);
++	PV_NOOP(vkDestroySwapchainKHR);
++	PV_NOOP(vkFreeCommandBuffers);
++	PV_NOOP(vkFreeMemory);
++	PV_NOOP(vkResetCommandPool);
++	PV_NOOP(vkResetDescriptorPool);
++	PV_NOOP(vkResetEvent);
++	PV_NOOP(vkResetFences);
++	PV_NOOP(vkResetQueryPool);
++	PV_NOOP(vkTrimCommandPool);
++#undef PV_NOOP
++}
++
++void Device::mark_lost(const char *why, int vk_result)
++{
++	if (!pv_lost.exchange(true))
++	{
++		LOGE("Pyrovision: %s (VkResult %d); the device is treated as lost from now on.\n", why, vk_result);
++		pv_keep_objects_alive();
++	}
++	// Context::destroy_device() then skips its vkDeviceWaitIdle (no timeout).
++	if (ctx)
++		ctx->pv_device_lost.store(true);
++}
++
+ void Device::PerFrame::begin()
+ {
+ 	VkDevice vkdevice = device.get_device();
+@@ -2975,7 +3101,42 @@ void Device::PerFrame::begin()
+ 	if (!in_destructor)
+ 		wait_fence_ts = device.write_calibrated_timestamp_nolock();
+ 
+-	wait(UINT64_MAX);
++	const bool waited = wait(UINT64_MAX);
++
++	// Pyrovision (patch 0018): the wait timed out or the device is lost, so the GPU may still own
++	// (or never release) what this frame context recorded. Don't read its queries back
++	// (vkGetQueryPoolResults with WAIT_BIT would block forever), reset its command pools or free
++	// anything: drop the lists and leak the objects. The device is lost; the caller drops it.
++	if (!waited || device.is_lost())
++	{
++		if (!device.is_lost())
++			device.mark_lost("frame context: the GPU did not finish", int(VK_TIMEOUT));
++		vbo_blocks.clear();
++		ibo_blocks.clear();
++		ubo_blocks.clear();
++		staging_blocks.clear();
++		wait_and_recycle_fences.clear();
++		allocations.clear();
++		destroyed_framebuffers.clear();
++		destroyed_samplers.clear();
++		destroyed_image_views.clear();
++		destroyed_buffer_views.clear();
++		destroyed_images.clear();
++		destroyed_buffers.clear();
++		destroyed_rtas.clear();
++		destroyed_descriptor_pools.clear();
++		recycled_semaphores.clear();
++		recycled_events.clear();
++		destroyed_semaphores.clear();
++		consumed_semaphores.clear();
++		destroyed_execution_sets.clear();
++		descriptor_buffer_allocs.clear();
++		cached_descriptor_payloads.clear();
++		breadcrumbs.clear();
++		debug_channels.clear();
++		timestamp_intervals.clear();
++		return;
++	}
+ 
+ 	if (!in_destructor)
+ 	{
+diff --git a/Granite/vulkan/fence.cpp b/Granite/vulkan/fence.cpp
+index b6900cf..34058b3 100644
+--- a/Granite/vulkan/fence.cpp
++++ b/Granite/vulkan/fence.cpp
+@@ -44,6 +44,9 @@ const VkFence &FenceHolder::get_fence() const
+ void FenceHolder::wait()
+ {
+ 	auto &table = device->get_device_table();
++	// Pyrovision (patch 0018): a lost device never signals; don't wait for it again.
++	if (device->is_lost())
++		return;
+ 
+ 	// Waiting for the same VkFence in parallel is not allowed, and there seems to be some shenanigans on Intel
+ 	// when waiting for a timeline semaphore in parallel with same value as well.
+@@ -72,8 +75,11 @@ void FenceHolder::wait()
+ 			}
+ 		}
+ 
+-		if (table.vkWaitSemaphores(device->get_device(), &info, UINT64_MAX) != VK_SUCCESS)
++		// Pyrovision (patch 0018): bounded; running out of time is a lost device.
++		VkResult vr = table.vkWaitSemaphores(device->get_device(), &info, Device::bounded_wait_ns());
++		if (vr != VK_SUCCESS)
+ 		{
++			device->mark_lost("Fence::wait: the GPU did not finish in time", vr);
+ 			LOGE("Failed to wait for timeline semaphore!\n");
+ 			device->managers.breadcrumbs.notify_device_hung();
+ 		}
+@@ -94,8 +100,10 @@ void FenceHolder::wait()
+ 			}
+ 		}
+ 
+-		if (table.vkWaitForFences(device->get_device(), 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
++		VkResult vr = table.vkWaitForFences(device->get_device(), 1, &fence, VK_TRUE, Device::bounded_wait_ns());
++		if (vr != VK_SUCCESS)
+ 		{
++			device->mark_lost("Fence::wait: the GPU did not finish in time", vr);
+ 			LOGE("Failed to wait for fence!\n");
+ 			device->managers.breadcrumbs.notify_device_hung();
+ 		}
+diff --git a/Granite/vulkan/query_pool.cpp b/Granite/vulkan/query_pool.cpp
+index 083c6e8..44242c1 100644
+--- a/Granite/vulkan/query_pool.cpp
++++ b/Granite/vulkan/query_pool.cpp
+@@ -358,15 +358,19 @@ void QueryPool::begin()
+ 		if (pool.index == 0)
+ 			continue;
+ 
+-		table.vkGetQueryPoolResults(device->get_device(), pool.pool,
+-		                            0, pool.index,
+-		                            pool.index * sizeof(uint64_t),
+-		                            pool.query_results.data(),
+-		                            sizeof(uint64_t),
+-		                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
++		// Pyrovision (patch 0018): no WAIT_BIT. This runs after the frame context's wait, so the
++		// results are available; if they aren't (a lost device), WAIT_BIT would block forever, so
++		// the queries are left unsignalled instead.
++		VkResult qr = table.vkGetQueryPoolResults(device->get_device(), pool.pool,
++		                                          0, pool.index,
++		                                          pool.index * sizeof(uint64_t),
++		                                          pool.query_results.data(),
++		                                          sizeof(uint64_t),
++		                                          VK_QUERY_RESULT_64_BIT);
+ 
+-		for (unsigned j = 0; j < pool.index; j++)
+-			pool.cookies[j]->signal_value(pool.query_results[j]);
++		if (qr == VK_SUCCESS)
++			for (unsigned j = 0; j < pool.index; j++)
++				pool.cookies[j]->signal_value(pool.query_results[j]);
+ 
+ 		if (device->get_device_features().vk12_features.hostQueryReset)
+ 			table.vkResetQueryPool(device->get_device(), pool.pool, 0, pool.index);
+diff --git a/Granite/vulkan/semaphore.cpp b/Granite/vulkan/semaphore.cpp
+index a78a765..54c2ebe 100644
+--- a/Granite/vulkan/semaphore.cpp
++++ b/Granite/vulkan/semaphore.cpp
+@@ -90,7 +90,11 @@ bool SemaphoreHolder::wait_timeline_timeout(uint64_t value, uint64_t timeout)
+ 
+ void SemaphoreHolder::wait_timeline(uint64_t value)
+ {
+-	wait_timeline_timeout(value, UINT64_MAX);
++	// Pyrovision (patch 0018): bounded; running out of time is a lost device (then no more waits).
++	if (device->is_lost())
++		return;
++	if (!wait_timeline_timeout(value, Device::bounded_wait_ns()))
++		device->mark_lost("wait_timeline: the GPU did not finish in time", int(VK_TIMEOUT));
+ }
+ 
+ SemaphoreHolder &SemaphoreHolder::operator=(SemaphoreHolder &&other) noexcept

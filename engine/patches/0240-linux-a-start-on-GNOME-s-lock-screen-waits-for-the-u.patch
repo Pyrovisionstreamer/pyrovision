@@ -1,0 +1,658 @@
+From e9cd6e45f7a3caf967e230e2655f48dca0b60638 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 00:05:50 +0000
+Subject: [PATCH] linux: a start on GNOME's lock screen waits for the unlock,
+ and the portal is asked in the session type its restore uses
+
+GNOME's lock screen refuses a RemoteDesktop CreateSession (response 2, Mutter's "Session
+creation inhibited"), and connect_to_portal() then fell back to a ScreenCast-only session.
+xdg-desktop-portal-gnome 48 makes that session's Mutter session only in Start, so its
+CreateSession was accepted and its dialog waited for the unlock. Seen in the P1.12 VM runs
+(debian-gnome, fedora-workstation, 2026-12-01, bugs B2 and B4):
+- with a saved token, the fallback named it in the ScreenCast session, where the portal does not
+  know it (it keeps restore tokens per session type), so the startup probe got no answer within
+  10 s and marked the good token stale;
+- the background request (0231, 0235) then got the same fallback; the Share press after the
+  unlock saved a ScreenCast token, which the RemoteDesktop session every later start asks for
+  first did not restore: no stream after the restart, and two dialogs after the next reboot;
+- or the ScreenCast CreateSession was refused too, the background request ended "not granted",
+  and capture stayed off until a manual restart; /launch answered "Failed to initialize a video
+  encoder on the selected adapter." meanwhile.
+
+- Only a portal without RemoteDesktop (a D-Bus UnknownMethod, UnknownInterface or UnknownObject
+  error from its CreateSession; xdg-desktop-portal exports it only when a backend implements it)
+  falls back to a ScreenCast-only session (portal::fall_back_to_screencast). Such a portal falls
+  back at every start, so its ScreenCast token restores the next one. A portal that has
+  RemoteDesktop and answered no (the lock screen, a failed SelectDevices or SelectSources, no
+  answer in time) keeps the session type: a ScreenCast token from it would not restore.
+- The startup probe hands a start refused for the lock to the background request without
+  marking the token stale. The background request asks GetActive every second until the lock
+  screen is down (the question /launch's 0236 check asks, so the two agree; a poll needs no
+  signal subscription on that thread), waits 2 s for Shell to lift its capture inhibit and asks
+  again: a saved token is restored without a dialog and the engine restarts; without one the
+  dialog comes on a RemoteDesktop session (portal::after_background_ask). A RemoteDesktop
+  CreateSession answered 2 without a confirmed lock (GetActive gave no answer, or Shell lifts its
+  inhibit later than 2 s) is asked again 2 s later, 5 times at most. A later startup check that
+  restores the permission (auto capture verifies twice) ends the request without a restart.
+- /launch and /resume whose encoder probe failed while the portal chosen at startup has no
+  permission (no capture source verified, no private display) answer 503 with a text chosen from
+  the background request's state (portal::permission_message) instead of the encoder message:
+  answer the screen-sharing window while it asks or waits for the unlock; restart Pyrovision when
+  it ended without a token (Cancel, a grant without a token, no answer at startup).
+
+Tested by test_component_linux_portal_token_policy, regression_portal_token and, in the
+Pyrovision repo, scripts/ci/engine-portal-token-test.sh cases locked, locked-new, locked-refuse, rd-refused and
+no-rd (a stand-in portal that keeps a token per session type, plays GNOME's lock screen, refuses
+SelectDevices or has no RemoteDesktop).
+---
+ src/nvhttp.cpp                                |  19 ++-
+ src/platform/linux/misc.cpp                   |  18 +++
+ src/platform/linux/portal_token_policy.h      | 110 ++++++++++++++
+ src/platform/linux/portalgrab.cpp             | 142 +++++++++++++++++-
+ .../linux/test_portal_token_policy.cpp        |  57 +++++++
+ tests/unit/test_pyrovision_portal_token.py    |  44 ++++++
+ 6 files changed, 380 insertions(+), 10 deletions(-)
+
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index a2302e0..ee851cc 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -95,6 +95,7 @@
+   #include "platform/linux/display_power.h"
+   #include "platform/linux/private_display_resume_policy.h"
+   #include "platform/linux/desktop_lock_policy.h"
++  #include "platform/linux/portal_token_policy.h"
+ #endif
+ 
+ #include "process.h"
+@@ -5461,7 +5462,14 @@ namespace nvhttp {
+         return;
+       }
+       if (encoder_probe_failed && !is_input_only) {
+-        const std::string status_message = "Failed to initialize a video encoder on the selected adapter.";
++        std::string status_message = "Failed to initialize a video encoder on the selected adapter.";
++#ifdef __linux__
++        // Pyrovision 0240: with no capture permission yet the probe had no screen; say so
++        if (const auto message = platf::portal_permission_message(launch_session->virtual_display); !message.empty()) {
++          BOOST_LOG(error) << "The encoder probe failed: portal capture has no permission (the screen-sharing dialog, GNOME's lock screen, or a refusal)"sv;
++          status_message = std::string(message);
++        }
++#endif
+         BOOST_LOG(error) << status_message;
+         tree.put("root.<xmlattr>.status_code", 503);
+         tree.put("root.<xmlattr>.status_message", status_message);
+@@ -6251,7 +6259,14 @@ namespace nvhttp {
+         return;
+       }
+       if (encoder_probe_failed && !launch_session->input_only) {
+-        const std::string status_message = "Failed to initialize a video encoder on the selected adapter.";
++        std::string status_message = "Failed to initialize a video encoder on the selected adapter.";
++#ifdef __linux__
++        // Pyrovision 0240: as in launch
++        if (const auto message = platf::portal_permission_message(launch_session->virtual_display); !message.empty()) {
++          BOOST_LOG(error) << "The encoder probe failed: portal capture has no permission (the screen-sharing dialog, GNOME's lock screen, or a refusal)"sv;
++          status_message = std::string(message);
++        }
++#endif
+         tree.put("root.resume", 0);
+         tree.put("root.<xmlattr>.status_code", 503);
+         tree.put("root.<xmlattr>.status_message", status_message);
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+index ed231a2..085e339 100644
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -56,6 +56,7 @@
+ #include "desktop_lock_policy.h"
+ #include "graphics.h"
+ #include "misc.h"
++#include "portal_token_policy.h"
+ #include "pyrowave_device_select.h"
+ #include "render_device.h"
+ #include "src/platform/common_services.h"
+@@ -1281,6 +1282,7 @@ namespace platf {
+   std::vector<std::string> portal_display_names(bool allow_start_timeout);
+   std::shared_ptr<display_t> portal_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
+   bool portal_verify_at_startup();
++  portal::permission_wait_e portal_permission_wait();
+ 
+   bool verify_portal() {
+     return portal_verify_at_startup();
+@@ -1362,6 +1364,22 @@ namespace platf {
+ #endif
+   }
+ 
++  std::string_view portal_permission_message(const bool private_output) {
++    // Pyrovision 0240: the portal init() chose found no permission at startup (none saved, one it
++    // did not restore, or GNOME's lock screen up), so no capture source was verified and the
++    // encoder probe had no screen to try. The text follows the background request: still asking,
++    // or ended without a token (no window will come)
++#ifdef SUNSHINE_BUILD_PORTAL
++    if (!portal::probe_failed_for_permission(portal_wanted, sources.any(), private_output)) {
++      return {};
++    }
++    return portal::permission_message(portal_permission_wait());
++#else
++    (void) private_output;
++    return {};
++#endif
++  }
++
+   std::vector<std::string> display_names(mem_type_e hwdevice_type) {
+ #ifdef SUNSHINE_BUILD_GAMESCOPE
+     if (sources[source::GAMESCOPE]) {
+diff --git a/src/platform/linux/portal_token_policy.h b/src/platform/linux/portal_token_policy.h
+index 6b9d60c..6ac6b88 100644
+--- a/src/platform/linux/portal_token_policy.h
++++ b/src/platform/linux/portal_token_policy.h
+@@ -101,4 +101,114 @@ namespace portal {
+     }
+     return now < *deadline;
+   }
++
++  /**
++   * @brief Pyrovision 0240: whether a RemoteDesktop session that could not be made falls back to
++   * a ScreenCast-only one.
++   *
++   * The portal keeps a restore token per session type: a ScreenCast-only session's token does not
++   * restore the RemoteDesktop session every later start asks for first, so the permission granted
++   * in it was asked for again at the next start (two dialogs after a reboot). Only a portal without
++   * RemoteDesktop falls back: every start of such a portal falls back the same way, so its
++   * ScreenCast token restores the next one. A portal that has RemoteDesktop and answered no (GNOME's
++   * lock screen, a failed SelectDevices or SelectSources, no answer in time) keeps the session type.
++   *
++   * @param remote_desktop_missing RemoteDesktop's CreateSession got a D-Bus error saying the portal
++   *        has no such interface or method (xdg-desktop-portal exports RemoteDesktop only when a
++   *        backend implements it).
++   */
++  inline bool fall_back_to_screencast(bool remote_desktop_missing) {
++    return remote_desktop_missing;
++  }
++
++  /**
++   * @brief Pyrovision 0240: how often, and how far apart, the background request asks again after
++   * a RemoteDesktop CreateSession answered 2 when no lock screen was confirmed: GNOME Shell may
++   * still be lifting its capture inhibit just after the unlock, or GetActive gave no answer.
++   */
++  inline constexpr int INHIBITED_RETRIES = 5;
++  inline constexpr std::chrono::seconds INHIBITED_RETRY_PAUSE {2};
++
++  /**
++   * @brief Pyrovision 0240: what the background request for permission does after an ask.
++   */
++  enum class background_ask_e {
++    restart,  ///< Granted with a restore token: restart, the next start restores it
++    keep_off,  ///< Granted without a token: a restart would ask again (a loop)
++    wait_for_unlock,  ///< GNOME's lock screen refused the session: ask again once it is unlocked
++    retry_soon,  ///< RemoteDesktop refused with 2, no lock confirmed: ask again INHIBITED_RETRY_PAUSE later
++    not_granted,  ///< Refused, or no portal: portal capture stays off until the engine restarts
++  };
++
++  /**
++   * @brief Decide what follows a background ask.
++   *
++   * @param granted The portal gave at least one stream.
++   * @param token_saved A token file with a token this process may send exists.
++   * @param refused_for_lock The ask's CreateSession was refused because GNOME's lock screen was up.
++   * @param refused_inhibited The ask's RemoteDesktop CreateSession answered 2 (whatever GetActive said).
++   * @param retries_left Asks left for refused_inhibited without a confirmed lock.
++   */
++  inline background_ask_e after_background_ask(bool granted, bool token_saved, bool refused_for_lock, bool refused_inhibited, int retries_left) {
++    if (granted) {
++      return token_saved ? background_ask_e::restart : background_ask_e::keep_off;
++    }
++    if (refused_for_lock) {
++      return background_ask_e::wait_for_unlock;
++    }
++    return refused_inhibited && retries_left > 0 ? background_ask_e::retry_soon : background_ask_e::not_granted;
++  }
++
++  /**
++   * @brief Pyrovision 0240: the background request's state, which /launch and /resume read to
++   * explain a failed encoder probe.
++   */
++  enum class permission_wait_e {
++    off,  ///< No request runs: none was started, or it ended without a token (Cancel, no portal)
++    asking,  ///< The request asks the portal (the dialog may be open) or restarts with the token
++    waiting_for_unlock,  ///< GNOME's lock screen is up: the request asks again after the unlock
++  };
++
++  /**
++   * @brief Pyrovision 0240: the /launch and /resume status_message while the background request
++   * asks (the screen-sharing dialog, or the unlock before it). The encoder probe fails then for
++   * want of a screen, and its own message named the encoder.
++   */
++  inline constexpr std::string_view asking_permission_message =
++    "The PC can't share its screen yet. Answer the screen-sharing window on the PC if one is open, then start the stream again.";
++
++  /**
++   * @brief Pyrovision 0240: the status_message when no request asks any more (the dialog was
++   * cancelled, the portal gave no restore token, or it did not answer at startup): no window will
++   * come, and only a new start of the engine asks again.
++   */
++  inline constexpr std::string_view no_permission_message =
++    "The PC can't share its screen: screen sharing was not allowed there. Restart Pyrovision on the PC to be asked again.";
++
++  /**
++   * @brief Pyrovision 0240: the status_message for the background request's state.
++   */
++  inline std::string_view permission_message(permission_wait_e state) {
++    return state == permission_wait_e::off ? no_permission_message : asking_permission_message;
++  }
++
++  /**
++   * @brief Pyrovision 0240: whether a failed encoder probe is the portal's missing permission.
++   *
++   * @param portal_wanted The portal was chosen at startup.
++   * @param any_source A capture source was verified at startup (the portal's permission included).
++   * @param private_output The stream asks for a private display, which may go to KMS instead.
++   */
++  inline bool probe_failed_for_permission(bool portal_wanted, bool any_source, bool private_output) {
++    return portal_wanted && !any_source && !private_output;
++  }
+ }  // namespace portal
++
++namespace platf {
++  /**
++   * @brief Pyrovision 0240: the status_message for a failed encoder probe when the stream's
++   * capture is the portal's and it has no permission (misc.cpp); empty otherwise.
++   * @param private_output The stream asks for a private display.
++   */
++  std::string_view portal_permission_message(bool private_output);
++}  // namespace platf
+diff --git a/src/platform/linux/portalgrab.cpp b/src/platform/linux/portalgrab.cpp
+index 967626c..c858e32 100644
+--- a/src/platform/linux/portalgrab.cpp
++++ b/src/platform/linux/portalgrab.cpp
+@@ -3,6 +3,8 @@
+  * @brief Definitions for XDG portal grab.
+  */
+ // standard includes
++#include <algorithm>
++#include <atomic>
+ #include <fcntl.h>
+ #include <filesystem>
+ #include <mutex>
+@@ -170,6 +172,16 @@ namespace portal {
+   // unbounded wait for the dialog ends when the engine stops (set on that thread only)
+   thread_local const std::stop_token *response_wait_stop_token = nullptr;
+ 
++  // Pyrovision 0240: the last connect_to_portal on this thread ended because GNOME's lock screen
++  // refused its RemoteDesktop session (refused_while_locked); read by the background request
++  thread_local bool refused_for_lock = false;
++  // Pyrovision 0240: its RemoteDesktop CreateSession answered 2, whatever GetActive said (GNOME
++  // Shell may lift its capture inhibit a moment after GetActive turns false)
++  thread_local bool refused_inhibited = false;
++  // Pyrovision 0240: the portal has no RemoteDesktop (a D-Bus error from its CreateSession), the
++  // one reason to fall back to a ScreenCast-only session
++  thread_local bool remote_desktop_missing = false;
++
+   struct dbus_response_t {
+     GMainLoop *loop = nullptr;
+     GVariant *response = nullptr;
+@@ -273,6 +285,9 @@ namespace portal {
+         return -1;
+       }
+       const guint dialog_timeout = allow_start_timeout ? DBUS_RESPONSE_TIMEOUT_SECONDS : 0;
++      refused_for_lock = false;
++      refused_inhibited = false;
++      remote_desktop_missing = false;
+       // A context of its own: a background request for permission and a stream's request
+       // may wait at the same time, and must not wait on each other's loop
+       g_autoptr(GMainContext) context = g_main_context_new();
+@@ -286,6 +301,15 @@ namespace portal {
+       // Try combined RemoteDesktop + ScreenCast session first
+       bool use_screencast_only = !try_remote_desktop_session(loop, &session_path, session_token, dialog_timeout);
+ 
++      // Pyrovision 0240: only for a portal without RemoteDesktop. A ScreenCast-only session's
++      // restore token does not restore the RemoteDesktop session the next start asks for (and on
++      // GNOME's lock screen its dialog waited for the unlock); the background request asks again
++      // after the unlock instead.
++      if (use_screencast_only && !fall_back_to_screencast(remote_desktop_missing)) {
++        BOOST_LOG(warning) << "[portalgrab] Not asking for a ScreenCast-only session instead: the portal has RemoteDesktop, and a ScreenCast-only permission would not restore the RemoteDesktop session the engine asks for"sv;
++        return -1;
++      }
++
+       // Pyrovision 0238: a request dropped because the stream ended is no reason to try again
+       if (use_screencast_only && capture_abandoned()) {
+         return -1;
+@@ -335,14 +359,14 @@ namespace portal {
+       }
+ 
+       if (select_remote_desktop_devices(loop, *session_path) < 0) {
+-        BOOST_LOG(warning) << "[portalgrab] RemoteDesktop.SelectDevices failed, falling back to ScreenCast-only mode"sv;
++        BOOST_LOG(warning) << "[portalgrab] RemoteDesktop.SelectDevices failed"sv;
+         g_free(*session_path);
+         *session_path = nullptr;
+         return false;
+       }
+ 
+       if (select_screencast_sources(loop, *session_path, false, dialog_timeout) < 0) {
+-        BOOST_LOG(warning) << "[portalgrab] ScreenCast.SelectSources failed with RemoteDesktop session, trying ScreenCast-only mode"sv;
++        BOOST_LOG(warning) << "[portalgrab] ScreenCast.SelectSources failed in the RemoteDesktop session"sv;
+         g_free(*session_path);
+         *session_path = nullptr;
+         return false;
+@@ -480,6 +504,12 @@ namespace portal {
+ 
+       if (err) {
+         BOOST_LOG(error) << "[portalgrab] Could not create "sv << session_type << " session: "sv << err->message;
++        // Pyrovision 0240: xdg-desktop-portal exports RemoteDesktop only when a backend implements it
++        if (!use_screencast && (g_error_matches(err, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD) ||
++                                g_error_matches(err, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_INTERFACE) ||
++                                g_error_matches(err, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_OBJECT))) {
++          remote_desktop_missing = true;
++        }
+         return -1;
+       }
+ 
+@@ -502,7 +532,12 @@ namespace portal {
+         BOOST_LOG(error) << "[portalgrab] " << session_type << " CreateSession failed with response code: "sv << response_code;
+         // Pyrovision 0236: GNOME's portal answers 2 for Mutter's "Session creation inhibited"
+         // (the lock screen is up) and keeps the text in its own log
++        if (response_code == 2 && !use_screencast) {
++          refused_inhibited = true;
++        }
+         if (response_code == 2 && platf::gnome_lock_screen_active().value_or(false)) {
++          // Pyrovision 0240: remembered, so the request is made again after the unlock
++          refused_for_lock = true;
+           BOOST_LOG(error) << "[portalgrab] GNOME's screen is locked: it shares no screen until someone unlocks it at the PC (Session creation inhibited)"sv;
+         }
+         return -1;
+@@ -1099,6 +1134,9 @@ namespace platf {
+ 
+   std::vector<std::string> portal_display_names(bool allow_start_timeout) {
+     std::vector<std::string> display_names;
++    // Pyrovision 0240: set again only by this call's CreateSession
++    portal::refused_for_lock = false;
++    portal::refused_inhibited = false;
+     auto dbus = std::make_shared<portal::dbus_t>();
+ 
+     if (dbus->init() < 0) {
+@@ -1132,6 +1170,22 @@ namespace platf {
+   namespace {
+     std::once_flag portal_permission_worker_flag;
+     std::jthread portal_permission_worker;
++    // Pyrovision 0240: the background request's state, for /launch's text (misc.cpp)
++    std::atomic<portal::permission_wait_e> permission_wait {portal::permission_wait_e::off};
++    // Pyrovision 0240: a later startup check got the permission (auto capture verifies twice):
++    // the background request then neither asks again nor restarts the engine
++    std::atomic_bool verified_later {false};
++
++    // Waits that long, or less when the request is told to stop; false then
++    bool wait_or_stop(const std::stop_token &stop, std::chrono::milliseconds wait) {
++      for (auto left = wait; left > 0ms; left -= 100ms) {
++        if (stop.stop_requested()) {
++          return false;
++        }
++        std::this_thread::sleep_for(std::min(left, std::chrono::milliseconds(100ms)));
++      }
++      return !stop.stop_requested();
++    }
+ 
+     /** Whether a stream is streaming, starting or pending, either transport. */
+     bool stream_running() {
+@@ -1141,6 +1195,28 @@ namespace platf {
+              webrtc_stream::has_active_or_pending_sessions() ||
+              webrtc_stream::has_capture_active();
+     }
++
++    // Pyrovision 0240: until GNOME's lock screen is down; false when the request was told to stop.
++    // Asks org.gnome.ScreenSaver.GetActive every second, the question /launch's lock check asks
++    // (0236), so the two agree on "locked"; a poll needs no signal subscription and main loop on
++    // this thread, and costs one call a second only while the screen is locked.
++    bool wait_for_unlock(const std::stop_token &stop) {
++      BOOST_LOG(info) << "[portalgrab] GNOME's screen is locked: asking the portal again once someone unlocks it at the PC"sv;
++      while (gnome_lock_screen_active().value_or(false)) {
++        if (stop.stop_requested()) {
++          return false;
++        }
++        std::this_thread::sleep_for(1s);
++      }
++      // Shell lifts the capture inhibit when it leaves the lock screen's session mode, about when
++      // GetActive turns false: a moment more, so the next CreateSession is not refused again (one
++      // refused all the same is asked again: portal::INHIBITED_RETRIES)
++      if (!wait_or_stop(stop, 2s)) {
++        return false;
++      }
++      BOOST_LOG(info) << "[portalgrab] GNOME's screen is unlocked: asking the portal again"sv;
++      return true;
++    }
+   }  // namespace
+ 
+   // At startup. With a saved restore token the portal answers without a dialog: probe it, each
+@@ -1154,12 +1230,17 @@ namespace platf {
+     if (has_elevated_privileges(true)) {
+       return !portal_display_names(true).empty();
+     }
++    bool locked = false;
+     if (portal::restore_token_t::exists()) {
+       if (!portal_display_names(true).empty()) {
++        verified_later = true;
+         return true;
+       }
++      // Pyrovision 0240: GNOME's lock screen refused the session before the token was named, so
++      // the token is still good: the background request restores it after the unlock
++      locked = portal::refused_for_lock;
+       // Any other failure (no portal, no answer before the token was named) leaves capture off
+-      if (!portal::restore_token_t::found_stale()) {
++      if (!locked && !portal::restore_token_t::found_stale()) {
+         return false;
+       }
+     }
+@@ -1167,22 +1248,57 @@ namespace platf {
+     // the saved permission that was not restored, not a missing one
+     if (portal::restore_token_t::found_stale()) {
+       BOOST_LOG(warning) << "[portalgrab] The saved portal permission was not restored: asking for it again in the background (the screen-sharing dialog); the engine restarts once it is granted"sv;
++    } else if (locked) {
++      BOOST_LOG(warning) << "[portalgrab] GNOME's screen is locked: the saved portal permission is restored in the background once someone unlocks it at the PC; the engine restarts then"sv;
+     } else {
+       BOOST_LOG(warning) << "[portalgrab] No saved portal permission: asking for it in the background (the screen-sharing dialog); the engine restarts once it is granted"sv;
+     }
+     std::call_once(portal_permission_worker_flag, []() {
++      permission_wait = portal::permission_wait_e::asking;
+       portal_permission_worker = std::jthread([](std::stop_token stop) {
+         platf::set_thread_name("portal_ask");
+         portal::response_wait_stop_token = &stop;
+         try {
+-          const bool granted = !portal_display_names(false).empty();
+-          if (stop.stop_requested()) {
+-            return;
++          // Pyrovision 0240: a session GNOME's lock screen refused is asked for again after the
++          // unlock (with the saved token, if there is a good one: no dialog then)
++          auto next = portal::background_ask_e::not_granted;
++          int retries_left = portal::INHIBITED_RETRIES;
++          for (;;) {
++            const bool granted = !portal_display_names(false).empty();
++            if (stop.stop_requested()) {
++              return;
++            }
++            next = portal::after_background_ask(granted, portal::restore_token_t::exists(), portal::refused_for_lock, portal::refused_inhibited, retries_left);
++            if (next == portal::background_ask_e::wait_for_unlock) {
++              permission_wait = portal::permission_wait_e::waiting_for_unlock;
++              if (!wait_for_unlock(stop)) {
++                return;
++              }
++              permission_wait = portal::permission_wait_e::asking;
++              retries_left = portal::INHIBITED_RETRIES;
++            } else if (next == portal::background_ask_e::retry_soon) {
++              --retries_left;
++              BOOST_LOG(info) << "[portalgrab] The portal refused the RemoteDesktop session (screen sharing inhibited?): asking again in "sv << portal::INHIBITED_RETRY_PAUSE.count() << " s"sv;
++              if (!wait_or_stop(stop, portal::INHIBITED_RETRY_PAUSE)) {
++                return;
++              }
++            } else {
++              break;
++            }
++            // Pyrovision 0240: the startup's second check restored the permission meanwhile
++            if (verified_later) {
++              BOOST_LOG(info) << "[portalgrab] The portal permission was restored by a later startup check: no further ask, no restart"sv;
++              permission_wait = portal::permission_wait_e::off;
++              return;
++            }
+           }
+-          if (granted && !portal::restore_token_t::exists()) {
++          if (next != portal::background_ask_e::restart) {
++            permission_wait = portal::permission_wait_e::off;
++          }
++          if (next == portal::background_ask_e::keep_off) {
+             // Without a token the next start would ask again and restart again: a loop
+             BOOST_LOG(warning) << "[portalgrab] Portal permission granted, but the portal gave no restore token; portal capture stays off until the engine restarts"sv;
+-          } else if (granted) {
++          } else if (next == portal::background_ask_e::restart) {
+             // A restart would cut a stream that runs on another capture source: wait for its end
+             if (stream_running()) {
+               BOOST_LOG(info) << "[portalgrab] Portal permission granted; restarting once no stream runs"sv;
+@@ -1196,6 +1312,11 @@ namespace platf {
+             if (stop.stop_requested()) {
+               return;
+             }
++            // Pyrovision 0240: capture already works in this process (a later startup check)
++            if (verified_later) {
++              BOOST_LOG(info) << "[portalgrab] Portal permission granted; a later startup check already captures with it: no restart"sv;
++              return;
++            }
+             BOOST_LOG(info) << "[portalgrab] Portal permission granted; restarting to capture with it"sv;
+             platf::restart();
+           } else {
+@@ -1203,6 +1324,7 @@ namespace platf {
+           }
+         } catch (const std::exception &e) {
+           BOOST_LOG(error) << "[portalgrab] Exception while asking for portal permission: "sv << e.what();
++          permission_wait = portal::permission_wait_e::off;
+         }
+         portal::response_wait_stop_token = nullptr;
+       });
+@@ -1210,6 +1332,10 @@ namespace platf {
+     return false;
+   }
+ 
++  portal::permission_wait_e portal_permission_wait() {
++    return permission_wait.load();
++  }
++
+   // Ends the background request for permission (its wait checks the stop token every second)
+   void portal_stop_permission_worker() {
+     if (portal_permission_worker.joinable()) {
+diff --git a/tests/unit/platform/linux/test_portal_token_policy.cpp b/tests/unit/platform/linux/test_portal_token_policy.cpp
+index e6aa592..bd938bd 100644
+--- a/tests/unit/platform/linux/test_portal_token_policy.cpp
++++ b/tests/unit/platform/linux/test_portal_token_policy.cpp
+@@ -73,3 +73,60 @@ TEST(PortalTokenPolicy, TheGraceStaysUnderTheShutdownWatchdog) {
+   EXPECT_LT(portal::RESTORE_STOP_GRACE, 5s);
+   EXPECT_GE(portal::RESTORE_STOP_GRACE, 1s);
+ }
++
++// Pyrovision 0240: GNOME's lock screen refused the session, and the session type the token keeps
++
++TEST(PortalTokenPolicy, OnlyAPortalWithoutRemoteDesktopFallsBackToScreenCast) {
++  // A ScreenCast-only session's token would not restore the RemoteDesktop session asked for later:
++  // a portal that has RemoteDesktop and answered no (the lock screen, SelectDevices, no answer)
++  // keeps the session type
++  EXPECT_FALSE(portal::fall_back_to_screencast(false));
++  // A portal without RemoteDesktop falls back at every start, so its ScreenCast token restores
++  EXPECT_TRUE(portal::fall_back_to_screencast(true));
++}
++
++TEST(PortalTokenPolicy, TheBackgroundRequestWaitsForTheUnlockAndRestartsOnlyWithAToken) {
++  using portal::after_background_ask;
++  using portal::background_ask_e;
++  // after_background_ask(granted, token_saved, refused_for_lock, refused_inhibited, retries_left)
++  EXPECT_EQ(after_background_ask(false, true, true, true, 5), background_ask_e::wait_for_unlock);
++  EXPECT_EQ(after_background_ask(false, false, true, true, 0), background_ask_e::wait_for_unlock);
++  EXPECT_EQ(after_background_ask(true, true, false, false, 5), background_ask_e::restart);
++  EXPECT_EQ(after_background_ask(true, false, false, false, 5), background_ask_e::keep_off);
++  EXPECT_EQ(after_background_ask(false, true, false, false, 5), background_ask_e::not_granted);
++  EXPECT_EQ(after_background_ask(false, false, false, false, 5), background_ask_e::not_granted);
++}
++
++TEST(PortalTokenPolicy, ARefusalWithoutAConfirmedLockIsAskedAgainAFewTimes) {
++  using portal::after_background_ask;
++  using portal::background_ask_e;
++  // RemoteDesktop answered 2 but GetActive said no (Shell still lifting its inhibit after the
++  // unlock) or gave no answer: ask again, a bounded number of times
++  EXPECT_EQ(after_background_ask(false, true, false, true, 1), background_ask_e::retry_soon);
++  EXPECT_EQ(after_background_ask(false, true, false, true, 0), background_ask_e::not_granted);
++  EXPECT_GT(portal::INHIBITED_RETRIES, 0);
++  EXPECT_LE(portal::INHIBITED_RETRIES * portal::INHIBITED_RETRY_PAUSE, std::chrono::seconds(30));
++}
++
++TEST(PortalTokenPolicy, AProbeWithoutPermissionIsNotNamedAnEncoderFailure) {
++  using portal::probe_failed_for_permission;
++  // probe_failed_for_permission(portal_wanted, any_source, private_output)
++  EXPECT_TRUE(probe_failed_for_permission(true, false, false));
++  EXPECT_FALSE(probe_failed_for_permission(true, true, false));
++  EXPECT_FALSE(probe_failed_for_permission(false, false, false));
++  EXPECT_FALSE(probe_failed_for_permission(true, false, true));
++  EXPECT_EQ(portal::asking_permission_message.find("encoder"), std::string_view::npos);
++  EXPECT_EQ(portal::no_permission_message.find("encoder"), std::string_view::npos);
++}
++
++TEST(PortalTokenPolicy, TheTextFollowsTheBackgroundRequest) {
++  using portal::permission_message;
++  using portal::permission_wait_e;
++  // A window may come only while the request asks or waits for the unlock
++  EXPECT_EQ(permission_message(permission_wait_e::asking), portal::asking_permission_message);
++  EXPECT_EQ(permission_message(permission_wait_e::waiting_for_unlock), portal::asking_permission_message);
++  // After a Cancel, a grant without a token, or no answer at startup no window comes
++  EXPECT_EQ(permission_message(permission_wait_e::off), portal::no_permission_message);
++  EXPECT_EQ(portal::no_permission_message.find("window"), std::string_view::npos);
++  EXPECT_NE(portal::no_permission_message.find("Restart"), std::string_view::npos);
++}
+diff --git a/tests/unit/test_pyrovision_portal_token.py b/tests/unit/test_pyrovision_portal_token.py
+index cc29a56..cede38f 100644
+--- a/tests/unit/test_pyrovision_portal_token.py
++++ b/tests/unit/test_pyrovision_portal_token.py
+@@ -103,6 +103,50 @@ missing_line = verify.find("No saved portal permission")
+ check(0 <= verify.find("    if (portal::restore_token_t::found_stale()) {\n") < stale_line < missing_line,
+       "a later check after a stale token says the saved permission was not restored, not that none was saved")
+ 
++# Pyrovision 0240: only a portal without RemoteDesktop falls back to a ScreenCast-only session (its
++# token would not restore the RemoteDesktop session the next start asks for); a lock screen
++# refusal does not end the ask
++connect = body(src, "    int connect_to_portal(bool allow_start_timeout) {", "\n    }\n")
++fallback = connect.find("if (use_screencast_only && !fall_back_to_screencast(remote_desktop_missing)) {")
++screencast = connect.find("try_screencast_only_session(")
++check(0 <= fallback < screencast, "only a portal without RemoteDesktop falls back to a ScreenCast-only session")
++check(0 <= connect.find("remote_desktop_missing = false;") < connect.find("try_remote_desktop_session("),
++      "each session starts without an old missing RemoteDesktop")
++create = body(src, "    int create_portal_session(", "\n    }\n")
++check("refused_for_lock = true;" in create, "CreateSession remembers a lock screen refusal")
++check("remote_desktop_missing = true;" in create and "G_DBUS_ERROR_UNKNOWN_INTERFACE" in create
++      and "!use_screencast &&" in create,
++      "only a D-Bus error from RemoteDesktop's CreateSession marks RemoteDesktop missing")
++check("refused_inhibited = true;" in create, "CreateSession remembers a RemoteDesktop refusal")
++names = body(src, "  std::vector<std::string> portal_display_names(bool allow_start_timeout) {", "\n  }\n")
++check(0 <= names.find("portal::refused_for_lock = false;") < names.find("connect_to_portal(")
++      and 0 <= names.find("portal::refused_inhibited = false;") < names.find("connect_to_portal("),
++      "each ask starts without an old refusal")
++check("locked = portal::refused_for_lock;" in verify, "startup hands a locked start to the background request")
++check("verified_later = true;" in verify, "a later startup check that restores tells the background request")
++worker = body(src, "    std::call_once(portal_permission_worker_flag", "\n    });\n")
++check("portal::after_background_ask(granted, portal::restore_token_t::exists(), portal::refused_for_lock, portal::refused_inhibited, retries_left)" in worker
++      and "if (!wait_for_unlock(stop)) {" in worker
++      and "--retries_left;" in worker,
++      "the background request asks again after the unlock, and a few times after a refusal without a confirmed lock")
++check(worker.count("if (verified_later) {") == 2,
++      "a permission a later startup check restored is not asked again and brings no restart")
++check(worker.find("permission_wait = portal::permission_wait_e::waiting_for_unlock;") >= 0
++      and worker.count("permission_wait = portal::permission_wait_e::off;") >= 2,
++      "the background request publishes its state for /launch's text")
++unlock = body(src, "    bool wait_for_unlock(const std::stop_token &stop) {", "\n    }\n")
++check("gnome_lock_screen_active().value_or(false)" in unlock and "stop.stop_requested()" in unlock
++      and "wait_or_stop(stop, " in unlock,
++      "the wait for the unlock asks GNOME and ends when the engine stops")
++nvhttp = (ROOT / "src/nvhttp.cpp").read_text(encoding="utf-8")
++check(nvhttp.count("if (const auto message = platf::portal_permission_message(launch_session->virtual_display); !message.empty()) {") == 2
++      and nvhttp.count("status_message = std::string(message);") == 2,
++      "launch and resume name the missing permission, not the encoder")
++misc = (ROOT / "src/platform/linux/misc.cpp").read_text(encoding="utf-8")
++check("portal::probe_failed_for_permission(portal_wanted, sources.any(), private_output)" in misc
++      and "return portal::permission_message(portal_permission_wait());" in misc,
++      "the missing permission is the portal init() chose with no capture source verified, its text the request's state")
++
+ if failures:
+     for failure in failures:
+         print("FAIL:", failure)
+-- 
+2.56.0
+

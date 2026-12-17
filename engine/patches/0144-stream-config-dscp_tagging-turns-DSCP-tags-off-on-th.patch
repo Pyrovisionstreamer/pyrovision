@@ -1,0 +1,222 @@
+From e527f3421bbb9fa59473c09fb9a39985ebe8b2d7 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 16:16:34 +0000
+Subject: [PATCH 144/144] stream, config: dscp_tagging turns DSCP tags off on
+ the stream sockets
+
+Pyrovision (Phase 1, N8a), a port of LizardByte Sunshine pull request #6067
+(by G0BL1N, GPL-3.0, merged 2026-11-09 as 0ddc73d): "With a Linux host, tagged
+audio can cause episodic loss on some consumer routers (TP-Link so far), heard as
+crackling on any client"; the only workaround was an iptables mangle rule.
+
+dscp_tagging (config::stream, default enabled, so nothing changes unless it is
+set) gates the DSCP tag the client asks for (x-nv-vqos[0].qosTrafficType,
+x-nv-aqos.qosTrafficType) on the video and audio sockets: with dscp_tagging =
+disabled enable_socket_qos gets no tagging. On Linux SO_PRIORITY (local
+priority) is still set; on Windows there is no prioritization without the tag,
+so qWAVE is skipped (the existing behaviour of enable_socket_qos when not asked
+to tag; no Windows code changes). The control stream keeps its own tag. As in
+the PR: one switch for both, documented in docs/configuration.md (Network). Not
+taken: the PR's web UI checkbox and locale strings (the engine has no website,
+0060) and its config test (no test target links config.cpp here).
+
+Tests: regression_dscp_tagging (source check: stream_t ends with dscp_tagging and
+its positional initializer has one value per field, true last; the option is read
+as a boolean and documented; the video and audio sockets are tagged only when it
+is on and the client asked; no other socket takes QoS);
+test_component_resource_config_catalog (every option is documented). On the
+test instance (coordinator, 2026-11-09), ss -u -a -n --tos during a loopback
+stream: video and audio sockets tos:0xa0 and 0xc0 with class_id (SO_PRIORITY)
+0x5 and 0x6 by default; tos:0 and the same class_id with dscp_tagging =
+disabled.
+
+---
+ docs/configuration.md                      | 27 ++++++++++
+ src/config.cpp                             |  2 +
+ src/config.h                               |  6 +++
+ src/stream.cpp                             |  4 +-
+ tests/CMakeLists.txt                       |  3 ++
+ tests/unit/test_pyrovision_dscp_tagging.py | 60 ++++++++++++++++++++++
+ 6 files changed, 100 insertions(+), 2 deletions(-)
+ create mode 100644 tests/unit/test_pyrovision_dscp_tagging.py
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 9237ec7..a3b9628 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -2718,6 +2718,33 @@ back to a physical output, the virtual-only promotion is not applied.
+     </tr>
+ </table>
+ 
++### dscp_tagging
++
++<table>
++    <tr>
++        <td>Description</td>
++        <td colspan="2">
++            Mark audio and video packets with DSCP priority tags when requested by the client.
++            @tip{Disabling this may help if audio crackles or stutters on Wi-Fi while the network otherwise appears
++            healthy. Some routers (TP-Link so far) handle tagged traffic poorly.}
++            @note{On Windows, disabling this also removes local traffic prioritization. On Linux the local
++            priority (SO_PRIORITY) stays. The control stream keeps its own tag.}
++        </td>
++    </tr>
++    <tr>
++        <td>Default</td>
++        <td colspan="2">@code{}
++            enabled
++            @endcode</td>
++    </tr>
++    <tr>
++        <td>Example</td>
++        <td colspan="2">@code{}
++            dscp_tagging = disabled
++            @endcode</td>
++    </tr>
++</table>
++
+ ## Config Files
+ 
+ ### file_apps
+diff --git a/src/config.cpp b/src/config.cpp
+index 5705830..b27019b 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -1013,6 +1013,7 @@ namespace config {
+ 
+     0,  // pacing_max_bitrate_kbps (0 = legacy 1 Gbps Ethernet assumption)
+     0,  // packetsize (0 = off)
++    true,  // dscp_tagging
+   };
+ 
+   nvhttp_t nvhttp {
+@@ -2191,6 +2192,7 @@ namespace config {
+ #endif
+ 
+     int_between_f(vars, "fec_percentage", stream.fec_percentage, {1, 255});
++    bool_f(vars, "dscp_tagging", stream.dscp_tagging);
+     int_between_f(vars, "pacing_max_bitrate_kbps", stream.pacing_max_bitrate_kbps, {0, 10000000});
+     int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
+     vars.erase("pyrowave_send_rate_mbps");
+diff --git a/src/config.h b/src/config.h
+index 53199cc..bc0c71b 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -306,6 +306,12 @@ namespace config {
+ 
+     // Limit the packetsize to avoid fragmentation on a low MTU link. 0 = off.
+     int packetsize;
++
++    /// Mark audio and video packets with the DSCP priority tags the client asks for (from
++    /// LizardByte Sunshine #6067). Some routers (TP-Link) lose tagged audio: off untags both;
++    /// local priority (SO_PRIORITY) stays on Linux, Windows has none without the tag. The
++    /// control stream is unchanged.
++    bool dscp_tagging;
+   };
+ 
+   struct nvhttp_t {
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 55dc892..d36f975 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -3892,7 +3892,7 @@ namespace stream {
+ 
+     // Enable local prioritization and QoS tagging on video traffic if requested by the client
+     auto address = session->video.peer.address();
+-    session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, session->config.videoQosType != 0);
++    session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, config::stream.dscp_tagging && session->config.videoQosType != 0);
+ 
+     // Pyrovision: this session's encoder queues its frames in the session's own mail, and its
+     // own thread sends them (videoSendThread), so no session waits for another's paced send.
+@@ -3925,7 +3925,7 @@ namespace stream {
+ 
+     // Enable local prioritization and QoS tagging on audio traffic if requested by the client
+     auto address = session->audio.peer.address();
+-    session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, session->config.audioQosType != 0);
++    session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, config::stream.dscp_tagging && session->config.audioQosType != 0);
+ 
+     BOOST_LOG(debug) << "Start capturing Audio"sv;
+     // Pyrovision (0046): the capture reads this session's end when it lets the audio go
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index d0f9e58..ab5cbcf 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1435,6 +1435,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: each stream's 5 s timings line
+     add_test(NAME regression_stream_timings_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_stream_timings_wiring.py")
++    # Pyrovision: dscp_tagging turns DSCP tags off on the stream sockets
++    add_test(NAME regression_dscp_tagging
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_dscp_tagging.py")
+     # Pyrovision: a stream the PC ends tells its client so before it disconnects
+     add_test(NAME regression_host_end_termination
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_host_end_termination.py")
+diff --git a/tests/unit/test_pyrovision_dscp_tagging.py b/tests/unit/test_pyrovision_dscp_tagging.py
+new file mode 100644
+index 0000000..8dafe72
+--- /dev/null
++++ b/tests/unit/test_pyrovision_dscp_tagging.py
+@@ -0,0 +1,60 @@
++#!/usr/bin/env python3
++"""Pyrovision: dscp_tagging turns DSCP tags off on the stream sockets (from LizardByte Sunshine #6067).
++
++Source checks (config.cpp and the session start are not built into a unit test):
++- config::stream_t has dscp_tagging, initialized true in its place in the aggregate (by position).
++- dscp_tagging is read as a boolean from the config file and documented.
++- The video and audio sockets are tagged only when it is on and the client asked; the control
++  stream is untouched.
++"""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++config_h = read("src/config.h")
++fields = re.findall(r"^\s+(?:std::[\w:]+(?:<[^>]*>)?|int|bool)\s+(\w+);", body(config_h, "struct stream_t {", "};"), re.MULTILINE)
++check(fields and fields[-1] == "dscp_tagging", f"config.h: stream_t ends with dscp_tagging (fields {fields})")
++
++config_cpp = read("src/config.cpp")
++initializer = body(config_cpp, "stream_t stream {", "};")
++values = [line.strip() for line in initializer.splitlines()[1:] if line.strip() and not line.strip().startswith("//")]
++check(len(values) == len(fields), f"config.cpp: stream_t's initializer has one value per field ({len(values)} for {len(fields)})")
++check(values and values[-1].startswith("true,") and "dscp_tagging" in values[-1],
++      "config.cpp: dscp_tagging defaults to true, last in the initializer")
++check(re.search(r'bool_f\(vars, "dscp_tagging", stream\.dscp_tagging\);', config_cpp), "config.cpp: dscp_tagging is read as a boolean")
++
++docs = read("docs/configuration.md")
++section = body(docs, "### dscp_tagging", "\n## ")
++check("enabled" in section and "dscp_tagging = disabled" in section, "docs/configuration.md: dscp_tagging documented, default enabled")
++
++stream = read("src/stream.cpp")
++check("platf::qos_data_type_e::video, config::stream.dscp_tagging && session->config.videoQosType != 0)" in stream,
++      "stream.cpp: the video socket is tagged only when dscp_tagging is on and the client asked")
++check("platf::qos_data_type_e::audio, config::stream.dscp_tagging && session->config.audioQosType != 0)" in stream,
++      "stream.cpp: the audio socket is tagged only when dscp_tagging is on and the client asked")
++check(stream.count("enable_socket_qos(") == 2, "stream.cpp: only the video and audio sockets take QoS")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+-- 
+2.56.0
+

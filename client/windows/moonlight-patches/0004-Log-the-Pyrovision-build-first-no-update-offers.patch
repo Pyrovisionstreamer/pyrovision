@@ -1,0 +1,76 @@
+From ddd10dfa7dda04fe434a127c46e559f3b998489c Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 04 Nov 2026 05:45:15 +0000
+Subject: [PATCH 4/5] Log the Pyrovision build first; no update offers
+
+The first log line names the build: "Moonlight <version>, Pyrovision build
+6.2.0-daily.196+pv.5 (source: Nonary/moonlight-qt@v6.2.0-daily.196 + Pyrovision's
+patches; build id <commit>[-dirty])". The upstream tag and our patch count are
+the source reference; the build id (git describe --dirty of the tree it was built
+from) only identifies the build, as that commit exists only where it was made.
+
+The update checker compares against Nonary/moonlight-qt releases, which don't
+carry these patches (no PyroWave on ARM64): it is off for this build
+(PV_BUILD_STR defined), so it never offers one.
+---
+ app/app.pro                       | 9 +++++++++
+ app/backend/autoupdatechecker.cpp | 6 ++++++
+ app/main.cpp                      | 5 +++++
+ 3 files changed, 20 insertions(+)
+
+diff --git a/app/app.pro b/app/app.pro
+index 810e7b79..322a23da 100644
+--- a/app/app.pro
++++ b/app/app.pro
+@@ -773,6 +773,15 @@ PE_VERSION = $$(MOONLIGHT_PE_VERSION)
+ }
+ DEFINES += VERSION_STR=\\\"$$MOONLIGHT_VERSION\\\"
+ 
++# Pyrovision's build of this fork, logged first so a log names the build: the
++# upstream tag it is based on plus our patch count (the source reference), and a
++# local build id (the commit it was built from, "-dirty" with uncommitted
++# changes), which only identifies the build, not where to get its source.
++PV_BUILD_ID = $$system(git -C \"$$PWD\" describe --always --dirty --abbrev=10 --match=NONE)
++isEmpty(PV_BUILD_ID): PV_BUILD_ID = unknown
++# (qmake splits DEFINES at spaces: keep both values free of them)
++DEFINES += PV_BUILD_STR=\\\"6.2.0-daily.196+pv.5\\\" PV_UPSTREAM_STR=\\\"Nonary/moonlight-qt@v6.2.0-daily.196\\\" PV_BUILD_ID_STR=\\\"$$PV_BUILD_ID\\\"
++
+ SOURCES += $$PWD/streaming/video/ffmpeg-renderers/pacer/vrr/profile.cpp
+ 
+ # Compact presentation-only stats formatter.
+diff --git a/app/backend/autoupdatechecker.cpp b/app/backend/autoupdatechecker.cpp
+index 3ec7edda..9cc750af 100644
+--- a/app/backend/autoupdatechecker.cpp
++++ b/app/backend/autoupdatechecker.cpp
+@@ -32,6 +32,12 @@ AutoUpdateChecker::AutoUpdateChecker(QObject *parent) :
+     // can share that label while carrying different Windows product versions.
+     if (!m_CurrentVersionQuad.isEmpty()) m_CurrentVersionQuad = installedWindowsVersion();
+ #endif
++#ifdef PV_BUILD_STR
++    // Pyrovision's build: the releases this checks (Nonary/moonlight-qt) don't
++    // carry its patches (e.g. no PyroWave on ARM64), so never offer one.
++    m_CurrentVersionQuad.clear();
++    qDebug() << "Skipping update checks for Pyrovision build" << PV_BUILD_STR;
++#endif
+ }
+ 
+ QVector<int> AutoUpdateChecker::installedWindowsVersion()
+diff --git a/app/main.cpp b/app/main.cpp
+index 565b6319..952d271b 100644
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -525,6 +525,11 @@ int main(int argc, char *argv[])
+ #endif
+     qInstallMessageHandler(qtLogToDiskHandler);
+ 
++    // First line of every log: which build this is (app.pro)
++    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                "Moonlight %s, Pyrovision build %s (source: %s + Pyrovision's patches; build id %s)",
++                VERSION_STR, PV_BUILD_STR, PV_UPSTREAM_STR, PV_BUILD_ID_STR);
++
+ #if defined(Q_OS_LINUX) && defined(HAVE_LIBVA)
+     // Mesa snapshots driver options when its screen is first created, which
+     // may happen in Qt/SDL before VAAPI decoder probing. Request low-latency
+-- 
+2.56.0.windows.4
+

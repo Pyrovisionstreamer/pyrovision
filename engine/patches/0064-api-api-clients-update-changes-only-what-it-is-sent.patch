@@ -1,0 +1,203 @@
+From 776a353b5ccf2574903b284b2700e027d4309c1a Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 14:27:46 +0000
+Subject: [PATCH 64/68] api: /api/clients/update changes only what it is sent
+
+Upstream's handler replaced the whole client record: a request without
+`name` blanked the client's name, and on Linux one without `perm` also took
+all its rights away (measured on the test instance: name "" and perm 0
+after {"uuid", "display_mode"}). Each setting the request doesn't name now
+comes from the stored record (src/pyrovision_client_record.h); a value that
+is sent, empty included, still sets it. A null is refused with a 400 as
+before, except for config_overrides and hdr_profile, where it clears them.
+Windows keeps the commands
+and rights as stored whatever is sent (0059).
+
+Test: test_component_pyrovision_client_record.
+---
+ cmake/compile_definitions/common.cmake       |  1 +
+ src/confighttp.cpp                           | 11 +++-
+ src/pyrovision_client_record.h               | 36 ++++++++++++
+ tests/CMakeLists.txt                         |  2 +
+ tests/unit/test_pyrovision_client_record.cpp | 59 ++++++++++++++++++++
+ 5 files changed, 106 insertions(+), 3 deletions(-)
+ create mode 100644 src/pyrovision_client_record.h
+ create mode 100644 tests/unit/test_pyrovision_client_record.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 26a1614..3839ca5 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -135,6 +135,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_control_wake.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_client_record.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_control_key.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_quiet_host.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_output_mode.h"
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 818e24c..b35944a 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -48,6 +48,7 @@
+ #include "config.h"
+ #include "update.h"
+ #include "confighttp.h"
++#include "pyrovision_client_record.h"
+ #include "pyrovision_control_key.h"
+ #include "crypto.h"
+ #include "file_handler.h"
+@@ -863,13 +864,17 @@ namespace confighttp {
+         return;
+       }
+ 
+-#ifdef _WIN32
+-      // Pyrovision: a client's commands and rights stay as they are: what they allow runs as the engine
+       {
+         const auto clients = nvhttp::get_all_clients();
+         const auto stored = std::find_if(clients.begin(), clients.end(), [&uuid](const auto &client) {
+           return client.value("uuid", "") == uuid;
+         });
++        // Pyrovision: what isn't sent stays as it is (upstream blanked the name and took the rights)
++        if (stored != clients.end()) {
++          pyrovision_client_record::keep_unsent(input_tree, *stored);
++        }
++#ifdef _WIN32
++        // Pyrovision: a client's commands and rights stay as they are: what they allow runs as the engine
+         for (const auto *field : pyrovision_control_key::client_fields_kept) {
+           if (stored != clients.end() && stored->contains(field)) {
+             input_tree[field] = (*stored)[field];
+@@ -877,8 +882,8 @@ namespace confighttp {
+             input_tree.erase(field);
+           }
+         }
+-      }
+ #endif
++      }
+       std::string name = input_tree.value("name", "");
+       std::string display_mode = input_tree.value("display_mode", "");
+       std::string output_name_override = input_tree.value("output_name_override", "");
+diff --git a/src/pyrovision_client_record.h b/src/pyrovision_client_record.h
+new file mode 100644
+index 0000000..937c8fb
+--- /dev/null
++++ b/src/pyrovision_client_record.h
+@@ -0,0 +1,36 @@
++/**
++ * @file src/pyrovision_client_record.h
++ * @brief `POST /api/clients/update` changes only what it is sent. Upstream's handler replaced the
++ *        whole record: a request without `name` blanked the client's name, and one without `perm`
++ *        took all its rights away (Linux; Windows keeps the rights, 0059).
++ */
++#pragma once
++
++#include <array>
++#include <string_view>
++
++#include <nlohmann/json.hpp>
++
++namespace pyrovision_client_record {
++  /** What `/api/clients/list` shows that isn't the client's settings. */
++  inline constexpr std::array<std::string_view, 3> not_settings {"uuid", "connected", "last_seen"};
++
++  /**
++   * Fill each setting `request` doesn't name from the client's `stored` record (its
++   * `/api/clients/list` entry). What is sent stays as sent (a null: see `updateClient`).
++   */
++  inline void keep_unsent(nlohmann::json &request, const nlohmann::json &stored) {
++    if (!request.is_object() || !stored.is_object()) {
++      return;
++    }
++    for (const auto &[field, value] : stored.items()) {
++      bool setting = true;
++      for (const auto name : not_settings) {
++        setting = setting && field != name;
++      }
++      if (setting && !request.contains(field)) {
++        request[field] = value;
++      }
++    }
++  }
++}  // namespace pyrovision_client_record
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1d872cd..519ed9c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -912,6 +912,8 @@ sunshine_register_component(NAME test_component_pyrovision_gpu_memory TEST_SOURC
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_gpu_memory.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_admission_wait TEST_SOURCE unit/test_pyrovision_admission_wait.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_control_key TEST_SOURCE unit/test_pyrovision_control_key.cpp)
++sunshine_register_component(NAME test_component_pyrovision_client_record TEST_SOURCE unit/test_pyrovision_client_record.cpp
++    LINK_LIBRARIES nlohmann_json::nlohmann_json)
+ sunshine_register_component(NAME test_component_pyrovision_quiet_host TEST_SOURCE unit/test_pyrovision_quiet_host.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/config_lutris.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json
+diff --git a/tests/unit/test_pyrovision_client_record.cpp b/tests/unit/test_pyrovision_client_record.cpp
+new file mode 100644
+index 0000000..5397b2e
+--- /dev/null
++++ b/tests/unit/test_pyrovision_client_record.cpp
+@@ -0,0 +1,59 @@
++/**
++ * @file tests/unit/test_pyrovision_client_record.cpp
++ * @brief `POST /api/clients/update` changes only what it is sent.
++ */
++#include "src/pyrovision_client_record.h"
++
++#include <gtest/gtest.h>
++
++namespace record = pyrovision_client_record;
++
++namespace {
++  // A client as /api/clients/list shows it
++  nlohmann::json stored() {
++    return {
++      {"uuid", "D611"},
++      {"name", "Living room TV"},
++      {"perm", 117448448},
++      {"display_mode", "1920x1080x60"},
++      {"output_name_override", ""},
++      {"virtual_display_mode", "per_client"},
++      {"enable_legacy_ordering", true},
++      {"connected", true},
++      {"last_seen", 1794147897},
++    };
++  }
++}  // namespace
++
++TEST(PyrovisionClientRecord, AnUnsentNameAndRightsStay) {
++  nlohmann::json request {{"uuid", "D611"}, {"display_mode", ""}};
++  record::keep_unsent(request, stored());
++  EXPECT_EQ(request["name"], "Living room TV");
++  EXPECT_EQ(request["perm"], 117448448);
++  EXPECT_EQ(request["virtual_display_mode"], "per_client");
++  EXPECT_EQ(request["enable_legacy_ordering"], true);
++  // What was sent wins, an empty value included
++  EXPECT_EQ(request["display_mode"], "");
++}
++
++TEST(PyrovisionClientRecord, WhatIsSentChanges) {
++  nlohmann::json request {{"uuid", "D611"}, {"name", "Bedroom"}, {"perm", 0}, {"config_overrides", nullptr}};
++  record::keep_unsent(request, stored());
++  EXPECT_EQ(request["name"], "Bedroom");
++  EXPECT_EQ(request["perm"], 0);
++  EXPECT_TRUE(request["config_overrides"].is_null());
++}
++
++TEST(PyrovisionClientRecord, OnlySettingsAreCopied) {
++  nlohmann::json request {{"uuid", "D611"}};
++  record::keep_unsent(request, stored());
++  EXPECT_FALSE(request.contains("connected"));
++  EXPECT_FALSE(request.contains("last_seen"));
++  EXPECT_EQ(request["uuid"], "D611");
++}
++
++TEST(PyrovisionClientRecord, NoRecordChangesNothing) {
++  nlohmann::json request {{"uuid", "D611"}};
++  record::keep_unsent(request, nlohmann::json::array());
++  EXPECT_EQ(request, (nlohmann::json {{"uuid", "D611"}}));
++}
+-- 
+2.56.0
+

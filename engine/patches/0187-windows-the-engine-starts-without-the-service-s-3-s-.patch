@@ -1,0 +1,316 @@
+From 362c3ea49c35aa7b5766199cc80442c0cb820b0f Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 17:18:14 +0000
+Subject: [PATCH] windows: the engine starts without the service's 3 s wait and
+ builds without a tray
+
+Pyrovision (patch 0187; README row 0187).
+
+The service (tools/sunshinesvc.cpp) waited 3 s on its stop event before
+every launch of the engine: upstream's poll cadence since its first service
+(Sunshine 0140989f, 2021) while Windows has no console session yet or the
+token or job can't be made. The wait stood before the first launch and before
+every relaunch, so each service start (boot, install or update) and each
+restart the engine is asked for cost 3 s. The Pyrovision Host's Restart
+engine on Windows is such a request: POST /api/restart, after which
+platf::restart() exits and the service starts the engine again (the Host
+stops and starts the service only when the API doesn't answer). Now the first
+launch and the relaunch after a requested restart don't wait.
+
+platf::restart() on Windows exits with an exit code of its own
+(restart_exit_code, 0x50565254) when the service started the engine
+(SUNSHINE_LAUNCHED_BY_SERVICE set) and no shutdown is already under way. 0
+is also a sign-out's WM_ENDSESSION and a config that can't be applied: those,
+a pass that launched nothing (no session, token, job or process), a console
+session change and a crash keep the 3 s. Run from a console, a restart still
+exits 0. One edge stays: a restart requested before a sign-out's
+WM_ENDSESSION keeps its code (exit_sunshine keeps the first non-zero code),
+so that relaunch comes at once into the ending session; the console session
+change that follows stops it, and that pass waits 3 s. Only the service
+reads the engine's exit code. Vibepollo's crash-loop guard (30 s after 3
+exits within a minute of their starts, af5d6745) is unchanged. The policy is
+src/pyrovision_service_relaunch.h, without Windows types.
+
+The tray: engine/scripts/build-windows.sh now passes
+-D SUNSHINE_ENABLE_TRAY=OFF, as the Linux build does (one tray icon, the
+Host's). The option only left tray_windows.c out: constants.cmake sets
+SUNSHINE_TRAY 1 everywhere and only linux.cmake set it to 0, so the tray's
+calls would have stayed compiled with nothing to link them to. windows.cmake
+now sets SUNSHINE_TRAY 0 when the option is off, as linux.cmake does, and the
+MSI ships the tray's icons (assets\images\pyrovision*.ico) only from a build
+with the tray. The product icon in Add/Remove Programs is read from the
+source tree and is not affected. With the tray compiled out the engine's own
+GitHub release check can't run on Windows either, as on Linux: main.cpp
+schedules it (at start and every update_check_interval_seconds, 0 by default
+in Pyrovision) inside the tray guard, update::on_stream_started is called
+only there, and the tray's "Check for Update" (which ignored the 0) is gone.
+The Host does updates.
+
+Tests: test_component_pyrovision_service_relaunch (the first launch and a
+requested restart don't wait; exit code 0, a crash, an unreadable exit code,
+no session and a session change wait 3 s; the restart code survives an int).
+Not compiled on Windows here: the VM builds it.
+
+---
+ cmake/compile_definitions/windows.cmake       |  6 ++
+ cmake/packaging/common.cmake                  |  5 +-
+ src/platform/windows/misc.cpp                 | 14 ++++-
+ src/pyrovision_service_relaunch.h             | 62 +++++++++++++++++++
+ tests/CMakeLists.txt                          |  2 +
+ .../unit/test_pyrovision_service_relaunch.cpp | 45 ++++++++++++++
+ tools/sunshinesvc.cpp                         | 15 ++++-
+ 7 files changed, 143 insertions(+), 6 deletions(-)
+ create mode 100644 src/pyrovision_service_relaunch.h
+ create mode 100644 tests/unit/test_pyrovision_service_relaunch.cpp
+
+diff --git a/cmake/compile_definitions/windows.cmake b/cmake/compile_definitions/windows.cmake
+index deae3f2..397360d 100644
+--- a/cmake/compile_definitions/windows.cmake
++++ b/cmake/compile_definitions/windows.cmake
+@@ -352,6 +352,12 @@ list(PREPEND PLATFORM_LIBRARIES
+ if(SUNSHINE_ENABLE_TRAY)
+     list(APPEND PLATFORM_TARGET_FILES
+             "${CMAKE_SOURCE_DIR}/third-party/tray/src/tray_windows.c")
++else()
++    # Pyrovision: built without the tray, no tray code at all, as on Linux (constants.cmake
++    # sets SUNSHINE_TRAY 1 for every platform; without this the tray's calls stay compiled
++    # with nothing to link them to)
++    set(SUNSHINE_TRAY 0)
++    message(STATUS "Tray icon disabled")
+ endif()
+ 
+ # PyroWave host encoder: D3D11 colour conversion into the Vulkan encoder. Without
+diff --git a/cmake/packaging/common.cmake b/cmake/packaging/common.cmake
+index 955687e..b6e03f0 100644
+--- a/cmake/packaging/common.cmake
++++ b/cmake/packaging/common.cmake
+@@ -34,8 +34,9 @@ foreach(asset ${ALL_ASSETS})  # Copy assets to build directory, excluding browse
+             DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/assets")
+ endforeach()
+ 
+-# Pyrovision: there's no website. The tray's icons are all that's used from its folder.
+-if(WIN32)
++# Pyrovision: there's no website. The tray's icons are all that's used from its folder, and
++# only a build with the tray ships them.
++if(WIN32 AND SUNSHINE_TRAY)
+     install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/common/assets/web/public/images/"
+             DESTINATION "${SUNSHINE_ASSETS_DIR}/images"
+             COMPONENT assets
+diff --git a/src/platform/windows/misc.cpp b/src/platform/windows/misc.cpp
+index 95c4a95..cd58a96 100644
+--- a/src/platform/windows/misc.cpp
++++ b/src/platform/windows/misc.cpp
+@@ -66,6 +66,8 @@
+ #include "src/logging.h"
+ #include "src/platform/common.h"
+ #include "src/process.h"
++#include "src/platform/windows/service_constants.h"
++#include "src/pyrovision_service_relaunch.h"
+ #include "src/utility.h"
+ #include "udp_send_retry.h"
+ #include "utf_utils.h"
+@@ -1828,7 +1830,17 @@ namespace platf {
+     }
+ 
+     // We use an async exit call here because we can't block the HTTP thread or we'll hang shutdown.
+-    lifetime::exit_sunshine(0, true);
++    // Pyrovision: started by the service, an exit code of its own, so the service starts the
++    // engine again at once (it waits 3 s after any other exit). Not when a shutdown is already
++    // under way (a sign-out's WM_ENDSESSION exits 0 first, and exit_sunshine keeps the first
++    // non-zero code): that exit keeps its 3 s. Run from a console, the code stays 0.
++    const bool launched_by_service =
++      GetEnvironmentVariableW(platf::service_launch::launched_by_service_env_var, nullptr, 0) != 0;
++    const bool shutdown_under_way = mail::man && mail::man->event<bool>(mail::shutdown)->peek();
++    lifetime::exit_sunshine(
++      launched_by_service && !shutdown_under_way ? static_cast<int>(pyrovision_service_relaunch::restart_exit_code) : 0,
++      true
++    );
+   }
+ 
+   int set_env(const std::string &name, const std::string &value) {
+diff --git a/src/pyrovision_service_relaunch.h b/src/pyrovision_service_relaunch.h
+new file mode 100644
+index 0000000..47d3ea9
+--- /dev/null
++++ b/src/pyrovision_service_relaunch.h
+@@ -0,0 +1,62 @@
++/**
++ * @file src/pyrovision_service_relaunch.h
++ * @brief Pyrovision: how long the Windows service (tools/sunshinesvc.cpp) waits before it starts
++ *        the engine.
++ *
++ * Upstream's service loop waited 3 s before every launch: the poll cadence it has used since
++ * 2021 while Windows has no console session yet (boot) or the token or job can't be made. It also stood
++ * before the first launch and before every relaunch, so each service start and each restart the
++ * engine asks for cost 3 s; the Pyrovision Host's Restart engine on Windows is such a request
++ * (POST /api/restart; it stops and starts the service only when the API doesn't answer). Now the
++ * first launch and the relaunch after a requested restart (platf::restart() exits with
++ * restart_exit_code when the service started the engine) start at once. A pass that launched
++ * nothing, a console session change and any other exit (a crash; 0 from a sign-out's
++ * WM_ENDSESSION or a config that can't be applied) keep the 3 s. One edge: a restart requested
++ * before a sign-out's WM_ENDSESSION arrives keeps its code (exit_sunshine keeps the first
++ * non-zero one), so that relaunch comes at once into the ending session (the engine runs on the
++ * service's own token, so nothing refuses it there); the console session change that follows
++ * stops it, and that pass waits 3 s as before. The crash-loop guard in the
++ * service (30 s after 3 exits within a minute of their starts) is separate and unchanged.
++ *
++ * No Windows types here, so the Linux tests compile it too.
++ */
++#pragma once
++
++#include <cstdint>
++
++namespace pyrovision_service_relaunch {
++  /// Upstream's wait between passes (milliseconds)
++  inline constexpr std::uint32_t retry_delay_ms = 3000;
++
++  /// The engine's exit code when it exits to be started again (platf::restart() on Windows):
++  /// "PVRT", positive as an int, and no Windows error or NTSTATUS code
++  inline constexpr std::uint32_t restart_exit_code = 0x50565254;
++
++  /// How the service's previous pass ended
++  enum class previous_pass_e {
++    none,  ///< the service has just started
++    launch_failed,  ///< no console session, token, job or process: nothing was launched
++    session_changed,  ///< the service stopped the engine for a console session change
++    restart_requested,  ///< the engine exited by itself with restart_exit_code
++    other_exit,  ///< the engine exited by itself otherwise, or its exit code couldn't be read
++  };
++
++  /// The pass that ends with the engine exiting by itself
++  constexpr previous_pass_e after_engine_exit(const bool exit_code_read, const std::uint32_t exit_code) {
++    return exit_code_read && exit_code == restart_exit_code ? previous_pass_e::restart_requested : previous_pass_e::other_exit;
++  }
++
++  /// Milliseconds to wait before the next launch
++  constexpr std::uint32_t launch_delay_ms(const previous_pass_e previous) {
++    switch (previous) {
++      case previous_pass_e::none:
++      case previous_pass_e::restart_requested:
++        return 0;
++      case previous_pass_e::launch_failed:
++      case previous_pass_e::session_changed:
++      case previous_pass_e::other_exit:
++        break;
++    }
++    return retry_delay_ms;
++  }
++}  // namespace pyrovision_service_relaunch
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index e23427e..3bacbae 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -892,6 +892,8 @@ if(NOT WIN32)
+         TEST_SOURCE unit/platform/windows/test_service_startup.cpp
+         INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/support/windows_service_api")
+ endif()
++# The Windows service's wait before it starts the engine (a header without Windows types)
++sunshine_register_component(NAME test_component_pyrovision_service_relaunch TEST_SOURCE unit/test_pyrovision_service_relaunch.cpp)
+ sunshine_register_component(NAME test_component_entry_metadata TEST_SOURCE unit/test_entry_handler.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/entry_metadata.cpp")
+ sunshine_register_component(NAME test_component_http_pairing_policy TEST_SOURCE unit/test_http_pairing.cpp
+diff --git a/tests/unit/test_pyrovision_service_relaunch.cpp b/tests/unit/test_pyrovision_service_relaunch.cpp
+new file mode 100644
+index 0000000..500ac79
+--- /dev/null
++++ b/tests/unit/test_pyrovision_service_relaunch.cpp
+@@ -0,0 +1,45 @@
++/**
++ * @file tests/unit/test_pyrovision_service_relaunch.cpp
++ * @brief The Windows service's wait before it starts the engine.
++ */
++#include <gtest/gtest.h>
++#include <src/pyrovision_service_relaunch.h>
++
++#include <climits>
++
++namespace {
++  namespace relaunch = pyrovision_service_relaunch;
++  using relaunch::previous_pass_e;
++}  // namespace
++
++TEST(PyrovisionServiceRelaunch, TheFirstLaunchDoesNotWait) {
++  EXPECT_EQ(relaunch::launch_delay_ms(previous_pass_e::none), 0u);
++}
++
++TEST(PyrovisionServiceRelaunch, ARequestedRestartDoesNotWait) {
++  // platf::restart() exits with restart_exit_code and lets the service start the engine again
++  EXPECT_EQ(relaunch::after_engine_exit(true, relaunch::restart_exit_code), previous_pass_e::restart_requested);
++  EXPECT_EQ(relaunch::launch_delay_ms(relaunch::after_engine_exit(true, relaunch::restart_exit_code)), 0u);
++  // It passes through lifetime::exit_sunshine's int and main's return unchanged
++  EXPECT_LE(relaunch::restart_exit_code, static_cast<std::uint32_t>(INT_MAX));
++  EXPECT_NE(relaunch::restart_exit_code, 0u);
++}
++
++TEST(PyrovisionServiceRelaunch, AnyOtherExitWaitsAsBefore) {
++  // A sign-out's WM_ENDSESSION and a config that can't be applied exit 0; then an access
++  // violation, an ordinary error, an unknown command, ERROR_SHUTDOWN_IN_PROGRESS
++  for (const std::uint32_t code : {0u, 0xC0000005u, 1u, 7u, 1115u}) {
++    EXPECT_EQ(relaunch::after_engine_exit(true, code), previous_pass_e::other_exit) << code;
++    EXPECT_EQ(relaunch::launch_delay_ms(relaunch::after_engine_exit(true, code)), 3000u) << code;
++  }
++  // An exit code that couldn't be read is never taken for a restart
++  EXPECT_EQ(relaunch::after_engine_exit(false, relaunch::restart_exit_code), previous_pass_e::other_exit);
++  EXPECT_EQ(relaunch::launch_delay_ms(relaunch::after_engine_exit(false, relaunch::restart_exit_code)), 3000u);
++}
++
++TEST(PyrovisionServiceRelaunch, NoSessionYetPollsEveryThreeSeconds) {
++  // Before logon there's no console session or token: the loop must not spin
++  EXPECT_EQ(relaunch::launch_delay_ms(previous_pass_e::launch_failed), 3000u);
++  EXPECT_EQ(relaunch::launch_delay_ms(previous_pass_e::session_changed), 3000u);
++  EXPECT_EQ(relaunch::retry_delay_ms, 3000u);
++}
+diff --git a/tools/sunshinesvc.cpp b/tools/sunshinesvc.cpp
+index 619cb3d..15a7927 100644
+--- a/tools/sunshinesvc.cpp
++++ b/tools/sunshinesvc.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "src/platform/windows/protected_data_dir.h"
+ #include "src/platform/windows/service_constants.h"
++#include "src/pyrovision_service_relaunch.h"
+ 
+ // PROC_THREAD_ATTRIBUTE_JOB_LIST is currently missing from MinGW headers
+ #ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
+@@ -269,8 +270,13 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
+   DWORD fast_exit_count = 0;
+   ULONGLONG first_fast_exit_tick = 0;
+ 
++  // Pyrovision: the first launch and the one after a requested restart don't wait; a pass that
++  // launched nothing, a session change and any other exit wait 3 s as before
++  auto previous_pass = pyrovision_service_relaunch::previous_pass_e::none;
++
+   // Loop every 3 seconds until the stop event is set or Sunshine.exe is running
+-  while (WaitForSingleObject(stop_event, 3000) != WAIT_OBJECT_0) {
++  while (WaitForSingleObject(stop_event, pyrovision_service_relaunch::launch_delay_ms(previous_pass)) != WAIT_OBJECT_0) {
++    previous_pass = pyrovision_service_relaunch::previous_pass_e::launch_failed;
+     auto console_session_id = WTSGetActiveConsoleSessionId();
+     if (console_session_id == 0xFFFFFFFF) {
+       // No console session yet
+@@ -312,6 +318,7 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
+             still_running = true;
+             continue;
+           }
++          previous_pass = pyrovision_service_relaunch::previous_pass_e::session_changed;
+           // Fall-through to terminate Sunshine.exe and start it again.
+         case WAIT_OBJECT_0:
+           // The service is shutting down, so try to gracefully terminate Sunshine.exe.
+@@ -344,11 +351,13 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
+             // Sunshine terminated itself.
+             self_exit = true;
+ 
+-            DWORD exit_code;
+-            if (GetExitCodeProcess(process_info.hProcess, &exit_code) && exit_code == ERROR_SHUTDOWN_IN_PROGRESS) {
++            DWORD exit_code = 0;
++            const bool exit_code_read = GetExitCodeProcess(process_info.hProcess, &exit_code) != FALSE;
++            if (exit_code_read && exit_code == ERROR_SHUTDOWN_IN_PROGRESS) {
+               // Sunshine is asking for us to shut down, so gracefully stop ourselves.
+               SetEvent(stop_event);
+             }
++            previous_pass = pyrovision_service_relaunch::after_engine_exit(exit_code_read, exit_code);
+             still_running = false;
+             break;
+           }
+-- 
+2.56.0
+

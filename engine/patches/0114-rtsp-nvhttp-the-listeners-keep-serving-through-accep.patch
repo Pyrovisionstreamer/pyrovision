@@ -1,0 +1,784 @@
+From 40c901662306e2b0620d3bc0453b53f78936d87d Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 14:43:50 +0000
+Subject: [PATCH 114/120] rtsp, nvhttp: the listeners keep serving through
+ accept errors and slow or greedy peers
+
+Pyrovision (src/pyrovision_listener_policy.h):
+- RTSP (48010): a failed accept called clear(), which stopped and joined every
+  session, and never accepted again, so one EMFILE ended every stream and every
+  later start until the engine restarted. Now only the listener's own closing
+  (shutdown) ends it; any other failure is logged (the first in a row, then
+  every power of two) and accepting resumes after 100 ms, doubling to 1.6 s.
+  Streams are left alone.
+- RTSP connections had no deadline (and while an encrypted launch was pending,
+  any peer's connection was taken): one that hasn't sent a whole request within
+  10 s is closed. Moonlight sends at once; a stream's ANNOUNCE response, which
+  waits for the stream to start, isn't under it.
+- nvhttp (47989, 47984) used Simple-Web-Server's defaults: no request size
+  limit. A request larger than 64 KiB on HTTP (serverinfo and the pairing
+  steps; a client certificate in the query is a few KiB) or 4 MiB on HTTPS
+  (which also takes a clipboard text) is refused before it is buffered:
+  Simple-Web-Server answers 413 and stops reading, so a client still sending
+  its body usually sees the connection reset instead of the answer. Each
+  address may hold 32 connections, the port 256 in all; one more is closed
+  before it is read (before its TLS handshake on HTTPS). Both servers'
+  accept() (ours for HTTPS, now a SunshineHTTPServer subclass for HTTP) pause
+  as RTSP does after a failed accept instead of retrying at once, which spun
+  while the process was out of file descriptors.
+- The content timeout stays at 300 s: Simple-Web-Server runs a request's
+  handler under it, and a pairing request waits there for its PIN.
+
+Tests: test_component_pyrovision_listener_policy (the retry pauses and log
+sparseness over a minute, the per-address and per-port caps, connections that
+end freeing their place); test_component_pyrovision_listener_cap (Linux: a
+SunshineHTTPServer on loopback keeps 32 idle connections from one address and
+closes the 33rd, keeps 256 from eight addresses and closes the next).
+
+---
+ cmake/compile_definitions/common.cmake        |   1 +
+ src/nvhttp.cpp                                |  13 +-
+ src/nvhttp_server.h                           | 135 +++++++++++++++-
+ src/pyrovision_listener_policy.h              | 118 ++++++++++++++
+ src/rtsp.cpp                                  |  56 ++++++-
+ tests/CMakeLists.txt                          |   6 +
+ tests/unit/test_pyrovision_listener_cap.cpp   | 145 ++++++++++++++++++
+ .../unit/test_pyrovision_listener_policy.cpp  |  93 +++++++++++
+ 8 files changed, 563 insertions(+), 4 deletions(-)
+ create mode 100644 src/pyrovision_listener_policy.h
+ create mode 100644 tests/unit/test_pyrovision_listener_cap.cpp
+ create mode 100644 tests/unit/test_pyrovision_listener_policy.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 17a5369..d34c9cc 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -111,6 +111,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/tls_client_identity_native.cpp"
+         "${CMAKE_SOURCE_DIR}/src/tls_client_identity_native.h"
+         "${CMAKE_SOURCE_DIR}/src/nvhttp_server.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_listener_policy.h"
+         "${CMAKE_SOURCE_DIR}/src/nvhttp.cpp"
+         "${CMAKE_SOURCE_DIR}/src/nvhttp.h"
+         "${CMAKE_SOURCE_DIR}/src/httpcommon.cpp"
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 1bff183..bc0f722 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -754,7 +754,7 @@ namespace nvhttp {
+   }
+ 
+   using https_server_t = SunshineHTTPSServer;
+-  using http_server_t = SimpleWeb::Server<SimpleWeb::HTTP>;
++  using http_server_t = SunshineHTTPServer;  // Pyrovision: SimpleWeb::Server<HTTP> with listener_guard_t
+ 
+   struct conf_intern_t {
+     std::string servercert;
+@@ -7168,6 +7168,13 @@ namespace nvhttp {
+     https_server.config.reuse_address = true;
+     https_server.config.address = net::get_bind_address(address_family);
+     https_server.config.port = port_https;
++    // Pyrovision: a request larger than this is refused before it is buffered (a 413, which a
++    // client still uploading usually sees as a reset); the content timeout stays at 300 s, which a
++    // pairing request waiting for its PIN runs under (pyrovision_listener_policy.h)
++    https_server.config.max_request_streambuf_size = pyrovision_listener_policy::https_max_request_bytes;
++    https_server.guard.report = [](const std::string &what) {
++      BOOST_LOG(warning) << "nvhttp HTTPS: "sv << what;
++    };
+ 
+     http_server.default_resource["GET"] = not_found<SimpleWeb::HTTP>;
+     http_server.default_resource["POST"] = not_found<SimpleWeb::HTTP>;
+@@ -7184,6 +7191,10 @@ namespace nvhttp {
+     http_server.config.reuse_address = true;
+     http_server.config.address = net::get_bind_address(address_family);
+     http_server.config.port = port_http;
++    http_server.config.max_request_streambuf_size = pyrovision_listener_policy::http_max_request_bytes;  // Pyrovision
++    http_server.guard.report = [](const std::string &what) {
++      BOOST_LOG(warning) << "nvhttp HTTP: "sv << what;
++    };
+ 
+     auto accept_and_run = [&](auto *http_server) {
+       try {
+diff --git a/src/nvhttp_server.h b/src/nvhttp_server.h
+index ad54702..90389af 100644
+--- a/src/nvhttp_server.h
++++ b/src/nvhttp_server.h
+@@ -4,10 +4,83 @@
+  */
+ #pragma once
+ 
++#include <Simple-Web-Server/server_http.hpp>
+ #include <Simple-Web-Server/server_https.hpp>
+ 
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <string>
++
++#include "pyrovision_listener_policy.h"
++
+ namespace nvhttp {
+ 
++  /**
++   * Pyrovision: what the GameStream HTTP and HTTPS listeners share (pyrovision_listener_policy.h):
++   * a pause after a failed accept instead of an immediate retry, and a cap on the connections an
++   * address holds. Used from the server's accept handler only.
++   */
++  class listener_guard_t {
++  public:
++    /// Where the guard says what it did, sparsely (nvhttp.cpp logs it); unset, nothing is said
++    std::function<void(const std::string &)> report;
++
++    /// After a successful accept: whether this connection may be served (false: close it)
++    bool admit(const std::shared_ptr<void> &connection, const boost::asio::ip::tcp::socket::lowest_layer_type &socket) {
++      _failures = 0;
++      boost::system::error_code ec;
++      const auto endpoint = socket.remote_endpoint(ec);
++      if (ec) {
++        return true;  // gone already; Simple-Web-Server's own handling ends it
++      }
++      auto address = endpoint.address();
++      if (address.is_v6() && address.to_v6().is_v4_mapped()) {
++        address = boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, address.to_v6());
++      }
++      const auto address_text = address.to_string();
++      if (_cap.admit(address_text, connection)) {
++        return true;
++      }
++      ++_refused;
++      if (report && pyrovision_listener_policy::log_accept_failure(_refused)) {
++        report("closing a connection from " + address_text + ", one too many for its address or the port (" +
++               std::to_string(_refused) + " closed so far)");
++      }
++      return false;
++    }
++
++    /// The connections @p address holds now (for the tests)
++    std::size_t held(const std::string &address) {
++      return _cap.held(address);
++    }
++
++    /// After a failed accept: run @p accept again after accept_retry_delay
++    void retry(boost::asio::io_context &io_context, const SimpleWeb::error_code &ec, std::function<void()> accept) {
++      ++_failures;
++      const auto delay = pyrovision_listener_policy::accept_retry_delay(_failures);
++      if (report && pyrovision_listener_policy::log_accept_failure(_failures)) {
++        report("couldn't accept a connection: " + ec.message() + " (" + std::to_string(_failures) + " in a row); accepting again in " +
++               std::to_string(delay.count()) + " ms");
++      }
++      if (!_timer) {
++        _timer = std::make_unique<boost::asio::steady_timer>(io_context);
++      }
++      _timer->expires_after(delay);
++      _timer->async_wait([accept = std::move(accept)](const boost::system::error_code &timer_ec) {
++        if (!timer_ec) {
++          accept();
++        }
++      });
++    }
++
++  private:
++    pyrovision_listener_policy::connection_cap_t _cap;
++    std::uint64_t _failures = 0;
++    std::uint64_t _refused = 0;
++    std::unique_ptr<boost::asio::steady_timer> _timer;
++  };
++
+   class SunshineHTTPS: public SimpleWeb::HTTPS {
+   public:
+     SunshineHTTPS(boost::asio::io_context &io_context, boost::asio::ssl::context &ctx):
+@@ -45,6 +118,7 @@ namespace nvhttp {
+ 
+     std::function<bool(std::shared_ptr<Request>, SSL *)> verify;
+     std::function<void(std::shared_ptr<Response>, std::shared_ptr<Request>)> on_verify_failed;
++    listener_guard_t guard;  ///< Pyrovision
+ 
+   protected:
+     boost::asio::ssl::context context;
+@@ -69,13 +143,25 @@ namespace nvhttp {
+           return;
+         }
+ 
+-        if (ec != SimpleWeb::error::operation_aborted) {
++        if (ec && ec != SimpleWeb::error::operation_aborted && acceptor && acceptor->is_open()) {
++          // Pyrovision: pause before accepting again (out of file descriptors, it spun)
++          guard.retry(*io_service, ec, [this]() {
++            if (acceptor && acceptor->is_open()) {
++              this->accept();
++            }
++          });
++        } else if (ec != SimpleWeb::error::operation_aborted) {
+           this->accept();
+         }
+ 
+         auto session = std::make_shared<Session>(config.max_request_streambuf_size, connection);
+ 
+         if (!ec) {
++          // Pyrovision: one connection too many from its address is closed before its handshake
++          if (!guard.admit(connection, connection->socket->lowest_layer())) {
++            return;
++          }
++
+           boost::asio::ip::tcp::no_delay option(true);
+           SimpleWeb::error_code ec;
+           session->connection->socket->lowest_layer().set_option(option, ec);
+@@ -113,4 +199,51 @@ namespace nvhttp {
+     }
+   };
+ 
++  /**
++   * Pyrovision: Simple-Web-Server's plain HTTP server with listener_guard_t: its accept() with a
++   * pause after a failed accept and the per-address connection cap.
++   */
++  class SunshineHTTPServer: public SimpleWeb::Server<SimpleWeb::HTTP> {
++  public:
++    listener_guard_t guard;
++
++  protected:
++    void accept() override {
++      auto connection = create_connection(*io_service);
++
++      acceptor->async_accept(*connection->socket, [this, connection](const SimpleWeb::error_code &ec) {
++        auto lock = connection->handler_runner->continue_lock();
++        if (!lock) {
++          return;
++        }
++
++        if (ec && ec != SimpleWeb::error::operation_aborted && acceptor && acceptor->is_open()) {
++          guard.retry(*io_service, ec, [this]() {
++            if (acceptor && acceptor->is_open()) {
++              this->accept();
++            }
++          });
++        } else if (ec != SimpleWeb::error::operation_aborted) {
++          this->accept();
++        }
++
++        auto session = std::make_shared<Session>(config.max_request_streambuf_size, connection);
++
++        if (!ec) {
++          if (!guard.admit(connection, connection->socket->lowest_layer())) {
++            return;
++          }
++
++          boost::asio::ip::tcp::no_delay option(true);
++          SimpleWeb::error_code ec;
++          session->connection->socket->set_option(option, ec);
++
++          this->read(session);
++        } else if (this->on_error) {
++          this->on_error(session->request, ec);
++        }
++      });
++    }
++  };
++
+ }  // namespace nvhttp
+diff --git a/src/pyrovision_listener_policy.h b/src/pyrovision_listener_policy.h
+new file mode 100644
+index 0000000..04f5add
+--- /dev/null
++++ b/src/pyrovision_listener_policy.h
+@@ -0,0 +1,118 @@
++/**
++ * @file src/pyrovision_listener_policy.h
++ * @brief Pyrovision: the GameStream listeners (RTSP 48010, HTTP 47989, HTTPS 47984) keep serving
++ *        through accept errors, and slow or greedy peers on the network can't use them up.
++ *
++ * - **Accept errors.** RTSP stopped every stream and never accepted again after one failed
++ *   accept; Simple-Web-Server's accept loops (nvhttp) retried at once, so while the process was
++ *   out of file descriptors (EMFILE) they spun. A failed accept is now logged, sparsely, and the
++ *   listener waits accept_retry_delay before it accepts again; streams are left alone.
++ * - **RTSP deadline.** An RTSP connection that hasn't sent a whole request within
++ *   rtsp_request_deadline is closed (it had no limit; while an encrypted launch was pending, any
++ *   peer's connection was held open).
++ * - **nvhttp limits.** A request (headers or body) larger than its port's limit is refused before
++ *   it is buffered: Simple-Web-Server answers 413 and stops reading, so a client still sending its
++ *   body usually sees the connection reset instead of the answer. Each address may hold
++ *   max_connections_per_address connections at once (max_connections in all): one past that is
++ *   closed at once.
++ */
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++namespace pyrovision_listener_policy {
++  using namespace std::chrono_literals;
++
++  /// How long a listener waits after its consecutive_failures-th failed accept (1 for the
++  /// first): 100 ms, doubling to 1.6 s
++  inline std::chrono::milliseconds accept_retry_delay(const std::uint64_t consecutive_failures) {
++    const auto doublings = std::min<std::uint64_t>(consecutive_failures > 0 ? consecutive_failures - 1 : 0, 4);
++    return 100ms * (1 << doublings);
++  }
++
++  /// Log the first failure in a row and then every power of two
++  inline bool log_accept_failure(const std::uint64_t consecutive_failures) {
++    return consecutive_failures > 0 && (consecutive_failures & (consecutive_failures - 1)) == 0;
++  }
++
++  /// An RTSP connection has this long to send its request (Moonlight sends at once)
++  inline constexpr std::chrono::seconds rtsp_request_deadline {10};
++
++  /// The plain HTTP port (serverinfo and the pairing steps; a client certificate is the largest
++  /// thing in a query, a few KiB of hex)
++  inline constexpr std::size_t http_max_request_bytes = 64 * 1024;
++  /// The HTTPS port also takes a clipboard text body
++  inline constexpr std::size_t https_max_request_bytes = 4 * 1024 * 1024;
++
++  /// A Moonlight client holds a few connections (polls, box art); a pairing request is held open
++  /// until its PIN is entered
++  inline constexpr std::size_t max_connections_per_address = 32;
++  /// Within a 1024 open-file limit with room for the streams
++  inline constexpr std::size_t max_connections = 256;
++
++  /**
++   * The connections a listener holds, by peer address. admit() is called for each accepted
++   * connection with something that lives exactly as long as it (Simple-Web-Server's Connection);
++   * the ones that have gone are forgotten as it goes. Thread-safe.
++   */
++  class connection_cap_t {
++  public:
++    connection_cap_t(std::size_t per_address = max_connections_per_address, std::size_t total = max_connections):
++        _per_address {per_address},
++        _total {total} {
++    }
++
++    /// True when @p connection from @p address may be served; false when it is one too many
++    bool admit(const std::string &address, const std::weak_ptr<void> &connection) {
++      std::lock_guard lock {_mutex};
++      std::size_t live = 0;
++      for (auto it = _connections.begin(); it != _connections.end();) {
++        auto &held = it->second;
++        std::erase_if(held, [](const std::weak_ptr<void> &c) {
++          return c.expired();
++        });
++        if (held.empty()) {
++          it = _connections.erase(it);
++        } else {
++          live += held.size();
++          ++it;
++        }
++      }
++      auto &held = _connections[address];
++      if (held.size() >= _per_address || live >= _total) {
++        if (held.empty()) {
++          _connections.erase(address);
++        }
++        return false;
++      }
++      held.push_back(connection);
++      return true;
++    }
++
++    /// Connections held now from @p address (for the tests)
++    std::size_t held(const std::string &address) {
++      std::lock_guard lock {_mutex};
++      const auto it = _connections.find(address);
++      if (it == _connections.end()) {
++        return 0;
++      }
++      return static_cast<std::size_t>(std::count_if(it->second.begin(), it->second.end(), [](const std::weak_ptr<void> &c) {
++        return !c.expired();
++      }));
++    }
++
++  private:
++    std::size_t _per_address;
++    std::size_t _total;
++    std::mutex _mutex;
++    std::unordered_map<std::string, std::vector<std::weak_ptr<void>>> _connections;
++  };
++}  // namespace pyrovision_listener_policy
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index 4ca2376..e781268 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -45,6 +45,7 @@ extern "C" {
+ #include "pyrowave_bandwidth.h"
+ #include "pyrovision_decoder_nudge.h"
+ #include "pyrovision_link_pacing.h"
++#include "pyrovision_listener_policy.h"
+ #if defined(_WIN32)
+   #include "platform/windows/misc.h"
+ #elif defined(__linux__)
+@@ -255,7 +256,27 @@ namespace rtsp_stream {
+   public:
+     socket_t(boost::asio::io_context &io_context, std::function<void(std::shared_ptr<socket_t>, msg_t &&)> &&handle_data_fn):
+         handle_data_fn {std::move(handle_data_fn)},
+-        sock {io_context} {
++        sock {io_context},
++        deadline {io_context} {
++    }
++
++    /**
++     * @brief Pyrovision: close the connection if no whole request has arrived by
++     * pyrovision_listener_policy::rtsp_request_deadline (handle_data cancels it).
++     */
++    void arm_deadline() {
++      deadline.expires_after(pyrovision_listener_policy::rtsp_request_deadline);
++      deadline.async_wait([weak = weak_from_this()](const boost::system::error_code &ec) {
++        if (ec) {
++          return;  // cancelled: the request arrived, or the connection went
++        }
++        if (const auto socket = weak.lock()) {
++          BOOST_LOG(debug) << "RTSP: no request within "sv << pyrovision_listener_policy::rtsp_request_deadline.count()
++                           << " s; closing the connection"sv;
++          boost::system::error_code close_ec;
++          socket->sock.close(close_ec);
++        }
++      });
+     }
+ 
+     /**
+@@ -731,12 +752,14 @@ namespace rtsp_stream {
+     }
+ 
+     void handle_data(msg_t &&req) {
++      deadline.cancel();  // Pyrovision: the request is whole
+       handle_data_fn(shared_from_this(), std::move(req));
+     }
+ 
+     std::function<void(std::shared_ptr<socket_t>, msg_t &&)> handle_data_fn;
+ 
+     tcp::socket sock;
++    boost::asio::steady_timer deadline;  ///< Pyrovision: arm_deadline()
+ 
+     std::array<char, 2048> msg_buf;
+ 
+@@ -811,13 +834,38 @@ namespace rtsp_stream {
+     }
+ 
+     void handle_accept(const boost::system::error_code &ec) {
+-      if (ec) {
++      if (ec && (ec == boost::asio::error::operation_aborted || stopping.load(std::memory_order_acquire) || !acceptor.is_open())) {
+         BOOST_LOG(error) << "Couldn't accept incoming connections: "sv << ec.message();
+ 
+         // Stop server
+         clear();
+         return;
+       }
++      if (ec) {
++        // Pyrovision: any other failure (out of file descriptors, a connection reset before it
++        // was accepted) leaves the streams and the listener alone: accept again after a pause
++        // (pyrovision_listener_policy.h)
++        ++accept_failures;
++        const auto delay = pyrovision_listener_policy::accept_retry_delay(accept_failures);
++        if (pyrovision_listener_policy::log_accept_failure(accept_failures)) {
++          BOOST_LOG(error) << "Couldn't accept an RTSP connection: "sv << ec.message() << " ("sv << accept_failures
++                           << " in a row); accepting again in "sv << delay.count() << " ms"sv;
++        }
++        accept_retry_timer.expires_after(delay);
++        accept_retry_timer.async_wait([this](const boost::system::error_code &timer_ec) {
++          if (timer_ec || stopping.load(std::memory_order_acquire) || !acceptor.is_open()) {
++            return;
++          }
++          next_socket = std::make_shared<socket_t>(io_context, [this](std::shared_ptr<socket_t> socket, msg_t &&msg) {
++            handle_msg(std::move(socket), std::move(msg));
++          });
++          acceptor.async_accept(next_socket->sock, [this](const auto &ec) {
++            handle_accept(ec);
++          });
++        });
++        return;
++      }
++      accept_failures = 0;
+ 
+       auto socket = std::move(next_socket);
+       boost::system::error_code remote_ec;
+@@ -834,6 +882,7 @@ namespace rtsp_stream {
+         socket->reserve_encrypted_candidate = [this](const std::shared_ptr<launch_session_t> &candidate) {
+           return reserve_encrypted_launch_session(candidate);
+         };
++        socket->arm_deadline();
+         socket->read();
+       } else {
+         // This can happen due to normal things like port scanning, so let's not make these visible by default
+@@ -1799,6 +1848,9 @@ namespace rtsp_stream {
+     std::atomic_bool stopping {false};
+ 
+     std::shared_ptr<socket_t> next_socket;
++    // Pyrovision: failed accepts in a row, and the pause before the next one (handle_accept)
++    std::uint64_t accept_failures = 0;
++    boost::asio::steady_timer accept_retry_timer {io_context};
+   };
+ 
+   rtsp_server_t server {};
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 55a0c79..48ccd7d 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -912,6 +912,12 @@ if(UNIX AND NOT APPLE)
+ endif()
+ sunshine_register_component(NAME test_component_pyrovision_cancel_scope TEST_SOURCE unit/test_pyrovision_cancel_scope.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_cancel_scope.cpp")
++sunshine_register_component(NAME test_component_pyrovision_listener_policy TEST_SOURCE unit/test_pyrovision_listener_policy.cpp)
++# Loopback sockets from 127.0.0.2 to .9: Linux
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    sunshine_register_component(NAME test_component_pyrovision_listener_cap TEST_SOURCE unit/test_pyrovision_listener_cap.cpp
++        LINK_LIBRARIES sunshine_test_simple_web_headers ${SUNSHINE_TEST_SOCKET_LIBRARIES})
++endif()
+ sunshine_register_component(NAME test_component_pyrovision_decoder_nudge TEST_SOURCE unit/test_pyrovision_decoder_nudge.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_decoder_nudge.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_gpu_memory TEST_SOURCE unit/test_pyrovision_gpu_memory.cpp
+diff --git a/tests/unit/test_pyrovision_listener_cap.cpp b/tests/unit/test_pyrovision_listener_cap.cpp
+new file mode 100644
+index 0000000..3957aa1
+--- /dev/null
++++ b/tests/unit/test_pyrovision_listener_cap.cpp
+@@ -0,0 +1,145 @@
++/**
++ * @file tests/unit/test_pyrovision_listener_cap.cpp
++ * @brief The plain GameStream HTTP listener (SunshineHTTPServer) holds exactly 32 connections
++ *        per address and 256 in all: the next one is closed before it is read.
++ */
++#include "../tests_common.h"
++
++#include "src/nvhttp_server.h"
++
++#include <boost/asio.hpp>
++#include <chrono>
++#include <future>
++#include <memory>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace {
++  using boost::asio::ip::tcp;
++  namespace policy = pyrovision_listener_policy;
++
++  class listener_t {
++  public:
++    listener_t() {
++      server.config.address = "127.0.0.1";
++      server.config.port = 0;
++      server.config.timeout_request = 120;  // idle connections stay open for the test
++      std::promise<unsigned short> bound;
++      auto port = bound.get_future();
++      thread = std::thread([this, &bound]() {
++        server.start([&bound](unsigned short p) {
++          bound.set_value(p);
++        });
++      });
++      this->port = port.get();
++    }
++
++    ~listener_t() {
++      server.stop();
++      thread.join();
++    }
++
++    nvhttp::SunshineHTTPServer server;
++    std::thread thread;
++    unsigned short port = 0;
++  };
++
++  /// An idle connection from @p source
++  std::unique_ptr<tcp::socket> connect(boost::asio::io_context &io, const std::string &source, unsigned short port) {
++    auto socket = std::make_unique<tcp::socket>(io);
++    socket->open(tcp::v4());
++    socket->bind({boost::asio::ip::make_address(source), 0});
++    socket->connect({boost::asio::ip::make_address("127.0.0.1"), port});
++    socket->non_blocking(true);
++    return socket;
++  }
++
++  /// Whether the listener has closed @p socket (an end of file or a reset; idle: would block)
++  bool closed(tcp::socket &socket) {
++    char byte;
++    boost::system::error_code ec;
++    socket.read_some(boost::asio::buffer(&byte, 1), ec);
++    return ec != boost::asio::error::would_block;
++  }
++
++  /// The indexes of the closed sockets
++  std::vector<std::size_t> closed_sockets(std::vector<std::unique_ptr<tcp::socket>> &sockets) {
++    std::vector<std::size_t> result;
++    for (std::size_t i = 0; i < sockets.size(); ++i) {
++      if (closed(*sockets[i])) {
++        result.push_back(i);
++      }
++    }
++    return result;
++  }
++
++  /// Polls @p condition until it holds, for up to 2 s
++  template<class Condition>
++  bool eventually(Condition condition) {
++    for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2); !condition();) {
++      if (std::chrono::steady_clock::now() > deadline) {
++        return false;
++      }
++      std::this_thread::sleep_for(std::chrono::milliseconds(5));
++    }
++    return true;
++  }
++}  // namespace
++
++TEST(PyrovisionListenerCap, AnAddressHoldsExactlyThirtyTwo) {
++  listener_t listener;
++  auto &guard = listener.server.guard;
++  boost::asio::io_context io;
++  std::vector<std::unique_ptr<tcp::socket>> sockets;
++  for (std::size_t i = 0; i < policy::max_connections_per_address + 1; ++i) {
++    sockets.push_back(connect(io, "127.0.0.1", listener.port));
++  }
++  // Every connection accepted: the 32 first held, the 33rd closed. Nothing changes after that.
++  ASSERT_TRUE(eventually([&] {
++    return guard.held("127.0.0.1") == policy::max_connections_per_address && closed(*sockets.back());
++  }));
++  EXPECT_EQ(closed_sockets(sockets), (std::vector<std::size_t> {policy::max_connections_per_address}));
++
++  // One that ends frees its place for the next, once the listener has seen it end
++  sockets.front()->close();
++  sockets.erase(sockets.begin());
++  sockets.pop_back();
++  ASSERT_TRUE(eventually([&] {
++    return guard.held("127.0.0.1") == policy::max_connections_per_address - 1;
++  }));
++  sockets.push_back(connect(io, "127.0.0.1", listener.port));
++  ASSERT_TRUE(eventually([&] {
++    return guard.held("127.0.0.1") == policy::max_connections_per_address;
++  }));
++  EXPECT_EQ(closed_sockets(sockets), std::vector<std::size_t> {});
++}
++
++TEST(PyrovisionListenerCap, ThePortHoldsExactlyTwoHundredFiftySix) {
++  listener_t listener;
++  auto &guard = listener.server.guard;
++  boost::asio::io_context io;
++  std::vector<std::unique_ptr<tcp::socket>> sockets;
++  const auto addresses = policy::max_connections / policy::max_connections_per_address;
++  const auto address = [](std::size_t a) {
++    return "127.0.0." + std::to_string(a + 2);
++  };
++  for (std::size_t a = 0; a < addresses; ++a) {
++    for (std::size_t i = 0; i < policy::max_connections_per_address; ++i) {
++      sockets.push_back(connect(io, address(a), listener.port));
++    }
++  }
++  ASSERT_EQ(sockets.size(), policy::max_connections);
++  // A new address, but the port is full
++  sockets.push_back(connect(io, address(addresses), listener.port));
++  ASSERT_TRUE(eventually([&] {
++    for (std::size_t a = 0; a < addresses; ++a) {
++      if (guard.held(address(a)) != policy::max_connections_per_address) {
++        return false;
++      }
++    }
++    return closed(*sockets.back());
++  }));
++  EXPECT_EQ(guard.held(address(addresses)), 0u);
++  EXPECT_EQ(closed_sockets(sockets), (std::vector<std::size_t> {policy::max_connections}));
++}
+diff --git a/tests/unit/test_pyrovision_listener_policy.cpp b/tests/unit/test_pyrovision_listener_policy.cpp
+new file mode 100644
+index 0000000..2b48ee1
+--- /dev/null
++++ b/tests/unit/test_pyrovision_listener_policy.cpp
+@@ -0,0 +1,93 @@
++/**
++ * @file tests/unit/test_pyrovision_listener_policy.cpp
++ * @brief The GameStream listeners: the pause after a failed accept, and the connections one
++ *        address may hold.
++ */
++#include "../tests_common.h"
++
++#include "src/pyrovision_listener_policy.h"
++
++#include <chrono>
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++using namespace std::chrono_literals;
++namespace policy = pyrovision_listener_policy;
++
++TEST(PyrovisionListenerPolicy, AFailedAcceptIsRetriedAfterAGrowingPause) {
++  EXPECT_EQ(policy::accept_retry_delay(1), 100ms);
++  EXPECT_EQ(policy::accept_retry_delay(2), 200ms);
++  EXPECT_EQ(policy::accept_retry_delay(3), 400ms);
++  EXPECT_EQ(policy::accept_retry_delay(4), 800ms);
++  EXPECT_EQ(policy::accept_retry_delay(5), 1600ms);
++  EXPECT_EQ(policy::accept_retry_delay(6), 1600ms);
++  EXPECT_EQ(policy::accept_retry_delay(1'000'000), 1600ms);
++  EXPECT_EQ(policy::accept_retry_delay(0), 100ms);
++
++  // A minute without file descriptors: 41 tries and 6 log lines, not a spinning thread
++  std::uint64_t failures = 0;
++  unsigned logged = 0;
++  for (std::chrono::milliseconds elapsed {0}; elapsed < 60s;) {
++    ++failures;
++    logged += policy::log_accept_failure(failures) ? 1 : 0;
++    elapsed += policy::accept_retry_delay(failures);
++  }
++  EXPECT_EQ(failures, 41u);
++  EXPECT_EQ(logged, 6u);
++}
++
++TEST(PyrovisionListenerPolicy, FailuresAreLoggedSparsely) {
++  for (const std::uint64_t n : {1u, 2u, 4u, 64u}) {
++    EXPECT_TRUE(policy::log_accept_failure(n)) << n;
++  }
++  for (const std::uint64_t n : {0u, 3u, 5u, 63u}) {
++    EXPECT_FALSE(policy::log_accept_failure(n)) << n;
++  }
++}
++
++TEST(PyrovisionListenerPolicy, AnAddressHoldsAtMostItsShare) {
++  policy::connection_cap_t cap {3, 100};
++  std::vector<std::shared_ptr<int>> held;
++  for (int i = 0; i < 3; ++i) {
++    held.push_back(std::make_shared<int>(i));
++    EXPECT_TRUE(cap.admit("192.168.1.50", held.back())) << i;
++  }
++  auto fourth = std::make_shared<int>(4);
++  EXPECT_FALSE(cap.admit("192.168.1.50", fourth));
++  EXPECT_EQ(cap.held("192.168.1.50"), 3u);
++
++  // Another device on the network is not held back by it
++  auto tv = std::make_shared<int>(5);
++  EXPECT_TRUE(cap.admit("192.168.1.60", tv));
++
++  // A connection that has gone frees its place
++  held.pop_back();
++  EXPECT_EQ(cap.held("192.168.1.50"), 2u);
++  EXPECT_TRUE(cap.admit("192.168.1.50", fourth));
++  EXPECT_FALSE(cap.admit("192.168.1.50", std::make_shared<int>(6)));
++}
++
++TEST(PyrovisionListenerPolicy, ThePortHoldsAtMostItsTotal) {
++  policy::connection_cap_t cap {10, 4};
++  std::vector<std::shared_ptr<int>> held;
++  for (int i = 0; i < 4; ++i) {
++    held.push_back(std::make_shared<int>(i));
++    EXPECT_TRUE(cap.admit("10.0.0." + std::to_string(i), held.back())) << i;
++  }
++  EXPECT_FALSE(cap.admit("10.0.0.9", std::make_shared<int>(9)));
++  EXPECT_EQ(cap.held("10.0.0.9"), 0u);
++  held.clear();
++  auto kept = std::make_shared<int>(10);
++  EXPECT_TRUE(cap.admit("10.0.0.9", kept));
++  EXPECT_EQ(cap.held("10.0.0.9"), 1u);
++}
++
++TEST(PyrovisionListenerPolicy, TheShippedLimits) {
++  EXPECT_EQ(policy::max_connections_per_address, 32u);
++  EXPECT_EQ(policy::max_connections, 256u);
++  EXPECT_EQ(policy::http_max_request_bytes, 64u * 1024);
++  EXPECT_EQ(policy::https_max_request_bytes, 4u * 1024 * 1024);
++  EXPECT_EQ(policy::rtsp_request_deadline, 10s);
++}
+-- 
+2.56.0
+

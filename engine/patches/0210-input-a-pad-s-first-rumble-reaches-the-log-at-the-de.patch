@@ -1,0 +1,220 @@
+From b141ba4f081c0d5d4d0549e21c55a73f8d9360dc Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 17:20:26 +0000
+Subject: [PATCH] input: a pad's first rumble reaches the log at the
+ default level
+
+Upstream logs each rumble the engine sends to a client only at verbose
+("Rumble: ", "Rumble triggers: "), so an engine at the default level (or at
+debug, as on the 2026-11-25 Windows pad test) could not show whether a game's
+rumble ever reached the stream. send_feedback_msg now also logs, at info, a
+pad's first rumble that moves a motor in each session ("First rumble for
+gamepad N in this stream: low ..., high ..."), and its first trigger rumble
+the same way. Rumble that moves no motor (a stop) is not logged. The verbose
+lines are unchanged.
+
+On Windows, the virtual gamepad's feedback loop dropped a report that
+decode_rumble_rgb does not take (a type it does not decode, such as a raw
+output report, or a size it does not expect) without a word. It logs the
+first one per controller at info, with the report's type and size, in words
+that do not call it a lost rumble, and drops it as before; a controller made
+again logs again.
+
+Test: regression_rumble_log (source checks: neither function can run in a
+unit test). The Windows lines (vhf_gamepad.cpp) are not built on Linux.
+
+---
+ src/platform/windows/vhf_gamepad.cpp     | 12 ++++
+ src/stream.cpp                           | 22 +++++++
+ tests/CMakeLists.txt                     |  3 +
+ tests/unit/test_pyrovision_rumble_log.py | 80 ++++++++++++++++++++++++
+ 4 files changed, 117 insertions(+)
+ create mode 100644 tests/unit/test_pyrovision_rumble_log.py
+
+diff --git a/src/platform/windows/vhf_gamepad.cpp b/src/platform/windows/vhf_gamepad.cpp
+index e6cc58e..8e746a3 100644
+--- a/src/platform/windows/vhf_gamepad.cpp
++++ b/src/platform/windows/vhf_gamepad.cpp
+@@ -84,6 +84,8 @@ namespace platf {
+       // Only the feedback thread touches these.
+       bool have_feedback {};
+       vhf_gamepad::rumble_rgb_t last_feedback {};
++      // Pyrovision: a feedback report decode_rumble_rgb does not take has been logged
++      bool unread_feedback_logged {};
+ 
+       void reset() {
+         active = false;
+@@ -95,6 +97,7 @@ namespace platf {
+         submit_failed.store(false, std::memory_order_relaxed);
+         have_feedback = false;
+         last_feedback = {};
++        unread_feedback_logged = false;
+       }
+     };
+   }  // namespace
+@@ -352,6 +355,15 @@ namespace platf {
+ 
+         vhf_gamepad::rumble_rgb_t feedback {};
+         if (!vhf_gamepad::decode_rumble_rgb(event, feedback)) {
++          // Pyrovision: a report decode_rumble_rgb does not take (a type it does not decode, such as
++          // a raw output report, or a size it does not expect) was dropped without a trace; the
++          // first one per controller is logged
++          if (!slots[nr].unread_feedback_logged) {
++            slots[nr].unread_feedback_logged = true;
++            BOOST_LOG(info) << "VHF gamepad "sv << nr << " sent a feedback report the engine does not use (type "sv
++                            << static_cast<unsigned>(event.type) << ", "sv << event.payload_size
++                            << " bytes: a type it does not decode or a size it does not expect); later ones are not logged"sv;
++          }
+           continue;
+         }
+ 
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 7ca99fd..e967b2c 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -791,6 +791,10 @@ namespace stream {
+ 
+       platf::feedback_queue_t feedback_queue;
+       std::array<haptics_gain_t, platf::MAX_GAMEPADS> haptics_gains;
++      // Pyrovision: the pads whose first rumble (and first trigger rumble) this session has
++      // already reached the log at info (send_feedback_msg)
++      std::array<bool, platf::MAX_GAMEPADS> rumble_logged {};
++      std::array<bool, platf::MAX_GAMEPADS> rumble_triggers_logged {};
+       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;
+     } control;
+ 
+@@ -1949,6 +1953,16 @@ namespace stream {
+       plaintext.highfreq = util::endian::little(data.highfreq);
+ 
+       BOOST_LOG(verbose) << "Rumble: "sv << msg.id << " :: "sv << util::hex(data.lowfreq).to_string_view() << " :: "sv << util::hex(data.highfreq).to_string_view();
++      // Pyrovision: the line above is verbose, so a log at the default level could not show
++      // whether a game's rumble ever left the engine. A pad's first rumble that moves a motor
++      // reaches the log at info, once per session.
++      if ((data.lowfreq || data.highfreq) && msg.id < session->control.rumble_logged.size() &&
++          !session->control.rumble_logged[msg.id]) {
++        session->control.rumble_logged[msg.id] = true;
++        BOOST_LOG(info) << "First rumble for gamepad "sv << msg.id << " in this stream: low "sv
++                        << util::hex(data.lowfreq).to_string_view() << ", high "sv
++                        << util::hex(data.highfreq).to_string_view();
++      }
+       std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
+         encrypted_payload;
+ 
+@@ -1965,6 +1979,14 @@ namespace stream {
+       plaintext.right = util::endian::little(data.right_trigger);
+ 
+       BOOST_LOG(verbose) << "Rumble triggers: "sv << msg.id << " :: "sv << util::hex(data.left_trigger).to_string_view() << " :: "sv << util::hex(data.right_trigger).to_string_view();
++      // Pyrovision: as for rumble above, a pad's first trigger rumble reaches the log at info
++      if ((data.left_trigger || data.right_trigger) && msg.id < session->control.rumble_triggers_logged.size() &&
++          !session->control.rumble_triggers_logged[msg.id]) {
++        session->control.rumble_triggers_logged[msg.id] = true;
++        BOOST_LOG(info) << "First trigger rumble for gamepad "sv << msg.id << " in this stream: left "sv
++                        << util::hex(data.left_trigger).to_string_view() << ", right "sv
++                        << util::hex(data.right_trigger).to_string_view();
++      }
+       std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
+         encrypted_payload;
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 037a05e..5e1a394 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1525,6 +1525,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision (0208, 0209): clipboard contents and a file transfer request's bytes never reach the log
+     add_test(NAME regression_clipboard_log
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_clipboard_log.py")
++    # Pyrovision (0210): a pad's first rumble reaches the log at the default level
++    add_test(NAME regression_rumble_log
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_rumble_log.py")
+     # Pyrovision (0191): inputtino's keyboard repeat thread parked, the keyboard made once per engine
+     add_test(NAME regression_keyboard_repeat_parked
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_keyboard_repeat_parked.py")
+diff --git a/tests/unit/test_pyrovision_rumble_log.py b/tests/unit/test_pyrovision_rumble_log.py
+new file mode 100644
+index 0000000..1cbe95f
+--- /dev/null
++++ b/tests/unit/test_pyrovision_rumble_log.py
+@@ -0,0 +1,80 @@
++#!/usr/bin/env python3
++"""Pyrovision (0210): a pad's first rumble reaches the log at the default level.
++
++Upstream logs each rumble the engine sends to a client only at verbose ("Rumble: ", "Rumble
++triggers: "), and the Windows virtual gamepad's feedback loop drops a report decode_rumble_rgb
++does not take (a type it does not decode or a size it does not expect) without a word. A log at
++the default level could not show whether a game's rumble ever reached the stream. Source checks (send_feedback_msg needs a session and the feedback loop needs
++the Windows driver, so neither runs in a unit test):
++- send_feedback_msg logs a pad's first rumble that moves a motor at info, once per session (and
++  the first trigger rumble the same way); the verbose lines stay as they were.
++- The feedback loop logs the first report it does not use per controller at info, and a controller
++  made again starts over.
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++stream = read("src/stream.cpp")
++control = body(stream, "platf::feedback_queue_t feedback_queue;", "} control;")
++for latch in ("rumble_logged", "rumble_triggers_logged"):
++    check(f"std::array<bool, platf::MAX_GAMEPADS> {latch} {{}};" in control,
++          f"stream.cpp: the session's control holds {latch}, one flag a pad, all clear at the start")
++
++send = body(stream, "int send_feedback_msg(session_t *session, platf::gamepad_feedback_msg_t &msg) {",
++            "} else if (msg.type == platf::gamepad_feedback_e::set_motion_event_state) {")
++rumble = body(send, "} else if (msg.type == platf::gamepad_feedback_e::rumble) {",
++              "} else if (msg.type == platf::gamepad_feedback_e::rumble_triggers) {")
++triggers = send[send.find("} else if (msg.type == platf::gamepad_feedback_e::rumble_triggers) {"):] \
++    if "} else if (msg.type == platf::gamepad_feedback_e::rumble_triggers) {" in send else ""
++for name, branch, values, latch, text in (
++    ("rumble", rumble, ("data.lowfreq", "data.highfreq"), "rumble_logged", "First rumble for gamepad "),
++    ("trigger rumble", triggers, ("data.left_trigger", "data.right_trigger"), "rumble_triggers_logged",
++     "First trigger rumble for gamepad "),
++):
++    guard = f"if (({values[0]} || {values[1]}) && msg.id < session->control.{latch}.size() &&\n" \
++            f"          !session->control.{latch}[msg.id]) {{"
++    first = body(branch, guard, "}\n")
++    check(first != "", f"stream.cpp: the {name} branch logs only a pad's first {name} that moves a motor")
++    check(f"session->control.{latch}[msg.id] = true;" in first and
++          f'BOOST_LOG(info) << "{text}"sv << msg.id' in first and first.count("BOOST_LOG") == 1,
++          f"stream.cpp: that first {name} is logged once, at info, with the pad's number")
++    check(branch.find(guard) > branch.find("BOOST_LOG(verbose)") >= 0,
++          f"stream.cpp: the {name} branch keeps upstream's verbose line, before the info one")
++check('BOOST_LOG(verbose) << "Rumble: "sv << msg.id << " :: "sv' in rumble and
++      'BOOST_LOG(verbose) << "Rumble triggers: "sv << msg.id << " :: "sv' in triggers,
++      "stream.cpp: upstream's verbose lines keep their text (the Windows test kit looks for it)")
++
++vhf = read("src/platform/windows/vhf_gamepad.cpp")
++reset = body(vhf, "void reset() {", "}\n")
++check("unread_feedback_logged = false;" in reset, "vhf_gamepad.cpp: a slot made again logs an unread report again")
++loop = body(vhf, "void vhf_gamepad_t::impl_t::feedback_loop() {", "vhf_gamepad_t::vhf_gamepad_t():")
++unread = body(loop, "if (!vhf_gamepad::decode_rumble_rgb(event, feedback)) {", "raise_feedback(nr, feedback);")
++check("if (!slots[nr].unread_feedback_logged) {" in unread and "slots[nr].unread_feedback_logged = true;" in unread and
++      unread.count("BOOST_LOG(info)") == 1 and "sent a feedback report the engine does not use (type " in unread and
++      unread.count("BOOST_LOG") == 1 and "continue;" in unread,
++      "vhf_gamepad.cpp: the first report decode_rumble_rgb does not take is logged at info, once a slot, and dropped as before")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+-- 
+2.56.0
+

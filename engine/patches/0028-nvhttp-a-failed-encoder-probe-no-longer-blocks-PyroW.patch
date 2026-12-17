@@ -1,0 +1,227 @@
+From ee878cddfb9b1ac734613f766c5a0d3a6e62f8df Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 22:04:17 +0000
+Subject: [PATCH 28/29] nvhttp: a failed encoder probe no longer blocks
+ PyroWave
+
+Pyrovision (research/vram/2026-10-24-vram-startup-research.md section 4). /launch and
+/resume answered 503 for every codec when video::probe_encoders() failed, PyroWave included,
+although PyroWave uses neither NVENC nor CUDA: an engine started while a game held the GPU's
+memory refused PyroWave clients ("PyroWave failed the same way", latency-measurement.md 8.4).
+Four things stood in the way, all on the probe's failure path:
+
+- probe_encoders() returned before probing PyroWave, and its restore guard put the previous
+  PyroWave mode back. A failed probe (no encoder validated, explicit NVENC failed, or the GPU
+  memory check skipped NVENC, patch 0027) now probes PyroWave on the capture adapter (unless
+  the memory check says its 128x128 probe cannot fit either) and keeps the result.
+- update_probe_cache(false) dropped the advertised capabilities, and
+  advertised_encoder_capabilities() answered {} without a successful probe, so /serverinfo
+  advertised H.264 only (ServerCodecModeSupport 0x1) and RTSP refused PyroWave (400). The
+  failed probe's capabilities (PyroWave only) are kept for its key and advertised:
+  0x7800001 with the probe failed and PyroWave working, as before H.264 always and no HEVC.
+- /launch and /resume: with PyroWave available a failed probe no longer refuses the launch
+  (logged: "Encoder probe failed, but PyroWave is available: launching; an H.264/HEVC/AV1
+  stream ends when it starts"). Without it, as before: 503, or 507 when the probe failed for
+  graphics memory (0027).
+- capture() needed a validated encoder and the capture thread took its memory type from it
+  (a null dereference without one). PyroWave sessions run without one; the capture thread
+  then uses the configured encoder's type (wlr DMA-BUF capture for nvenc).
+
+An H.264/HEVC/AV1 session after a failed probe ends at stream start: with the memory
+termination 0x8007000E when the probe failed for memory (0027), otherwise as before (no
+termination; the client reports -1).
+
+Tested on the test instance (PYROVISION_TEST_OOM=probe_retain:* and probe_generic:*, and
+PYROVISION_TEST_VRAM_FREE_MB=150, which skips the NVENC probe): /serverinfo 0x7800001, a
+PyroWave 1080p60 client streamed 465 frames in 8 s, an HEVC client got 0x8007000E (memory) or
+-1 (generic failure).
+---
+ src/nvhttp.cpp | 11 +++++++++
+ src/video.cpp  | 61 ++++++++++++++++++++++++++++++++++++++------------
+ 2 files changed, 58 insertions(+), 14 deletions(-)
+
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index f221b77..a0752e0 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -5360,6 +5360,13 @@ namespace nvhttp {
+       bool encoder_probe_failed = video::probe_encoders();
+ #endif
+ 
++      // Pyrovision: PyroWave needs no NVENC. With PyroWave available a failed probe doesn't refuse
++      // the launch; an H.264/HEVC/AV1 session then ends when it starts (with the memory
++      // termination when the probe failed for memory).
++      if (encoder_probe_failed && !is_input_only && video::active_pyrowave_mode.load() >= 2) {
++        BOOST_LOG(warning) << "Encoder probe failed, but PyroWave is available: launching; an H.264/HEVC/AV1 stream ends when it starts"sv;
++        encoder_probe_failed = false;
++      }
+       if (encoder_probe_failed && !is_input_only && video::last_encoder_probe_failed_out_of_memory()) {
+         put_probe_out_of_memory(tree, *launch_session, false);
+         return;
+@@ -6092,6 +6099,10 @@ namespace nvhttp {
+       bool encoder_probe_failed = video::probe_encoders();
+ #endif
+ 
++      if (encoder_probe_failed && !launch_session->input_only && video::active_pyrowave_mode.load() >= 2) {
++        BOOST_LOG(warning) << "Encoder probe failed, but PyroWave is available: resuming; an H.264/HEVC/AV1 stream ends when it starts"sv;
++        encoder_probe_failed = false;
++      }
+       if (encoder_probe_failed && !launch_session->input_only && video::last_encoder_probe_failed_out_of_memory()) {
+         put_probe_out_of_memory(tree, *launch_session, true);
+         return;
+diff --git a/src/video.cpp b/src/video.cpp
+index 3614a62..9e1929f 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -431,6 +431,9 @@ namespace video {
+       bool oom_tainted = false;
+       /// Pyrovision: the last probe failed, and an out-of-memory was the cause
+       bool failure_out_of_memory = false;
++      /// Pyrovision: what a failed probe could still offer (PyroWave, which needs no NVENC),
++      /// for failure_cache_key
++      advertised_encoder_capabilities_t failed_capabilities;
+       std::chrono::steady_clock::time_point failed_at {};
+     };
+ 
+@@ -863,6 +866,7 @@ namespace video {
+         state.oom_tainted = false;
+         state.failure_out_of_memory = false;
+         state.failed_at = std::chrono::steady_clock::now();
++        state.failed_capabilities = advertised_capabilities;
+ 
+         // Track failures, but never permanently lock out future probes.
+         if (state.failure_cache_key && *state.failure_cache_key == key) {
+@@ -2775,12 +2779,14 @@ namespace video {
+       auto &state = encoder_probe_cache_state();
+       std::lock_guard<std::mutex> lock(state.mutex);
+       const bool successful = state.valid && state.cache_key && *state.cache_key == key;
++      // Pyrovision: a failed probe still advertises PyroWave when it passed (0028)
++      const bool failed_here = !successful && state.failure_cache_key && *state.failure_cache_key == key;
+       return encoder_probe_status_t {
+         .attempted = state.attempted_cache_key && *state.attempted_cache_key == key,
+         .successful = successful,
+-        .advertised_capabilities = successful ?
+-                                     state.advertised_capabilities :
+-                                     advertised_encoder_capabilities_t {},
++        .advertised_capabilities = successful ? state.advertised_capabilities :
++                                   failed_here ? state.failed_capabilities :
++                                                 advertised_encoder_capabilities_t {},
+       };
+     }
+   }  // namespace
+@@ -2915,7 +2921,8 @@ namespace video {
+     }
+     if (!probe_status.successful) {
+       log_probe_cache_miss(current_key);
+-      return {};
++      // Pyrovision: PyroWave when the failed probe found it working, else nothing
++      return probe_status.advertised_capabilities;
+     }
+     return probe_status.advertised_capabilities;
+   }
+@@ -7023,7 +7030,8 @@ namespace video {
+   ) {
+     // Snapshot the encoder pointer to avoid races with concurrent probe_encoders() calls
+     auto *encoder = chosen_encoder;
+-    if (!encoder) {
++    // Pyrovision: PyroWave needs no validated encoder (a failed NVENC probe still serves it)
++    if (!encoder && config.videoFormat != 3) {
+       BOOST_LOG(error) << "No encoder available for capture"sv;
+       // Pyrovision: the probe found none because a game holds the GPU's memory
+       if (last_encoder_probe_failed_out_of_memory()) {
+@@ -7036,8 +7044,8 @@ namespace video {
+ 
+     idr_events->raise(true);
+     // PyroWave sessions always run on the async path (see encode_run_pyrowave).
+-    if ((encoder->flags & PARALLEL_ENCODING) || config.capture_source != capture_source_e::active_output ||
+-        config.videoFormat == 3) {
++    if (config.videoFormat == 3 || (encoder->flags & PARALLEL_ENCODING) ||
++        config.capture_source != capture_source_e::active_output) {
+       capture_async(std::move(mail), config, channel_data);
+     } else {
+       safe::signal_t join_event;
+@@ -7652,6 +7660,25 @@ namespace video {
+       }
+       mark_probe_out_of_memory(probe_succeeded);
+     });
++    // Pyrovision: PyroWave uses neither NVENC nor CUDA, only the capture adapter. A probe whose
++    // encoder validation failed still probes it, so PyroWave clients are still advertised
++    // (/serverinfo), accepted at RTSP and launched; H.264/HEVC/AV1 sessions then end when they
++    // start (with the memory termination when the failure was for memory).
++    std::optional<int> failed_probe_pyrowave_mode;
++    auto fail_probe = [&]() {
++      int pyrowave_mode = 1;
++      const pyrovision_gpu_memory::stream_t pyrowave_probe {pyrovision_gpu_memory::codec_e::pyrowave, 128, 128, false, false, false};
++      if (const auto verdict = pyrovision_vram::check(pyrowave_probe, "PyroWave probe"sv); !verdict || !verdict->refuse) {
++        pyrowave_mode = probe_pyrowave(required_adapter);
++      }
++      failed_probe_pyrowave_mode = pyrowave_mode;
++      active_pyrowave_mode = pyrowave_mode;
++      update_probe_cache(cache_key, false, false, false, false, false, false, advertised_encoder_capabilities_t {.pyrowave_mode = pyrowave_mode});
++      if (pyrowave_mode >= 2) {
++        BOOST_LOG(warning) << "No video encoder passed validation, but PyroWave did: PyroWave clients can still stream"sv;
++      }
++      return -1;
++    };
+ #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
+     // Native or FFmpeg NVENC selected (as shipped): don't build CUDA contexts and encoders that
+     // clearly cannot fit; a failed context retain can poison the process (CUDA_ERROR_ALREADY_ACQUIRED)
+@@ -7666,8 +7693,7 @@ namespace video {
+       };
+       if (const auto verdict = pyrovision_vram::check(probe_stream, "encoder probe"sv); verdict && verdict->refuse) {
+         probe_gated_for_memory = true;
+-        update_probe_cache(cache_key, false, false, false, false, false, false);
+-        return -1;
++        return fail_probe();
+       }
+     }
+ #endif
+@@ -7681,7 +7707,7 @@ namespace video {
+     auto restore_previous_probe_state = util::fail_guard([&]() {
+       active_hevc_mode = previous_active_hevc_mode;
+       active_av1_mode = previous_active_av1_mode;
+-      active_pyrowave_mode = previous_active_pyrowave_mode;
++      active_pyrowave_mode = failed_probe_pyrowave_mode ? *failed_probe_pyrowave_mode : previous_active_pyrowave_mode;
+       last_encoder_probe_supported_ref_frames_invalidation = previous_last_ref_frames_invalidation;
+       last_encoder_probe_supported_yuv444_for_codec = previous_last_yuv444_for_codec;
+     });
+@@ -7773,8 +7799,7 @@ namespace video {
+           BOOST_LOG(error) << "Native NVENC was explicitly selected; refusing automatic fallback to legacy FFmpeg NVENC or another encoder"sv;
+           // Pyrovision: record the failure (and so whether it was for graphics memory) as the
+           // other failure paths do
+-          update_probe_cache(cache_key, false, false, false, false, false, false);
+-          return -1;
++          return fail_probe();
+         }
+ #endif
+ #ifdef _WIN32
+@@ -7853,8 +7878,7 @@ namespace video {
+       } else {
+         BOOST_LOG(fatal) << "Please check the GPU driver and configured encoder."sv;
+       }
+-      update_probe_cache(cache_key, false, false, false, false, false, false);
+-      return -1;
++      return fail_probe();
+     }
+ 
+     BOOST_LOG(info);
+@@ -8119,7 +8143,16 @@ namespace video {
+ #endif
+ 
+   int start_capture_async(capture_thread_async_ctx_t &capture_thread_ctx) {
++    // Pyrovision: the capture thread needs only an encoder's capture memory type. With none
++    // validated (a PyroWave stream after a failed NVENC probe) it takes the configured one's.
+     capture_thread_ctx.encoder_p = chosen_encoder;
++    if (!capture_thread_ctx.encoder_p) {
++      const auto configured = std::find_if(encoders.begin(), encoders.end(), [](const encoder_t *e) {
++        return e->name == config::video.encoder;
++      });
++      capture_thread_ctx.encoder_p = configured != encoders.end() ? *configured : encoders.front();
++      BOOST_LOG(info) << "No validated video encoder; capturing for PyroWave as ["sv << capture_thread_ctx.encoder_p->name << "] would"sv;
++    }
+     capture_thread_ctx.reinit_event.reset();
+ 
+     capture_thread_ctx.capture_ctx_queue = std::make_shared<safe::queue_t<capture_ctx_t>>(30);
+-- 
+2.56.0
+

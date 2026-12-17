@@ -1,0 +1,389 @@
+#!/bin/bash
+# The container's entrypoint (engine/packaging/container/Containerfile).
+#   pyrovision-container [run]         copy the default config in once, wait for X, run the
+#                                      engine; with a mounted Host (below), run both: the
+#                                      engine's exit ends the container, the Host's does not
+#                                      (it restarts 1 s after its first exit, doubling to 60 s;
+#                                      back to 1 s once it stayed up 60 s)
+#   pyrovision-container status        is the engine's API answering, its apps, the Host's status
+#   pyrovision-container pin PIN [NAME]
+#                                      pair a Moonlight client showing PIN (docker exec), through
+#                                      the loopback-only API and the key the engine writes beside
+#                                      its config at each start
+#   pyrovision-container pair ...      the Host's `pyrovision-headless pair ...` (approve the code
+#                                      a Pyrovision TV shows)
+#
+# Environment:
+#   PYROVISION_ENGINE_PORT     the engine's first port (default 47989), e.g. 48989 beside
+#                              Sunshine. Passed on the command line, which overrides
+#                              engine.conf (also on re-read) without changing it.
+#   PYROVISION_HEADLESS_BIN    the Host (default /opt/pyrovision-host/pyrovision-headless), not in
+#                              the image: mount it read-only. If executable, `run` starts `serve`
+#                              beside the engine; anything else (such as the folder Docker makes
+#                              for a missing -v source) is logged and the engine runs alone.
+#   PYROVISION_SCREEN          the Host's screen size, WxH[@rate] (docs/design/headless-host.md).
+#                              Unset: `run` tries xrandr once (see screen_env).
+#   PYROVISION_ENGINE_BIN      the engine (default /usr/bin/pyrovision-engine)
+#   PYROVISION_X_DIR, PYROVISION_X_WAIT
+#                              tests: the X socket folder (/tmp/.X11-unix), seconds to wait (120)
+#   PYROVISION_HOST_RETRY, PYROVISION_HOST_RETRY_MAX, PYROVISION_HOST_STEADY
+#                              tests: the Host's first restart delay, cap and reset uptime
+set -euo pipefail
+
+conf_dir="${CONFIGURATION_DIRECTORY:?}/pyrovision/engine"
+conf="$conf_dir/engine.conf"
+control="$conf_dir/pyrovision-control.json"
+host_dir="$CONFIGURATION_DIRECTORY/pyrovision/host"
+default_conf=${PYROVISION_DEFAULT_CONF:-/usr/share/pyrovision/container/engine.conf}
+engine_bin=${PYROVISION_ENGINE_BIN:-/usr/bin/pyrovision-engine}
+headless_bin=${PYROVISION_HEADLESS_BIN:-/opt/pyrovision-host/pyrovision-headless}
+x_dir=${PYROVISION_X_DIR:-/tmp/.X11-unix}
+x_wait=${PYROVISION_X_WAIT:-120}
+
+say() { echo "pyrovision-container: $*"; }
+die() { echo "pyrovision-container: $*" >&2; exit 1; }
+
+# The Host keeps config, state and socket in the config volume (HACK-3 in the headless plan) and
+# reads the engine's key from the control file. Every subcommand sets this, so `docker exec ...
+# pair` finds the socket `run` made.
+host_env() {
+  export PYROVISION_CONFIG="$host_dir/host.json" \
+    XDG_STATE_HOME="$host_dir/state" \
+    PYROVISION_HOST_SOCKET="$host_dir/run/host.sock" \
+    PYROVISION_ENGINE_CONTROL="$control"
+}
+
+# `port=N` when PYROVISION_ENGINE_PORT is set
+engine_args=()
+engine_port() {
+  local port=${PYROVISION_ENGINE_PORT:-}
+  [[ -z $port ]] && return 0
+  # The engine's own bounds (config.cpp: 1024 + 5 up to 65535 - 21)
+  if [[ ! $port =~ ^[0-9]{4,5}$ ]] || ((10#$port < 1029 || 10#$port > 65514)); then
+    echo "pyrovision-container: PYROVISION_ENGINE_PORT is '$port', not a port from 1029 to 65514" >&2
+    exit 2
+  fi
+  engine_args=("port=$((10#$port))")
+}
+
+# Does X listen on socket $1? curl exit 7 is "could not connect" (a stale file)
+x_up() {
+  [[ -S $1 ]] || return 1
+  local rc=0
+  curl --silent --max-time 2 --output /dev/null --unix-socket "$1" http://x/ || rc=$?
+  ((rc != 7))
+}
+
+run() {
+  engine_port
+  if [[ ! -e $conf ]]; then
+    mkdir -p "$conf_dir"
+    cp "$default_conf" "$conf"
+  fi
+  # X may start after this container (steam-headless starts Xorg from supervisord): wait up to
+  # 120 s, then start the engine anyway.
+  local display=${DISPLAY:-} n x_ok=0
+  if [[ $display =~ ^:([0-9]+)(\.[0-9]+)?$ ]]; then
+    local socket="$x_dir/X${BASH_REMATCH[1]}"
+    for ((n = 0; n < x_wait; n++)); do
+      # Trust the answer that ends the wait: a second look can fail with X up, and the Host
+      # would then start without the screen's size
+      x_up "$socket" && { x_ok=1; break; }
+      ((n == 0)) && say "waiting for the X server's socket $socket"
+      read -rt 1 <> <(:) || true
+    done
+    # One last look after the whole wait (the only look when the wait is 0 s)
+    if ((!x_ok)) && x_up "$socket"; then x_ok=1; fi
+    if ((!x_ok)); then
+      echo "pyrovision-container: no X server on $socket after $x_wait s; starting anyway" >&2
+    fi
+  else
+    echo "pyrovision-container: DISPLAY is '${display}', not a local display such as :55" >&2
+  fi
+  ((${#engine_args[@]})) && say "engine ports from ${engine_args[0]#port=} (PYROVISION_ENGINE_PORT)"
+  # No Host: the engine runs alone with no config argument, like the package's service, and reads
+  # $CONFIGURATION_DIRECTORY/pyrovision/engine/engine.conf.
+  if [[ ! -f $headless_bin || ! -x $headless_bin ]]; then
+    if [[ -d $headless_bin ]]; then
+      say "$headless_bin is a folder, not the Host program; running the engine alone"
+    elif [[ -e $headless_bin || -L $headless_bin ]]; then
+      say "$headless_bin is not an executable file; running the engine alone"
+    fi
+    exec "$engine_bin" "${engine_args[@]}"
+  fi
+  screen_env "$x_ok"
+  supervise
+}
+
+# PYROVISION_SCREEN for the Host: the size the engine captures. With output_name unset the engine
+# streams RandR's first output, connected or not (upstream x11grab.cpp and video.cpp's
+# refresh_displays at the pinned commit; no patch changes this for X11): its CRTC size, or the
+# whole screen without a CRTC. xrandr's order is not relied on: the size is taken only when
+# exactly one output is active (has a CRTC) and it equals the whole screen, so both cases agree.
+# Otherwise it stays unset and the TV's tile shows no size. Never fails the start.
+screen_env() {
+  local x_ok=$1 value why
+  if [[ -n ${PYROVISION_SCREEN:-} ]]; then
+    say "screen size for the Host: $PYROVISION_SCREEN (PYROVISION_SCREEN as given)"
+    return 0
+  fi
+  unset PYROVISION_SCREEN
+  if ((!x_ok)); then
+    why="no X server answered"
+  elif ! command -v xrandr >/dev/null 2>&1; then
+    why="no xrandr in the image"
+  elif conf_sets_output; then
+    why="engine.conf sets output_name"
+  elif value=$(x_screen); then
+    export PYROVISION_SCREEN=$value
+    say "screen size for the Host: $value (xrandr)"
+    return 0
+  else
+    why=$value
+  fi
+  say "screen size not read ($why); the TV shows none. Set PYROVISION_SCREEN=WxH[@rate] to give it"
+  return 0
+}
+
+# Does engine.conf name an output? Then the engine's choice isn't the first output
+conf_sets_output() {
+  local line
+  [[ -r $conf ]] || return 1
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*output_name[[:space:]]*= ]] && return 0
+  done <"$conf"
+  return 1
+}
+
+# Prints WxH[@rate] from `xrandr --current`, or the reason it can't (status 1)
+x_screen() {
+  local out line root='' cur=-1 geo=() rates=() w h rate
+  if ! out=$(timeout 10 xrandr --current 2>/dev/null); then
+    echo "xrandr failed"
+    return 1
+  fi
+  while IFS= read -r line; do
+    if [[ $line =~ ^Screen\ [0-9]+:.*[[:space:]]current[[:space:]]+([0-9]+)[[:space:]]+x[[:space:]]+([0-9]+) ]]; then
+      [[ -z $root ]] && root="${BASH_REMATCH[1]}x${BASH_REMATCH[2]}"
+    elif [[ $line =~ ^[^[:space:]]+[[:space:]]+(connected|disconnected|unknown\ connection)([[:space:]]|$) ]]; then
+      cur=-1
+      if [[ $line =~ [[:space:]]([0-9]+)x([0-9]+)\+-?[0-9]+\+-?[0-9]+([[:space:]]|$) ]]; then
+        geo+=("${BASH_REMATCH[1]}x${BASH_REMATCH[2]}")
+        cur=$((${#geo[@]} - 1))
+        rates[cur]=''
+      fi
+    elif ((cur >= 0)) && [[ -z ${rates[cur]} ]] && [[ $line =~ ^[[:space:]].*[[:space:]]([0-9]+(\.[0-9]+)?)\* ]]; then
+      # The current mode's rate, marked * in the active output's mode list
+      rates[cur]=${BASH_REMATCH[1]}
+    fi
+  done <<<"$out"
+  if ((${#geo[@]} != 1)); then
+    echo "${#geo[@]} active outputs, not one"
+    return 1
+  fi
+  if [[ -z $root || ${geo[0]} != "$root" ]]; then
+    echo "the active output's ${geo[0]} is not the screen's ${root:-size}"
+    return 1
+  fi
+  w=${geo[0]%x*} h=${geo[0]#*x}
+  # The Host's limits (host/app/core/src/platform/headless.rs, parse_screen): sides 1 to 16384
+  if [[ ! $w =~ ^[0-9]{1,5}$ || ! $h =~ ^[0-9]{1,5}$ ]] ||
+    ((10#$w < 1 || 10#$w > 16384 || 10#$h < 1 || 10#$h > 16384)); then
+    echo "a size of ${geo[0]}"
+    return 1
+  fi
+  rate=${rates[0]}
+  # Only a plain rate from 1 to 999: the Host refuses the whole value for a rate it can't take
+  if [[ $rate =~ ^([0-9]{1,3})(\.[0-9]{1,3})?$ ]] && ((10#${BASH_REMATCH[1]} >= 1)); then
+    echo "$((10#$w))x$((10#$h))@$rate"
+  else
+    echo "$((10#$w))x$((10#$h))"
+  fi
+}
+
+# A positive whole number from test variable $1, else $2
+knob() {
+  local v=${!1:-}
+  if [[ $v =~ ^[0-9]{1,4}$ ]] && ((10#$v > 0)); then echo "$((10#$v))"; else echo "$2"; fi
+}
+
+# The engine and the Host as two children (restart rules in the header). A Host that can't
+# start (port taken) leaves the engine and Moonlight alone. TERM or INT (docker stop, Ctrl+C)
+# reaches both as TERM: a non-interactive shell's background children ignore INT. The Host
+# never restarts, reconfigures or switches the engine.
+engine_pid='' host_pid='' timer_pid='' host_since=0 stopping=0
+stop_children() {
+  local p
+  for p in "$engine_pid" "$host_pid" "$timer_pid"; do
+    [[ -n $p ]] && { kill -TERM "$p" 2>/dev/null || true; }
+  done
+  return 0
+}
+
+start_host() {
+  "$headless_bin" serve &
+  host_pid=$!
+  host_since=$SECONDS
+}
+
+# Waits up to 20 s for child $1, then KILLs it; returns its exit code
+reap() {
+  local n rc=0
+  for ((n = 0; n < 20; n++)); do
+    kill -0 "$1" 2>/dev/null || break
+    read -rt 1 <> <(:) || true
+  done
+  kill -KILL "$1" 2>/dev/null || true
+  wait "$1" 2>/dev/null || rc=$?
+  return "$rc"
+}
+
+supervise() {
+  host_env
+  mkdir -p "$host_dir/state" "$host_dir/run"
+  # The Host refuses a socket folder that others can enter
+  chmod 0700 "$host_dir/run"
+  local delay first max steady rc=0 up pids
+  delay=$(knob PYROVISION_HOST_RETRY 1)
+  max=$(knob PYROVISION_HOST_RETRY_MAX 60)
+  steady=$(knob PYROVISION_HOST_STEADY 60)
+  local first_delay=$delay
+  say "starting the engine and the Host ($headless_bin serve)"
+  "$engine_bin" "${engine_args[@]}" &
+  engine_pid=$!
+  trap 'stopping=1; stop_children' TERM INT
+  start_host
+
+  # A signal also wakes `wait` (status 128+n, no pid): then look at `stopping`
+  while ((!stopping)); do
+    pids=("$engine_pid")
+    [[ -n $host_pid ]] && pids+=("$host_pid")
+    [[ -n $timer_pid ]] && pids+=("$timer_pid")
+    first=''
+    wait -n -p first "${pids[@]}" && rc=0 || rc=$?
+    if [[ -z ${first:-} ]]; then
+      ((rc == 127)) && break
+      continue
+    fi
+    if [[ $first == "$engine_pid" ]]; then
+      engine_pid=''
+      break
+    elif [[ $first == "$host_pid" ]]; then
+      host_pid=''
+      ((stopping)) && break
+      up=$((SECONDS - host_since))
+      ((up >= steady)) && delay=$first_delay
+      say "the Host stopped (exit $rc) after $up s; the engine runs on; the Host starts again in $delay s"
+      sleep "$delay" &
+      timer_pid=$!
+      delay=$((delay * 2 > max ? max : delay * 2))
+    elif [[ $first == "$timer_pid" ]]; then
+      timer_pid=''
+      ((stopping)) && break
+      say "starting the Host again"
+      start_host
+    fi
+  done
+
+  if [[ -z $engine_pid ]]; then
+    say "the engine stopped (exit $rc); stopping the Host"
+  else
+    # TERM or INT: both children got it; the engine's code ends the container
+    reap "$engine_pid" && rc=0 || rc=$?
+    engine_pid=''
+  fi
+  [[ -n $timer_pid ]] && { kill -TERM "$timer_pid" 2>/dev/null || true; }
+  if [[ -n $host_pid ]]; then
+    kill -TERM "$host_pid" 2>/dev/null || true
+    reap "$host_pid" || true
+  fi
+  exit "$rc"
+}
+
+# The engine's key and API port from its control file (never printed). The key is 48 characters
+# from letters, digits and `!%&()=-` (crypto::rand_alphabet's default, patch 0059); with no `"` or
+# `\`, it passes as is in curl's quoted config line.
+read_control() {
+  [[ -e $control ]] || die "$control isn't there: is the engine running?"
+  [[ -r $control ]] || die "$control can't be read by uid $(id -u) (the engine's user must run this)"
+  key=$(jq -er '.key | select(type == "string" and test("^[A-Za-z0-9!%&()=-]+$"))' "$control" 2>/dev/null) \
+    || die "$control has no usable key"
+  port=$(jq -er '.port | select(type == "number" and . > 0 and . < 65536)' "$control" 2>/dev/null) \
+    || die "$control has no usable port"
+}
+
+# curl to the engine's loopback API; the key goes on stdin (a config line), never the command line
+api() {
+  printf 'header = "Authorization: Bearer %s"\n' "$key" |
+    curl --silent --show-error --fail-with-body --insecure --max-time 30 --config - "$@"
+}
+
+pin() {
+  local pin=${1:-} name=${2:-Moonlight}
+  if [[ ! $pin =~ ^[0-9]{4}$ ]]; then
+    echo "usage: pyrovision-container pin PIN [NAME]   (PIN: the 4 digits Moonlight shows)" >&2
+    exit 2
+  fi
+  if [[ ! $name =~ ^[A-Za-z0-9\ ._-]{1,64}$ ]]; then
+    echo "pyrovision-container: NAME takes letters, digits, spaces, '.', '_' and '-' (64 at most)" >&2
+    exit 2
+  fi
+  local key port
+  read_control
+  api --header 'Content-Type: application/json' \
+    --data "{\"pin\":\"$pin\",\"name\":\"$name\"}" \
+    "https://127.0.0.1:$port/api/pin"
+  echo
+}
+
+# Named facts only, as the output may go into a test report. Never the key: anything the engine
+# or the Host prints is masked.
+status() {
+  local key='' port='' out why rc=0
+  # read_control's reason if it fails (names the file, never the key)
+  if why=$( (read_control) 2>&1 >/dev/null); then
+    read_control
+    if out=$(api "https://127.0.0.1:$port/api/apps" 2>&1); then
+      say "engine: answers on 127.0.0.1:$port"
+      out=$(jq -r '[.apps[]?.name | strings] | if length > 0 then join(", ") else "none" end' <<<"$out" 2>/dev/null) \
+        || out="(not a list)"
+      say "engine apps: ${out//"$key"/<key>}"
+    else
+      say "engine: no answer on 127.0.0.1:$port (${out//"$key"/<key>})"
+      rc=1
+    fi
+  else
+    say "engine: ${why#pyrovision-container: }"
+    rc=1
+  fi
+  if [[ -f $headless_bin && -x $headless_bin ]]; then
+    host_env
+    if out=$("$headless_bin" status 2>&1); then
+      say "Host:"
+    else
+      say "Host: no answer to status"
+      rc=1
+    fi
+    [[ -n $key ]] && out=${out//"$key"/<key>}
+    [[ -n $out ]] && printf '%s\n' "$out"
+  elif [[ -e $headless_bin || -L $headless_bin ]]; then
+    say "Host: $headless_bin is not an executable file (the engine runs alone)"
+  else
+    say "Host: not mounted"
+  fi
+  return "$rc"
+}
+
+pair() {
+  [[ -f $headless_bin && -x $headless_bin ]] || die "no Host at $headless_bin (mount it read-only there)"
+  host_env
+  exec "$headless_bin" pair "$@"
+}
+
+case ${1:-run} in
+  run) run ;;
+  status) status ;;
+  pin) shift; pin "$@" ;;
+  pair) shift; pair "$@" ;;
+  *) echo "usage: pyrovision-container [run] | status | pin PIN [NAME] | pair ..." >&2; exit 2 ;;
+esac

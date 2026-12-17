@@ -1,0 +1,61 @@
+From: Pyrovision
+Subject: [PATCH] C API: which of patch 0015's decode fixes a decoder uses
+
+pyrowave_decoder_get_pv_decode_fixes() reports the fixes asked for (PYROWAVE_PV_OPT,
+default F0 only) and the ones the decodes actually use (Decoder::get_active_fixes), so
+the client can log them: the C API's null logger swallows the decoder's own log line.
+Client only (the fork's pyrowave_c.cpp); needs patch 0015.
+
+New code (c) 2026 Pyrovision Inc., MIT.
+
+diff --git a/pyrowave.h b/pyrowave.h
+index ad7476e..05948b3 100644
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -626,6 +626,20 @@ pyrowave_decoder_create(const pyrowave_decoder_create_info *info, pyrowave_decod
+ PYROWAVE_PUBLIC_API void
+ pyrowave_decoder_set_output_view_cache(pyrowave_decoder decoder, bool enable);
+ 
++// Pyrovision (patch 0016): which of patch 0015's decode fixes this decoder was asked for
++// (PYROWAVE_PV_OPT, default F0 only) and which the decodes actually use. A fix asked for but
++// not active fell back to upstream's path (or doesn't apply: F0 and F3 are fragment-path only).
++typedef struct pyrowave_pv_decode_fixes
++{
++	bool requested_f0, requested_f2, requested_f3;
++	bool active_f0, active_f2, active_f3;
++	bool fragment_path;
++	int payload_storage_mode; // 0 storage buffers, 1 texel buffers, 2 linear images
++} pyrowave_pv_decode_fixes;
++
++PYROWAVE_PUBLIC_API void
++pyrowave_decoder_get_pv_decode_fixes(pyrowave_decoder decoder, pyrowave_pv_decode_fixes *fixes);
++
+ // Throws away all queued packets.
+ PYROWAVE_PUBLIC_API void pyrowave_decoder_clear(pyrowave_decoder decoder);
+ 
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index 7711c3f..d7e6d26 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -1633,6 +1633,21 @@ struct pyrowave_decoder_opaque
+ 	std::vector<CachedOutput> output_views;
+ };
+ 
++void pyrowave_decoder_get_pv_decode_fixes(pyrowave_decoder decoder, pyrowave_pv_decode_fixes *fixes)
++{
++	Util::set_thread_logging_interface(&null_logger);
++	auto requested = decoder->decoder.get_options();
++	auto active = decoder->decoder.get_active_fixes();
++	fixes->requested_f0 = requested.edge_fix || requested.fused_vertical;
++	fixes->requested_f2 = requested.batched_dequant;
++	fixes->requested_f3 = requested.fused_vertical;
++	fixes->active_f0 = active.edge_fix;
++	fixes->active_f2 = active.batched_dequant;
++	fixes->active_f3 = active.fused_vertical;
++	fixes->fragment_path = decoder->fragment_path;
++	fixes->payload_storage_mode = active.storage_mode;
++}
++
+ void pyrowave_decoder_set_output_view_cache(pyrowave_decoder decoder, bool enable)
+ {
+ 	Util::set_thread_logging_interface(&null_logger);

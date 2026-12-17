@@ -1,0 +1,403 @@
+From d1ac1491f91cc55adf7b3eaceac05876a87bbbaf Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 22 Oct 2026 21:46:28 +0000
+Subject: [PATCH 21/26] nvhttp: a client's Quit while others stream ends only
+ that client
+
+Vibepollo's /cancel ends every session and the app, whichever client
+sends it: with a Fire TV and a phone on one stream, a Quit on the phone
+ended the TV's stream too (docs/design/multi-device.md B1).
+
+After cancel()'s admission checks (identity, launch permission, the
+running-game owner rules), a /cancel from a client while another
+client's session is starting or running now disconnects only the caller
+(the same per-client disconnect /api/clients/disconnect uses) and
+answers <cancel>1</cancel>; the app keeps running for the others. The
+caller's own session is excluded by its client uuid, not by its state:
+Moonlight clients stop their stream before they send /cancel, so it may
+be stopping or already gone. With no other client streaming, /cancel
+ends the app as before. The rule lives in
+src/pyrovision_cancel_scope.{h,cpp} with a unit test
+(test_component_pyrovision_cancel_scope); the check sits after the code
+tests/unit/test_cancel_after_app_exit.py compiles on its own, so that
+test is unchanged.
+
+cancel_ends_shared_stream = enabled restores the stock behaviour (any
+client's Quit ends everything); it is off by default, in the C++
+default, so existing config files get the new behaviour. Documented in
+docs/configuration.md and named in en.json for the config catalog test.
+
+/api/apps/close is unchanged: it ends every client's stream and the app
+(the Pyrovision Host's "End for everyone").
+
+Two clients quitting together: stream operations (launch, resume,
+cancel) run one at a time, and one that arrives while another is in
+flight is refused with 503. A Quit that saw another client still
+streaming and only disconnected its caller could therefore leave the app
+running with no client: the other client stopped its stream during that
+request and its own /cancel was refused (reproduced on the test instance,
+scripts/loopback/pv_cancel.py --when-gone, 2026-10-23: app still
+running, 0 sessions). After a leave the decision is now made again, once
+the caller's sessions have stopped (disconnect_client joins them), and
+when no other client is starting or running any more the app ends as
+for the last client's Quit. That also ends the app when the session that
+kept the first decision at leave was the caller's own, listed under the
+launch's unique id because the launch had no client uuid, once it has
+stopped. The app is terminated only if it still runs (the Host's
+/api/apps/close does not wait for stream operations). The other client's
+refused /cancel still answers 503, so it may report a failed Quit
+although the app ends.
+
+Known edge: a client killed without quitting stays listed for the ping
+timeout (about 6 s here) and counts as another client during that time,
+so a Quit sent then only disconnects the caller.
+
+---
+ cmake/compile_definitions/common.cmake        |  2 +
+ docs/configuration.md                         | 27 +++++++
+ src/config.cpp                                |  1 +
+ src/config.h                                  |  1 +
+ src/nvhttp.cpp                                | 41 ++++++++++-
+ src/pyrovision_cancel_scope.cpp               | 30 ++++++++
+ src/pyrovision_cancel_scope.h                 | 47 ++++++++++++
+ .../assets/web/public/assets/locale/en.json   |  2 +
+ tests/CMakeLists.txt                          |  2 +
+ tests/unit/test_pyrovision_cancel_scope.cpp   | 73 +++++++++++++++++++
+ 10 files changed, 225 insertions(+), 1 deletion(-)
+ create mode 100644 src/pyrovision_cancel_scope.cpp
+ create mode 100644 src/pyrovision_cancel_scope.h
+ create mode 100644 tests/unit/test_pyrovision_cancel_scope.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index ee1f295..94c4046 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -127,6 +127,8 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_avcodec_rate.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_latency_window.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_latency_window.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_cancel_scope.cpp"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_cancel_scope.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 07e6903..4cdc665 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -294,6 +294,33 @@ editing the `conf` file in a text editor. Use the examples as reference.
+     </tr>
+ </table>
+ 
++### cancel_ends_shared_stream
++
++<table>
++    <tr>
++        <td>Description</td>
++        <td colspan="2">
++            What a client's Quit (GameStream `/cancel`) ends while other clients stream the same app.
++            Disabled: only the client that quit is disconnected and the app keeps running for the
++            others; the last client's Quit ends the app as usual. Enabled: any client's Quit ends every
++            client's stream and the app (stock GameStream behaviour). `/api/apps/close` always ends
++            every stream and the app.
++        </td>
++    </tr>
++    <tr>
++        <td>Default</td>
++        <td colspan="2">@code{}
++            disabled
++            @endcode</td>
++    </tr>
++    <tr>
++        <td>Example</td>
++        <td colspan="2">@code{}
++            cancel_ends_shared_stream = enabled
++            @endcode</td>
++    </tr>
++</table>
++
+ ### notify_pre_releases
+ 
+ <table>
+diff --git a/src/config.cpp b/src/config.cpp
+index 4ef08fc..7c59367 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -2115,6 +2115,7 @@ namespace config {
+     bool_f(vars, "session_history_enabled", config::sunshine.session_history_enabled);
+     string_f(vars, "session_connect_cmd", config::sunshine.session_connect_cmd);
+     string_f(vars, "session_disconnect_cmd", config::sunshine.session_disconnect_cmd);
++    bool_f(vars, "cancel_ends_shared_stream", config::sunshine.cancel_ends_shared_stream);
+ 
+     string_f(vars, "audio_sink", audio.sink);
+     string_f(vars, "virtual_sink", audio.virtual_sink);
+diff --git a/src/config.h b/src/config.h
+index 369d43b..d8209fc 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -516,6 +516,7 @@ namespace config {
+     int realtime_stats_poll_interval_ms {2000};  ///< Host stats sampler interval in milliseconds
+     std::string session_connect_cmd;  ///< Command run when the first streaming client connects.
+     std::string session_disconnect_cmd;  ///< Command run when the last streaming client disconnects.
++    bool cancel_ends_shared_stream {false};  ///< A client's Quit ends every client's stream and the app even while others stream (stock GameStream).
+   };
+ 
+   extern video_t video;
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 50c2a49..96b8502 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -51,6 +51,7 @@
+ #include "hdr_request_policy.h"
+ #include "httpcommon.h"
+ #include "http_pairing_policy.h"
++#include "pyrovision_cancel_scope.h"
+ #include "pyrovision_pairing.h"
+ #include "tls_client_identity_native.h"
+ #include "hdr_request_policy.h"
+@@ -6196,9 +6197,47 @@ namespace nvhttp {
+ #else
+     constexpr bool preserve_deferred_launch = false;
+ #endif
++    // Pyrovision (docs/design/multi-device.md, E2): while another client streams, this
++    // client's Quit disconnects only this client and the app keeps running for the others.
++    // The last client's Quit ends the app as before. (After the admission checks above,
++    // which tests/unit/test_cancel_after_app_exit.py compiles on their own.)
++    {
++      const auto snapshot = []() {
++        std::vector<pyrovision_cancel::session_t> sessions;
++        for (const auto &info : stream::get_all_session_info()) {
++          sessions.push_back({info.client_uuid, info.state});
++        }
++        return sessions;
++      };
++      auto sessions = snapshot();
++      if (pyrovision_cancel::scope(request_client_identity.uuid, sessions, config::sunshine.cancel_ends_shared_stream) == pyrovision_cancel::scope_e::leave) {
++        BOOST_LOG(info) << "Client ["sv << verified_client->name << "] quit while "sv
++                        << pyrovision_cancel::other_active_sessions(request_client_identity.uuid, sessions)
++                        << " other client session(s) stream: disconnecting only this client"sv;
++        (void) disconnect_client(request_client_identity.uuid);
++        // Decide again now that this client's sessions have stopped (disconnect_client joins
++        // them). Stream operations run one at a time: another client that stopped its stream and
++        // quit while this request was in flight had its /cancel refused (503), and the app would
++        // keep running with no client. The same covers this client's own session listed under
++        // another uuid (a launch without a client uuid falls back to its unique id) that has
++        // stopped by now.
++        sessions = snapshot();
++        if (pyrovision_cancel::scope(request_client_identity.uuid, sessions, config::sunshine.cancel_ends_shared_stream) == pyrovision_cancel::scope_e::leave) {
++          BOOST_LOG(info) << "Client ["sv << verified_client->name << "] left; the app keeps running for "sv
++                          << pyrovision_cancel::other_active_sessions(request_client_identity.uuid, sessions)
++                          << " other client session(s)"sv;
++          return;
++        }
++        BOOST_LOG(info) << "Client ["sv << verified_client->name << "] left and no other client streams any more: "sv
++                        << "ending the app as the last client's Quit does"sv;
++      }
++    }
++
+     rtsp_stream::terminate_sessions(preserve_deferred_launch);
+ 
+-    if (has_running_app && !preserve_deferred_launch) {
++    // Pyrovision: the app may have ended meanwhile (the leave path above took time, and the
++    // Host's /api/apps/close does not wait for stream operations)
++    if (has_running_app && !preserve_deferred_launch && proc::proc.running() > 0) {
+       proc::proc.terminate();
+     }
+     // The config needs to be reverted regardless of whether "proc::proc.terminate()" was called or not.
+diff --git a/src/pyrovision_cancel_scope.cpp b/src/pyrovision_cancel_scope.cpp
+new file mode 100644
+index 0000000..a0b6bdf
+--- /dev/null
++++ b/src/pyrovision_cancel_scope.cpp
+@@ -0,0 +1,30 @@
++/**
++ * @file src/pyrovision_cancel_scope.cpp
++ * @brief Pyrovision Engine: what a client's Quit ends when several clients stream.
++ */
++#include "pyrovision_cancel_scope.h"
++
++namespace pyrovision_cancel {
++  int other_active_sessions(std::string_view caller_uuid, const std::vector<session_t> &sessions) {
++    int others = 0;
++    for (const auto &s : sessions) {
++      if (s.state != "starting" && s.state != "running") {
++        continue;
++      }
++      // A session without a client uuid can't be the caller's: count it as someone else's,
++      // so an unknown session is never ended by another client's Quit
++      if (!caller_uuid.empty() && s.client_uuid == caller_uuid) {
++        continue;
++      }
++      ++others;
++    }
++    return others;
++  }
++
++  scope_e scope(std::string_view caller_uuid, const std::vector<session_t> &sessions, bool cancel_ends_shared_stream) {
++    if (cancel_ends_shared_stream || caller_uuid.empty()) {
++      return scope_e::end_app;
++    }
++    return other_active_sessions(caller_uuid, sessions) > 0 ? scope_e::leave : scope_e::end_app;
++  }
++}  // namespace pyrovision_cancel
+diff --git a/src/pyrovision_cancel_scope.h b/src/pyrovision_cancel_scope.h
+new file mode 100644
+index 0000000..8da9da1
+--- /dev/null
++++ b/src/pyrovision_cancel_scope.h
+@@ -0,0 +1,47 @@
++/**
++ * @file src/pyrovision_cancel_scope.h
++ * @brief Pyrovision Engine: what a client's Quit (GameStream `/cancel`) ends when several
++ *        clients stream the same app (docs/design/multi-device.md, E2).
++ * @details Vibepollo ends every session and the app on any client's `/cancel`, so a Quit on
++ *          the phone ended the Fire TV's stream too. While another client streams, a `/cancel`
++ *          now disconnects only the client that sent it and the app keeps running; the last
++ *          client's `/cancel` ends the app as before. `cancel_ends_shared_stream = enabled`
++ *          restores the stock behaviour. Data-only so it can be tested without sessions.
++ *          nvhttp asks twice when the first answer is `leave`: again after the caller's
++ *          sessions have stopped, so a client that quit while this `/cancel` was in flight
++ *          (its own `/cancel` refused: one stream operation at a time) doesn't leave the app
++ *          running with no client.
++ */
++#pragma once
++
++// standard includes
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace pyrovision_cancel {
++  /// One stream session as the decision sees it.
++  struct session_t {
++    std::string client_uuid;  ///< The paired client's uuid (session device_uuid); may be empty
++    std::string state;  ///< "starting", "running", "stopping" or "stopped"
++  };
++
++  enum class scope_e {
++    end_app,  ///< End every session and the app (stock GameStream Quit)
++    leave,  ///< Disconnect only the calling client; the app and the other sessions keep running
++  };
++
++  /**
++   * @brief Decide what a `/cancel` from @p caller_uuid ends.
++   * @param caller_uuid The calling client's uuid (from its TLS certificate).
++   * @param sessions Every stream session at the time of the request. The caller's own session
++   *        may be listed, stopping or already gone (Moonlight clients stop their stream before
++   *        they send `/cancel`), so it is excluded by uuid, not by state.
++   * @param cancel_ends_shared_stream The `cancel_ends_shared_stream` config option.
++   * @return `leave` when another client's session is starting or running, else `end_app`.
++   */
++  scope_e scope(std::string_view caller_uuid, const std::vector<session_t> &sessions, bool cancel_ends_shared_stream);
++
++  /// Number of sessions of clients other than @p caller_uuid that are starting or running.
++  int other_active_sessions(std::string_view caller_uuid, const std::vector<session_t> &sessions);
++}  // namespace pyrovision_cancel
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index e33728c..eda59ef 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -852,6 +852,8 @@
+     "session_connect_cmd_desc": "A command run in the background when the first client connects. It is not run through a shell. SUNSHINE_SESSION_EVENT, SUNSHINE_CLIENT_NAME, SUNSHINE_CLIENT_ADDRESS and SUNSHINE_APP_NAME are set in its environment.",
+     "session_disconnect_cmd": "Session Disconnect Command",
+     "session_disconnect_cmd_desc": "A command run in the background when the last client disconnects, whether it quit the app or dropped off the network. The app may still be running.",
++    "cancel_ends_shared_stream": "Quit Ends Every Client's Stream",
++    "cancel_ends_shared_stream_desc": "When several clients stream at once, a client's Quit normally disconnects only that client and the app keeps running for the others; the last client's Quit ends the app. Enable to make any client's Quit end every stream and the app, as stock GameStream hosts do.",
+     "min_log_level": "Log Level",
+     "min_log_level_0": "Verbose",
+     "min_log_level_1": "Debug",
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index f25b46a..979db51 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -924,6 +924,8 @@ sunshine_register_component(NAME test_component_pyrovision_avcodec_rate TEST_SOU
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_avcodec_rate.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_latency_window TEST_SOURCE unit/test_pyrovision_latency_window.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_latency_window.cpp")
++sunshine_register_component(NAME test_component_pyrovision_cancel_scope TEST_SOURCE unit/test_pyrovision_cancel_scope.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_cancel_scope.cpp")
+ sunshine_register_component(NAME test_component_tls_client_identity TEST_SOURCE unit/test_tls_client_identity.cpp
+     PRODUCT_SOURCES
+         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/tls_client_identity.cpp"
+diff --git a/tests/unit/test_pyrovision_cancel_scope.cpp b/tests/unit/test_pyrovision_cancel_scope.cpp
+new file mode 100644
+index 0000000..d8f260f
+--- /dev/null
++++ b/tests/unit/test_pyrovision_cancel_scope.cpp
+@@ -0,0 +1,73 @@
++/**
++ * @file tests/unit/test_pyrovision_cancel_scope.cpp
++ * @brief A client's Quit with several clients streaming: leave, or end the app.
++ */
++#include <gtest/gtest.h>
++#include <src/pyrovision_cancel_scope.h>
++
++namespace {
++  namespace cancel = pyrovision_cancel;
++  using cancel::scope_e;
++}  // namespace
++
++TEST(PyrovisionCancelScope, LastClientEndsTheApp) {
++  EXPECT_EQ(cancel::scope("tv", {{"tv", "running"}}, false), scope_e::end_app);
++  // Moonlight stops its stream before it sends /cancel: its session may be gone already
++  EXPECT_EQ(cancel::scope("tv", {}, false), scope_e::end_app);
++  EXPECT_EQ(cancel::scope("tv", {{"tv", "stopping"}}, false), scope_e::end_app);
++}
++
++TEST(PyrovisionCancelScope, AnotherClientStreamingMeansLeave) {
++  EXPECT_EQ(cancel::scope("phone", {{"tv", "running"}, {"phone", "running"}}, false), scope_e::leave);
++  EXPECT_EQ(cancel::scope("phone", {{"tv", "running"}, {"phone", "stopping"}}, false), scope_e::leave);
++  EXPECT_EQ(cancel::scope("phone", {{"tv", "running"}}, false), scope_e::leave);
++  EXPECT_EQ(cancel::scope("phone", {{"tv", "starting"}}, false), scope_e::leave);
++}
++
++TEST(PyrovisionCancelScope, StoppedSessionsOfOthersDontCount) {
++  EXPECT_EQ(cancel::scope("phone", {{"tv", "stopping"}, {"phone", "running"}}, false), scope_e::end_app);
++  EXPECT_EQ(cancel::scope("phone", {{"tv", "stopped"}}, false), scope_e::end_app);
++}
++
++TEST(PyrovisionCancelScope, TwoSessionsOfTheSameClientAreOneClient) {
++  // Same certificate: both are the caller's
++  EXPECT_EQ(cancel::scope("tv", {{"tv", "running"}, {"tv", "running"}}, false), scope_e::end_app);
++}
++
++TEST(PyrovisionCancelScope, UnknownSessionsAreSomeoneElses) {
++  EXPECT_EQ(cancel::scope("tv", {{"", "running"}, {"tv", "running"}}, false), scope_e::leave);
++  EXPECT_EQ(cancel::other_active_sessions("tv", {{"", "running"}, {"tv", "running"}, {"phone", "running"}}), 2);
++}
++
++// nvhttp's cancel() decides from a snapshot, disconnects the caller on `leave` (which joins its
++// sessions), then decides again from a new snapshot and ends the app when that says end_app
++TEST(PyrovisionCancelScope, TwoClientsQuittingTogetherEndTheApp) {
++  // A quits while B still streams: A disconnects itself...
++  EXPECT_EQ(cancel::scope("a", {{"a", "stopping"}, {"b", "running"}}, false), scope_e::leave);
++  // ...and B stops and quits while A's /cancel is still in flight, so B's /cancel is refused
++  // (one stream operation at a time). A's second look sees B's session stopping or gone, and A
++  // ends the app instead of leaving it running with no client
++  EXPECT_EQ(cancel::scope("a", {{"b", "stopping"}}, false), scope_e::end_app);
++  EXPECT_EQ(cancel::scope("a", {}, false), scope_e::end_app);
++  // B still streaming at A's second look: the app keeps running for B
++  EXPECT_EQ(cancel::scope("a", {{"b", "running"}}, false), scope_e::leave);
++  // B's /cancel admitted after A's: A is gone and B is the last client
++  EXPECT_EQ(cancel::scope("b", {{"b", "stopping"}}, false), scope_e::end_app);
++}
++
++TEST(PyrovisionCancelScope, OwnSessionUnderAnotherUuidEndsTheAppOnceStopped) {
++  // A launch without a client uuid lists its session under the launch's unique id, so the
++  // caller's own session looks like another client's while it still runs...
++  EXPECT_EQ(cancel::scope("tv", {{"0123456789ABCDEF", "running"}}, false), scope_e::leave);
++  // ...and no longer once it has stopped, at the second look after the caller left
++  EXPECT_EQ(cancel::scope("tv", {{"0123456789ABCDEF", "stopping"}}, false), scope_e::end_app);
++}
++
++TEST(PyrovisionCancelScope, ConfigRestoresStockQuit) {
++  EXPECT_EQ(cancel::scope("phone", {{"tv", "running"}, {"phone", "running"}}, true), scope_e::end_app);
++}
++
++TEST(PyrovisionCancelScope, CallerWithoutIdentityEndsTheApp) {
++  // nvhttp refuses /cancel without a client identity before it asks; keep stock behaviour
++  EXPECT_EQ(cancel::scope("", {{"tv", "running"}}, false), scope_e::end_app);
++}
+-- 
+2.56.0
+

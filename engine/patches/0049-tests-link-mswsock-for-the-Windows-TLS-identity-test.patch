@@ -1,0 +1,37 @@
+From 9a0f475dc989c2de886abeb95750c2861604e3c4 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 02 Nov 2026 20:50:04 +0000
+Subject: [PATCH 49/49] tests: link mswsock for the Windows TLS identity test
+
+test_component_tls_client_identity runs a Simple-Web-Server HTTPS
+server, whose Boost.Asio acceptor on Windows (win_iocp_socket_accept_op)
+calls AcceptEx. AcceptEx lives in mswsock, not ws2_32, so the test
+failed to link on Windows (MSYS2 UCRT64, GCC 16.2, Boost 1.92):
+"undefined reference to `AcceptEx'". The engine itself links wsock32,
+whose import library forwards AcceptEx, so only the test was affected.
+
+SUNSHINE_TEST_SOCKET_LIBRARIES, the Windows socket libraries every
+socket-using test links, now holds mswsock next to ws2_32. Linux is
+unchanged (the list stays empty there).
+---
+ tests/CMakeLists.txt | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 5ef8d93..b142503 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -222,7 +222,9 @@ find_package(OpenSSL REQUIRED)
+ 
+ set(SUNSHINE_TEST_SOCKET_LIBRARIES "")
+ if(WIN32)
+-    set(SUNSHINE_TEST_SOCKET_LIBRARIES ws2_32)
++    # mswsock: Boost.Asio's IOCP acceptor calls AcceptEx (the TLS identity test's HTTPS
++    # server), which ws2_32 doesn't export. The engine gets it from wsock32.
++    set(SUNSHINE_TEST_SOCKET_LIBRARIES ws2_32 mswsock)
+ endif()
+ 
+ # Header-only SDK boundaries are named targets rather than process-wide include
+-- 
+2.56.0
+

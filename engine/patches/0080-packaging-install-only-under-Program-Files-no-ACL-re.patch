@@ -1,0 +1,258 @@
+From 6d93b28d310ab7460925d77e225934622eb335d0 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 15:15:04 +0000
+Subject: [PATCH] packaging: install only under Program Files; no ACL reset
+ inside the install
+
+Third review of step 4.
+
+- HIGH: the protected-list walk reset everything under the install folder,
+  including the old engine's Pyrovision\Engine\config\credentials (inside the
+  new folder), so cakey.pem inherited Users: read, again at every repair. There
+  is no walk now: the install folder is only ever under Program Files, and the
+  action protects the folder itself (SYSTEM and Administrators full, Users read
+  and run), which its children inherit; nothing inside is reset, so every
+  credentials folder and the old engine folder keep their closed lists. The
+  move closes config-moved-old\credentials again right after the rename.
+- Owner decision: install only under Program Files. The setup EXE has no folder
+  choice; PvRootOutsideProgramFiles (an error action after CostFinalize, in
+  both sequences) refuses any INSTALL_ROOT outside ProgramFiles64Folder or with
+  "\..", so a command line can't get round it. The folder's list is set right
+  after CreateFolders, before any file is copied; Administrators own the tree.
+  Both by icacls's full path, no script built from INSTALL_ROOT; an error fails
+  the install.
+- The move's record starts with this transaction's id (ProductCode, Date,
+  Time, set once); rollback and commit act only on their own, and a stale record
+  is replaced at the next move.
+- The downgrade refusal says how: uninstall the newer one, or PVALLOWDOWNGRADE=1.
+
+Policy test follows; setup EXE compiles. Not run through candle or on Windows.
+---
+ .../bootstrapper/VibeshineInstaller.cs        | 15 ++++++-----
+ packaging/windows/wix/WIX.template.in         |  2 +-
+ packaging/windows/wix/custom_actions.wxs      | 27 +++++++++++--------
+ .../windows/wix/patch_custom_actions.wxs      |  9 ++++++-
+ .../misc/migration/move-engine-state.ps1      | 24 ++++++++++++++---
+ tests/unit/test_windows_installer_policy.py   | 14 ++++++++--
+ 6 files changed, 67 insertions(+), 24 deletions(-)
+
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index fcd9846..da70664 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -1152,7 +1152,9 @@ namespace VibepolloInstaller {
+       string selectedPath = null;
+       string installPathFailureDetail = null;
+       try {
+-        selectedPath = NormalizeInstallPath(_installPathTextBox.Text);
++        // Pyrovision: always Program Files\Pyrovision (owner decision, review of step 4): no
++        // custom folder, which could have a parent its users can write
++        selectedPath = NormalizeInstallPath(InstallerRunner.DefaultInstallDirectory);
+       } catch (Exception ex) {
+         installPathFailureDetail = BuildFailureDetail(ex.Message);
+       }
+@@ -1594,15 +1596,16 @@ namespace VibepolloInstaller {
+       var allowInstallInputs = !_isBusy;
+       var hasInstalledProduct = _installedProduct != null;
+       var showInstallLocation = !hasInstalledProduct;
+-      _installLocationTitleText.Visibility = showInstallLocation ? Visibility.Visible : Visibility.Collapsed;
+-      _installLocationHintText.Visibility = showInstallLocation ? Visibility.Visible : Visibility.Collapsed;
+-      _installPathGrid.Visibility = showInstallLocation ? Visibility.Visible : Visibility.Collapsed;
+-      _installPathTextBox.IsEnabled = allowInstallInputs && showInstallLocation;
++      // Pyrovision: no folder choice (always Program Files\Pyrovision)
++      _installLocationTitleText.Visibility = Visibility.Collapsed;
++      _installLocationHintText.Visibility = Visibility.Collapsed;
++      _installPathGrid.Visibility = Visibility.Collapsed;
++      _installPathTextBox.IsEnabled = false;
+       _virtualDisplayDriverComboBox.IsEnabled = allowInstallInputs && _showInstallVirtualDisplayOption;
+       _virtualGamepadDriverCheckBox.IsEnabled = allowInstallInputs && _showInstallVirtualGamepadOption;
+       _usbIpTransportCheckBox.IsEnabled = allowInstallInputs && _showInstallUsbIpTransportOption;
+       _virtualDisplayDriverCheckBox.IsEnabled = allowInstallInputs && _showInstallVirtualDisplayOption;
+-      _browseButton.IsEnabled = allowInstallInputs && showInstallLocation;
++      _browseButton.IsEnabled = false;
+       _installSection.Visibility = showInstallLocation ? Visibility.Visible : Visibility.Collapsed;
+       _installVirtualDisplaySection.Visibility = _showInstallVirtualDisplayOption ? Visibility.Visible : Visibility.Collapsed;
+       _installVirtualGamepadSection.Visibility = _showInstallVirtualGamepadOption ? Visibility.Visible : Visibility.Collapsed;
+diff --git a/packaging/windows/wix/WIX.template.in b/packaging/windows/wix/WIX.template.in
+index e0552b4..ca36914 100644
+--- a/packaging/windows/wix/WIX.template.in
++++ b/packaging/windows/wix/WIX.template.in
+@@ -46,7 +46,7 @@
+                 OnlyDetect="yes" Property="PVNEWERINSTALLED"/>
+         </Upgrade>
+         <Property Id="PVALLOWDOWNGRADE" Value="0" Secure="yes"/>
+-        <Condition Message="A newer version of Pyrovision is installed. To go back to this one, run its setup and choose to install the older version.">Installed OR NOT PVNEWERINSTALLED OR PVALLOWDOWNGRADE = "1"</Condition>
++        <Condition Message="A newer version of Pyrovision is installed. To go back to this one, uninstall it in Settings &gt; Apps, or run this installer with PVALLOWDOWNGRADE=1.">Installed OR NOT PVNEWERINSTALLED OR PVALLOWDOWNGRADE = "1"</Condition>
+ 
+         <!-- Read from the payload by the bootstrapper
+              (PayloadSupportsTransactionalReplacement): this package replaces
+diff --git a/packaging/windows/wix/custom_actions.wxs b/packaging/windows/wix/custom_actions.wxs
+index 7e0a6de..41d576b 100644
+--- a/packaging/windows/wix/custom_actions.wxs
++++ b/packaging/windows/wix/custom_actions.wxs
+@@ -115,13 +115,16 @@
+          (statefile::repair_config_permissions / secure_private_directory, and create_creds
+          hardens it before writing the key), and the legacy config-key migrations are
+          idempotent on the next successful install. -->
+-    <!-- Pyrovision: an explicit, protected access list on the install folder, before anything in
+-         it runs as SYSTEM (a custom folder may grant its users Modify): SYSTEM and Administrators
+-         full control, Users read and run. Top down, so a user loses each folder before it is
+-         walked; a link or junction anywhere in it fails the install, as does any icacls error
+-         (Return="check"). credentials\ stays closed (SYSTEM and Administrators). Inline, from
+-         System32: nothing in the folder runs before this. -->
+-    <CustomAction Id="ResetAcls" BinaryKey="WixCA" DllEntry="WixQuietExec" Execute="deferred" Return="check" Impersonate="no" />
++    <!-- Pyrovision: the install folder is always under Program Files (PvRootOutsideProgramFiles
++         refuses any other), whose children inherit from it. Right after CreateFolders, before any
++         file is copied or run: an explicit, protected list on the folder itself (SYSTEM and
++         Administrators full, Users read and run), then Administrators as owner of the tree.
++         No /reset of anything inside: config\credentials and the old engine folder keep their
++         own closed lists. icacls by full path, no script; an error fails the install. -->
++    <CustomAction Id="ResetAcls" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="check" Impersonate="no" />
++    <CustomAction Id="PvSetOwner" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="check" Impersonate="no" />
++    <CustomAction Id="SetPvSetOwner" Property="PvSetOwner" Value="&quot;[System64Folder]icacls.exe&quot; &quot;[INSTALL_ROOT].&quot; /setowner *S-1-5-32-544 /T /C /L /Q"/>
++    <CustomAction Id="PvRootOutsideProgramFiles" Error="Pyrovision installs only in [ProgramFiles64Folder]Pyrovision. Run the setup without INSTALL_ROOT."/>
+     <CustomAction Id="MigrateConfig" BinaryKey="WixCA" DllEntry="WixQuietExec" Execute="deferred" Return="ignore" Impersonate="no" />
+     <CustomAction Id="RunInstallerMigrations" BinaryKey="WixCA" DllEntry="WixQuietExec" Execute="deferred" Return="ignore" Impersonate="no" />
+     <!-- Driver and Vulkan-layer installs stay Return="ignore" in Vibepollo: a failed
+@@ -163,10 +166,12 @@
+          the rollback action undoes what the move did, and only that. Before the service starts. -->
+     <CustomAction Id="PvMoveEngineStateRollback" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="rollback" Return="ignore" Impersonate="no" />
+     <CustomAction Id="PvMoveEngineState" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="check" Impersonate="no" />
+-    <CustomAction Id="SetPvMoveEngineStateRollback" Property="PvMoveEngineStateRollback" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\move-engine-state.ps1&quot; -Action Rollback -OldRoot &quot;[PVOLDENGINEROOT].&quot; -NewRoot &quot;[INSTALL_ROOT].&quot;'/>
++    <CustomAction Id="SetPvMoveEngineStateRollback" Property="PvMoveEngineStateRollback" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\move-engine-state.ps1&quot; -Action Rollback -OldRoot &quot;[PVOLDENGINEROOT].&quot; -NewRoot &quot;[INSTALL_ROOT].&quot; -Transaction &quot;[PvMoveTxn]&quot;'/>
++    <!-- This transaction's id for the move's record: never another transaction's replayed -->
++    <CustomAction Id="SetPvMoveTxn" Property="PvMoveTxn" Value="[ProductCode].[Date].[Time]"/>
+     <CustomAction Id="PvMoveEngineStateCommit" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="commit" Return="ignore" Impersonate="no" />
+-    <CustomAction Id="SetPvMoveEngineStateCommit" Property="PvMoveEngineStateCommit" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\move-engine-state.ps1&quot; -Action Commit -NewRoot &quot;[INSTALL_ROOT].&quot;'/>
+-    <CustomAction Id="SetPvMoveEngineState" Property="PvMoveEngineState" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\move-engine-state.ps1&quot; -Action Move -OldRoot &quot;[PVOLDENGINEROOT].&quot; -NewRoot &quot;[INSTALL_ROOT].&quot;'/>
++    <CustomAction Id="SetPvMoveEngineStateCommit" Property="PvMoveEngineStateCommit" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\move-engine-state.ps1&quot; -Action Commit -NewRoot &quot;[INSTALL_ROOT].&quot; -Transaction &quot;[PvMoveTxn]&quot;'/>
++    <CustomAction Id="SetPvMoveEngineState" Property="PvMoveEngineState" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\move-engine-state.ps1&quot; -Action Move -OldRoot &quot;[PVOLDENGINEROOT].&quot; -NewRoot &quot;[INSTALL_ROOT].&quot; -Transaction &quot;[PvMoveTxn]&quot;'/>
+     <!-- The app's part (pyrovision-app.ps1): the separate Host of 0.1.x removed and Start at
+          login pointed here; at a full uninstall the logon task and Run values; with
+          FACTORYRESET=1 the signed-in user's app data. -->
+@@ -193,7 +198,7 @@
+     <!-- Immediate property setters to pass commands to deferred QuietExec actions -->
+     <CustomAction Id="SetResetAcls"
+                  Property="ResetAcls"
+-                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;&amp; { param($r) $ErrorActionPreference='Stop'; $r=(Resolve-Path -LiteralPath $r).ProviderPath.TrimEnd('\'); $ic=Join-Path $env:SystemRoot 'System32\icacls.exe'; &amp; $ic $r '/inheritance:r' '/grant:r' '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-32-545:(OI)(CI)(RX)' '/Q' | Out-Null; if ($LASTEXITCODE) { throw ('icacls ' + $r) }; $cred=Join-Path $r 'config\credentials'; function W($d) { foreach ($c in @(Get-ChildItem -LiteralPath $d -Force)) { if ($c.Attributes.value__ -band 1024) { throw ('a link in the install folder: ' + $c.FullName) }; if ($c.FullName -ieq $cred) { continue }; &amp; $ic $c.FullName '/reset' '/Q' | Out-Null; if ($LASTEXITCODE) { throw ('icacls ' + $c.FullName) }; if ($c.PSIsContainer) { W $c.FullName } } }; W $r; if (Test-Path -LiteralPath $cred) { &amp; $ic $cred '/inheritance:r' '/grant:r' '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' '/Q' | Out-Null; if ($LASTEXITCODE) { throw 'credentials' } } } '[INSTALL_ROOT].'&quot;"/>
++                 Value="&quot;[System64Folder]icacls.exe&quot; &quot;[INSTALL_ROOT].&quot; /inheritance:r /grant:r *S-1-5-18:(OI)(CI)(F) *S-1-5-32-544:(OI)(CI)(F) *S-1-5-32-545:(OI)(CI)(RX) /Q"/>
+ 
+     <CustomAction Id="SetMigrateConfig"
+                  Property="MigrateConfig"
+diff --git a/packaging/windows/wix/patch_custom_actions.wxs b/packaging/windows/wix/patch_custom_actions.wxs
+index 81dfc35..3d088ee 100644
+--- a/packaging/windows/wix/patch_custom_actions.wxs
++++ b/packaging/windows/wix/patch_custom_actions.wxs
+@@ -134,8 +134,14 @@
+       <Custom Action="RemoveServiceQuiet" After="SetRemoveServiceQuiet">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+ 
+       <!-- Post-install chores -->
+-      <Custom Action="SetResetAcls" After="InstallFiles">NOT REMOVE</Custom>
++      <Custom Action="SetResetAcls" After="CreateFolders">NOT REMOVE</Custom>
+       <Custom Action="ResetAcls" After="SetResetAcls">NOT REMOVE</Custom>
++      <Custom Action="SetPvSetOwner" After="ResetAcls">NOT REMOVE</Custom>
++      <Custom Action="PvSetOwner" After="SetPvSetOwner">NOT REMOVE</Custom>
++      <!-- Pyrovision: only under Program Files, whatever INSTALL_ROOT a command line gave (the
++           folders are resolved by CostFinalize; nothing is changed before this) -->
++      <Custom Action="PvRootOutsideProgramFiles" After="CostFinalize">NOT REMOVE AND (NOT (INSTALL_ROOT ~&lt;&lt; ProgramFiles64Folder) OR INSTALL_ROOT &gt;&lt; "\..")</Custom>
++      <Custom Action="SetPvMoveTxn" Before="SetPvMoveEngineStateRollback">NOT Installed AND NOT REMOVE</Custom>
+       <Custom Action="SetSnapshotDriverOwnership" After="ResetAcls">NOT REMOVE</Custom>
+       <Custom Action="SnapshotDriverOwnership" After="SetSnapshotDriverOwnership">NOT REMOVE</Custom>
+       <Custom Action="SetInstallSudovda" After="SnapshotDriverOwnership">NOT REMOVE AND INSTALL_DISPLAY_DRIVERS = "1" AND (INSTALL_SUDOVDA = "1" OR INSTALL_VIRTUAL_DISPLAY_DRIVER = "0")</Custom>
+@@ -230,6 +236,7 @@
+       <!-- Pyrovision: no legacy Sunshine uninstall flow. Pyrovision Engine never offers to
+            uninstall a user's Sunshine; the launch condition refuses, naming the host. -->
+       <Custom Action="FindOtherStreamHost" Before="LaunchConditions">NOT Installed</Custom>
++      <Custom Action="PvRootOutsideProgramFiles" After="CostFinalize">NOT REMOVE AND (NOT (INSTALL_ROOT ~&lt;&lt; ProgramFiles64Folder) OR INSTALL_ROOT &gt;&lt; "\..")</Custom>
+ 
+       <Custom Action="RepairCompletePrompt" After="ExecuteAction">REINSTALL AND NOT REMOVE AND NOT UPGRADINGPRODUCTCODE AND UILevel &gt; 2</Custom>
+     </InstallUISequence>
+diff --git a/src_assets/windows/misc/migration/move-engine-state.ps1 b/src_assets/windows/misc/migration/move-engine-state.ps1
+index 5b0cb96..d1cf366 100644
+--- a/src_assets/windows/misc/migration/move-engine-state.ps1
++++ b/src_assets/windows/misc/migration/move-engine-state.ps1
+@@ -38,7 +38,10 @@ param(
+     [AllowEmptyString()]
+     [string]$OldRoot = '',
+     [Parameter(Mandatory = $true)]
+-    [string]$NewRoot
++    [string]$NewRoot,
++    # This transaction's id (the MSI: ProductCode.Date.Time): a record of another transaction
++    # (one whose commit didn't run) is never replayed
++    [string]$Transaction = ''
+ )
+ 
+ $ErrorActionPreference = 'Stop'
+@@ -118,13 +121,19 @@ function Add-Step([string]$Line) {
+     Add-Content -LiteralPath $transaction -Value $Line -Encoding UTF8
+ }
+ 
++function Test-OwnRecord {
++    if (-not (Test-Path -LiteralPath $transaction -PathType Leaf)) { return $false }
++    $first = (Get-Content -LiteralPath $transaction -TotalCount 1)
++    return $Transaction -and ($first -ceq "txn=$Transaction")
++}
++
+ if ($Action -eq 'Commit') {
+-    Remove-Item -LiteralPath $transaction -Force -ErrorAction SilentlyContinue
++    if (Test-OwnRecord) { Remove-Item -LiteralPath $transaction -Force -ErrorAction SilentlyContinue }
+     exit 0
+ }
+ 
+ if ($Action -eq 'Rollback') {
+-    if (-not (Test-Path -LiteralPath $transaction -PathType Leaf)) { Write-Step 'nothing to roll back'; exit 0 }
++    if (-not (Test-OwnRecord)) { Write-Step 'nothing of this transaction to roll back'; exit 0 }
+     $steps = @{}
+     foreach ($line in Get-Content -LiteralPath $transaction) {
+         $k, $v = $line -split '=', 2
+@@ -153,7 +162,10 @@ if ($Action -eq 'Rollback') {
+     exit 0
+ }
+ 
++# A record left by an earlier transaction (its commit didn't run) is stale: this one starts its own
+ Remove-Item -LiteralPath $transaction -Force -ErrorAction SilentlyContinue
++if (-not $Transaction) { throw 'no transaction id' }
++Add-Step "txn=$Transaction"
+ 
+ # Same folder, or no earlier engine: the config file's new name only
+ if (-not $old -or [string]::Equals($old, $new, [System.StringComparison]::OrdinalIgnoreCase) -or
+@@ -237,5 +249,11 @@ Rename-Item -LiteralPath $moving -NewName 'config'
+ Write-Step "$newConfig is in place"
+ Add-Step 'oldrenamed=1'
+ Rename-Item -LiteralPath $oldConfig -NewName 'config-moved-old'
++# The way back keeps the engine's key closed (SYSTEM and Administrators), whatever happened to it
++$oldCredentials = Join-Path $old 'config-moved-old\credentials'
++if (Test-Path -LiteralPath $oldCredentials -PathType Container) {
++    & (Join-Path ([Environment]::SystemDirectory) 'icacls.exe') $oldCredentials '/inheritance:r' '/grant:r' '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' '/T' '/Q' | Out-Null
++    if ($LASTEXITCODE -ne 0) { throw "icacls couldn't close $oldCredentials (exit code $LASTEXITCODE)" }
++}
+ Write-Step "the old folder waits as $(Join-Path $old 'config-moved-old')"
+ exit 0
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index 61c81e6..8fb30a9 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -733,8 +733,18 @@ def one_install_review():
+           and 'Action="PvMoveEngineStateCommit"' in patch, "a commit action clears the move's record")
+     check("Copy-Item -Path (Join-Path $oldConfig" not in move and "Get-ChildItem -LiteralPath $oldConfig -Force | Copy-Item" in move,
+           "the copy takes names literally, hidden files too")
+-    check(re.search(r'Id="ResetAcls" [^>]*Return="check"', custom) is not None and "/inheritance:r" in custom.split('Id="SetResetAcls"')[1].split("/>")[0]
+-          and "a link in the install folder" in custom, "the install folder gets a protected access list, or the install fails")
++    reset = custom.split('Id="SetResetAcls"')[1].split("/>")[0]
++    check(re.search(r'Id="ResetAcls" [^>]*Return="check"', custom) is not None and "/inheritance:r" in reset
++          and "/reset" not in reset and "/T" not in reset and 'Action="SetResetAcls" After="CreateFolders"' in patch,
++          "the install folder gets a protected access list before any file is copied, nothing inside is reset")
++    check(re.search(r'Id="PvSetOwner" [^>]*Return="check"', custom) is not None and "/setowner *S-1-5-32-544 /T" in custom,
++          "Administrators own the tree")
++    check(patch.count('Action="PvRootOutsideProgramFiles" After="CostFinalize"') == 2 and "INSTALL_ROOT ~&lt;&lt; ProgramFiles64Folder" in patch,
++          "only under Program Files, in both sequences")
++    check('-Transaction &quot;[PvMoveTxn]&quot;' in custom and custom.count('-Transaction &quot;[PvMoveTxn]&quot;') == 3
++          and "Test-OwnRecord" in move, "the move's record is this transaction's alone")
++    check("config-moved-old\\credentials" in move, "the way back keeps the key closed")
++    check('selectedPath = NormalizeInstallPath(InstallerRunner.DefaultInstallDirectory);' in cs, "the setup has no folder choice")
+     check(re.search(r'Id="PvAppRemoveUserData" [^>]*Impersonate="yes"', custom) is not None, "the user's data is removed as the user")
+     check("function Remove-WithoutLinks" in app and "HKEY_USERS" not in app.split("RemoveUserData, as the user")[1],
+           "no link is followed, and no other account's folders are read")
+-- 
+2.56.0
+

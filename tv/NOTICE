@@ -1,0 +1,355 @@
+Pyrovision TV
+Copyright 2026 the Pyrovision authors.
+
+Pyrovision TV is a modified version of Moonlight for Android
+(https://github.com/moonlight-stream/moonlight-android, tag v12.2), which is
+licensed under the GNU General Public License v3.0 (LICENSE.txt). Pyrovision TV
+is distributed under the same licence. The unmodified upstream import is the
+commit "Import moonlight-android v12.2"; see UPSTREAM for the exact commits of
+moonlight-android and its submodules (moonlight-common-c, enet, nanors).
+
+Changes made by Pyrovision (2026-10 onward; the git history has each one):
+- Own identity: package ca.pyrovision.tv, name "Pyrovision", launcher icon and
+  TV banner; the root build flavor was removed (minSdk 26, now 30).
+- Defaults: 1080p60, Automatic video format (HEVC before 2026-11-01),
+  40 Mbps; prefers exact 60 Hz display modes over 59.94 Hz ones.
+- New code under app/src/main/java/ca/pyrovision/tv: Pyrovision link client
+  (HTTP + WebSocket), pairing, discovery, big-tile home screen, pairing screen,
+  in-stream menu, latency badge and auto bitrate.
+- Hooks in upstream files: Game (stream menu, stats, reconnect, quit),
+  MediaCodecDecoderRenderer and PerfOverlayListener (numeric stats),
+  ControllerHandler and GameGestures (Select+Start opens the menu instead of
+  emulating Guide), PreferenceConfiguration and preferences.xml (defaults),
+  AndroidManifest.xml.
+- Look and Settings (2026-10-21): StreamSettings is replaced by a new TV
+  Settings screen (ca.pyrovision.tv.settings); preferences.xml is kept only for
+  setDefaultValues (now run by the home screen). PreferenceConfiguration exposes its keys and
+  effectiveDefaults(). An app-wide Theme.Pyro styles the remaining upstream
+  screens and dialogs; Dialog.java styles its message text; activity_game.xml's
+  stats and warning overlays are restyled and the stats moved bottom left; the
+  English stream, network-test and error strings are rewritten; ic_channel uses
+  the Pyrovision mark (Moonlight's lime layer and OUYA art were removed); the
+  fastlane store listing is replaced.
+- Pyrovision-first (2026-10-21): PcView, AppView, AddComputerManually,
+  HelpActivity, ShortcutTrampoline, PosterContentProvider, the grid adapters,
+  AdapterFragment, HelpLauncher, WebLauncherPreference, ShortcutHelper and
+  TvChannelHelper were removed with their layouts, art and strings; a new Hosts
+  screen replaced them. Game no longer reports launcher
+  shortcuts; Dialog's Help button opens Settings > About > Help; ServerHelper
+  keeps only the start-intent helpers.
+- One way to pair (2026-11-05): the Hosts screen, added above in place of the
+  removed screens, and its "Add another PC" are gone too; the store text and
+  strings no longer name upstream's products.
+- Package rename (2026-10-21): upstream's Java packages com.limelight.* moved
+  to ca.pyrovision.tv.core.* (same sub-packages, `git mv` so history follows);
+  the Gradle namespace (R, BuildConfig) is ca.pyrovision.tv; the JNI glue in
+  jni/moonlight-core (callbacks.c, simplejni.c) exports
+  Java_ca_pyrovision_tv_core_nvstream_jni_MoonBridge_* and looks up
+  ca/pyrovision/tv/core/nvstream/jni/MoonBridge. The moved files are still
+  Moonlight's code under GPL-3.0 (upstream's Java files carry no per-file
+  headers; nothing else in them changed beyond package and import lines);
+  moonlight-common-c was untouched by the rename.
+- PyroWave (2026-10-22, docs/design/tv-pyrowave-plan.md): moonlight-common-c's
+  src/ is replaced by Nonary's PyroWave branch (commit 9348def, GPL-3.0,
+  https://github.com/Nonary/moonlight-common-c), unmodified (rebased onto a newer
+  upstream on 2026-11-09, below); see UPSTREAM.
+  New: jni/pyrowave-renderer (the Vulkan PyroWave renderer, adapted from
+  joemossjr16's Artemis PyroWave fork, GPL-3.0,
+  https://github.com/joemossjr16/artemis-android-pyrowave commit 387d3a5; and
+  the frame parser pyrowave_framing.cpp, ported from Nonary's moonlight-qt,
+  GPL-3.0, https://github.com/Nonary/moonlight-qt commit b35ce457),
+  jni/moonlight-core/pyrowave_bridge.c and pyrowave_sink.h, and
+  app/src/main/java/ca/pyrovision/tv/pyrowave (capability check, codec
+  planner, renderer selection). Hooks: callbacks.c and simplejni.c (PyroWave
+  frames go to the native renderer; bitstream id), MoonBridge, NvConnection,
+  StreamConfiguration and VideoDecoderRenderer (PyroWave constants and
+  announcements), Game (renderer, formats), StreamSettings (codec choice).
+  Data file names (computers4.db, uniqueid, client.crt/.key, preferences)
+  are unchanged, so an installed app keeps its state on upgrade.
+- Decoder nudge (2026-10-23, engine patch 0022): moonlight-common-c's
+  Limelight.h (StreamConfiguration.pyrovisionNudge, DECODE_UNIT.pyrovisionNudge,
+  PYROVISION_FRAME_TYPE_NUDGE), SdpGenerator.c (announces
+  x-ss-video[0].pyrovisionNudge for H.264/HEVC) and VideoDepacketizer.c (reads
+  the nudge frame type) are modified; callbacks.c passes the flag both ways;
+  MediaCodecDecoderRenderer releases nudges unshown and keeps them out of its
+  statistics (ca.pyrovision.tv.stream.DecoderNudge).
+- Host codecs before connecting (2026-10-23): ComputerDetails keeps the polled
+  ServerCodecModeSupport (NvHTTP.getComputerDetails reads it) and ServerHelper's
+  start intent carries it, so a PC without PyroWave gets an HEVC plan.
+- Out of graphics memory on the PC (2026-10-24, ca.pyrovision.tv.stream.GpuMemory):
+  NvConnection passes a 507 launch/resume refusal's host message to the new
+  NvConnectionListener.gpuMemoryRefused instead of a toast; Game shows one dialog
+  for it and for the E_OUTOFMEMORY termination, and runs no fallback or
+  reconnect after either; Dialog takes a styled message and can leave out Help.
+- Fixes (2026-10-24): Game stops a connection that ended (or was left) before
+  it had started as soon as moonlight-common-c reports it started, instead of
+  at onStop (since 2026-10-26 at once, below). NvHTTP.quitApp takes a Quit refused with 503 (another stream
+  operation in flight) as done when /serverinfo reports no app running within
+  5 s (ca.pyrovision.tv.stream.BusyQuit). Game and MediaCodecDecoderRenderer
+  drop version checks that are always true or false at minSdk 30. The "Use
+  small box art" setting went with the app grid it sized
+  (SmallIconCheckboxPreference, PreferenceConfiguration.smallIconMode, its
+  preferences.xml entry and strings). The old preference screen's summary_*
+  strings, shown nowhere since Settings replaced it, were removed from
+  strings.xml in every locale with preferences.xml's summary and dialogMessage
+  attributes that named them.
+- 2026-10-26: app/build.gradle copies LICENSE.txt and NOTICE into the APK's
+  assets/licenses at build time (no copies in src/main/assets). English only
+  for v1: the 30 translations (res/values-<language>/strings.xml) were removed,
+  and locales_config.xml and arrays.xml's language list offer English only;
+  UiHelper.setLocale puts a language stored before (or an Android 13+ per-app
+  language) that is no longer offered back to the TV's
+  (PreferenceConfiguration.languageOffered).
+  NvConnection.stop() gives connectionAllowed's permit back only when its
+  connection holds it, keeps a start still on its way from connecting, and
+  otherwise leaves moonlight-common-c alone
+  (ca.pyrovision.tv.stream.ConnectionPermit); a failed start also clears the
+  bridge's callbacks. Game therefore stops a connection that ended (or was
+  left) before it started at once (usually interrupting its start; an
+  interrupt that lands just before LiStartConnection begins is lost, and the
+  stop then waits for the start), and ignores a connectionStarted that comes
+  after the stop.
+- 2026-10-28: Game reconnects after a source switch in the stream menu when
+  Auto's codec changes with it (ca.pyrovision.tv.stream.CodecSwitch), and the
+  HEVC stream such a switch starts reconnects once with PyroWave instead of
+  the out-of-graphics-memory dialog.
+- 2026-11-01: Automatic follows PyroWave > AV1 > HEVC, with H.264 only as a
+  last resort (ca.pyrovision.tv.pyrowave.CodecPlanner): Game offers AV1 only
+  to an AV1 plan, MediaCodecDecoderRenderer looks for the AV1 decoder for one
+  (SessionSettings sets FORCE_AV1) and canDecodeAt checks it; the H.264 choice
+  is gone from the settings (arrays.xml, strings.xml) and a stored one becomes
+  Automatic (PreferenceConfiguration.videoFormatAfterMigration). Fresh installs
+  default to Automatic (preferences.xml), and an existing install's stored HEVC
+  moves to Automatic once (PreferenceConfiguration.videoFormatValue, flag
+  pyro_video_format_auto_migrated). MediaCodecDecoderRenderer also enables
+  a non-whitelisted HEVC decoder under an AV1 plan (pyroHevcFallback); Game
+  blocks AV1 for a day when the AV1 decoder takes frames and gives none out
+  (MediaCodecDecoderRenderer feeds ca.pyrovision.tv.stream.Av1Watch) or crashes,
+  and reconnects with HEVC (ca.pyrovision.tv.pyrowave.CodecBlocks.AV1); the
+  decode-unit-too-large error is now InputTooLargeException (twice on AV1 also
+  blocks it), and AV1 decoders get KEY_MAX_INPUT_SIZE (Av1Watch.maxInputBytes).
+- 2026-11-02: Automatic follows PyroWave > HEVC (AV1 only when chosen in
+  Settings, marked experimental): the AV1 failure watch and block, and the
+  MediaCodecDecoderRenderer hook that fed it, are gone again; AV1 decoders keep
+  KEY_MAX_INPUT_SIZE.
+- 2026-11-02: desktop launches name a real PC monitor and send
+  virtualDisplay=0 (program and app launches don't, as before); the
+  "PC display" setting, "This TV's display" in the source lists and the
+  one-time notice are gone; Settings' Automatic resolution and frame rate show
+  the mode they resolve to.
+- 2026-11-03: TV app updates (link v1.12): the app reports its version to
+  Pyrovision Host when the link comes up, and Home shows a newer version the
+  Host knows of, with its notes and the release page as a QR code
+  (ca.pyrovision.tv.update), drawn with the QR Code generator library by
+  Project Nayuki (io.nayuki:qrcodegen 1.8.0, MIT; licence text in
+  assets/licenses/third-party/qrcodegen).
+- 2026-11-09: moonlight-common-c follows upstream master e80a786 (29 commits after
+  v12.2's pin: RTSP parser rework, replay detection on the RTSP and control streams,
+  ENet disconnect handling, RFI and partial-IDR loss fixes, input fixes; nanors
+  a9b1636). Nonary's PyroWave commits are rebased onto it and the Pyrovision changes
+  above (video counters, decoder nudge, link announcement) are carried over unchanged;
+  see UPSTREAM. Its LICENSE.txt now ends with upstream's section 7 app-store
+  permission, which covers upstream's own code (UPSTREAM). Its InputStream.c sends
+  typed text one code point per packet to every host, not packed for Sunshine hosts
+  (PYROVISION_PACK_UTF8_TEXT, UPSTREAM). simplejni.c's sendUtf8Text hands it standard
+  UTF-8, converted by the new utf8_text.c (a surrogate pair becomes one 4-byte
+  character, a lone surrogate U+FFFD), where JNI's GetStringUTFChars gave modified
+  UTF-8 (two encoded surrogates for an emoji); Game's single-key path builds its text
+  with Character.toChars (defensive: a key's character is a char today).
+- 2026-11-09: every H.264/HEVC/AV1 stream announces its route to the engine
+  (ca.pyrovision.tv.stream.LinkAnnouncement.route: the medium, a recent same-band network
+  test's estimate and where it lost, the Wi-Fi receive rate and band from NetworkState; the
+  network test now records its band, NetTestStore): moonlight-common-c's Limelight.h and
+  SdpGenerator.c send x-ss-video[0].pyrovisionRoute (UPSTREAM), and callbacks.c,
+  MoonBridge.startConnection, NvConnection, StreamConfiguration and Game carry it.
+- 2026-11-13: Frame send (ca.pyrovision.tv.stream.FrameSend), the time from a frame's
+  first packet to the last one used: moonlight-common-c's RtpVideoQueue.c/.h record when
+  the last used packet arrived and stamp it on the frame's packets, VideoDepacketizer.c puts
+  it in the new DECODE_UNIT.lastPacketReceiveTimeUs (Limelight.h), and callbacks.c,
+  MoonBridge and VideoDecoderRenderer pass it to MediaCodecDecoderRenderer (VideoStats)
+  and PyroDecoderRenderer, which add a "Frame send" line to the stats text.
+
+Code adapted from public examples (credited in the source comments until 2026-12-14):
+- SeekBarPreference: a Stack Overflow example,
+  http://stackoverflow.com/questions/1974193/slider-on-my-preferencescreen
+- StreamView.onMeasure: https://www.buzzingandroid.com/2012/11/easy-measuring-of-custom-views-with-specific-aspect-ratio/
+
+Bundled third-party assets:
+- Outfit font, SIL Open Font License 1.1 (third_party/outfit/OFL.txt).
+- PyroWave decoder library, app/src/main/jni/pyrowave-renderer/prebuilt
+  (libpyrowave-shared.so, arm64-v8a and x86_64; built by tools/build-pyrowave.sh,
+  provenance in prebuilt/README.md and prebuilt/PROVENANCE):
+  PyroWave and Granite by Hans-Kristian Arntzen (MIT), volk by Arseny Kapoulkine
+  (MIT), Vulkan headers by The Khronos Group (Apache-2.0 or MIT). Licence texts in
+  third_party/pyrowave/. Built from PyroWave 186f0393 with the patches in
+  tools/pyrowave/patches: upstream PyroWave's fixes a0d2e71 and a32b05e (MIT; the latter by
+  Lucas Zampieri, PR 35), and a decoder bounds check taken from Vibepollo's PyroWave patch
+  0003 (https://github.com/Nonary/Vibepollo, GPL-3.0; it credits Punktfunk's patch 0008).
+  Upstream PyroWave and Granite are MIT; the library as shipped includes that one GPL-3.0
+  patch and is distributed under GPL-3.0 with this app, the MIT notices kept.
+- FFmpeg libraries, app/src/main/jni/ac3enc/prebuilt (libavcodec.so and libavutil.so, four
+  ABIs; added 2026-12-07): the AC-3 (Dolby Digital) encoder ac3_fixed for 5.1 over HDMI ARC
+  (docs/design/tv-ac3-output.md), from FFmpeg 9.1 by the FFmpeg developers, https://ffmpeg.org.
+  Licence: GNU Lesser General Public License version 2.1 or later; the text is
+  assets/licenses/third-party/ffmpeg/COPYING.LGPLv2.1 in the APK
+  (app/src/main/assets/licenses/third-party/ffmpeg/ in this source). Configured without
+  --enable-gpl and --enable-nonfree (configure reports "License: LGPL version 2.1 or later").
+  This app uses them as shared libraries through its own libpyroac3.so, so you may replace them
+  with your own build of the same FFmpeg version and configuration (LGPL 2.1, section 6(b)).
+  Source: the FFmpeg source is unmodified, https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+  (SHA-256 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433). The scripts that
+  build it (tools/build-ffmpeg-ac3.sh, with the exact configure lines in prebuilt/PROVENANCE)
+  are part of this app's source, which is published from the same place as every build that
+  contains these libraries (LGPL 2.1, section 6(d)).
+  NOT IN RELEASE BUILDS: release APKs leave these libraries out until counsel clears the AC-3
+  patents (owner decision 2026-12-07); only test (debug) builds contain them.
+
+Fixes made by Pyrovision on 2026-11-09 (phase 0), with the credits below:
+- A TV remote in a stream is the PC's keyboard (ca.pyrovision.tv.stream.TvRemote): Game
+  sends the keys of a D-pad device that is neither an alphabetic keyboard nor a gamepad
+  (the Fire TV remote, a TV's own remote) and HDMI-CEC keys (source SOURCE_HDMI) down the
+  keyboard path instead of ControllerHandler's, so its arrows are the arrow keys, and
+  KeyboardTranslator turns OK (KEYCODE_DPAD_CENTER) into Enter. Gamepads are unchanged;
+  StreamOverlay.isGamepad uses the same rule.
+- Decoder robustness (ca.pyrovision.tv.stream.DecoderRecovery, DecoderCrash):
+  MediaCodecDecoderRenderer no longer throws RendererException when it gives the decoder up
+  (an app abort through JNI, or a crash): failDecoder stops the renderer and ends the stream
+  with code -107, which Game shows in plain words. A thread waiting for a codec recovery
+  leaves once that recovery is done (a recovery that failed again hung both decoder
+  threads); the recovery attempts refill after 600 good frames and 10 s; a frame larger than
+  the input buffer restarts the decoder with a larger KEY_MAX_INPUT_SIZE; prepareForStop on
+  the UI thread no longer waits on a running recovery (stop() wakes the decoder threads);
+  cleanup() allows a decoder that is already gone. Game doesn't count a decoder failure as a
+  crash while the stream ends or within 5 s of the TV's display changing or turning off.
+- Audio (ca.pyrovision.tv.stream.AudioRecovery): AndroidAudioRenderer rebuilds the
+  AudioTrack after a failed write (a dead track after an HDMI or AV receiver route change),
+  at most once a second, and its late-audio bound counts what the track still holds: a
+  packet is dropped only when the network queue plus the track's held audio exceeds the
+  track's buffer + 40 ms (upstream: 40 ms of network queue), so the burst after a network
+  stall refills a drained track.
+- A stream that ends with -1 (no reason from the PC) is checked with Pyrovision Host for up
+  to 2 s (ca.pyrovision.tv.stream.StreamEnd.judgeLost): if the engine stopped or restarts, or
+  it runs and no longer lists this device's stream right after it was alive, Game returns to
+  Home as after a graceful end (an engine before patch 0120 sends no termination when the PC
+  ends the stream); otherwise its "Stream ended" dialog shows as before (pyroShowTerminated).
+- The saved-PC database is never deleted when it won't open (ca.pyrovision.tv.SavedPcsDb): one
+  owner per process (SavedPcsDb.Owner) holds the only connection to computers4.db, counts its
+  users and alone opens, closes and sets the file aside. An open error is tried three times. A
+  file SQLite reports corrupt is checked with PRAGMA integrity_check on a connection of its own;
+  damage to its indexes only is rebuilt with REINDEX (after a copy of the file and its -journal
+  and -wal, computers4.db.before-reindex*) and checked again, which keeps the pairing; a REINDEX
+  that can't run (busy, locked, out of memory, full, disk I/O, can't open, read-only, access
+  denied, also when Android wraps them) keeps the file for a later try, any other failure (a
+  duplicate UUID fails it on the primary key) counts as still corrupt; only a file still corrupt
+  is renamed with its journal files, all with one sequence number, to
+  computers4.db.bad-<seq>-<ms> and a fresh one created (renamed back if the fresh one fails or a
+  journal file wouldn't move; of the .bad events the oldest and the one just made are kept, by
+  sequence, not by clock); anything else leaves the file in place and runs on an empty database
+  in memory. SQLite's corruption handler only logs. A query that finds corruption hands it to
+  the owner (a file that checked fine is not checked again for 10 minutes), and queries, writes
+  and unreadable rows never throw. Every failure goes to logcat and, off the main thread, to
+  pyrovision-events.log in the app's external files folder with the free storage
+  (ca.pyrovision.tv.Diagnostics, ca.pyrovision.tv.AtomicFiles); upstream deleted the file
+  silently.
+- This device's identity (AndroidCryptoProvider's client.crt and client.key, IdentityManager's
+  uniqueid) is written in one step (temporary file, fsync, rename; the key before the
+  certificate) and never made anew because of a read error: a file that exists but can't be
+  read is kept (this run has no client certificate, or a UID it doesn't save), one that holds
+  no usable identity, or a key that isn't the certificate's (ca.pyrovision.tv.IdentityPair), is
+  renamed .bad-<seq>-<ms> (key and certificate together) before a new identity is made. Upstream treated a failed or short read as a
+  missing file and wrote a new identity over it.
+- The pairing with Pyrovision Host survives a 401 from another Host (ca.pyrovision.tv.link.
+  LinkRejection): LinkManager forgot the Host on any 401; now it asks GET /v1/hello at the
+  address and forgets only when the Host this device paired with (same id; any Host for a
+  pairing without an id) still refuses the token 30 s later; another Host at the address or no
+  answer (503 with Retry-After honoured) keep the pairing and look for the Host again. Once the
+  search for the paired id has run 10 minutes in all since another Host first answered (added up
+  across Home's pauses; that Host's answers may be up to 24 h apart; ca.pyrovision.tv.link.
+  OtherHostWatch, kept in memory, so the count lasts while the app's process does), Home
+  suggests pairing again, once, never over another dialog. LinkEventStream tells a 401 on the
+  events socket (onRejected) from the Host's unpaired event. LinkStore writes the pairing with
+  commit(), not apply(), and every forget, refusal and failed write is logged (logcat and
+  pyrovision-events.log).
+- Gamepad triggers get the axis' own flat, between 2 % and 13 %, as their rest zone
+  (ca.pyrovision.tv.stream.TriggerZone) instead of ControllerHandler's 13 % floor (the flat
+  raised to at least 13 %, which cut off the start of the travel); the ASUS Gamepad and the
+  ADT-1 keep 30 %.
+- A gamepad whose hat also sends D-pad keys moves the focus once (ca.pyrovision.tv.ui.DpadEcho):
+  HomeActivity, PairActivity, StreamSettings, LicencesActivity, UpdateActivity and Game drop
+  the second copy of a D-pad press (Android's FLAG_FALLBACK keys from the hat) in
+  dispatchKeyEvent, and forget held presses when their window loses the focus.
+- Game releases on the PC what this device holds (keys, mouse buttons, touches, gamepads)
+  when its window loses the focus mid-stream, as when the stream menu opens, and gives it back
+  when the focus returns (ca.pyrovision.tv.stream.InputCapture.withFocus).
+- Amlogic HEVC decoders (ca.pyrovision.tv.stream.AmlogicHevc): MediaCodecHelper gives no
+  Amlogic HEVC decoder reference frame invalidation (upstream gave it to the newer Fire TV
+  Cubes and to any decoder with low-latency support), and leaves KEY_LOW_LATENCY and
+  vendor.low-latency.enable off c2.amlogic HEVC decoders outside Fire TV.
+  decoder-errata.txt gains entries 18-23 from Nightjar's.
+
+- Automatic stream recovery (2026-11-09, owner decision D6): Game reconnects a stream whose
+  connection was lost (-1 or a socket error) instead of the "Stream ended" dialog, inside the PC's
+  grace (ca.pyrovision.tv.stream.StreamRecovery: which ends reconnect, the checks and the window,
+  what a check of the PC's serverinfo decides, the keys that leave), with a card and a
+  "Reconnecting" spinner, and a Settings toggle (PC & connection, on by default).
+  NvConnection.setResumeOnly makes the recovery's start resume the app it left and nothing else
+  (no launch, no quit), with ConnectionContext.pyroReconnect putting pyrovision_reconnect=1 on
+  NvHTTP.launchApp's /resume, and maps the engine's 423 and 503 "No running app" refusals to
+  NvConnectionListener.resumeOnlyRefused instead of a toast; NvHTTP.getServerInfoBefore bounds a
+  check's connect and call time. PyroStream carries the series in the intent;
+  StreamOverlay.onRecovering stops its automatic steps, gives the input back and keeps what the
+  tuner learned. tests/termination_codes_test.c (native) checks the codes it decides on. Known
+  limit: the PC releases this device's screen 3 s after the engine drops the session, so programs
+  may move back to the desk before the stream returns.
+
+- After-stream report (2026-11-12, ca.pyrovision.tv.report): StreamOverlay keeps one
+  sample a second of the numbers it already has (the PC's time, loss, jitter, decode, frames
+  in and shown, the Wi-Fi poll, Auto's bitrate cuts) in a 30-second window and the worst such
+  window's verdict; Game keeps that recorder across reconnects and, when the stream ends with
+  real issues, writes a small report to the app's no-backup folder (stream-report.json, no
+  PC name, address or network name). Home shows a corner card once per such stream, which
+  opens a dialog with the likely cause and the figures that have a value, and More details
+  with what each one means. The analysis (StutterAnalysis) is adapted from Nightjar's
+  StreamHealth (credited below); the thresholds are docs/design/tv-stream-report.md.
+
+- Typing from a phone (2026-11-15): the stream menu has an On-screen keyboard row on touch
+  devices (StreamOverlay, ca.pyrovision.tv.ui.TouchUi), which Game carries out with
+  InputMethodManager.showSoftInput or hideSoftInputFromWindow on the stream view; the
+  three-finger tap (toggleKeyboard) is unchanged and now logs that three fingers were seen.
+  Back while the on-screen keyboard is up is no longer consumed at StreamView's pre-IME stage
+  (Game.interceptKey, ca.pyrovision.tv.stream.KeyboardBack), so the keyboard closes and the
+  stream stays, as in upstream Moonlight.
+
+Credits for the fixes above (each GPL-3.0, like this app):
+- Nightjar, Rubylight's Android client, by RamazanKara (formerly Butterpollo),
+  https://github.com/RamazanKara/nightjar: the remote rule (TvRemote); failDecoder, the
+  recovery wait and refill, the input buffer growth, the UI-thread stop and the crash count
+  (MediaCodecDecoderRenderer, DecoderRecovery, DecoderCrash); the ideas behind
+  AudioRecovery and SavedPcsDb; the trigger rest zone (TriggerZone); the D-pad echo filter
+  (DpadEcho); decoder-errata.txt entries 18-23 and the Amlogic rules (AmlogicHevc); the
+  moonlight-common-c fixes from its patches host-termination, bughunt-stream (S09, S10, S11,
+  S18) and bughunt-input, and the sendMtuSafe finding (its networking bug hunt N10)
+  (tv/UPSTREAM); the termination and start-failure rules of automatic stream recovery (its
+  StreamRecoveryPolicy, Rubylight commit 3d5db48bf: only a transport failure reconnects), reduced
+  to Linux/Android errno values, and resuming only, never launching or quitting (its GameRecovery
+  and StreamConfiguration) (StreamRecovery, NvConnection.setResumeOnly).
+- Nightjar's "Why did my stream stutter?" analysis, by RamazanKara: its StreamHealth
+  (Rubylight, https://github.com/RamazanKara/Rubylight commit 7ba3b9af1, GPL-3.0-only), one
+  vote per second and stage over the last 30 seconds and the stage with the most votes named,
+  adapted to the figures this app has (ca.pyrovision.tv.report.StutterAnalysis). The words
+  shown are this app's own.
+- Moonlight V+ PC by qiin2333, https://github.com/qiin2333/moonlight-qt commit 6792aeed
+  (GPL-3.0): a stream recovers only when its video had started (by way of Nightjar's
+  StreamRecoveryPolicy; StreamRecovery's "never streamed" rule).
+- Moonlight V+ by qiin2333, https://github.com/qiin2333/moonlight-vplus: growing the
+  decoder's input buffer instead of ending the stream (by way of Nightjar); the Amlogic HEVC
+  low-latency and RFI rules (its pull requests 575 and 289).
+- Artemis by ClassicOldSong, https://github.com/ClassicOldSong/moonlight-android: the
+  c2.amlogic HEVC rules (its pull request 603).
+- Nonary's moonlight-common-c (branch mac-pyrowave, GPL-3.0),
+  https://github.com/Nonary/moonlight-common-c commit 3f9c009: its motion type and controller
+  number checks in InputStream.c (tv/UPSTREAM).
+- moonlight-android pull request #1622 by Marcos Ricardo de Souza (mrsric),
+  https://github.com/moonlight-stream/moonlight-android/pull/1622: HDMI-CEC OK as Enter.
+
+Pyrovision is not affiliated with Microsoft, Sony or Nintendo.

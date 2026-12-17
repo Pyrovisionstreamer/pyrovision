@@ -1,0 +1,260 @@
+From 4b8704e51212c16b19a38e7a9bd548784d0cc456 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 17:20:18 +0000
+Subject: [PATCH] nvhttp: pair_expiry sleeps until a pending pairing expires
+ instead of waking every 100 ms
+
+The pair_expiry thread slept in 100 ms slices for the engine's whole life and once a second
+expired pending PIN pairings, which exist only while someone pairs (10 of the idle engine's
+53.5 wakeups a second, audit 2026-11-13, M01).
+
+It now waits on a condition variable with the jthread's stop token, under
+pairing_sessions_mutex: with pairings pending, until the earliest one has expired; with none,
+until pair() adds one. pair() notifies after its one insertion into map_id_sess (a new
+pairing, or one that replaces the same client's pending pairing, patch 0115's rule), under the
+mutex the thread checks the map under, so an added pairing can't be missed. Removals need no
+notice: a stale wake finds nothing to expire and waits again. A stop request ends either wait
+at once, as before, and nvhttp's shutdown order is unchanged (stop, join, clear the map). The
+lazy expiry in pair(), pin(), the pending list and cancel stays.
+
+The 10-minute rule is unchanged: a pairing pending for exactly 10 minutes is kept, a moment
+later it is expired. The thread now expires it at that moment; before, it could be up to a
+second later (the once-a-second check). src/pyrovision_pair_expiry.h holds the rule
+(`expired`, which expire_pairing_sessions_locked now uses) and the wake time (`next_check`,
+the first instant at which the earliest pairing is expired, so a wake never finds it still
+pending and the wait can't spin).
+
+Test: test_component_pyrovision_pair_expiry (exactly 10 minutes still pending; nothing pending,
+no timed wake; the wake is the earliest pairing's first expired instant, not a tick sooner,
+with the others still pending; a replaced pairing moves the wake).
+
+---
+ cmake/compile_definitions/common.cmake     |  1 +
+ src/nvhttp.cpp                             | 28 +++++++---
+ src/pyrovision_pair_expiry.h               | 43 +++++++++++++++
+ tests/CMakeLists.txt                       |  1 +
+ tests/unit/test_pyrovision_pair_expiry.cpp | 62 ++++++++++++++++++++++
+ 5 files changed, 127 insertions(+), 8 deletions(-)
+ create mode 100644 src/pyrovision_pair_expiry.h
+ create mode 100644 tests/unit/test_pyrovision_pair_expiry.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 40ddbac..674a644 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -143,6 +143,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_close_app.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_control_key.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_quiet_host.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_pair_expiry.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_output_mode.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_wlr_capture.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_probe_cache.h"
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 2fa3d60..eebd15a 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -10,6 +10,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
++#include <condition_variable>
+ #include <cstdio>
+ #include <cstdint>
+ #include <cstring>
+@@ -56,6 +57,7 @@
+ #include "pyrovision_cancel_scope.h"
+ #include "pyrovision_close_app.h"
+ #include "pyrovision_gpu_memory.h"
++#include "pyrovision_pair_expiry.h"
+ #include "pyrovision_quiet_host.h"
+ #include "pyrovision_reconnect_guard.h"
+ #include "pyrovision_vram_check.h"
+@@ -1999,6 +2001,9 @@ namespace nvhttp {
+     // uniqueID, session
+     std::unordered_map<std::string, pair_session_t> map_id_sess;
+     std::mutex pairing_sessions_mutex;
++    // Pyrovision: notified (under pairing_sessions_mutex) when a pending pairing is added, so
++    // pair_expiry sleeps without polling while none is pending
++    std::condition_variable_any pairing_sessions_added;
+     constexpr auto pairing_session_expiry = std::chrono::minutes(10);
+     client_t client_root;
+     std::mutex client_mutex;
+@@ -3264,7 +3269,7 @@ namespace nvhttp {
+ 
+     void expire_pairing_sessions_locked(const std::chrono::steady_clock::time_point now) {
+       for (auto session = map_id_sess.begin(); session != map_id_sess.end();) {
+-        if (now - session->second.created_at <= pairing_session_expiry) {
++        if (!pyrovision_pair_expiry::expired(session->second.created_at, now, pairing_session_expiry)) {
+           ++session;
+           continue;
+         }
+@@ -3692,6 +3697,7 @@ namespace nvhttp {
+             tree.put("root.<xmlattr>.status_message", "Too many pending pairing sessions");
+             return;
+           }
++          pairing_sessions_added.notify_all();  // Pyrovision: pair_expiry learns its expiry
+ 
+           ptr->second.async_insert_pin.salt = salt;
+           ptr->second.async_insert_pin.id = crypto::rand_alphabet(32, "0123456789abcdef"sv);
+@@ -7275,15 +7281,21 @@ namespace nvhttp {
+ 
+     std::jthread pairing_expiry_worker([](std::stop_token stop_token) {
+       platf::set_thread_name("pair_expiry");
++      // Pyrovision: no 100 ms poll. Sleep until the earliest pending pairing expires, or, with
++      // none pending, until pair() adds one; a stop request ends either wait at once. A pairing
++      // removed meanwhile at most makes one wake find nothing to expire.
++      std::unique_lock pairing_lock {pairing_sessions_mutex};
+       while (!stop_token.stop_requested()) {
+-        for (int interval = 0; interval < 10 && !stop_token.stop_requested(); ++interval) {
+-          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+-        }
+-        if (stop_token.stop_requested()) {
+-          break;
+-        }
+-        std::lock_guard pairing_lock {pairing_sessions_mutex};
+         expire_pairing_sessions_locked(std::chrono::steady_clock::now());
++        if (const auto next_check = pyrovision_pair_expiry::next_check(map_id_sess, pairing_session_expiry)) {
++          pairing_sessions_added.wait_until(pairing_lock, stop_token, *next_check, [] {
++            return false;
++          });
++        } else {
++          pairing_sessions_added.wait(pairing_lock, stop_token, [] {
++            return !map_id_sess.empty();
++          });
++        }
+       }
+     });
+ 
+diff --git a/src/pyrovision_pair_expiry.h b/src/pyrovision_pair_expiry.h
+new file mode 100644
+index 0000000..2ab74ed
+--- /dev/null
++++ b/src/pyrovision_pair_expiry.h
+@@ -0,0 +1,43 @@
++/**
++ * @file src/pyrovision_pair_expiry.h
++ * @brief Pyrovision: when a pending pairing expires, and when the pair_expiry thread must next look.
++ * @details The thread used to wake every 100 ms for the engine's whole life to expire pairings
++ *          that almost never exist. It now sleeps until the earliest pending pairing expires, or,
++ *          with none pending, until a pairing is added or it is stopped.
++ */
++#pragma once
++
++// standard includes
++#include <chrono>
++#include <optional>
++
++namespace pyrovision_pair_expiry {
++  using clock = std::chrono::steady_clock;
++
++  /**
++   * @brief Whether a pending pairing created at @p created_at has expired at @p now: once more
++   *        than @p expiry has passed (exactly @p expiry is still pending).
++   */
++  constexpr bool expired(const clock::time_point created_at, const clock::time_point now, const clock::duration expiry) {
++    return now - created_at > expiry;
++  }
++
++  /**
++   * @brief The first instant at which the earliest of @p sessions is expired(), so the thread
++   *        never wakes to find nothing to do; nullopt when nothing is pending.
++   * @param sessions A map of pending pairings whose values have `created_at`.
++   */
++  template<class Map>
++  std::optional<clock::time_point> next_check(const Map &sessions, const clock::duration expiry) {
++    std::optional<clock::time_point> earliest;
++    for (const auto &entry : sessions) {
++      if (!earliest || entry.second.created_at < *earliest) {
++        earliest = entry.second.created_at;
++      }
++    }
++    if (!earliest) {
++      return std::nullopt;
++    }
++    return *earliest + expiry + clock::duration {1};
++  }
++}  // namespace pyrovision_pair_expiry
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 6830975..bd96f84 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -937,6 +937,7 @@ sunshine_register_component(NAME test_component_pyrovision_decoder_nudge TEST_SO
+ sunshine_register_component(NAME test_component_pyrovision_gpu_memory TEST_SOURCE unit/test_pyrovision_gpu_memory.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_gpu_memory.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_admission_wait TEST_SOURCE unit/test_pyrovision_admission_wait.cpp)
++sunshine_register_component(NAME test_component_pyrovision_pair_expiry TEST_SOURCE unit/test_pyrovision_pair_expiry.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_control_key TEST_SOURCE unit/test_pyrovision_control_key.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_stream_size TEST_SOURCE unit/test_pyrovision_stream_size.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_close_app TEST_SOURCE unit/test_pyrovision_close_app.cpp
+diff --git a/tests/unit/test_pyrovision_pair_expiry.cpp b/tests/unit/test_pyrovision_pair_expiry.cpp
+new file mode 100644
+index 0000000..77b8b6d
+--- /dev/null
++++ b/tests/unit/test_pyrovision_pair_expiry.cpp
+@@ -0,0 +1,62 @@
++/**
++ * @file tests/unit/test_pyrovision_pair_expiry.cpp
++ * @brief The pair_expiry thread sleeps until the earliest pending pairing expires, and nothing
++ *        expires earlier or later than the 10-minute rule says.
++ */
++#include "src/pyrovision_pair_expiry.h"
++
++#include <chrono>
++#include <gtest/gtest.h>
++#include <string>
++#include <unordered_map>
++
++namespace {
++  using namespace std::chrono_literals;
++  using pair_clock = pyrovision_pair_expiry::clock;
++
++  struct pending_t {
++    pair_clock::time_point created_at;
++  };
++
++  constexpr auto expiry = std::chrono::minutes(10);  // nvhttp.cpp's pairing_session_expiry
++  const pair_clock::time_point start = pair_clock::time_point {} + 1h;
++}  // namespace
++
++TEST(PyrovisionPairExpiry, ExactlyTheExpiryIsStillPending) {
++  EXPECT_FALSE(pyrovision_pair_expiry::expired(start, start, expiry));
++  EXPECT_FALSE(pyrovision_pair_expiry::expired(start, start + expiry, expiry));
++  EXPECT_TRUE(pyrovision_pair_expiry::expired(start, start + expiry + pair_clock::duration {1}, expiry));
++}
++
++TEST(PyrovisionPairExpiry, NothingPendingMeansNoTimedWake) {
++  const std::unordered_map<std::string, pending_t> none;
++  EXPECT_FALSE(pyrovision_pair_expiry::next_check(none, expiry).has_value());
++}
++
++TEST(PyrovisionPairExpiry, TheWakeIsTheEarliestPairingsFirstExpiredInstant) {
++  const std::unordered_map<std::string, pending_t> pending {
++    {"later", {start + 3min}},
++    {"earliest", {start}},
++    {"latest", {start + 9min}},
++  };
++  const auto wake = pyrovision_pair_expiry::next_check(pending, expiry);
++  ASSERT_TRUE(wake.has_value());
++  // The wake finds the earliest one expired (no wake that finds nothing to do, no spin on a
++  // zero wait), and not a tick sooner would
++  EXPECT_TRUE(pyrovision_pair_expiry::expired(start, *wake, expiry));
++  EXPECT_FALSE(pyrovision_pair_expiry::expired(start, *wake - pair_clock::duration {1}, expiry));
++  // The others are still pending then
++  EXPECT_FALSE(pyrovision_pair_expiry::expired(start + 3min, *wake, expiry));
++  EXPECT_FALSE(pyrovision_pair_expiry::expired(start + 9min, *wake, expiry));
++}
++
++TEST(PyrovisionPairExpiry, AReplacedPairingMovesTheWake) {
++  // The same client starting over replaces its pending pairing with a new one (patch 0115)
++  std::unordered_map<std::string, pending_t> pending {{"client", {start}}};
++  const auto first = pyrovision_pair_expiry::next_check(pending, expiry);
++  pending["client"] = {start + 2min};
++  const auto second = pyrovision_pair_expiry::next_check(pending, expiry);
++  ASSERT_TRUE(first.has_value());
++  ASSERT_TRUE(second.has_value());
++  EXPECT_EQ(*second - *first, 2min);
++}
+-- 
+2.56.0
+

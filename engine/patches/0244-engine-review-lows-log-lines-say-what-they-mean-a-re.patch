@@ -1,0 +1,252 @@
+From 43bd249e156acdd81c60591fc74e54740be58948 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 12:57:55 +0000
+Subject: [PATCH] engine: review lows: log lines say what they mean, a refused
+ saved token is asked again
+
+Log text and small error paths from the reviews of 0235, 0240, 0242 and 0243;
+no new feature.
+
+- portalgrab: the background request's wait (0240, 0242) follows GNOME's
+  screen shield, which is up on a locked screen and on one that only
+  blanked, yet its line said "GNOME's screen is locked" for both. Its lines,
+  the startup's warning and the stale comment above the wait now say "the
+  screen shield is up (the screen is locked, or only blanked)" and "the
+  screen shield is down". The CreateSession line (0242) still tells the two
+  apart.
+- portalgrab: "Start answered in N ms (no restore token)" was followed by
+  "Saved portal restore token to disk" for the same grant. The parenthesis
+  describes the request, so it now says "the request named no restore
+  token" (or "the request named the saved restore token").
+- portalgrab: a saved token whose RemoteDesktop CreateSession answered 2 at
+  startup with no shield seen (GetActive gave no answer, or Shell lifts its
+  capture inhibit late) left capture off with no background request until a
+  manual restart. The token was never named, so it is still good: the
+  startup check now starts the background request, which asks again
+  INHIBITED_RETRIES times as after its own such refusal (0240), restores the
+  token and restarts. Its warning names the refusal, not a lock.
+- portal_token_policy: no_permission_message said "screen sharing was not
+  allowed there" also when nothing was refused (no answer at startup, a
+  grant without a token). It now says the PC "has no permission to share
+  it"; the action (restart the engine) is unchanged.
+- nvhttp, confighttp: the catch around server->start() also catches an
+  error from the running io_context (for example too many open files), yet
+  every such line said "Couldn't bind ... Another program may be using this
+  port". start()'s callback, which it posts once the server accepts
+  connections, now marks the server as listening; an error after that goes
+  through lifetime::exit_server_failed(): "<server> on port [<port>]
+  stopped on an error: <error>. Pyrovision Engine stops with exit code
+  69." The exit code and the shutdown are those of exit_port_unavailable.
+---
+ src/confighttp.cpp                       | 13 +++++++++--
+ src/entry_handler.cpp                    |  7 ++++++
+ src/entry_handler.h                      | 10 ++++++++
+ src/nvhttp.cpp                           | 14 ++++++++++--
+ src/platform/linux/portal_token_policy.h |  5 ++--
+ src/platform/linux/portalgrab.cpp        | 29 +++++++++++++++---------
+ 6 files changed, 61 insertions(+), 17 deletions(-)
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 4960d79..9a28656 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -1757,16 +1757,25 @@ namespace confighttp {
+     pyrovision_control_key::publish(port_https);
+ 
+     auto accept_and_run = [&](auto *server) {
++      // Pyrovision 0244: set once the server accepts connections (start() calls it from its
++      // io_context), so an error after that is not reported as a failed bind
++      std::atomic_bool listening {false};
+       try {
+         platf::set_thread_name("confighttp::tcp");
+-        server->start();
++        server->start([&listening](unsigned short) {
++          listening = true;
++        });
+       } catch (boost::system::system_error &err) {
+         // It's possible the exception gets thrown after calling server->stop() from a different thread
+         if (shutdown_event->peek()) {
+           return;
+         }
+         // Pyrovision: a non-zero exit, so the engine's service starts it again
+-        lifetime::exit_port_unavailable("Configuration HTTPS server"sv, port_https, err.code().message());
++        if (listening) {
++          lifetime::exit_server_failed("Configuration HTTPS server"sv, port_https, err.code().message());
++        } else {
++          lifetime::exit_port_unavailable("Configuration HTTPS server"sv, port_https, err.code().message());
++        }
+         return;
+       }
+     };
+diff --git a/src/entry_handler.cpp b/src/entry_handler.cpp
+index b6eaf25..94922e4 100644
+--- a/src/entry_handler.cpp
++++ b/src/entry_handler.cpp
+@@ -98,6 +98,13 @@ namespace lifetime {
+     exit_sunshine(port_unavailable_exit_code, true);
+   }
+ 
++  // Pyrovision 0244: after exit_port_unavailable, for the same reason
++  void exit_server_failed(std::string_view server, std::uint16_t port, std::string_view error) {
++    BOOST_LOG(fatal) << server << " on port ["sv << port << "] stopped on an error: "sv << error
++                     << ". Pyrovision Engine stops with exit code "sv << port_unavailable_exit_code << '.';
++    exit_sunshine(port_unavailable_exit_code, true);
++  }
++
+   char **get_argv() {
+     return argv;
+   }
+diff --git a/src/entry_handler.h b/src/entry_handler.h
+index 129c6e6..b1c3660 100644
+--- a/src/entry_handler.h
++++ b/src/entry_handler.h
+@@ -82,6 +82,16 @@ namespace lifetime {
+    */
+   void exit_port_unavailable(std::string_view server, std::uint16_t port, std::string_view error);
+ 
++  /**
++   * @brief Pyrovision 0244: as exit_port_unavailable, for a server that had bound its port and
++   *        listened, then stopped on an error (for example too many open files): the line says
++   *        so instead of naming a bind and another program.
++   * @param server The server that stopped, as the log names it (e.g. "HTTP server").
++   * @param port Its port.
++   * @param error The error it stopped on.
++   */
++  void exit_server_failed(std::string_view server, std::uint16_t port, std::string_view error);
++
+   /**
+    * @brief Breaks into the debugger or terminates Sunshine if no debugger is attached.
+    */
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 31746f3..8f4501f 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -7306,10 +7306,15 @@ namespace nvhttp {
+     };
+ 
+     auto accept_and_run = [&](auto *http_server) {
++      // Pyrovision 0244: set once the server accepts connections (start() calls it from its
++      // io_context), so an error after that is not reported as a failed bind
++      std::atomic_bool listening {false};
+       try {
+         std::string name = "nvhttp::" + std::to_string(http_server->config.port);
+         platf::set_thread_name(name);
+-        http_server->start();
++        http_server->start([&listening](unsigned short) {
++          listening = true;
++        });
+       } catch (boost::system::system_error &err) {
+         // It's possible the exception gets thrown after calling http_server->stop() from a different thread
+         if (shutdown_event->peek()) {
+@@ -7318,7 +7323,12 @@ namespace nvhttp {
+ 
+         // Pyrovision: the port of the server that failed (upstream logged the HTTPS port twice),
+         // and a non-zero exit, so the engine's service starts it again
+-        lifetime::exit_port_unavailable(http_server->config.port == port_https ? "HTTPS server"sv : "HTTP server"sv, http_server->config.port, err.code().message());
++        const auto server = http_server->config.port == port_https ? "HTTPS server"sv : "HTTP server"sv;
++        if (listening) {
++          lifetime::exit_server_failed(server, http_server->config.port, err.code().message());
++        } else {
++          lifetime::exit_port_unavailable(server, http_server->config.port, err.code().message());
++        }
+         return;
+       }
+     };
+diff --git a/src/platform/linux/portal_token_policy.h b/src/platform/linux/portal_token_policy.h
+index 6ac6b88..629002e 100644
+--- a/src/platform/linux/portal_token_policy.h
++++ b/src/platform/linux/portal_token_policy.h
+@@ -180,10 +180,11 @@ namespace portal {
+   /**
+    * @brief Pyrovision 0240: the status_message when no request asks any more (the dialog was
+    * cancelled, the portal gave no restore token, or it did not answer at startup): no window will
+-   * come, and only a new start of the engine asks again.
++   * come, and only a new start of the engine asks again. 0244: it names no cause, as nothing may
++   * have been refused (no answer at startup, a grant without a token).
+    */
+   inline constexpr std::string_view no_permission_message =
+-    "The PC can't share its screen: screen sharing was not allowed there. Restart Pyrovision on the PC to be asked again.";
++    "The PC can't share its screen: it has no permission to share it. Restart Pyrovision on the PC to be asked again.";
+ 
+   /**
+    * @brief Pyrovision 0240: the status_message for the background request's state.
+diff --git a/src/platform/linux/portalgrab.cpp b/src/platform/linux/portalgrab.cpp
+index aef117e..25e5ce8 100644
+--- a/src/platform/linux/portalgrab.cpp
++++ b/src/platform/linux/portalgrab.cpp
+@@ -724,7 +724,7 @@ namespace portal {
+       // Pyrovision 0235: a restore answers at once; a dialog takes the user's time
+       BOOST_LOG(info) << "[portalgrab] "sv << session_type << " Start answered in "sv
+                       << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - asked).count()
+-                      << " ms ("sv << (restoring ? "saved restore token named"sv : "no restore token"sv) << ")"sv;
++                      << " ms ("sv << (restoring ? "the request named the saved restore token"sv : "the request named no restore token"sv) << ")"sv;
+ 
+       if (response_code != 0) {
+         BOOST_LOG(error) << "[portalgrab] " << session_type << " Start failed with response code: "sv << response_code;
+@@ -1210,14 +1210,14 @@ namespace platf {
+              webrtc_stream::has_capture_active();
+     }
+ 
+-    // Pyrovision 0240: until GNOME's lock screen is down; false when the request was told to stop.
+-    // Asks org.gnome.ScreenSaver.GetActive every second, the question /launch's lock check asks
+-    // (0236), so the two agree on "locked"; a poll needs no signal subscription and main loop on
+-    // this thread, and costs one call a second only while the screen is locked.
+-    // 0242: still the shield alone, the question that set refused_for_lock, so the portal is asked
+-    // again once the shield drops; /launch's 412 also needs logind's LockedHint.
++    // Pyrovision 0240: until GNOME's screen shield is down; false when the request was told to stop.
++    // Asks org.gnome.ScreenSaver.GetActive every second, the question that set refused_for_lock,
++    // so the portal is asked again once the shield drops. The shield is up on a locked screen and
++    // on one that only blanked (0242; /launch's 412 also needs logind's LockedHint). A poll needs
++    // no signal subscription and main loop on this thread, and costs one call a second only while
++    // the shield is up.
+     bool wait_for_unlock(const std::stop_token &stop) {
+-      BOOST_LOG(info) << "[portalgrab] GNOME's screen is locked: asking the portal again once someone unlocks it at the PC"sv;
++      BOOST_LOG(info) << "[portalgrab] GNOME's screen shield is up (the screen is locked, or only blanked): asking the portal again once someone unlocks or wakes the screen at the PC"sv;
+       while (gnome_lock_screen_active().value_or(false)) {
+         if (stop.stop_requested()) {
+           return false;
+@@ -1230,7 +1230,7 @@ namespace platf {
+       if (!wait_or_stop(stop, 2s)) {
+         return false;
+       }
+-      BOOST_LOG(info) << "[portalgrab] GNOME's screen is unlocked: asking the portal again"sv;
++      BOOST_LOG(info) << "[portalgrab] GNOME's screen shield is down: asking the portal again"sv;
+       return true;
+     }
+   }  // namespace
+@@ -1247,6 +1247,7 @@ namespace platf {
+       return !portal_display_names(true).empty();
+     }
+     bool locked = false;
++    bool inhibited = false;
+     if (portal::restore_token_t::exists()) {
+       if (!portal_display_names(true).empty()) {
+         verified_later = true;
+@@ -1255,8 +1256,12 @@ namespace platf {
+       // Pyrovision 0240: GNOME's lock screen refused the session before the token was named, so
+       // the token is still good: the background request restores it after the unlock
+       locked = portal::refused_for_lock;
++      // Pyrovision 0244: so did a RemoteDesktop CreateSession that answered 2 with no shield seen
++      // (GetActive gave no answer, or Shell lifts its inhibit late): the background request asks
++      // again INHIBITED_RETRIES times, as it does after its own such refusal
++      inhibited = portal::refused_inhibited;
+       // Any other failure (no portal, no answer before the token was named) leaves capture off
+-      if (!locked && !portal::restore_token_t::found_stale()) {
++      if (!locked && !inhibited && !portal::restore_token_t::found_stale()) {
+         return false;
+       }
+     }
+@@ -1265,7 +1270,9 @@ namespace platf {
+     if (portal::restore_token_t::found_stale()) {
+       BOOST_LOG(warning) << "[portalgrab] The saved portal permission was not restored: asking for it again in the background (the screen-sharing dialog); the engine restarts once it is granted"sv;
+     } else if (locked) {
+-      BOOST_LOG(warning) << "[portalgrab] GNOME's screen is locked: the saved portal permission is restored in the background once someone unlocks it at the PC; the engine restarts then"sv;
++      BOOST_LOG(warning) << "[portalgrab] GNOME's screen shield is up (the screen is locked, or only blanked): the saved portal permission is restored in the background once someone unlocks or wakes the screen at the PC; the engine restarts then"sv;
++    } else if (inhibited) {
++      BOOST_LOG(warning) << "[portalgrab] The portal refused the RemoteDesktop session (screen sharing inhibited?): the saved portal permission is asked for again in the background; the engine restarts once it is restored"sv;
+     } else {
+       BOOST_LOG(warning) << "[portalgrab] No saved portal permission: asking for it in the background (the screen-sharing dialog); the engine restarts once it is granted"sv;
+     }
+-- 
+2.56.0
+

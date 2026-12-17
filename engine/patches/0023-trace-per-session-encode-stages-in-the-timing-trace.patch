@@ -1,0 +1,570 @@
+From 8038ff44dfbe1ba363cf7ae37594ee4b9689cabf Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 00:51:11 +0000
+Subject: [PATCH 23/26] trace: per-session encode stages in the timing trace
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Pyrovision (docs/design/latency-measurement.md §8). With two clients on one engine the
+kind=rtp records of patch 0019 could not be told apart, and nothing showed where a frame's
+time went before it reached the send queue. Each record now names its session and codec, and
+every encode thread writes one kind=enc record per frame with the stages it went through, on
+the same steady_clock (CLOCK_MONOTONIC) base:
+
+- kind=rtp gains session=<the stream.cpp session pointer>, codec=<h264|hevc|av1|pyrowave>
+  and first_send_ns (the first batch sent, after the wait for the pacing of the frame before).
+- kind=enc session= codec= frame= capture_ns= (or repeat=1 for a repeat of the last picture)
+  pop_ns (the encode thread took the image), then per encoder:
+  - native NVENC on GL captures: convert_start_ns, imported_ns (DMA-BUF imported into EGL),
+    shader_ns (the colour conversion issued), mapped_ns (the planes mapped in CUDA),
+    convert_end_ns, encode_start_ns, synced_ns (conversion stream synchronized),
+    submitted_ns (nvEncEncodePicture), encoded_ns (nvEncLockBitstream returned);
+  - PyroWave: encode_start_ns, import_start_ns / import_end_ns (capture import, with the EGL
+    copy of patch 0001), submitted_ns, gpu_done_ns (fence: conversion, wavelet and readback),
+    packetized_ns, encoded_ns (framed);
+  - then enqueue_ns (queued for the send thread) and bytes.
+  Join a kind=enc record to the kind=rtp record of the same session and frame.
+
+The stages are kept in a thread_local (each session encodes on its own thread) that the encode
+loop clears before each frame and writes once the frame is queued; decoder nudges are not
+traced. Off (PYROVISION_TIMING_TRACE unset), nothing is stamped or formatted: each stage costs
+one relaxed atomic load. CPU times only: a GPU stage shows where the CPU waited for it.
+---
+ src/drm_timing_trace.h                 | 118 +++++++++++++++++++++++++
+ src/nvenc/nvenc_base.cpp               |  11 +++
+ src/platform/linux/cuda.cpp            |   5 ++
+ src/platform/linux/pyrowave_core.cpp   |  11 +++
+ src/platform/linux/pyrowave_core.h     |  10 +++
+ src/platform/linux/pyrowave_encode.cpp |  13 +++
+ src/stream.cpp                         |   8 ++
+ src/video.cpp                          |  38 ++++++++
+ 8 files changed, 214 insertions(+)
+
+diff --git a/src/drm_timing_trace.h b/src/drm_timing_trace.h
+index 41d3425..14fc475 100644
+--- a/src/drm_timing_trace.h
++++ b/src/drm_timing_trace.h
+@@ -4,10 +4,13 @@
+  */
+ #pragma once
+ 
++#include <atomic>
+ #include <chrono>
++#include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <fstream>
++#include <optional>
+ #include <mutex>
+ #include <sstream>
+ #include <string>
+@@ -40,6 +43,7 @@ namespace drm_timing_trace {
+       }
+       file_.pubsetbuf(buffer_.data(), static_cast<std::streamsize>(buffer_.size()));
+       file_.open(path_, std::ios::out | std::ios::trunc);
++      on_.store(file_.is_open(), std::memory_order_relaxed);
+       last_flush_ = std::chrono::steady_clock::now();
+     }
+ 
+@@ -52,6 +56,11 @@ namespace drm_timing_trace {
+       return file_.is_open();
+     }
+ 
++    /** Whether the trace file was opened: a lock-free check for the per-frame hot paths. */
++    [[nodiscard]] bool on() const {
++      return on_.load(std::memory_order_relaxed);
++    }
++
+     /** The trace file ("" when tracing is off). */
+     [[nodiscard]] const std::string &path() const {
+       return path_;
+@@ -99,6 +108,7 @@ namespace drm_timing_trace {
+     std::filebuf file_;
+     std::ostream stream_;
+     mutable std::mutex mutex_;
++    std::atomic<bool> on_ {false};
+     std::size_t records_since_flush_ {};
+     std::size_t bytes_written_ {};
+     std::chrono::steady_clock::time_point last_flush_ {};
+@@ -118,4 +128,112 @@ namespace drm_timing_trace {
+     render(record);
+     writer().write(record.str());
+   }
++
++  /** Whether records are kept (the file is open); cheap enough for every frame. */
++  inline bool on() {
++    return writer().on();
++  }
++
++  /** A steady_clock (= CLOCK_MONOTONIC) time in ns, the base of every time in the trace. */
++  inline std::int64_t ns(std::chrono::steady_clock::time_point t) {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
++  }
++
++  inline std::int64_t now_ns() {
++    return ns(std::chrono::steady_clock::now());
++  }
++
++  /**
++   * Pyrovision (docs/design/latency-measurement.md §8): when the stages of the frame this thread
++   * is encoding ran, in ns (0: not reached, or not this encoder's stage). Every session encodes
++   * on its own thread, so one per thread keeps the sessions apart. The encode loop clears it
++   * before each frame, the encoder stamps the stages it reaches, and the loop writes one
++   * kind=enc record once the frame is queued for sending. Off (no trace file), nothing is stamped.
++   *
++   * CPU times: a GPU stage shows where the CPU waited for it (the CUDA map of the converted
++   * planes, NVENC's bitstream lock, PyroWave's fence), not when the GPU ran it.
++   */
++  struct encode_stages_t {
++    // Native NVENC on GL captures (cuda.cpp gl_cuda_nvenc_t::convert): DMA-BUF import into EGL,
++    // the GL colour-conversion draw issued, the converted planes mapped in CUDA, copies queued
++    std::int64_t convert_start = 0, imported = 0, shader = 0, mapped = 0, convert_end = 0;
++    // NVENC (nvenc_base::encode_frame): conversion stream synchronized, picture submitted,
++    // bitstream ready (nvEncLockBitstream returned)
++    std::int64_t encode_start = 0, synced = 0, submitted = 0, encoded = 0;
++    // PyroWave (pyrowave_core.cpp): capture import (and EGL copy) done, compute submitted,
++    // fence signalled (conversion, wavelet and readback done), packetized, framed
++    std::int64_t import_start = 0, import_end = 0, gpu_done = 0, packetized = 0;
++    // Queued for the send thread
++    std::int64_t enqueued = 0;
++    std::size_t bytes = 0;
++  };
++
++  inline thread_local encode_stages_t encode_stages;
++
++  inline void stamp(std::int64_t &field) {
++    if (on()) {
++      field = now_ns();
++    }
++  }
++
++  /** The trace's codec name for a GameStream videoFormat (3 is PyroWave). */
++  inline const char *codec_name(int video_format) {
++    switch (video_format) {
++      case 0:
++        return "h264";
++      case 1:
++        return "hevc";
++      case 2:
++        return "av1";
++      case 3:
++        return "pyrowave";
++      default:
++        return "unknown";
++    }
++  }
++
++  /**
++   * One kind=enc record: the frame's session (its stream.cpp session pointer, the same value
++   * kind=rtp records carry), codec, frame number, capture time (absent for a repeat of the last
++   * picture), when the encode thread took the image, and the stages reached. Join it to the
++   * kind=rtp record of the same session and frame.
++   */
++  inline void write_encode_record(
++    const void *session,
++    int video_format,
++    std::int64_t frame,
++    std::optional<std::chrono::steady_clock::time_point> capture,
++    std::int64_t image_pop_ns,
++    const encode_stages_t &s
++  ) {
++    write([&](auto &trace) {
++      trace << "kind=enc session=" << session << " codec=" << codec_name(video_format) << " frame=" << frame;
++      if (capture) {
++        trace << " capture_ns=" << ns(*capture);
++      } else {
++        trace << " repeat=1";
++      }
++      const auto field = [&](const char *name, std::int64_t value) {
++        if (value) {
++          trace << ' ' << name << '=' << value;
++        }
++      };
++      field("pop_ns", image_pop_ns);
++      field("convert_start_ns", s.convert_start);
++      field("imported_ns", s.imported);
++      field("shader_ns", s.shader);
++      field("mapped_ns", s.mapped);
++      field("convert_end_ns", s.convert_end);
++      field("encode_start_ns", s.encode_start);
++      field("synced_ns", s.synced);
++      field("import_start_ns", s.import_start);
++      field("import_end_ns", s.import_end);
++      field("submitted_ns", s.submitted);
++      field("gpu_done_ns", s.gpu_done);
++      field("packetized_ns", s.packetized);
++      field("encoded_ns", s.encoded);
++      field("enqueue_ns", s.enqueued);
++      trace << " bytes=" << s.bytes;
++    });
++  }
+ }  // namespace drm_timing_trace
+diff --git a/src/nvenc/nvenc_base.cpp b/src/nvenc/nvenc_base.cpp
+index d8c883d..1e13b5f 100644
+--- a/src/nvenc/nvenc_base.cpp
++++ b/src/nvenc/nvenc_base.cpp
+@@ -25,6 +25,7 @@
+ 
+ // local includes
+ #include "src/config.h"
++#include "src/drm_timing_trace.h"
+ #include "src/logging.h"
+ #include "src/pyrovision_decoder_nudge.h"
+ #include "src/utility.h"
+@@ -1001,6 +1002,10 @@ namespace nvenc {
+       BOOST_LOG(error) << "NvEnc: failed to synchronize input buffer";
+       return {};
+     }
++    // Pyrovision timing trace (drm_timing_trace.h); a nudge's encode is not traced
++    if (!nudge) {
++      drm_timing_trace::stamp(drm_timing_trace::encode_stages.synced);
++    }
+ 
+     NV_ENC_MAP_INPUT_RESOURCE mapped_input_buffer = {api::map_input_resource_version(selected_api_version)};
+     mapped_input_buffer.registeredResource = registered_input_buffer;
+@@ -1084,6 +1089,9 @@ namespace nvenc {
+       BOOST_LOG(error) << "NvEnc: NvEncEncodePicture() failed: " << last_nvenc_error_string;
+       return {};
+     }
++    if (!nudge) {
++      drm_timing_trace::stamp(drm_timing_trace::encode_stages.submitted);
++    }
+ 
+     NV_ENC_LOCK_BITSTREAM lock_bitstream = {api::lock_bitstream_version(selected_api_version)};
+     lock_bitstream.outputBitstream = output_bitstream;
+@@ -1098,6 +1106,9 @@ namespace nvenc {
+       BOOST_LOG(error) << "NvEnc: NvEncLockBitstream() failed: " << last_nvenc_error_string;
+       return {};
+     }
++    if (!nudge) {
++      drm_timing_trace::stamp(drm_timing_trace::encode_stages.encoded);
++    }
+ 
+     auto data_pointer = (uint8_t *) lock_bitstream.bitstreamBufferPtr;
+     // A nudge never answers a reference frame invalidation: the encode loop handles those
+diff --git a/src/platform/linux/cuda.cpp b/src/platform/linux/cuda.cpp
+index bf2a712..d1791d3 100644
+--- a/src/platform/linux/cuda.cpp
++++ b/src/platform/linux/cuda.cpp
+@@ -25,6 +25,7 @@ extern "C" {
+ #include "cuda_interop.h"
+ #include "cuda_render_device.h"
+ #include "graphics.h"
++#include "src/drm_timing_trace.h"
+ #include "src/logging.h"
+ #include "src/nvenc/nvenc_cuda.h"
+ #include "src/nvenc/nvenc_utils.h"
+@@ -754,16 +755,20 @@ namespace cuda {
+         }
+         rgb = std::move(*imported);
+       }
++      // Pyrovision timing trace (drm_timing_trace.h): the stages of the conversion
++      drm_timing_trace::stamp(drm_timing_trace::encode_stages.imported);
+ 
+       sws.load_vram(descriptor, offset_x, offset_y, rgb->tex[0]);
+       sws.apply_output_lut(descriptor.crtc_gamma_lut, descriptor.crtc_gamma_lut_serial);
+       if (sws.convert(nv12->buf)) {
+         return -1;
+       }
++      drm_timing_trace::stamp(drm_timing_trace::encode_stages.shader);
+ 
+       CUgraphicsResource resources[2] = {y_res.get(), uv_res.get()};
+       graphics_mapping_t mapping {*cdf, resources, 2, stream};
+       CU_CHECK(mapping.map(), "Couldn't map native NVENC GL textures in CUDA");
++      drm_timing_trace::stamp(drm_timing_trace::encode_stages.mapped);
+ 
+       const auto *format = av_pix_fmt_desc_get(sw_format);
+       const auto input_buffer = native_encoder->input_buffer();
+diff --git a/src/platform/linux/pyrowave_core.cpp b/src/platform/linux/pyrowave_core.cpp
+index 226f227..3b6aa81 100644
+--- a/src/platform/linux/pyrowave_core.cpp
++++ b/src/platform/linux/pyrowave_core.cpp
+@@ -78,6 +78,7 @@ namespace pyrowave::linux_gpu {
+     std::uint64_t fallback_modifier = DRM_FORMAT_MOD_INVALID;
+     std::string notice;
+     double blit_ms = 0;
++    timings_t timings;
+ 
+     ~impl_t() {
+       if (initialized) {
+@@ -365,6 +366,10 @@ namespace pyrowave::linux_gpu {
+     return impl->blit_ms;
+   }
+ 
++  const timings_t &core_t::last_timings() const {
++    return impl->timings;
++  }
++
+   bool core_t::encode(const source_t &s, std::size_t budget, std::size_t boundary, std::vector<std::uint8_t> &bitstream, std::vector<packet_t> &packets, std::string &error) {
+     auto &d = *impl;
+     budget = std::min<std::size_t>(budget, UINT32_MAX) & ~std::size_t(3);
+@@ -374,6 +379,8 @@ namespace pyrowave::linux_gpu {
+     }
+     d.device.next_frame_context();
+     d.blit_ms = 0;
++    d.timings = {};
++    d.timings.import_start = std::chrono::steady_clock::now();
+     const egl::surface_descriptor_t *surface = s.surface;
+     if (surface && !d.importable(*surface)) {
+       surface = d.reimport(*surface, error);
+@@ -389,6 +396,7 @@ namespace pyrowave::linux_gpu {
+       }
+       return false;
+     }
++    d.timings.import_end = std::chrono::steady_clock::now();
+     const std::uint32_t transparent = 0;
+     auto cursor = s.cursor ? d.upload(s.cursor, s.cursor_width, s.cursor_height, s.cursor_width * 4, VK_FORMAT_B8G8R8A8_UNORM) : d.upload(&transparent, 1, 1, 4, VK_FORMAT_B8G8R8A8_UNORM);
+     std::vector<std::array<std::uint16_t, 4>> lut;
+@@ -468,10 +476,12 @@ namespace pyrowave::linux_gpu {
+     cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+     Vulkan::Fence fence;
+     d.device.submit(cmd, &fence);
++    d.timings.submitted = std::chrono::steady_clock::now();
+     if (!fence->wait_timeout(UINT64_MAX)) {
+       error = "GPU encode wait failed";
+       return false;
+     }
++    d.timings.gpu_done = std::chrono::steady_clock::now();
+     auto *meta = d.device.map_host_buffer(*d.meta_cpu, Vulkan::MEMORY_ACCESS_READ_BIT);
+     auto *bits = d.device.map_host_buffer(*d.bits_cpu, Vulkan::MEMORY_ACCESS_READ_BIT);
+     std::vector<PyroWave::Encoder::Packet> native(d.encoder.compute_num_packets(meta, boundary));
+@@ -487,6 +497,7 @@ namespace pyrowave::linux_gpu {
+     for (std::size_t i = 0; i < count; ++i) {
+       packets.push_back({native[i].offset, native[i].size});
+     }
++    d.timings.packetized = std::chrono::steady_clock::now();
+     return true;
+   }
+ }  // namespace pyrowave::linux_gpu
+diff --git a/src/platform/linux/pyrowave_core.h b/src/platform/linux/pyrowave_core.h
+index 06684f0..c02debf 100644
+--- a/src/platform/linux/pyrowave_core.h
++++ b/src/platform/linux/pyrowave_core.h
+@@ -5,6 +5,7 @@
+ #include "dmabuf_surface.h"
+ 
+ #include <array>
++#include <chrono>
+ #include <cstdint>
+ #include <memory>
+ #include <string>
+@@ -35,6 +36,12 @@ namespace pyrowave::linux_gpu {
+     std::size_t offset, size;
+   };
+ 
++  /// When the stages of the last encode() ended (steady_clock); a stage not reached keeps the
++  /// default value. For the per-frame timing trace (drm_timing_trace.h).
++  struct timings_t {
++    std::chrono::steady_clock::time_point import_start, import_end, submitted, gpu_done, packetized;
++  };
++
+   class core_t {
+   public:
+     static std::unique_ptr<core_t> create(const config_t &config, std::string &error);
+@@ -44,6 +51,9 @@ namespace pyrowave::linux_gpu {
+     std::string take_notice();
+     /** Milliseconds the last encode spent copying an unimportable DMA-BUF (0 on the direct path). */
+     double last_copy_ms() const;
++    /** When the stages of the last encode ran: capture import (with any EGL copy), GPU submit,
++     *  fence (conversion, wavelet encode and readback done), packetization. */
++    const timings_t &last_timings() const;
+ 
+   private:
+     struct impl_t;
+diff --git a/src/platform/linux/pyrowave_encode.cpp b/src/platform/linux/pyrowave_encode.cpp
+index 984aa77..2bf621d 100644
+--- a/src/platform/linux/pyrowave_encode.cpp
++++ b/src/platform/linux/pyrowave_encode.cpp
+@@ -3,6 +3,7 @@
+  */
+ #include "graphics.h"
+ #include "pyrowave_core.h"
++#include "src/drm_timing_trace.h"
+ #include "src/platform/common.h"
+ #include "src/pyrowave_host.h"
+ #include "src/pyrowave_protocol.h"
+@@ -105,6 +106,16 @@ namespace pyrowave::host {
+           BOOST_LOG(error) << "PyroWave: " << detail;
+           return -1;
+         }
++        if (drm_timing_trace::on()) {
++          // Pyrovision timing trace: the GPU stages of this frame (the encode loop writes them)
++          const auto &t = core->last_timings();
++          auto &stages = drm_timing_trace::encode_stages;
++          stages.import_start = drm_timing_trace::ns(t.import_start);
++          stages.import_end = drm_timing_trace::ns(t.import_end);
++          stages.submitted = drm_timing_trace::ns(t.submitted);
++          stages.gpu_done = drm_timing_trace::ns(t.gpu_done);
++          stages.packetized = drm_timing_trace::ns(t.packetized);
++        }
+         if (auto copy_ms = core->last_copy_ms(); copy_ms > 0) {
+           copy_total_ms += copy_ms;
+           copy_max_ms = std::max(copy_max_ms, copy_ms);
+@@ -136,6 +147,8 @@ namespace pyrowave::host {
+           critical_bytes = 0;
+           return 1;
+         }
++        drm_timing_trace::stamp(drm_timing_trace::encode_stages.encoded);
++        drm_timing_trace::encode_stages.bytes = out.size();
+         return 0;
+       }
+ 
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 4e155b7..7cdb2ed 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -2851,6 +2851,14 @@ namespace stream {
+             if (decoder_nudge) {
+               trace << " nudge=1";
+             }
++            // Pyrovision (latency-measurement.md §8): the session (the value its kind=enc
++            // records carry), the codec, and when the first packets went out (after the wait
++            // for the pacing of the frame sent before it)
++            trace << " session=" << static_cast<const void *>(session)
++                  << " codec=" << drm_timing_trace::codec_name(session->config.monitor.videoFormat);
++            if (burst_first_send) {
++              trace << " first_send_ns=" << ns(*burst_first_send);
++            }
+           });
+         }
+ #endif
+diff --git a/src/video.cpp b/src/video.cpp
+index 464daa8..30c23d5 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -38,6 +38,7 @@ extern "C" {
+ #include "cbs.h"
+ #include "config.h"
+ #include "display_device.h"
++#include "drm_timing_trace.h"
+ #include "amf/amf_encoder.h"
+ #include "amf/amf_lifecycle.h"
+ #include "globals.h"
+@@ -3715,6 +3716,10 @@ namespace video {
+         webrtc_stream::submit_video_packet(*packet);
+       }
+       packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
++      if (drm_timing_trace::on()) {
++        drm_timing_trace::encode_stages.enqueued = drm_timing_trace::ns(packet->packet_enqueue_timestamp);
++        drm_timing_trace::encode_stages.bytes += packet->data_size();
++      }
+       packets->raise(std::move(packet));
+     }
+ 
+@@ -3750,6 +3755,10 @@ namespace video {
+       webrtc_stream::submit_video_packet(*packet);
+     }
+     packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
++    if (drm_timing_trace::on()) {
++      drm_timing_trace::encode_stages.enqueued = drm_timing_trace::ns(packet->packet_enqueue_timestamp);
++      drm_timing_trace::encode_stages.bytes = packet->data_size();
++    }
+     packets->raise(std::move(packet));
+ 
+     return 0;
+@@ -5556,6 +5565,9 @@ namespace video {
+       bool placeholder_input = bootstrap_state.current_input_placeholder;
+       // Pyrovision decoder nudge: this iteration encodes a newly captured image
+       bool new_capture = false;
++      // Pyrovision timing trace (drm_timing_trace.h): this frame's stages, from the image pop
++      drm_timing_trace::encode_stages = {};
++      std::int64_t trace_image_pop_ns = 0;
+ 
+       // Also service ready output on zero-wait bootstrap and requested-IDR
+       // iterations, which can bypass the normal capture wait entirely.
+@@ -5632,6 +5644,9 @@ namespace video {
+           break;
+         }
+         if (img) {
++          if (drm_timing_trace::on()) {
++            trace_image_pop_ns = drm_timing_trace::now_ns();
++          }
+           placeholder_input = is_placeholder_capture_image(*img);
+           if (placeholder_input) {
+             ++loop_stats.popped_placeholder;
+@@ -5647,11 +5662,13 @@ namespace video {
+             host_processing_timestamp = img->host_processing_timestamp;
+             new_capture = true;
+           }
++          drm_timing_trace::stamp(drm_timing_trace::encode_stages.convert_start);
+           if (session->convert(*img)) {
+             BOOST_LOG(error) << "Could not convert image"sv;
+             native_amf_runtime_failed = native_amf_session;
+             break;
+           }
++          drm_timing_trace::stamp(drm_timing_trace::encode_stages.convert_end);
+           ++loop_stats.converted;
+ 
+ #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
+@@ -5702,12 +5719,17 @@ namespace video {
+         continue;
+       }
+ 
++      const auto trace_frame = frame_nr;
++      drm_timing_trace::stamp(drm_timing_trace::encode_stages.encode_start);
+       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp)) {
+         BOOST_LOG(error) << "Could not encode video packet"sv;
+         native_amf_runtime_failed = native_amf_session;
+         break;
+       }
+       ++loop_stats.encoded;
++      if (drm_timing_trace::on()) {
++        drm_timing_trace::write_encode_record(channel_data, config.videoFormat, trace_frame, capture_timestamp, trace_image_pop_ns, drm_timing_trace::encode_stages);
++      }
+ 
+       // A dropped submission leaves a hole in the wire frameIndex sequence, which
+       // the client reads as loss. Reusing the index instead is NOT safe: several
+@@ -6480,7 +6502,13 @@ namespace video {
+ 
+       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+       std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
++      // Pyrovision timing trace (drm_timing_trace.h): this frame's stages, from the image pop
++      drm_timing_trace::encode_stages = {};
++      std::int64_t trace_image_pop_ns = 0;
+       if (auto img = images->pop(max_frametime)) {
++        if (drm_timing_trace::on()) {
++          trace_image_pop_ns = drm_timing_trace::now_ns();
++        }
+         if (!is_placeholder_capture_image(*img)) {
+           frame_timestamp = img->frame_timestamp;
+           host_processing_timestamp = img->host_processing_timestamp;
+@@ -6491,6 +6519,9 @@ namespace video {
+       }
+ 
+       const auto submitted_at = std::chrono::steady_clock::now();
++      if (drm_timing_trace::on()) {
++        drm_timing_trace::encode_stages.encode_start = drm_timing_trace::ns(submitted_at);
++      }
+       encoder->on_frame(submitted_at);
+       const int result = encoder->encode(*last_img, frame, critical_bytes);
+       if (result < 0) {
+@@ -6506,6 +6537,7 @@ namespace video {
+       const auto detail_fec = params.critical_fec && params.framing == pyrowave::policy::framing_e::records ?
+                                 detail_fec_controller.observe(frame, submitted_at, config.bitrate) :
+                                 pyrowave::policy::detail_fec_t {};
++      const auto trace_frame = frame_nr;
+       auto packet = std::make_unique<packet_raw_generic>(std::move(frame), frame_nr++, true);
+       frame = {};
+       packet->channel_data = channel_data;
+@@ -6515,11 +6547,17 @@ namespace video {
+       packet->frame_timestamp = frame_timestamp;
+       packet->host_processing_timestamp = host_processing_timestamp;
+       packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
++      if (drm_timing_trace::on()) {
++        drm_timing_trace::encode_stages.enqueued = drm_timing_trace::ns(packet->packet_enqueue_timestamp);
++      }
+       // Replace this session's pending frame when sending falls behind, without
+       // discarding frames belonging to other sessions.
+       packets->raise_latest(std::move(packet), [channel_data](const packet_t &pending) {
+         return pending->channel_data == channel_data;
+       });
++      if (drm_timing_trace::on()) {
++        drm_timing_trace::write_encode_record(channel_data, config.videoFormat, trace_frame, frame_timestamp, trace_image_pop_ns, drm_timing_trace::encode_stages);
++      }
+ 
+       // While streaming check to see if the mouse is present and enable Mouse Keys to force the cursor to appear
+       // This is useful for KVM switch scenarios where mouse may disappear during streaming
+-- 
+2.56.0
+

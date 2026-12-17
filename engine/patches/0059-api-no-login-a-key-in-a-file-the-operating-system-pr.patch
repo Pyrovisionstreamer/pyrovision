@@ -1,0 +1,707 @@
+From b3740594af9e7dba59b3ecc039a2b3295023104e Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 05 Nov 2026 17:57:20 +0000
+Subject: [PATCH] api: no login, a key in a file the operating system protects
+
+Pyrovision Host is the engine's only client, on the same PC. The API now listens on loopback
+only and has only the routes the Host uses (`pyrovision_control_key.h`); nothing else is registered.
+Instead of a username and password it takes a key the engine makes at each start and writes next
+to its config file (pyrovision-control.json: the key and the port), readable only by the signed-in
+user (on Windows anyone signed in at the PC, SYSTEM and administrators).
+
+On Windows the engine runs as SYSTEM and starts elevated commands with the user's admin token, and
+the old password sat where any of the user's programs could read it, so API access was a way past
+UAC. Now:
+- Settings change through PATCH only, which merges named settings. POST, which writes a whole file
+  from what it's sent, is gone. A name is plain lowercase words, a value one line, and the result
+  must read back as what was meant, so a value can't smuggle in another setting.
+- On Windows the API takes only the settings the Host writes (an allow-list), none of which names
+  a command, a file or an address.
+- On Windows a client's commands and rights stay as stored, whatever a request sends.
+
+Device registration still takes the key with no prompt, until it's known whether a paired device can
+reach the secure desktop (consolidation plan, decision 3). That check blocks a Windows release.
+
+The web UI's pages go in a later patch.
+---
+ cmake/compile_definitions/common.cmake     |   1 +
+ src/confighttp.cpp                         |  67 +++++-
+ src/confighttp_pyrovision.cpp              |  78 +++++++
+ src/http_auth.cpp                          |  17 +-
+ src/pyrovision_control_key.h               | 242 +++++++++++++++++++++
+ tests/CMakeLists.txt                       |   1 +
+ tests/unit/test_pyrovision_control_key.cpp | 100 +++++++++
+ 7 files changed, 494 insertions(+), 12 deletions(-)
+ create mode 100644 src/pyrovision_control_key.h
+ create mode 100644 tests/unit/test_pyrovision_control_key.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index d07b6d6..045975e 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -140,6 +140,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_control_wake.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_control_key.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_quiet_host.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_output_mode.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_probe_cache.h"
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index ba387fa..9da7cc2 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -48,6 +48,7 @@
+ #include "config.h"
+ #include "update.h"
+ #include "confighttp.h"
++#include "pyrovision_control_key.h"
+ #include "crypto.h"
+ #include "file_handler.h"
+ #include "globals.h"
+@@ -693,7 +694,7 @@ namespace confighttp {
+       BOOST_LOG(verbose) << "Headers:"sv;
+       for (auto &[name, val] : request->header) {
+         BOOST_LOG(verbose) << name << " -- "
+-                           << (name == "Authorization" ? "CREDENTIALS REDACTED" : val);
++                           << (boost::iequals(name, "Authorization") ? "CREDENTIALS REDACTED" : val);
+       }
+     }
+ 
+@@ -2933,6 +2934,22 @@ namespace confighttp {
+         return;
+       }
+ 
++#ifdef _WIN32
++      // Pyrovision: a client's commands and rights stay as they are: what they allow runs as the engine
++      {
++        const auto clients = nvhttp::get_all_clients();
++        const auto stored = std::find_if(clients.begin(), clients.end(), [&uuid](const auto &client) {
++          return client.value("uuid", "") == uuid;
++        });
++        for (const auto *field : pyrovision_control_key::client_fields_kept) {
++          if (stored != clients.end() && stored->contains(field)) {
++            input_tree[field] = (*stored)[field];
++          } else {
++            input_tree.erase(field);
++          }
++        }
++      }
++#endif
+       std::string name = input_tree.value("name", "");
+       std::string display_mode = input_tree.value("display_mode", "");
+       std::string output_name_override = input_tree.value("output_name_override", "");
+@@ -3467,10 +3484,30 @@ namespace confighttp {
+       }
+       normalize_adapter_config_patch(patch_tree);
+ 
++      // Pyrovision: the file is written as text and read back, so a setting has to stay one setting
++#ifdef _WIN32
++      constexpr bool pyrovision_windows = true;
++#else
++      constexpr bool pyrovision_windows = false;
++#endif
++      for (auto it = patch_tree.begin(); it != patch_tree.end(); ++it) {
++        const auto text = it.value().is_string() ? it.value().get<std::string>() : it.value().dump();
++        if (const auto problem = pyrovision_control_key::setting_problem(it.key(), text, pyrovision_windows); !problem.empty()) {
++          bad_request(response, request, std::string(problem).c_str());
++          return;
++        }
++      }
++
+       // Load existing config into a map
+-      std::unordered_map<std::string, std::string> current = config::parse_config(
+-        file_handler::read_file(config::sunshine.config_file.c_str())
+-      );
++      const auto original_config = file_handler::read_file(config::sunshine.config_file.c_str());
++      // Pyrovision: a file that can't be read isn't an empty one
++      std::error_code config_size_error;
++      if (original_config.empty() && std::filesystem::file_size(config::sunshine.config_file, config_size_error) > 0 && !config_size_error) {
++        bad_request(response, request, "The settings file can't be read");
++        return;
++      }
++      std::unordered_map<std::string, std::string> current = config::parse_config(original_config);
++      std::map<std::string, std::string> pyrovision_changes;
+ 
+       // Track which keys are being modified to detect restart requirements
+       std::set<std::string> changed_keys;
+@@ -3479,6 +3516,7 @@ namespace confighttp {
+         const std::string key = it.key();
+         const nlohmann::json &val = it.value();
+         changed_keys.insert(key);
++        pyrovision_changes[key] = val.is_null() ? std::string {} : val.is_string() ? val.get<std::string>() : val.dump();
+ 
+         // Remove key when explicitly null or empty string
+         if (val.is_null() || (val.is_string() && val.get<std::string>().empty())) {
+@@ -3497,12 +3535,14 @@ namespace confighttp {
+         }
+       }
+ 
+-      // Write back full merged config file
+-      std::stringstream config_stream;
+-      for (const auto &kv : current) {
+-        config_stream << kv.first << " = " << kv.second << std::endl;
++      // Pyrovision: only the named settings' lines change, and it must read back as what was
++      // meant, or it isn't written (a value with `#`, a lone `[`, leading spaces)
++      const auto edited_config = pyrovision_control_key::edit_settings(original_config, pyrovision_changes);
++      if (config::parse_config(edited_config) != current) {
++        bad_request(response, request, "A setting's value can't be saved");
++        return;
+       }
+-      file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
++      file_handler::write_file(config::sunshine.config_file.c_str(), edited_config);
+ 
+ #ifdef _WIN32
+       reconcile_vulkan_hdr_layer_from_body(patch_tree);
+@@ -6201,7 +6241,6 @@ namespace confighttp {
+     platf::set_thread_name("confighttp");
+     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
+     auto port_https = net::map_port(PORT_HTTPS);
+-    auto address_family = net::af_from_enum_string(config::sunshine.address_family);
+ 
+     https_server_t server(config::nvhttp.cert, config::nvhttp.pkey);
+     server.default_resource["DELETE"] = [](resp_https_t response, req_https_t request) {
+@@ -6231,6 +6270,10 @@ namespace confighttp {
+     pairing_route_pool.start(1);
+     clear_token_route_catalog();
+     auto register_api_route = [&](const char *pattern, const char *method, const auto &handler) {
++      // Pyrovision: the API is the Host's routes, nothing else (pyrovision_control_key.h)
++      if (!pyrovision_control_key::pattern_allowed(pattern, method)) {
++        return;
++      }
+       server.resource[pattern][method] = [method, handler](resp_https_t response, req_https_t request) {
+         const std::string_view verb {method};
+         if (verb == "POST" || verb == "PATCH" || verb == "PUT" || verb == "DELETE") {
+@@ -6416,8 +6459,10 @@ namespace confighttp {
+     register_api_route("^/api/auth/sessions$", "GET", listSessions);
+     register_api_route("^/api/auth/sessions/([A-Fa-f0-9]+)$", "DELETE", revokeSession);
+     server.config.reuse_address = true;
+-    server.config.address = net::get_bind_address(address_family);
++    // Pyrovision: for the Host on this PC only
++    server.config.address = "127.0.0.1";
+     server.config.port = port_https;
++    pyrovision_control_key::publish(port_https);
+ 
+     auto accept_and_run = [&](auto *server) {
+       try {
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index 664abba..8829f0e 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -9,9 +9,23 @@
+ // standard includes
+ #include <algorithm>
+ #include <cmath>
++#include <filesystem>
+ #include <sstream>
+ #include <string>
+ #include <string_view>
++#include <vector>
++
++#ifdef _WIN32
++  // before windows.h, which would otherwise bring in winsock.h ahead of asio
++  #include <WinSock2.h>
++  #include <windows.h>
++  // after windows.h
++  #include <sddl.h>
++#else
++  #include <fcntl.h>
++  #include <sys/stat.h>
++  #include <unistd.h>
++#endif
+ 
+ // lib includes
+ #include <nlohmann/json.hpp>
+@@ -20,15 +34,19 @@
+ // local includes
+ #include "config.h"
+ #include "confighttp.h"
++#include "crypto.h"
+ #include "file_handler.h"
+ #include "globals.h"
+ #include "httpcommon.h"
++#include "logging.h"
+ #include "network.h"
+ #include "nvhttp.h"
+ #include "process.h"
++#include "pyrovision_control_key.h"
+ #include "pyrovision_pairing.h"
+ #include "rtsp.h"
+ #include "stream.h"
++#include "utility.h"
+ #include "video.h"
+ #include "webrtc_stream.h"
+ 
+@@ -292,6 +310,51 @@ namespace confighttp {
+     }
+   }
+ 
++  /**
++   * Publish the control key (pyrovision_control_key.h). The file is complete before it gets its
++   * name, and readable only by the signed-in user: on Windows anyone signed in at this PC, SYSTEM
++   * and administrators.
++   */
++  namespace {
++#ifdef _WIN32
++    bool write_control_file(const std::filesystem::path &path, const std::string &contents) {
++      // Whoever is signed in, including someone who signs in after the service starts at boot
++      constexpr auto sddl = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;IU)";
++      SECURITY_ATTRIBUTES attributes {sizeof(attributes), nullptr, FALSE};
++      if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &attributes.lpSecurityDescriptor, nullptr)) {
++        return false;
++      }
++      auto free_descriptor = util::fail_guard([&attributes]() {
++        LocalFree(attributes.lpSecurityDescriptor);
++      });
++      auto temporary = path;
++      temporary += L".tmp";
++      DeleteFileW(temporary.c_str());
++      HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
++      if (file == INVALID_HANDLE_VALUE) {
++        return false;
++      }
++      DWORD written = 0;
++      const bool wrote = WriteFile(file, contents.data(), static_cast<DWORD>(contents.size()), &written, nullptr) && written == contents.size();
++      CloseHandle(file);
++      return wrote && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
++    }
++#else
++    bool write_control_file(const std::filesystem::path &path, const std::string &contents) {
++      auto temporary = path;
++      temporary += ".tmp";
++      unlink(temporary.c_str());
++      const int fd = open(temporary.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
++      if (fd < 0) {
++        return false;
++      }
++      const bool wrote = write(fd, contents.data(), contents.size()) == static_cast<ssize_t>(contents.size());
++      close(fd);
++      return wrote && rename(temporary.c_str(), path.c_str()) == 0;
++    }
++#endif
++  }  // namespace
++
+   /**
+    * @brief The engine's GameStream identity, for a client the Pyrovision Host pairs.
+    * @param response The HTTP response object.
+@@ -381,3 +444,18 @@ namespace confighttp {
+     }
+   }
+ }  // namespace confighttp
++
++namespace pyrovision_control_key {
++  bool publish(unsigned short https_port) {
++    current_key() = crypto::rand_alphabet(48);
++    nlohmann::json contents;
++    contents["key"] = current_key();
++    contents["port"] = https_port;
++    const auto path = std::filesystem::path(config::sunshine.config_file).parent_path() / std::string(control_file_name);
++    if (!confighttp::write_control_file(path, contents.dump())) {
++      BOOST_LOG(error) << "Couldn't write "sv << path.string() << ": Pyrovision Host can't reach the engine"sv;
++      return false;
++    }
++    return true;
++  }
++}  // namespace pyrovision_control_key
+diff --git a/src/http_auth.cpp b/src/http_auth.cpp
+index 9aad2aa..48a36eb 100644
+--- a/src/http_auth.cpp
++++ b/src/http_auth.cpp
+@@ -1,4 +1,5 @@
+ #include "http_auth.h"
++#include "pyrovision_control_key.h"
+ #include "http_auth_request_policy.h"
+ 
+ #ifndef SUNSHINE_HTTP_AUTH_POLICY_ONLY
+@@ -1457,7 +1458,21 @@ namespace confighttp {
+   }
+ 
+   AuthResult check_auth(const std::string &remote_address, const std::string &auth_header, const std::string &path, const std::string &method) {
+-    return make_request_auth_policy().check(remote_address, auth_header, path, method);
++    // Pyrovision: no login. The API is for the Host on this PC, with the key from the control file
++    namespace key = pyrovision_control_key;
++    if (key::base_path(path).rfind("/api/", 0) != 0) {
++      return {true, StatusCode::success_ok, {}, {}};
++    }
++    if (net::from_address(remote_address) != net::PC) {
++      return make_auth_error(StatusCode::client_error_forbidden, "Forbidden");
++    }
++    if (!key::header_valid(auth_header, key::current_key())) {
++      return make_auth_error(StatusCode::client_error_unauthorized, "Unauthorized");
++    }
++    if (!key::route_allowed(path, method)) {
++      return make_auth_error(StatusCode::client_error_forbidden, "Forbidden");
++    }
++    return {true, StatusCode::success_ok, {}, {}};
+ #if 0
+     // Strip query string from path for matching
+     auto base_path = path;
+diff --git a/src/pyrovision_control_key.h b/src/pyrovision_control_key.h
+new file mode 100644
+index 0000000..b46dc37
+--- /dev/null
++++ b/src/pyrovision_control_key.h
+@@ -0,0 +1,242 @@
++/**
++ * @file src/pyrovision_control_key.h
++ * @brief How Pyrovision Host reaches the engine's API: no login, a key in a file the operating
++ *        system protects. The engine makes a new key at each start and publishes it next to
++ *        its config file (`control_file_name`), readable only by the signed-in user (on
++ *        Windows anyone signed in at the PC, SYSTEM and administrators). The API listens on loopback only and answers only what the Host
++ *        uses.
++ */
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <map>
++#include <set>
++#include <string>
++#include <string_view>
++
++namespace pyrovision_control_key {
++  inline constexpr std::string_view control_file_name = "pyrovision-control.json";
++  inline constexpr std::string_view bearer_prefix = "Bearer ";
++
++  struct route_t {
++    std::string_view path;
++    std::string_view method;
++  };
++
++  /**
++   * The routes the Host uses (host/app/core/src/engine.rs) are all the API has. Nothing else is
++   * registered, the web UI's routes included.
++   */
++  inline constexpr std::array routes {
++    route_t {"/api/apps", "GET"},
++    route_t {"/api/apps/close", "POST"},
++    route_t {"/api/clients/disconnect", "POST"},
++    route_t {"/api/clients/list", "GET"},
++    route_t {"/api/clients/unpair", "POST"},
++    route_t {"/api/clients/update", "POST"},
++    route_t {"/api/config", "GET"},
++    route_t {"/api/config", "PATCH"},
++    route_t {"/api/display", "POST"},
++    route_t {"/api/displays", "GET"},
++    route_t {"/api/logs", "GET"},
++    route_t {"/api/metadata", "GET"},
++    route_t {"/api/pin", "GET"},
++    route_t {"/api/pin", "POST"},
++    route_t {"/api/pin", "DELETE"},
++    route_t {"/api/pyrovision/clients", "POST"},
++    route_t {"/api/pyrovision/identity", "GET"},
++    route_t {"/api/restart", "POST"},
++    route_t {"/api/session", "GET"},
++    route_t {"/api/stats", "GET"},
++  };
++
++  /** The path without its query string. */
++  constexpr std::string_view base_path(std::string_view path) {
++    return path.substr(0, path.find('?'));
++  }
++
++  /** Whether the API answers this route. */
++  constexpr bool route_allowed(std::string_view path, std::string_view method) {
++    const auto base = base_path(path);
++    for (const auto &route : routes) {
++      if (route.path == base && route.method == method) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  /** Whether a route's registered pattern (`^/api/pin$`) is one of `routes`. */
++  constexpr bool pattern_allowed(std::string_view pattern, std::string_view method) {
++    if (pattern.starts_with('^')) {
++      pattern.remove_prefix(1);
++    }
++    if (pattern.ends_with('$')) {
++      pattern.remove_suffix(1);
++    }
++    return route_allowed(pattern, method);
++  }
++
++  /** Comparison that takes the same time wherever the texts differ. */
++  inline bool same_text(std::string_view a, std::string_view b) {
++    if (a.size() != b.size()) {
++      return false;
++    }
++    unsigned char difference = 0;
++    for (std::size_t i = 0; i < a.size(); ++i) {
++      difference |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
++    }
++    return difference == 0;
++  }
++
++  /** Whether an Authorization header holds `key`. No key yet: nothing passes. */
++  inline bool header_valid(std::string_view header, std::string_view key) {
++    if (key.empty() || !header.starts_with(bearer_prefix)) {
++      return false;
++    }
++    return same_text(header.substr(bearer_prefix.size()), key);
++  }
++
++  /**
++   * The settings the Host writes on Windows. There the engine runs as SYSTEM and starts `elevated`
++   * commands with the signed-in user's admin token, so an unelevated program mustn't set anything
++   * that names a command, a file or an address through the API: that would get past UAC. So the
++   * API takes only these, none of which does.
++   */
++  inline constexpr std::array<std::string_view, 11> windows_settings {
++    "dd_config_revert_on_disconnect",
++    "dd_manual_refresh_rate",
++    "dd_manual_resolution",
++    "dd_paused_virtual_display_timeout_secs",
++    "dd_refresh_rate_option",
++    "dd_resolution_option",
++    "dd_virtual_display_scale",
++    "max_bitrate",
++    "output_name",
++    "virtual_display_layout",
++    "virtual_display_mode",
++  };
++
++  /**
++   * What's wrong with one setting of `PATCH /api/config`, or empty if nothing. A name is plain
++   * lowercase words, and a value printable text on one line: the file is text, and a control
++   * character can end it early when read (Ctrl-Z, in Windows' text mode).
++   * @param windows Apply `windows_settings`.
++   */
++  constexpr std::string_view setting_problem(std::string_view name, std::string_view value, bool windows) {
++    if (name.empty()) {
++      return "A setting has no name";
++    }
++    for (const char c : name) {
++      if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
++        return "A setting's name isn't valid";
++      }
++    }
++    for (const char c : value) {
++      const auto byte = static_cast<unsigned char>(c);
++      if (byte < 0x20 || byte == 0x7F) {
++        return "A setting's value isn't one line of text";
++      }
++    }
++    if (windows && std::find(windows_settings.begin(), windows_settings.end(), name) == windows_settings.end()) {
++      return "This setting can't be changed here";
++    }
++    return {};
++  }
++
++  /**
++   * The config file's text with the settings in `changes` edited (an empty value removes one) and
++   * every other line left exactly as it is, comments and all. A line's extent follows the
++   * engine's parser (`parse_option` in config.cpp): `#` starts a comment, a value starting with
++   * `[` runs to its closing bracket, across lines, and a name loses leading symbols. The caller
++   * reads the result back to prove it means what was asked.
++   */
++  inline std::string edit_settings(std::string_view text, const std::map<std::string, std::string> &changes) {
++    std::string out;
++    std::set<std::string> done;
++    const auto space = [](char c) {
++      return c == ' ' || c == '\t';
++    };
++    std::size_t pos = 0;
++    while (pos < text.size()) {
++      auto start = pos;
++      while (start < text.size() && (space(text[start]) || text[start] == '\r' || text[start] == '\n')) {
++        ++start;
++      }
++      auto end = text.find_first_of("\r\n", start);
++      end = end == std::string_view::npos ? text.size() : end;
++      const auto line = text.substr(start, end - start);
++      const auto comment = line.find('#');
++      const auto code = line.substr(0, comment);
++      const auto equals = code.find('=');
++      std::string name;
++      if (equals != std::string_view::npos && equals != 0) {
++        auto word = code.substr(0, equals);
++        while (!word.empty() && space(word.back())) {
++          word.remove_suffix(1);
++        }
++        const auto first = std::find_if(word.begin(), word.end(), [](unsigned char c) {
++          return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
++        });
++        name.assign(first, word.end());
++        auto value = equals + 1;
++        while (value < code.size() && space(code[value])) {
++          ++value;
++        }
++        if (value < code.size() && code[value] == '[') {
++          // A list ends at its closing bracket, which may be on a later line
++          int depth = 1;
++          auto at = start + value + 1;
++          while (at < text.size() && depth) {
++            depth += text[at] == '[' ? 1 : text[at] == ']' ? -1 : 0;
++            ++at;
++          }
++          end = at;
++        }
++      }
++      auto next = end;
++      if (next < text.size()) {
++        next += text[next] == '\r' ? 2 : 1;
++      }
++      next = std::min(next, text.size());
++      if (const auto change = changes.find(name); !name.empty() && change != changes.end()) {
++        // The parser keeps a name's first line: later ones go, so nothing is left to surprise
++        if (done.insert(name).second && !change->second.empty()) {
++          out += name + " = " + change->second + "\n";
++        }
++      } else {
++        out += text.substr(pos, next - pos);
++      }
++      pos = next;
++    }
++    for (const auto &[name, value] : changes) {
++      if (!value.empty() && !done.contains(name)) {
++        if (!out.empty() && out.back() != '\n') {
++          out += '\n';
++        }
++        out += name + " = " + value + "\n";
++      }
++    }
++    return out;
++  }
++
++  /** Client record fields that hold commands or rights. */
++  inline constexpr std::array client_fields_kept {"do", "undo", "allow_client_commands", "config_overrides", "perm"};
++
++  /** The engine's current key; empty until `publish` ran. Set once, before the server starts. */
++  inline std::string &current_key() {
++    static std::string key;
++    return key;
++  }
++
++  /**
++   * Make a new key and write the control file next to the config file: the key and the API's
++   * port, atomically, readable only by the signed-in user. If it can't be written the API
++   * refuses everything.
++   * @param https_port The API's port.
++   * @return Whether the file was written.
++   */
++  bool publish(unsigned short https_port);
++}  // namespace pyrovision_control_key
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index b31c32d..895e5f6 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -938,6 +938,7 @@ sunshine_register_component(NAME test_component_pyrovision_decoder_nudge TEST_SO
+ sunshine_register_component(NAME test_component_pyrovision_gpu_memory TEST_SOURCE unit/test_pyrovision_gpu_memory.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_gpu_memory.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_admission_wait TEST_SOURCE unit/test_pyrovision_admission_wait.cpp)
++sunshine_register_component(NAME test_component_pyrovision_control_key TEST_SOURCE unit/test_pyrovision_control_key.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_quiet_host TEST_SOURCE unit/test_pyrovision_quiet_host.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/config_lutris.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json
+diff --git a/tests/unit/test_pyrovision_control_key.cpp b/tests/unit/test_pyrovision_control_key.cpp
+new file mode 100644
+index 0000000..ee298da
+--- /dev/null
++++ b/tests/unit/test_pyrovision_control_key.cpp
+@@ -0,0 +1,100 @@
++/**
++ * @file tests/unit/test_pyrovision_control_key.cpp
++ * @brief No login: the key's check, the routes the API answers, and the settings Windows protects.
++ */
++#include "src/pyrovision_control_key.h"
++
++#include <gtest/gtest.h>
++#include <map>
++#include <string>
++#include <string_view>
++
++namespace key = pyrovision_control_key;
++
++TEST(PyrovisionControlKey, OnlyTheKeyPasses) {
++  EXPECT_TRUE(key::header_valid("Bearer abc", "abc"));
++  EXPECT_FALSE(key::header_valid("Bearer abd", "abc"));
++  EXPECT_FALSE(key::header_valid("Bearer abcd", "abc"));
++  EXPECT_FALSE(key::header_valid("abc", "abc"));
++  EXPECT_FALSE(key::header_valid("Basic abc", "abc"));
++  EXPECT_FALSE(key::header_valid("Session abc", "abc"));
++  // No key published yet: nothing passes
++  EXPECT_FALSE(key::header_valid("Bearer ", ""));
++  EXPECT_FALSE(key::header_valid("", ""));
++}
++
++TEST(PyrovisionControlKey, OnlyTheHostsRoutesAreAnswered) {
++  EXPECT_TRUE(key::route_allowed("/api/session", "GET"));
++  EXPECT_TRUE(key::route_allowed("/api/logs?x=1", "GET"));
++  EXPECT_TRUE(key::route_allowed("/api/config", "PATCH"));
++  EXPECT_TRUE(key::route_allowed("/api/pin", "DELETE"));
++  // The method counts
++  EXPECT_FALSE(key::route_allowed("/api/session", "POST"));
++  EXPECT_FALSE(key::route_allowed("/api/config", "POST"));
++  // What could run a command or make a login isn't there
++  for (const auto *path : {"/api/apps/launch", "/api/password", "/api/token", "/api/auth/login", "/api/covers/upload", "/api/vigembus/install", "/api/playnite/install", "/api/webrtc/sessions", "/api/browse"}) {
++    EXPECT_FALSE(key::route_allowed(path, "POST")) << path;
++    EXPECT_FALSE(key::route_allowed(path, "GET")) << path;
++  }
++  EXPECT_FALSE(key::route_allowed("/api/apps", "POST"));
++  EXPECT_FALSE(key::route_allowed("/api/apps", "DELETE"));
++}
++
++TEST(PyrovisionControlKey, RegisteredPatternsFollowTheRoutes) {
++  EXPECT_TRUE(key::pattern_allowed("^/api/pin$", "POST"));
++  EXPECT_FALSE(key::pattern_allowed("^/api/password$", "POST"));
++  EXPECT_FALSE(key::pattern_allowed("^/api/csrf-token$", "GET"));
++  EXPECT_FALSE(key::pattern_allowed("^/api/apps/([0-9]+)$", "DELETE"));
++  EXPECT_FALSE(key::pattern_allowed("^/api/config$", "POST"));
++}
++
++TEST(PyrovisionControlKey, ASettingStaysOneSetting) {
++  EXPECT_TRUE(key::setting_problem("max_bitrate", "40000", false).empty());
++  // The ways to smuggle a setting into a file that's written as text and read back
++  EXPECT_FALSE(key::setting_problem("sunshine_name", "pc\nglobal_prep_cmd = [{}]", false).empty());
++  EXPECT_FALSE(key::setting_problem("sunshine_name", "pc\rx", false).empty());
++  EXPECT_FALSE(key::setting_problem("output_name", "a\x1a" "b", false).empty());
++  EXPECT_FALSE(key::setting_problem("output_name", std::string_view("a\0b", 3), false).empty());
++  EXPECT_FALSE(key::setting_problem("output_name", "a\tb", false).empty());
++  EXPECT_FALSE(key::setting_problem("output_name", "a\x7f", false).empty());
++  // A Windows monitor's name, as the Host writes it
++  EXPECT_TRUE(key::setting_problem("output_name", "\\\\.\\DISPLAY1", true).empty());
++  EXPECT_FALSE(key::setting_problem("global_prep_cmd ", "x", false).empty());
++  EXPECT_FALSE(key::setting_problem("-file_apps", "x", false).empty());
++  EXPECT_FALSE(key::setting_problem("@bind_address", "x", false).empty());
++  EXPECT_FALSE(key::setting_problem("a = b", "x", false).empty());
++  EXPECT_FALSE(key::setting_problem("", "x", false).empty());
++  EXPECT_FALSE(key::setting_problem("Max_Bitrate", "1", false).empty());
++}
++
++TEST(PyrovisionControlKey, WindowsTakesOnlyTheHostsSettings) {
++  EXPECT_TRUE(key::setting_problem("max_bitrate", "1", true).empty());
++  EXPECT_TRUE(key::setting_problem("virtual_display_mode", "per_client", true).empty());
++  for (const auto *name : {"global_prep_cmd", "file_apps", "log_path", "cert", "pkey", "credentials_file", "bind_address", "origin_web_ui_allowed", "min_log_level", "port", "upnp", "flags", "enable_pairing"}) {
++    EXPECT_FALSE(key::setting_problem(name, "x", true).empty()) << name;
++  }
++  // The same names are the signed-in user's own business on Linux, where the file is theirs
++  EXPECT_TRUE(key::setting_problem("display_prepare_cmd", "x", false).empty());
++}
++
++TEST(PyrovisionControlKey, OnlyTheNamedSettingsLinesChange) {
++  const std::map<std::string, std::string> bitrate {{"max_bitrate", "5"}};
++  // Nothing else moves, however odd
++  const std::string odd =
++    "# a comment\nfoo = \nbar = # unset\ncmds = [{\"cmd\":\"a#b\"}]\nlist = [\n a\n]\nmax_bitrate = 1 # old\nport = 1\n";
++  EXPECT_EQ(key::edit_settings(odd, bitrate),
++            "# a comment\nfoo = \nbar = # unset\ncmds = [{\"cmd\":\"a#b\"}]\nlist = [\n a\n]\nmax_bitrate = 5\nport = 1\n");
++  // New: at the end, with or without a last newline
++  EXPECT_EQ(key::edit_settings("a = 1\n", bitrate), "a = 1\nmax_bitrate = 5\n");
++  EXPECT_EQ(key::edit_settings("a = 1", bitrate), "a = 1\nmax_bitrate = 5\n");
++  EXPECT_EQ(key::edit_settings("", bitrate), "max_bitrate = 5\n");
++  // Removed, and a repeated name's later lines go
++  EXPECT_EQ(key::edit_settings("a = 1\nmax_bitrate = 1\nb = 2\n", {{"max_bitrate", ""}}), "a = 1\nb = 2\n");
++  EXPECT_EQ(key::edit_settings("max_bitrate = 1\nmax_bitrate = 2\n", bitrate), "max_bitrate = 5\n");
++  // CRLF lines stay, and a name hidden by a byte order mark is found
++  EXPECT_EQ(key::edit_settings("a = 1\r\nb = 2\r\n", {{"a", "9"}}), "a = 9\nb = 2\r\n");
++  EXPECT_EQ(key::edit_settings("\xef\xbb\xbfmax_bitrate = 1\n", bitrate), "max_bitrate = 5\n");
++  // A multi-line list is replaced whole; a name inside another's list isn't touched
++  EXPECT_EQ(key::edit_settings("l = [\n1\n]\nb = 2\n", {{"l", "[3]"}}), "l = [3]\nb = 2\n");
++  EXPECT_EQ(key::edit_settings("l = [\nmax_bitrate = 1\n]\n", bitrate), "l = [\nmax_bitrate = 1\n]\nmax_bitrate = 5\n");
++}
+-- 
+2.56.0
+

@@ -1,0 +1,276 @@
+From 398727b489fa6d11aaef2d500979f93e1763bbb2 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 11:30:00 +0000
+Subject: [PATCH] linux: a capture thread's portal wait ends when its stream
+ ends
+
+The async capture thread (video.cpp captureThread) opens the XDG portal
+for its display list (refresh_displays()) and its display, and waits for
+each request's answer; GNOME's and KDE's share dialogs answer only when
+someone clicks. When the stream ended during that wait (a TV that gave up
+waiting for the picture, so its ping timed out), the session's join
+waited on the video thread, which joined the capture thread through
+end_capture_async(), which waited on the portal: 10 s later the session
+join deadline raised SIGTRAP and the engine dumped core, ending every
+other stream (GNOME VM, 2026-11-30: lifetime::debug_trap from
+join_deadline_t; the capture thread in g_main_loop_run <-
+select_screencast_sources <- connect_to_portal <- portal_display_names
+<- refresh_displays <- captureThread). Patch 0231 bounds only some of
+these requests at 10 s, and patch 0232 ends such a wait only when the
+engine stops.
+
+platf::capture_abandoned (platform/common.h) is a thread-local check:
+captureThread sets it to "its capture queue stopped" (end_capture_async()
+stops the queue before it joins the thread) and clears it when it
+returns. The portal wait copies it on the waiting thread into its stop
+check (0231's response_wait_stop_t, polled every 100 ms by 0232); a
+request it drops is logged ("Stream ended: dropped the portal request
+...") and closed as 0232 does. connect_to_portal then asks the portal
+nothing more, not even the ScreenCast-only fallback, so the capture
+thread finds no display and returns, and the session ends. Waits on
+other threads, and answered requests, are unchanged.
+---
+ src/platform/common.h                         |  9 ++
+ src/platform/linux/portalgrab.cpp             | 33 ++++++-
+ src/video.cpp                                 |  9 ++
+ tests/CMakeLists.txt                          |  3 +
+ .../unit/test_pyrovision_capture_abandoned.py | 92 +++++++++++++++++++
+ 5 files changed, 143 insertions(+), 3 deletions(-)
+ create mode 100644 tests/unit/test_pyrovision_capture_abandoned.py
+
+diff --git a/src/platform/common.h b/src/platform/common.h
+index 447db81..c7be2bb 100644
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -827,6 +827,15 @@ namespace platf {
+   };
+   void adjust_thread_priority(thread_priority_e priority);
+ 
++  /**
++   * @brief Pyrovision 0238: set by a capture thread for its lifetime; true once nothing wants
++   * its capture any more (every stream it served has ended). A platform wait with no end of its
++   * own (the XDG portal's requests, which GNOME's and KDE's share dialogs answer only when
++   * someone clicks) polls it, so a stream that ends during the wait can join the thread before
++   * its 10 s join deadline traps. Empty on every other thread.
++   */
++  inline thread_local std::function<bool()> capture_abandoned;
++
+   /**
+    * @brief Name the current thread for use with development tools.
+    * @note On Linux this will be truncated after 15 characters.
+diff --git a/src/platform/linux/portalgrab.cpp b/src/platform/linux/portalgrab.cpp
+index 34d9c31..2641c40 100644
+--- a/src/platform/linux/portalgrab.cpp
++++ b/src/platform/linux/portalgrab.cpp
+@@ -212,10 +212,19 @@ namespace portal {
+       return 0;
+     }
+ 
++    // Pyrovision 0238: the capture thread that asks lost its last stream, so it wants nothing more
++    // from the portal (empty on every other thread)
++    static bool capture_abandoned() {
++      return platf::capture_abandoned && platf::capture_abandoned();
++    }
++
+     // allow_start_timeout: Start and SelectSources may go unanswered for DBUS_RESPONSE_TIMEOUT_SECONDS
+     // only. Without it they wait for the user's answer to the dialog until the engine stops (GNOME and
+     // KDE ask in Start, xdg-desktop-portal-hyprland shows its picker in SelectSources).
+     int connect_to_portal(bool allow_start_timeout) {
++      if (capture_abandoned()) {
++        return -1;
++      }
+       const guint dialog_timeout = allow_start_timeout ? DBUS_RESPONSE_TIMEOUT_SECONDS : 0;
+       // A context of its own: a background request for permission and a stream's request
+       // may wait at the same time, and must not wait on each other's loop
+@@ -228,6 +237,11 @@ namespace portal {
+       // Try combined RemoteDesktop + ScreenCast session first
+       bool use_screencast_only = !try_remote_desktop_session(loop, &session_path, session_token, dialog_timeout);
+ 
++      // Pyrovision 0238: a request dropped because the stream ended is no reason to try again
++      if (use_screencast_only && capture_abandoned()) {
++        return -1;
++      }
++
+       // Fall back to ScreenCast-only if RemoteDesktop failed
+       if (use_screencast_only && try_screencast_only_session(loop, &session_path, dialog_timeout) < 0) {
+         return -1;
+@@ -676,12 +690,20 @@ namespace portal {
+       GMainLoop *loop;
+       std::shared_ptr<safe::event_t<bool>> shutdown_event;
+       const std::stop_token *stop_token;
++      // Pyrovision 0238: the waiting capture thread's platf::capture_abandoned, if it has one
++      const std::function<bool()> *abandoned = nullptr;
+     };
+ 
+-    static bool response_wait_stop_requested(const response_wait_stop_t *ctx) {
++    static bool response_wait_engine_stopping(const response_wait_stop_t *ctx) {
+       return (ctx->shutdown_event && ctx->shutdown_event->peek()) || (ctx->stop_token && ctx->stop_token->stop_requested());
+     }
+ 
++    // Pyrovision 0238: or the capture thread that waits lost its last stream (the client left
++    // while the portal had not answered)
++    static bool response_wait_stop_requested(const response_wait_stop_t *ctx) {
++      return response_wait_engine_stopping(ctx) || (ctx->abandoned && (*ctx->abandoned)());
++    }
++
+     static gboolean response_wait_check_stop_cb(gpointer user_data) {
+       auto *ctx = static_cast<response_wait_stop_t *>(user_data);
+       if (response_wait_stop_requested(ctx)) {
+@@ -711,7 +733,12 @@ namespace portal {
+         g_source_attach(timeout_source, context);
+       }
+ 
+-      response_wait_stop_t stop {response->loop, mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr, response_wait_stop_token};
++      // Pyrovision 0238: a capture thread's wait also ends when its stream ends (the client left,
++      // e.g. a TV that gave up waiting for the picture); the session joined that thread, so until
++      // then its 10 s join deadline raised SIGTRAP and the engine dumped core, ending every other
++      // stream. The check is thread-local: copied here, on the waiting thread.
++      const std::function<bool()> abandoned = platf::capture_abandoned;
++      response_wait_stop_t stop {response->loop, mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr, response_wait_stop_token, abandoned ? &abandoned : nullptr};
+       // Pyrovision 0232: checked every 100 ms, and the wait is not entered once the engine is
+       // stopping: a stop while main waited here (platf::init, the encoder probe) left it blocked
+       // until the shutdown watchdog raised SIGTRAP and dumped core.
+@@ -738,7 +765,7 @@ namespace portal {
+       if (!response->response && response_wait_stop_requested(&stop)) {
+         // Pyrovision 0232: close the dropped request so the portal takes its dialog down; no
+         // reply is awaited
+-        BOOST_LOG(info) << "[portalgrab] Engine stopping: dropped the portal request "sv << response->request_path << " without its answer"sv;
++        BOOST_LOG(info) << "[portalgrab] "sv << (response_wait_engine_stopping(&stop) ? "Engine stopping"sv : "Stream ended"sv) << ": dropped the portal request "sv << response->request_path << " without its answer"sv;
+         g_dbus_connection_call(response->conn, PORTAL_NAME, response->request_path.c_str(), REQUEST_IFACE, "Close", nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, -1, nullptr, nullptr, nullptr);
+       } else if (!response->response) {
+         BOOST_LOG(warning) << "[portalgrab] No answer from the portal for "sv << response->request_path
+diff --git a/src/video.cpp b/src/video.cpp
+index b8a9084..16718e0 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -3457,6 +3457,15 @@ namespace video {
+       }
+     });
+ 
++    // Pyrovision 0238: end_capture_async() stops the queue before it joins this thread, so a
++    // portal request this thread waits on (refresh_displays(), the display) ends with it
++    platf::capture_abandoned = [capture_ctx_queue]() {
++      return !capture_ctx_queue->running();
++    };
++    auto clear_capture_abandoned = util::fail_guard([]() {
++      platf::capture_abandoned = nullptr;
++    });
++
+     auto switch_display_event = mail::man->event<int>(mail::switch_display);
+     std::uint64_t switch_display_generation {switch_display_event->generation()};
+     std::optional<std::string> pending_switch_output;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index cdde3ee..bbcec3b 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1530,6 +1530,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision (0210): a pad's first rumble reaches the log at the default level
+     add_test(NAME regression_rumble_log
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_rumble_log.py")
++    # Pyrovision (0238): a capture thread's portal wait ends when its stream ends
++    add_test(NAME regression_capture_abandoned
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_capture_abandoned.py")
+     # Pyrovision (0211): the Windows virtual gamepad's failing feedback poll, logged once a run and backed off
+     add_test(NAME regression_feedback_poll_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_feedback_poll_wiring.py")
+diff --git a/tests/unit/test_pyrovision_capture_abandoned.py b/tests/unit/test_pyrovision_capture_abandoned.py
+new file mode 100644
+index 0000000..db8b2a9
+--- /dev/null
++++ b/tests/unit/test_pyrovision_capture_abandoned.py
+@@ -0,0 +1,92 @@
++#!/usr/bin/env python3
++"""Pyrovision (0238): a capture thread's portal wait ends when its stream ends.
++
++The async capture thread opens the XDG portal (refresh_displays(), then the display) and waits for
++each request's answer; GNOME's and KDE's share dialogs answer only when someone clicks. A stream
++that ended during that wait (a TV that gave up waiting for the picture) joined the capture thread
++through end_capture_async(), and the session's 10 s join deadline then raised SIGTRAP: a core dump
++that ended every other stream. Source checks (the wait needs a portal and a stream;
++scripts/ci/engine-session-stop-test.sh in the Pyrovision repository runs it end to end):
++- platf::capture_abandoned is a thread-local check in platform/common.h.
++- captureThread sets it to "the capture queue stopped" and clears it when it returns.
++- end_capture_async() stops that queue before it joins the thread.
++- The portal wait copies the check on the waiting thread, polls it with the shutdown event, skips
++  the wait when it already holds, and closes a request it drops.
++- connect_to_portal asks the portal nothing more, not even the ScreenCast-only fallback, once the
++  capture thread lost its stream.
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++common = read("src/platform/common.h")
++check("inline thread_local std::function<bool()> capture_abandoned;" in common,
++      "platform/common.h: platf::capture_abandoned, a thread-local check")
++
++video = read("src/video.cpp")
++capture = body(video, "  void captureThread(\n", "  void captureThreadSync() {")
++check("platf::capture_abandoned = [capture_ctx_queue]() {\n      return !capture_ctx_queue->running();\n    };" in capture,
++      "video.cpp: captureThread sets capture_abandoned to the stopped capture queue")
++check("platf::capture_abandoned = nullptr;" in capture,
++      "video.cpp: captureThread clears capture_abandoned when it returns")
++set_at = capture.find("platf::capture_abandoned = [capture_ctx_queue]")
++first_wait = capture.find("refresh_displays(encoder")
++check(0 <= set_at < first_wait, "video.cpp: capture_abandoned is set before the first refresh_displays()")
++end = body(video, "  void end_capture_async(capture_thread_async_ctx_t &capture_thread_ctx) {", "\n  }\n")
++stop_at = end.find("capture_thread_ctx.capture_ctx_queue->stop();")
++join_at = end.find("capture_thread_ctx.capture_thread.join();")
++check(0 <= stop_at < join_at, "video.cpp: end_capture_async stops the capture queue before it joins the thread")
++
++portal = read("src/platform/linux/portalgrab.cpp")
++check("const std::function<bool()> *abandoned = nullptr;" in body(portal, "struct response_wait_stop_t {", "};"),
++      "portalgrab.cpp: response_wait_stop_t holds the waiting thread's check, nullptr by default")
++stop_requested = body(portal, "static bool response_wait_stop_requested(const response_wait_stop_t *ctx) {", "}")
++check("response_wait_engine_stopping(ctx)" in stop_requested and "(*ctx->abandoned)()" in stop_requested,
++      "portalgrab.cpp: a wait stops when the engine stops or the capture thread's check holds")
++check("if (response_wait_stop_requested(ctx)) {" in body(portal, "static gboolean response_wait_check_stop_cb(gpointer user_data) {", "return G_SOURCE_CONTINUE;"),
++      "portalgrab.cpp: the poll quits the wait when it is no longer wanted")
++wait = body(portal, "static GVariant *dbus_response_wait(struct dbus_response_t *response, guint timeout_seconds) {", "return response->response;")
++copy_at = wait.find("const std::function<bool()> abandoned = platf::capture_abandoned;")
++pass_at = wait.find("response_wait_stop_token, abandoned ? &abandoned : nullptr};")
++skip_at = wait.find("if (!response_wait_stop_requested(&stop)) {")
++run_at = wait.find("g_main_loop_run(response->loop);")
++destroy_at = wait.find("g_source_destroy(stop_source);")
++check(0 <= copy_at < pass_at < skip_at < run_at < destroy_at,
++      "portalgrab.cpp: the wait copies the check on the waiting thread, polls it, skips the wait when it"
++      " holds, and removes the poll before the copy goes away")
++check('"Stream ended"sv' in wait and "REQUEST_IFACE, \"Close\"" in wait,
++      "portalgrab.cpp: a request dropped because its stream ended is logged as such and closed")
++connect = body(portal, "int connect_to_portal(bool allow_start_timeout) {", "\n    }\n")
++first_check = connect.find("if (capture_abandoned()) {")
++fallback_check = connect.find("if (use_screencast_only && capture_abandoned()) {")
++fallback = connect.find("try_screencast_only_session(")
++check(first_check >= 0 and first_check < connect.find("create_session_path("),
++      "portalgrab.cpp: connect_to_portal asks nothing once the capture thread lost its stream")
++check(0 <= fallback_check < fallback,
++      "portalgrab.cpp: connect_to_portal skips the ScreenCast-only fallback once the stream ended")
++
++for failure in failures:
++    print("FAIL:", failure)
++if failures:
++    sys.exit(1)
++print("ok: the capture thread's portal wait ends with its stream (0238)")
+-- 
+2.56.0
+

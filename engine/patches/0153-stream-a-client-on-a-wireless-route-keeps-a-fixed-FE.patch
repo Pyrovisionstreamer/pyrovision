@@ -1,0 +1,577 @@
+From b420fa700a43009d6c0c4f512623a7c30c0f372b Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 18:03:36 +0000
+Subject: [PATCH 153/153] stream: a client on a wireless route keeps a fixed
+ FEC percentage
+
+Pyrovision (0153; coordinator decision 2026-11-11, after Fire TV sitting 3). A session whose
+client announced a wireless route (0152's x-ss-video[0].pyrovisionRoute medium wifi or mobile,
+or 0118's x-rl-video[0].clientWireless, read as 0152 reads them) is held at fec_percentage for
+the whole stream: 0147's adaptive range (10-30 %) is not granted, tuner or not.
+
+What still adapted on Wi-Fi: 0152 already kept a Wi-Fi route from the wired announcement's
+range at the start, but 0147's fec_client_adapts_bitrate gave the range mid-stream to any
+client that asked for GET /api/abr/capabilities or /bitrate, as the TV does with Auto bitrate;
+sitting 3's adaptive arms then ran at 11.8-16.5 %. Now alloc, after starting the controller,
+calls hold_for_wireless_route(): an adaptive session with reports becomes fixed (as a client
+without reports is), so the widening (adaptive sessions only) passes it by, and set_full_range
+is masked too; fec_mode = fixed and clients without reports are unchanged. One info line at
+stream start: "FEC: the client's route is wireless; its stream is held at fec_percentage (20%),
+whether or not it adapts its bitrate". /api/stats: fec.mode "held", new fec.held_reason
+"wireless" (empty otherwise); the 5 s line "FEC 20% held (wireless), loss ...". No new switch.
+
+Evidence: Fire TV sitting 3 (5 GHz, Auto bitrate 30-40 Mbps, HEVC 4K60, ABBA x2, 3-min blocks):
+fixed 20 % lost 0.08 frames a minute, adaptive 0.75, loss at most 0.03 %. 0152's drop-tail
+access-point model with the FEC track: the range's parity was load in fades (2.4 GHz 312
+frames not shown a minute against 183 at a fixed 20 %).
+
+Wired sessions, sessions without a route, PyroWave and N6's sessions keep 0147's behaviour.
+
+Tests: test_component_pyrovision_adaptive_fec (4 new: the route read as 0152 reads it; wifi,
+mobile and clientWireless held at 15, 20 and 35 % through bursts, an outage, sustained 10 %
+loss, a tuner, no room and five clean minutes; wired and no route moving 10-30 as before;
+fixed and no-report sessions untouched, a new stream unheld), test_component_pyrovision_stream_timings
+(1 new: the line), regression_wifi_fec_held_wiring (the route read before alloc, the hold after
+the controller's start, 0147's widening only for adaptive sessions, stats, line, docs).
+
+---
+ docs/configuration.md                         |   5 +
+ src/confighttp_pyrovision.cpp                 |   4 +-
+ src/pyrovision_adaptive_fec.h                 |  40 ++++-
+ src/pyrovision_stream_timings.h               |  10 +-
+ src/stream.cpp                                |  10 ++
+ src/stream.h                                  |   7 +-
+ .../assets/web/public/assets/locale/en.json   |   2 +-
+ tests/CMakeLists.txt                          |   3 +
+ tests/unit/test_pyrovision_adaptive_fec.cpp   | 141 ++++++++++++++++++
+ tests/unit/test_pyrovision_stream_timings.cpp |  17 +++
+ .../test_pyrovision_wifi_fec_held_wiring.py   | 102 +++++++++++++
+ 11 files changed, 333 insertions(+), 8 deletions(-)
+ create mode 100644 tests/unit/test_pyrovision_wifi_fec_held_wiring.py
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index ae8de14..0d6fc87 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -3100,6 +3100,11 @@ back to a physical output, the virtual-only promotion is not applied.
+             `fec_percentage`, when it is outside them). Every other stream is held at `fec_percentage`, as with
+             `fixed` (more parity is load that only the client's bitrate tuner takes away, less costs frames when
+             loss starts), until the client shows it adapts its bitrate, or the host adapts the rate itself.
++            A client on a wireless route (Pyrovision TV's `wifi` or `mobile` route, or a client that says its
++            route is wireless; the route's medium, when sent, decides) is held at `fec_percentage` for the whole stream, whether or not it adapts its
++            bitrate: on the Fire TV over Wi-Fi a fixed 20 % lost fewer frames than the range (2026-11-11), and in
++            a Wi-Fi model the range's extra parity was load in fades. `GET /api/stats` shows such a session's
++            `fec.mode` as `held` with `fec.held_reason` `wireless`, and the 5 s line "FEC 20% held (wireless)".
+             The encoder bitrate doesn't follow the percentage, so the video on
+             the wire grows and shrinks with it (at 30 about 4 % over what the client asked for), never past
+             the pace of a link the client announced or of `pacing_max_bitrate_kbps`. A client
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index f3d4a7b..289a435 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -318,7 +318,8 @@ namespace confighttp {
+    *          percentage in four blocks, sent with less parity (`frames_reduced_parity`) or none
+    *          (`frames_without_parity`), the FEC `mode` (`adaptive`, `held` at fec_percentage
+    *          until the client shows it adapts its bitrate, or `fixed`, as the 5 s line; or
+-   *          `pyrowave`), the `percent` the next frame gets and the `loss_estimate` (the share of
++   *          `pyrowave`), why it is held (`held_reason`: `wireless`, held for the whole stream
++   *          on a route the client calls wireless, 0153; empty otherwise), the `percent` the next frame gets and the `loss_estimate` (the share of
+    *          packets the reports show lost over the last ten seconds), whether it follows the loss
+    *          (`full_range`: the client adapts its bitrate, or it announced its link on a route it
+    *          doesn't call wireless; `adaptive` without it is held at fec_percentage, as fixed) and the reports dropped unread past 64 in 100 ms (`throttled`); and
+@@ -372,6 +373,7 @@ namespace confighttp {
+       fec["loss_estimate"] = std::round(info.fec_loss_estimate * 1e6) / 1e6;
+       fec["throttled"] = info.fec_reports_throttled;
+       fec["full_range"] = info.fec_full_range;
++      fec["held_reason"] = info.fec_held_reason;  // 0153: "wireless", or empty
+     }
+     output_tree["encoder"] = video::active_encoder_name();
+     send_response(response, output_tree);
+diff --git a/src/pyrovision_adaptive_fec.h b/src/pyrovision_adaptive_fec.h
+index d592834..b8443be 100644
+--- a/src/pyrovision_adaptive_fec.h
++++ b/src/pyrovision_adaptive_fec.h
+@@ -67,6 +67,13 @@
+  *   room, set_room).
+  * - **Clients without reports** (no ML_FF_FEC_STATUS) keep the configured percentage: nothing
+  *   they don't send can mean a clean link.
++ * - **Wireless routes** (0153; a `wifi` or `mobile` pyrovisionRoute, or clientWireless, as 0152
++ *   reads them; hold_for_wireless_route): the session is fixed at the configured percentage,
++ *   tuner or not, and a later set_full_range changes nothing; /api/stats and the 5 s line say
++ *   "held" (held_reason "wireless"). Fire TV sitting 3 (2026-11-11, Wi-Fi, the TV's Auto
++ *   bitrate, 4 x 3 min per arm): fixed 20 % lost 0.08 frames a minute, the range 0.75; 0152's
++ *   drop-tail access-point model showed the range's parity as load in fades (2.4 GHz: 312 frames
++ *   not shown a minute against 183 at a fixed 20 %).
+  *
+  * Not measured by the reports, so not in the estimate (engine/README.md, "FEC reports"): parity
+  * after a rebuild, frames and blocks lost whole (the frame-loss rule stands in), and reports the
+@@ -317,6 +324,7 @@ namespace pyrovision_adaptive_fec {
+       pending_request_ = {};
+       room_ = protocol_max_percent;
+       full_range_ = settings.full_range;
++      wireless_held_ = false;
+       last_sender_drop_ = {};
+       sized_ = floor_;
+       started_ = true;
+@@ -434,7 +442,7 @@ namespace pyrovision_adaptive_fec {
+     /// at `configured` as fixed (more parity on a link short of room is load that a client without
+     /// a tuner never takes away; less costs frames when loss starts)
+     void set_full_range(const bool full) {
+-      full_range_ = full;
++      full_range_ = full && !wireless_held_;  // never on a wireless route (0153)
+     }
+ 
+     /// The session follows the loss between the floor and the ceiling (adaptive, with reports,
+@@ -443,9 +451,36 @@ namespace pyrovision_adaptive_fec {
+       return settings_.mode == mode_e::adaptive && full_range_;
+     }
+ 
++    /// 0153: the client announced a wireless route (a `wifi` or `mobile` pyrovisionRoute, or
++    /// clientWireless; rtsp.cpp, as 0152 reads them). An adaptive session with reports is fixed at
++    /// the configured percentage from now on, as a client without reports is: no range, tuner or
++    /// not (Fire TV sitting 3: the range lost 0.75 frames a minute on Wi-Fi, a fixed 20 % 0.08), and
++    /// set_full_range changes nothing. Shown as "held" with held_reason "wireless". A session
++    /// already fixed (fec_mode = fixed, or no reports) stays as it is. After start(), which clears
++    /// it. Returns whether it held the session.
++    bool hold_for_wireless_route() {
++      if (settings_.mode != mode_e::adaptive) {
++        return false;
++      }
++      settings_.mode = mode_e::fixed;
++      full_range_ = false;
++      wireless_held_ = true;
++      return true;
++    }
++
++    /// Why a session is held at the configured percentage, for /api/stats: "wireless"
++    /// (hold_for_wireless_route), otherwise empty
++    std::string_view held_reason() const {
++      return wireless_held_ ? "wireless" : "";
++    }
++
+     /// For the 5 s line: "adaptive" (the full range), "held" (adaptive, held at the configured
+-    /// percentage until the client shows it adapts its bitrate) or "fixed" (fec_mode, or no reports)
++    /// percentage until the client shows it adapts its bitrate, or for good on a wireless route:
++    /// held_reason) or "fixed" (fec_mode, or no reports)
+     std::string_view state_name() const {
++      if (wireless_held_) {
++        return "held";
++      }
+       return settings_.mode != mode_e::adaptive ? "fixed" : full_range_ ? "adaptive" : "held";
+     }
+ 
+@@ -598,6 +633,7 @@ namespace pyrovision_adaptive_fec {
+     clock::time_point pending_request_ {};  ///< a keyframe request still waiting for evidence
+     int room_ = protocol_max_percent;  ///< set_room's
+     bool full_range_ = false;  ///< set_full_range's
++    bool wireless_held_ = false;  ///< hold_for_wireless_route's
+     clock::time_point last_sender_drop_ {};  ///< sender_dropped's
+     bool started_ = false;
+   };
+diff --git a/src/pyrovision_stream_timings.h b/src/pyrovision_stream_timings.h
+index 40e993a..da753e7 100644
+--- a/src/pyrovision_stream_timings.h
++++ b/src/pyrovision_stream_timings.h
+@@ -139,6 +139,7 @@ namespace pyrovision_stream_timings {
+     /// (adaptive, held or fixed: controller_t::state_name), and the loss estimate (a fraction)
+     int fec_percent = 0;
+     std::string_view fec_mode;
++    std::string_view fec_held_reason;  ///< 0153: why held ("wireless"), shown after the mode; empty: nothing
+     double fec_loss = 0;
+     /// How the video is paced (pyrovision_wifi_pacing.h), after the rate; empty when it isn't
+     std::string pace;
+@@ -303,8 +304,13 @@ namespace pyrovision_stream_timings {
+       }
+       out += buffer;
+       if (!stream.fec_mode.empty()) {
+-        std::snprintf(buffer, sizeof(buffer), "; FEC %d%% %.*s, loss %.2f%%", stream.fec_percent, int(stream.fec_mode.size()),
+-                      stream.fec_mode.data(), stream.fec_loss * 100);
++        std::snprintf(buffer, sizeof(buffer), "; FEC %d%% %.*s", stream.fec_percent, int(stream.fec_mode.size()), stream.fec_mode.data());
++        out += buffer;
++        if (!stream.fec_held_reason.empty()) {
++          std::snprintf(buffer, sizeof(buffer), " (%.*s)", int(stream.fec_held_reason.size()), stream.fec_held_reason.data());
++          out += buffer;
++        }
++        std::snprintf(buffer, sizeof(buffer), ", loss %.2f%%", stream.fec_loss * 100);
+         out += buffer;
+       }
+       if (stream.fec_frame_cap) {
+diff --git a/src/stream.cpp b/src/stream.cpp
+index faa14b7..1b88a12 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -1156,6 +1156,7 @@ namespace stream {
+         }
+         info.fec_loss_estimate = session->fec_adaptive.loss();
+         info.fec_full_range = session->fec_adaptive.full_range();
++        info.fec_held_reason = std::string(session->fec_adaptive.held_reason());  // 0153: "wireless" or empty
+       }
+       info.fec_reports_throttled = session->fec_reports_throttled.load(std::memory_order_relaxed);
+       info.fec_frame_capped = session->config.monitor.pyrovision_fec_cap && session->config.monitor.pyrovision_fec_cap->holding();
+@@ -2737,6 +2738,7 @@ namespace stream {
+       std::lock_guard lg {session.fec_status_mutex};
+       stream.fec_percent = session.fec_adaptive.percent();
+       stream.fec_mode = session.fec_adaptive.state_name();
++      stream.fec_held_reason = session.fec_adaptive.held_reason();
+       stream.fec_loss = session.fec_adaptive.loss();
+     }
+     return stream;
+@@ -5533,6 +5535,14 @@ namespace stream {
+         BOOST_LOG(info) << "FEC: the client announces no FEC reports; its stream keeps fec_percentage ("sv
+                         << config::stream.fec_percentage << "%)"sv;
+       }
++      // Pyrovision (0153, pyrovision_adaptive_fec.h): a client on a wireless route (a wifi or mobile
++      // pyrovisionRoute, or clientWireless, read at the ANNOUNCE as 0152 reads them) is held at
++      // fec_percentage for the whole stream, tuner or not: no range (Fire TV sitting 3)
++      if (config.monitor.pyrovision_client_wireless && config.monitor.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT &&
++          session->fec_adaptive.hold_for_wireless_route()) {
++        BOOST_LOG(info) << "FEC: the client's route is wireless; its stream is held at fec_percentage ("sv
++                        << config::stream.fec_percentage << "%), whether or not it adapts its bitrate"sv;
++      }
+       if (config.monitor.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT &&
+           config.packetsize > int(sizeof(video_packet_raw_t) - MAX_RTP_HEADER_SIZE)) {
+         auto cap = std::make_shared<pyrovision_fec_cap::encoder_cap_t>();
+diff --git a/src/stream.h b/src/stream.h
+index f39bd86..25a935e 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -194,8 +194,9 @@ namespace stream {
+     /// blocks, sent with the largest that fits or without parity
+     bool fec_link_clean = false;
+     bool fec_frame_capped = false;
+-    /// Pyrovision (pyrovision_adaptive_fec.h): "adaptive" or "fixed" (fec_mode), or "pyrowave"
+-    /// (its own policy); the percentage the next frame gets (PyroWave: its critical parity);
++    /// Pyrovision (pyrovision_adaptive_fec.h): "adaptive", "held" (at fec_percentage until the
++    /// client shows it adapts its bitrate, or for the stream on a wireless route: fec_held_reason)
++    /// or "fixed" (fec_mode, or no reports), or "pyrowave" (its own policy); the percentage the next frame gets (PyroWave: its critical parity);
+     /// the loss the reports show over the last ten seconds
+     std::string fec_mode;
+     int fec_percent = 0;
+@@ -205,6 +206,8 @@ namespace stream {
+     /// Adaptive FEC follows the loss (between 10 and 30 %): the client adapts its bitrate, or it
+     /// announced its link on a route it doesn't call wireless; without, held at fec_percentage
+     bool fec_full_range = false;
++    /// 0153: why the session is held at fec_percentage: "wireless" (the client's route), or empty
++    std::string fec_held_reason;
+     std::uint64_t frames_reduced_parity = 0;
+     std::uint64_t frames_without_parity = 0;
+     /// Pyrovision: frames the PC's socket refused, keyframes the sender asked for them at once,
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index 7d55a5f..579de0a 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -737,7 +737,7 @@
+     "fec_percentage": "FEC Percentage",
+     "fec_percentage_desc": "Percentage of error correcting packets per data packet in each video frame. Higher values can correct for more network packet loss, but at the cost of increasing bandwidth usage. PyroWave always sends without FEC.",
+     "fec_mode": "FEC Mode",
+-    "fec_mode_desc": "Adaptive (default): for a client that adapts its bitrate or announces a wired link, each stream starts at the FEC Percentage and follows the loss the client reports, between 10 and 30 percent: more error correction while packets are lost, less on a clean link. Other clients get the FEC Percentage, as with Fixed. Fixed: every frame gets the FEC Percentage. PyroWave has its own error correction.",
++    "fec_mode_desc": "Adaptive (default): for a client that adapts its bitrate or announces a wired link, each stream starts at the FEC Percentage and follows the loss the client reports, between 10 and 30 percent: more error correction while packets are lost, less on a clean link. Other clients get the FEC Percentage, as with Fixed. A client on Wi-Fi or mobile data keeps the FEC Percentage, whether or not it adapts its bitrate. Fixed: every frame gets the FEC Percentage. PyroWave has its own error correction.",
+     "frame_limiter_fps_limit": "Frame limiter FPS limit",
+     "frame_limiter_fps_limit_desc": "Optional global FPS limit for the frame limiter. MangoHUD and RTSS support up to three decimal places; NVIDIA Control Panel rounds fractional limits. Set to 0 to use the stream's requested FPS.",
+     "mangohud_limiter_method": "MangoHUD limiter timing",
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index c0188d4..48d177b 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1444,6 +1444,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: the FEC percentage follows the client's loss (fec_mode)
+     add_test(NAME regression_adaptive_fec_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_adaptive_fec_wiring.py")
++    # Pyrovision (0153): a client on a wireless route keeps a fixed FEC percentage
++    add_test(NAME regression_wifi_fec_held_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_wifi_fec_held_wiring.py")
+     # Pyrovision: a keyframe at once when the PC's own socket refuses a frame
+     add_test(NAME regression_send_refusal_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_send_refusal_wiring.py")
+diff --git a/tests/unit/test_pyrovision_adaptive_fec.cpp b/tests/unit/test_pyrovision_adaptive_fec.cpp
+index 41e46f5..947ac2c 100644
+--- a/tests/unit/test_pyrovision_adaptive_fec.cpp
++++ b/tests/unit/test_pyrovision_adaptive_fec.cpp
+@@ -4,6 +4,8 @@
+  */
+ #include "src/pyrovision_adaptive_fec.h"
+ #include "src/pyrovision_fec_status.h"
++#include "src/pyrovision_link_pacing.h"
++#include "src/pyrovision_wifi_pacing.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -794,3 +796,142 @@ TEST(PyrovisionAdaptiveFec, AKeyframeLostRightAfterARefusalIsAKnownBlindSpot) {
+     EXPECT_EQ(s.fec.percent(), refusal ? floor_percent : 20) << refusal;
+   }
+ }
++
++namespace {
++  /// rtsp.cpp's ANNOUNCE, as 0152 reads it: x-rl-video[0].clientWireless first, then
++  /// x-ss-video[0].pyrovisionRoute, whose medium wins (nullopt: the attribute is absent)
++  bool announced_wireless(const std::optional<std::string_view> wireless_attribute, const std::optional<std::string_view> route_attribute) {
++    bool wireless = false;
++    if (wireless_attribute) {
++      if (const auto value = pyrovision_link_pacing::parse_wireless(*wireless_attribute)) {
++        wireless = *value;
++      }
++    }
++    if (route_attribute) {
++      if (const auto route = pyrovision_wifi_pacing::parse_route(*route_attribute)) {
++        wireless = pyrovision_wifi_pacing::wireless(route->medium);
++      }
++    }
++    return wireless;
++  }
++
++  /// stream.cpp's alloc: the controller started, then held on a wireless route
++  controller_t session(const settings_t &settings, const bool wireless) {
++    controller_t fec(t0, settings);
++    if (wireless) {
++      fec.hold_for_wireless_route();
++    }
++    return fec;
++  }
++
++  /// Lossy and clean reports, a tuner seen and room taken away: the least and the most the
++  /// percentage was. Every rule that moves an adaptive session is exercised.
++  std::pair<int, int> lossy_then_clean(controller_t &fec) {
++    int least = fec.percent();
++    int most = fec.percent();
++    const auto note = [&] {
++      least = std::min(least, fec.percent());
++      most = std::max(most, fec.percent());
++    };
++    auto now = stream(fec, t0, 90);  // a clean link: the floor for a full-range session
++    note();
++    fec.set_full_range(true);  // the TV's Auto bitrate asks for /api/abr/capabilities and /bitrate
++    fec.reported(now, report_e::recovered, 60, 12, 72);  // a burst asking for 30
++    note();
++    fec.reported(now, report_e::unrecoverable, 60, 40, 100);  // an outage: a frame lost whole
++    fec.frame_lost(now + 1s);
++    fec.keyframe_requested(now + 1s);
++    note();
++    for (int ms = 0; ms < 30000; ms += 100) {
++      now = stream(fec, now, 0.1);
++      fec.reported(now, report_e::recovered, 60, 6, 66);  // 10 % loss, sized well past 20
++      note();
++    }
++    fec.set_room(5);  // a paced link without room
++    for (int s = 0; s < 300; ++s) {
++      now = stream(fec, now, 1);  // five minutes clean
++      note();
++    }
++    fec.set_room(protocol_max_percent);
++    return {least, most};
++  }
++}  // namespace
++
++TEST(PyrovisionAdaptiveFec, AWirelessRouteIsWhatTheAnnounceSays) {
++  // 0153 holds what 0152 reads as wireless: a wifi or mobile route, or clientWireless without a route
++  EXPECT_TRUE(announced_wireless(std::nullopt, "wifi,300,866"));
++  EXPECT_TRUE(announced_wireless(std::nullopt, "mobile,0,0"));
++  EXPECT_TRUE(announced_wireless("1", std::nullopt));
++  EXPECT_FALSE(announced_wireless(std::nullopt, "wired,900,0"));
++  EXPECT_FALSE(announced_wireless(std::nullopt, std::nullopt));
++  EXPECT_FALSE(announced_wireless("0", std::nullopt));
++  EXPECT_FALSE(announced_wireless("1", "wired,900,0"));  // the route over Nightjar's word
++  EXPECT_TRUE(announced_wireless("0", "wifi,300,866"));
++}
++
++TEST(PyrovisionAdaptiveFec, AWirelessRouteIsHeldAtTheConfiguredPercentage) {
++  // 0153 (Fire TV sitting 3, 2026-11-11: fixed 20 % lost 0.08 frames a minute on Wi-Fi, the range
++  // 0.75): the TV's Wi-Fi sessions keep fec_percentage through loss, quiet, a tuner and no room
++  for (const auto *route : {"wifi,300,866", "mobile,0,0"}) {
++    for (const int configured : {20, 15, 35}) {
++      const bool wireless = announced_wireless(std::nullopt, route);
++      ASSERT_TRUE(wireless) << route;
++      auto fec = session({mode_e::adaptive, configured, 2}, wireless);
++      EXPECT_EQ(fec.mode(), mode_e::fixed) << route;
++      EXPECT_FALSE(fec.full_range()) << route;
++      EXPECT_EQ(fec.state_name(), "held") << route;
++      EXPECT_EQ(fec.held_reason(), "wireless") << route;
++      const auto [least, most] = lossy_then_clean(fec);
++      EXPECT_EQ(least, configured) << route;
++      EXPECT_EQ(most, configured) << route;
++      EXPECT_FALSE(fec.full_range()) << route;  // the tuner's call changed nothing
++      EXPECT_EQ(fec.state_name(), "held") << route;
++    }
++  }
++  // clientWireless (0118) alone, and a full range set before the hold (it never is: a wired
++  // announcement needs a route it doesn't call wireless; the hold wins all the same)
++  auto fec = session(adaptive(), announced_wireless("1", std::nullopt));
++  EXPECT_FALSE(fec.full_range());
++  const auto [least, most] = lossy_then_clean(fec);
++  EXPECT_EQ(least, 20);
++  EXPECT_EQ(most, 20);
++  auto now = stream(fec, t0 + 1h, 1);
++  fec.reported(now, report_e::recovered, 60, 6, 66);
++  EXPECT_GT(fec.loss(), 0.0);  // the estimate is still kept for /api/stats
++  EXPECT_EQ(fec.percent(), 20);
++}
++
++TEST(PyrovisionAdaptiveFec, WiredOrNoRouteKeeps0147sBehaviour) {
++  // A wired route, or none, isn't held: the same session moves as before 0153
++  for (const auto route : {std::optional<std::string_view> {"wired,900,0"}, std::optional<std::string_view> {}}) {
++    auto fec = session({mode_e::adaptive, 20, 2}, announced_wireless(std::nullopt, route));
++    EXPECT_EQ(fec.state_name(), "held");  // 0147's hold until a tuner is seen
++    EXPECT_EQ(fec.held_reason(), "");
++    const auto [least, most] = lossy_then_clean(fec);
++    EXPECT_EQ(least, floor_percent);
++    EXPECT_EQ(most, ceiling_percent);
++    EXPECT_TRUE(fec.full_range());
++    EXPECT_EQ(fec.state_name(), "adaptive");
++  }
++}
++
++TEST(PyrovisionAdaptiveFec, AWirelessRouteLeavesAFixedSessionFixed) {
++  // fec_mode = fixed, or a client without reports: already fixed, nothing to hold, no reason
++  settings_t without_reports = adaptive();
++  without_reports.reports = false;
++  for (const auto &settings : {settings_t {mode_e::fixed, 20, 2}, without_reports}) {
++    controller_t fec(t0, settings);
++    EXPECT_FALSE(fec.hold_for_wireless_route());
++    EXPECT_EQ(fec.state_name(), "fixed");
++    EXPECT_EQ(fec.held_reason(), "");
++    const auto [least, most] = lossy_then_clean(fec);
++    EXPECT_EQ(least, 20);
++    EXPECT_EQ(most, 20);
++  }
++  // A new stream on the same controller starts unheld
++  controller_t fec(t0, {mode_e::adaptive, 20, 2});
++  EXPECT_TRUE(fec.hold_for_wireless_route());
++  fec.start(t0, adaptive());
++  EXPECT_EQ(fec.held_reason(), "");
++  EXPECT_EQ(fec.state_name(), "adaptive");
++}
+diff --git a/tests/unit/test_pyrovision_stream_timings.cpp b/tests/unit/test_pyrovision_stream_timings.cpp
+index 10e58f6..9ff06fc 100644
+--- a/tests/unit/test_pyrovision_stream_timings.cpp
++++ b/tests/unit/test_pyrovision_stream_timings.cpp
+@@ -292,3 +292,20 @@ TEST(PyrovisionStreamTimings, TheLinkAndFramesPastFullFecEndTheLine) {
+   stream.fec_frame_cap = false;
+   EXPECT_EQ(window.line(t0 + 15s, stream, after).find("full FEC"), std::string::npos);
+ }
++
++TEST(PyrovisionStreamTimings, AWirelessHoldIsNamedAfterTheMode) {
++  // 0153 (pyrovision_adaptive_fec.h): a session held at fec_percentage for its wireless route
++  // says why; held without a reason, and the other modes, read as before
++  window_t window;
++  window.start(t0, {});
++  auto stream = living_room();
++  stream.fec_percent = 20;
++  stream.fec_mode = "held";
++  stream.fec_held_reason = "wireless";
++  const auto held = window.line(t0 + 5s, stream, {});
++  EXPECT_TRUE(held.ends_with("frames lost 0; FEC 20% held (wireless), loss 0.00%")) << held;
++  stream.fec_held_reason = {};
++  window.start(t0, {});
++  const auto plain = window.line(t0 + 5s, stream, {});
++  EXPECT_TRUE(plain.ends_with("frames lost 0; FEC 20% held, loss 0.00%")) << plain;
++}
+diff --git a/tests/unit/test_pyrovision_wifi_fec_held_wiring.py b/tests/unit/test_pyrovision_wifi_fec_held_wiring.py
+new file mode 100644
+index 0000000..b4479d6
+--- /dev/null
++++ b/tests/unit/test_pyrovision_wifi_fec_held_wiring.py
+@@ -0,0 +1,102 @@
++#!/usr/bin/env python3
++"""Pyrovision (0153): a client on a wireless route keeps a fixed FEC percentage (wiring).
++
++Source checks (cmd_announce, alloc and the ABR endpoints are not built into a unit test; the
++controller's hold is tested by test_component_pyrovision_adaptive_fec):
++- The ANNOUNCE reads the route (0152's x-ss-video[0].pyrovisionRoute, wifi or mobile) and
++  clientWireless (0118) into pyrovision_client_wireless before it allocates the stream session,
++  so the flag is final when 0147's controller is configured.
++- alloc starts 0147's controller, then holds it for a wireless route (not PyroWave), with one info
++  line saying why; nothing in between reads or changes the controller.
++- The hold makes the session fixed (as a client without reports), so 0147's
++  fec_client_adapts_bitrate (GET /api/abr/capabilities, /bitrate), which widens only adaptive
++  sessions, never gives it the range; set_full_range is masked too, and start() clears the hold.
++- /api/stats gives fec.held_reason and the 5 s line names it after the mode; docs say so.
++"""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++# --- The ANNOUNCE: the route is read before the session (and its controller) exists ---
++rtsp = read("src/rtsp.cpp")
++announce = body(rtsp, "bool cmd_announce(", "bool cmd_play(")
++alloc_call = announce.find("stream::session::alloc(config, *launch_session);")
++route_set = announce.find("config.monitor.pyrovision_client_wireless = pyrovision_wifi_pacing::wireless(route->medium);")
++wireless_set = announce.find("config.monitor.pyrovision_client_wireless = *value;")
++wireless_sets = [m.start() for m in re.finditer(r"pyrovision_client_wireless\s*(?:=|\|=|&=)(?!=)", announce)]
++check(alloc_call > 0, "rtsp.cpp: cmd_announce allocates the stream session")
++check(0 < wireless_set < route_set, "rtsp.cpp: clientWireless is read, then the route, whose medium wins (0152)")
++check(wireless_sets and alloc_call > wireless_sets[-1],
++      "rtsp.cpp: every assignment to pyrovision_client_wireless comes before the session (and 0147's controller) is allocated")
++check("pyrovision_client_wireless" not in announce[alloc_call:], "rtsp.cpp: nothing changes the wireless flag after the session exists")
++wifi = read("src/pyrovision_wifi_pacing.h")
++check(re.search(r"inline bool wireless\(const medium_e medium\) \{\s*return medium == medium_e::wifi \|\| medium == medium_e::mobile;", wifi),
++      "pyrovision_wifi_pacing.h: wifi and mobile routes are the wireless ones")
++
++# --- alloc: 0147's controller started, then held on a wireless route ---
++stream = read("src/stream.cpp")
++alloc = body(stream, "std::shared_ptr<session_t> alloc(", "return session;")
++start_at = alloc.find("session->fec_adaptive.start(std::chrono::steady_clock::now(), {")
++hold = re.search(r"if \(config\.monitor\.pyrovision_client_wireless && config\.monitor\.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT &&\s*"
++                 r"session->fec_adaptive\.hold_for_wireless_route\(\)\) \{\s*BOOST_LOG\(info\) << \"FEC: the client's route is wireless; its stream is held at fec_percentage", alloc)
++check(start_at > 0 and hold and hold.start() > start_at,
++      "stream.cpp: alloc holds the controller for a wireless route (not PyroWave) after starting it, with an info line")
++between = alloc[start_at:hold.start()] if start_at > 0 and hold else ""
++check(between.count("fec_adaptive.") == 1, "stream.cpp: nothing else touches the controller between its start and the hold")
++check(stream.count("hold_for_wireless_route(") == 1, "stream.cpp: the hold is made once, at alloc")
++# review L4: start() clears the hold, so a restart anywhere else would undo it mid-stream
++check(stream.count("fec_adaptive.start(") == 1, "stream.cpp: 0147's controller starts once, at alloc (start() clears the wireless hold)")
++
++# --- the hold itself, and 0147's widening path ---
++header = read("src/pyrovision_adaptive_fec.h")
++hold_fn = body(header, "bool hold_for_wireless_route() {", "std::string_view held_reason() const {")
++check(re.search(r"if \(settings_\.mode != mode_e::adaptive\) \{\s*return false;\s*\}\s*settings_\.mode = mode_e::fixed;\s*full_range_ = false;\s*wireless_held_ = true;", hold_fn),
++      "pyrovision_adaptive_fec.h: the hold makes an adaptive session fixed, without the range (fec_mode = fixed and no reports stay as they are)")
++check("full_range_ = full && !wireless_held_;" in header, "pyrovision_adaptive_fec.h: set_full_range never gives a held wireless session the range")
++start_fn = body(header, "void start(const clock::time_point now, const settings_t &settings) {", "mode_e mode() const {")
++check("wireless_held_ = false;" in start_fn, "pyrovision_adaptive_fec.h: a new stream starts unheld")
++check(re.search(r"std::string_view state_name\(\) const \{\s*if \(wireless_held_\) \{\s*return \"held\";", header),
++      "pyrovision_adaptive_fec.h: a held wireless session reads \"held\", as 0147's held sessions")
++helper = body(stream, "int fec_client_adapts_bitrate(const std::string &client_uuid) {", "std::vector<session_info_t> get_all_session_info() {")
++check("if (session->fec_adaptive.mode() == pyrovision_adaptive_fec::mode_e::adaptive && !session->fec_adaptive.full_range()) {" in helper,
++      "stream.cpp: a tuner widens only adaptive sessions, so never a held wireless one (fixed)")
++check(stream.count("set_full_range(") == 1, "stream.cpp: only fec_client_adapts_bitrate gives the range mid-stream")
++
++# --- what it shows ---
++info = body(stream, "std::vector<session_info_t> get_all_session_info() {", "return result;")
++check("info.fec_held_reason = std::string(session->fec_adaptive.held_reason());" in info, "stream.cpp: the session info carries why it is held")
++api = read("src/confighttp_pyrovision.cpp")
++check('fec["held_reason"] = info.fec_held_reason;' in body(api, "void getStats(", "void getPendingPairings("),
++      "confighttp_pyrovision.cpp: /api/stats gives fec.held_reason")
++identity = body(stream, "static pyrovision_stream_timings::stream_t stream_timing_identity(", "return stream;")
++check("stream.fec_held_reason = session.fec_adaptive.held_reason();" in identity, "stream.cpp: the 5 s line names why it is held")
++docs = body(read("docs/configuration.md"), "### fec_mode", "</table>")
++check("wireless route" in docs and "held_reason" in docs and "FEC 20% held (wireless)" in docs,
++      "configuration.md: fec_mode says a wireless route is held, and how it shows")
++cmake = read("tests/CMakeLists.txt")
++check("unit/test_pyrovision_wifi_fec_held_wiring.py" in cmake, "tests/CMakeLists.txt: this check is registered")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+-- 
+2.56.0
+

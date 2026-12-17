@@ -1,0 +1,225 @@
+From 3496fe06df5860bf5f3725f71d842b9ec2322b9e Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 01:22:33 +0000
+Subject: [PATCH] packaging: the helpers' rolled-over logs go too; the done
+ screen looks inside logs\ instead of trusting its name
+
+Review of 0097. A session log rolls over to <label>.log.N (logging.cpp
+rotate_file), which no pattern matched: the user's and SYSTEM's uninstall
+(pyrovision-app.ps1, factory-reset-appdata.ps1) and the setup EXE's lists
+(HelperLogNames, AppLogFiles) now name sunshine_display_helper*.log.* and
+sunshine_wgc_helper*.log.* beside *.log, at the folder's top and in logs\.
+
+The done screen named a bare "logs" as ours, which hid any folder called
+logs in Roaming\Pyrovision, Local\Pyrovision and SYSTEM's Roaming\Pyrovision
+with everything in it. Now no list names a whole logs folder; OthersIn
+matches each folder's names in that folder only (Below), and looks into its
+logs\ by the names under logs\, listing anything else there as someone
+else's. Local\Pyrovision has no logs\ of ours, so one there is listed.
+
+Policy test helper_logs: the rollover naming, every pattern in all four
+places, the user's logs\ removed only when empty (no link, not recursive,
+after its files), no bare logs in a known list, OthersIn per folder. Setup
+and uninstall EXEs compile with Roslyn (C# 5, .NET 4.8 references).
+---
+ .../bootstrapper/VibeshineInstaller.cs        | 50 ++++++++++++++-----
+ .../misc/migration/factory-reset-appdata.ps1  |  4 +-
+ .../windows/misc/migration/pyrovision-app.ps1 |  7 ++-
+ tests/unit/test_windows_installer_policy.py   | 44 ++++++++++++----
+ 4 files changed, 81 insertions(+), 24 deletions(-)
+
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index fe5f444..4c17943 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -8275,17 +8275,20 @@ namespace VibepolloInstaller {
+       @"AppData\Roaming\Pyrovision\host.json", @"AppData\Roaming\Pyrovision\host.json.tmp", @"AppData\Roaming\Pyrovision\app-icons"
+     };
+     // The display and capture helpers' logs as SYSTEM (systemprofile's Roaming\Pyrovision), single-file
+-    // and per session in logs\ (logging.cpp); factory-reset-appdata.ps1's $helperLogNames, in both.
++    // and per session in logs\ (logging.cpp: <label>.log, rolled over to <label>.log.N);
++    // factory-reset-appdata.ps1's $helperLogNames, in both.
+     private static readonly string[] HelperLogNames = {
+-      "sunshine_display_helper*.log", "sunshine_wgc_helper*.log", @"logs\sunshine_display_helper*.log",
+-      @"logs\sunshine_wgc_helper*.log", "logs"
++      "sunshine_display_helper*.log", "sunshine_display_helper*.log.*", "sunshine_wgc_helper*.log",
++      "sunshine_wgc_helper*.log.*", @"logs\sunshine_display_helper*.log", @"logs\sunshine_display_helper*.log.*",
++      @"logs\sunshine_wgc_helper*.log", @"logs\sunshine_wgc_helper*.log.*"
+     };
+     private static readonly string[] AppLogFiles = {
+       @"AppData\Local\Pyrovision\host.log", @"AppData\Local\Pyrovision\host.log.1", @"AppData\Local\Pyrovision\reports",
+       @"AppData\Local\Pyrovision\crash", @"AppData\Roaming\Pyrovision\sunshine_display_helper*.log",
+-      @"AppData\Roaming\Pyrovision\sunshine_wgc_helper*.log", @"AppData\Roaming\Pyrovision\logs\sunshine_display_helper*.log",
+-      @"AppData\Roaming\Pyrovision\logs\sunshine_wgc_helper*.log", @"AppData\Roaming\Pyrovision\logs",
+-      @"AppData\Local\Temp\PyrovisionInstaller",
++      @"AppData\Roaming\Pyrovision\sunshine_display_helper*.log.*", @"AppData\Roaming\Pyrovision\sunshine_wgc_helper*.log",
++      @"AppData\Roaming\Pyrovision\sunshine_wgc_helper*.log.*", @"AppData\Roaming\Pyrovision\logs\sunshine_display_helper*.log",
++      @"AppData\Roaming\Pyrovision\logs\sunshine_display_helper*.log.*", @"AppData\Roaming\Pyrovision\logs\sunshine_wgc_helper*.log",
++      @"AppData\Roaming\Pyrovision\logs\sunshine_wgc_helper*.log.*", @"AppData\Local\Temp\PyrovisionInstaller",
+       @"AppData\Local\Temp\PyrovisionEngineInstaller"
+     };
+     private static readonly string[] AppDataFiles = {
+@@ -8497,6 +8500,30 @@ namespace VibepolloInstaller {
+       return found;
+     }
+ 
++    // The entries of `relatives` below `folder`, relative to it (@"logs\x.log" stays two levels).
++    private static IEnumerable<string> Below(IEnumerable<string> relatives, string folder) {
++      var prefix = folder.TrimEnd('\\') + @"\";
++      return relatives.Where(r => r.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).Select(r => r.Substring(prefix.Length));
++    }
++
++    // What's in `folder` that none of `known` (names relative to it) names: someone else's. Its logs\
++    // folder (the helpers' session logs) is looked into instead of being taken whole, by the names
++    // under logs\ only; a name is matched in its own folder, never in another.
++    private static List<string> OthersIn(string folder, IEnumerable<string> known) {
++      var names = known.ToList();
++      var here = names.Where(n => n.IndexOf('\\') < 0).ToList();
++      var inLogs = Below(names, "logs").Where(n => n.IndexOf('\\') < 0).ToList();
++      var logs = Path.Combine(folder, "logs");
++      var lookInLogs = inLogs.Count > 0 && Directory.Exists(logs);
++      var found = SafeEntries(folder)
++        .Where(path => !(lookInLogs && string.Equals(path, logs, StringComparison.OrdinalIgnoreCase)))
++        .Where(path => !MatchesAny(Path.GetFileName(path), here)).ToList();
++      if (lookInLogs) {
++        found.AddRange(SafeEntries(logs).Where(path => !MatchesAny(Path.GetFileName(path), inLogs)));
++      }
++      return found;
++    }
++
+     private static bool MatchesAny(string name, IEnumerable<string> patterns) {
+       foreach (var pattern in patterns) {
+         var regex = "^" + System.Text.RegularExpressions.Regex.Escape(Path.GetFileName(pattern)).Replace(@"\*", ".*") + "$";
+@@ -8719,13 +8746,12 @@ namespace VibepolloInstaller {
+       var others = SafeEntries(config).Where(path => !MatchesAny(Path.GetFileName(path), known)).ToList();
+       others.AddRange(SafeEntries(root).Where(path => !MatchesAny(Path.GetFileName(path), known.Concat(new[] { "config", "uninstall.exe" }))));
+       others.AddRange(SafeEntries(programData).Where(path => !MatchesAny(Path.GetFileName(path), CrashRecoveryNames.Concat(new[] { "InstallerCache", "Engine" }))));
+-      others.AddRange(SafeEntries(systemRoaming).Where(path => !MatchesAny(Path.GetFileName(path),
+-        CrashRecoveryNames.Concat(HelperLogNames))));
++      others.AddRange(OthersIn(systemRoaming, CrashRecoveryNames.Concat(HelperLogNames)));
+       if (mine != null) {
+-        var appKnown = AppSettingsFiles.Concat(AppLogFiles).Concat(AppDataFiles).Concat(CrashRecoveryNames).ToList();
+-        foreach (var folder in new[] { @"AppData\Roaming\Pyrovision", @"AppData\Local\Pyrovision" }) {
+-          others.AddRange(SafeEntries(Path.Combine(mine.Path, folder)).Where(path => !MatchesAny(Path.GetFileName(path), appKnown)));
+-        }
++        var appKnown = AppSettingsFiles.Concat(AppLogFiles).Concat(AppDataFiles).ToList();
++        others.AddRange(OthersIn(Path.Combine(mine.Path, @"AppData\Roaming\Pyrovision"),
++          Below(appKnown, @"AppData\Roaming\Pyrovision").Concat(CrashRecoveryNames)));
++        others.AddRange(OthersIn(Path.Combine(mine.Path, @"AppData\Local\Pyrovision"), Below(appKnown, @"AppData\Local\Pyrovision")));
+       }
+       if (others.Count > 0) {
+         kept.Add(new LeftoverItem {
+diff --git a/src_assets/windows/misc/migration/factory-reset-appdata.ps1 b/src_assets/windows/misc/migration/factory-reset-appdata.ps1
+index 51e71aa..cef05a6 100644
+--- a/src_assets/windows/misc/migration/factory-reset-appdata.ps1
++++ b/src_assets/windows/misc/migration/factory-reset-appdata.ps1
+@@ -176,7 +176,9 @@ $runtimeNames = @('virtual_display_cache.json', 'nvprefs_undo.json', 'session_hi
+ $recoveryNames = @('nvprefs_undo.json', 'nvcp_overrides.json', 'rtss_overrides.json', 'display_golden_restore.json',
+                    'display_golden_restore_status.json', 'display_session_current.json', 'display_session_previous.json',
+                    'vibeshine_state.json')
+-$helperLogNames = @('sunshine_display_helper*.log', 'sunshine_wgc_helper*.log')
++# The helpers' logs, and their rollovers (logging.cpp: <label>.log.N)
++$helperLogNames = @('sunshine_display_helper*.log', 'sunshine_display_helper*.log.*', 'sunshine_wgc_helper*.log',
++                    'sunshine_wgc_helper*.log.*')
+ 
+ if (Test-On $Settings) {
+     Remove-Known $root $config $settingsNames
+diff --git a/src_assets/windows/misc/migration/pyrovision-app.ps1 b/src_assets/windows/misc/migration/pyrovision-app.ps1
+index 93d95de..9f5b887 100644
+--- a/src_assets/windows/misc/migration/pyrovision-app.ps1
++++ b/src_assets/windows/misc/migration/pyrovision-app.ps1
+@@ -249,10 +249,15 @@ if (Test-On $Logs) {
+         (Join-Path $local 'reports'),
+         (Join-Path $local 'crash'),
+         (Join-Path $roaming 'sunshine_display_helper*.log'),
++        (Join-Path $roaming 'sunshine_display_helper*.log.*'),
+         (Join-Path $roaming 'sunshine_wgc_helper*.log'),
+-        # The helpers log per session into logs\ (logging.cpp: <name>-<date>-<time>.log)
++        (Join-Path $roaming 'sunshine_wgc_helper*.log.*'),
++        # The helpers log per session into logs\ (logging.cpp: <name>-<date>-<time>.log, rolled
++        # over to <name>-<date>-<time>.log.N)
+         (Join-Path $roaming 'logs\sunshine_display_helper*.log'),
++        (Join-Path $roaming 'logs\sunshine_display_helper*.log.*'),
+         (Join-Path $roaming 'logs\sunshine_wgc_helper*.log'),
++        (Join-Path $roaming 'logs\sunshine_wgc_helper*.log.*'),
+         (Join-Path $temp 'PyrovisionInstaller'),
+         (Join-Path $temp 'PyrovisionEngineInstaller')
+     )
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index 462bb86..7f04832 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -1397,8 +1397,8 @@ def uninstall_leftovers():
+              "env:APPDATA": r"AppData\Roaming", "env:LOCALAPPDATA": r"AppData\Local"}
+     listed = set(cs_array(cs, "AppSettingsFiles") or []) | set(cs_array(cs, "AppLogFiles") or []) | set(cs_array(cs, "AppDataFiles") or [])
+     for folder, name in removed:
+-        if name in ("Pyrovision", "VibepolloInstaller"):  # the folders themselves; the shared cache: entries of ours
+-            continue
++        if name in ("Pyrovision", "VibepolloInstaller", "logs"):  # the folders themselves (logs\\: the helpers', only
++            continue                                             # when empty); the shared cache: entries of ours
+         check(shown[folder] + "\\" + name in listed, f"the done screen checks the app file the script removes: {name}")
+     check("function Remove-WithoutLinks" in app, "pyrovision-app.ps1 never follows a link")
+     # As SYSTEM: by handle (pyrovision-safe-fs.cs); in the system Temp folder only plain files
+@@ -1453,27 +1453,51 @@ def uninstall_leftovers():
+ @section
+ def helper_logs():
+     """The display and capture helpers log per session into Roaming\\Pyrovision\\logs (logging.cpp's
+-    session mode turns <name>.log into logs\\<name>-<date>-<time>.log); the uninstall's Logs choice
+-    removes them there, as the user and as SYSTEM, and the done screen looks there."""
++    session mode turns <name>.log into logs\\<name>-<date>-<time>.log, rolled over to .log.N); the
++    uninstall's Logs choice removes them there, as the user and as SYSTEM, and the done screen looks
++    there, and lists anything else in logs\\ as someone else's."""
+     logging = read("src", "logging.cpp")
+     check('return parent / "logs";' in logging, "a log file's session logs go to logs\\ beside it")
++    check('label_ + std::string(k_log_suffix) + "." + std::to_string(rollover_counter_)' in logging,
++          "a session log rolls over to <label>.log.N")
+     for tool, name in (("display_settings_helper_v2.cpp", 'L"sunshine_display_helper.log"'),
+                        ("sunshine_wgc_capture.cpp", 'L"sunshine_wgc_helper.log"')):
+         check(name in read("tools", tool), f"{tool} logs as {name}")
++    patterns = [f"{where}{helper}{tail}" for where in ("", "logs\\") for helper in ("sunshine_display_helper", "sunshine_wgc_helper")
++                for tail in ("*.log", "*.log.*")]
+     app = read("src_assets", "windows", "misc", "migration", "pyrovision-app.ps1")
+-    check("(Join-Path $roaming 'logs\\sunshine_display_helper*.log')" in app
+-          and "(Join-Path $roaming 'logs\\sunshine_wgc_helper*.log')" in app, "the user's helper logs in logs\\ go")
++    logs_part = app.split("if (Test-On $Logs) {")[1].split("if (Test-On $AppData) {")[0] if "if (Test-On $Logs) {" in app else ""
++    for pattern in patterns:
++        check(f"(Join-Path $roaming '{pattern}')" in logs_part, f"the user's {pattern} go with the logs")
++    helper_folder = app.split("# The helpers' logs folder")[1].split("\n}")[0] if "# The helpers' logs folder" in app else ""
++    check("$helperLogs = Join-Path $roaming 'logs'" in helper_folder and "Test-NoLinkAbove $roaming" in helper_folder
++          and "ReparsePoint" in helper_folder and "-not @(Get-ChildItem -LiteralPath $helperLogs" in helper_folder
++          and "Remove-Item -LiteralPath $helperLogs -Force" in helper_folder and "-Recurse" not in helper_folder,
++          "the user's logs\\ goes only when empty, never through a link, never recursively")
++    check(app.index("# The helpers' logs folder") > app.index("Remove-WithoutLinks $profileDir $match.FullName"),
++          "the folder is tried after its logs are removed")
+     reset = read("src_assets", "windows", "misc", "migration", "factory-reset-appdata.ps1")
++    check(set(ps_array(reset, "helperLogNames") or []) == {p for p in patterns if not p.startswith("logs")},
++          "SYSTEM's helper log names include the rollovers")
+     check("Remove-Known $systemProfile (Join-Path $systemRoaming 'logs') $helperLogNames" in reset
+           and "Remove-DirectoryIfEmpty $systemProfile (Join-Path $systemRoaming 'logs')" in reset,
+           "SYSTEM's helper logs in logs\\ go, then the folder when empty")
+     cs = read("packaging", "windows", "bootstrapper", "VibeshineInstaller.cs")
+     helper_names = cs_array(cs, "HelperLogNames") or []
+-    check({"logs\\sunshine_display_helper*.log", "logs\\sunshine_wgc_helper*.log", "logs"} <= set(helper_names)
+-          and "ExistingPaths(systemRoaming, HelperLogNames)" in cs, "the done screen looks in SYSTEM's logs\\")
++    check(set(helper_names) == set(patterns) and "ExistingPaths(systemRoaming, HelperLogNames)" in cs,
++          "the done screen looks for SYSTEM's helper logs and rollovers, in logs\\ too")
+     app_logs = cs_array(cs, "AppLogFiles") or []
+-    check("AppData\\Roaming\\Pyrovision\\logs\\sunshine_display_helper*.log" in app_logs
+-          and "AppData\\Roaming\\Pyrovision\\logs" in app_logs, "the done screen looks in the user's logs\\")
++    check(all("AppData\\Roaming\\Pyrovision\\" + p in app_logs for p in patterns), "the done screen looks for the user's")
++    known_lists = [cs_array(cs, n) or [] for n in ("HelperLogNames", "AppLogFiles", "AppSettingsFiles", "AppDataFiles", "CrashRecoveryNames")]
++    check(not any(n.split("\\")[-1].lower() == "logs" for names in known_lists for n in names),
++          "no list names a whole logs folder as ours: what's in it is looked at")
++    others = method(cs, "OthersIn")
++    check("SafeEntries(logs).Where(path => !MatchesAny(Path.GetFileName(path), inLogs))" in others
++          and 'Below(names, "logs")' in others, "the done screen lists what isn't ours inside logs\\")
++    check("OthersIn(systemRoaming, CrashRecoveryNames.Concat(HelperLogNames))" in cs
++          and 'OthersIn(Path.Combine(mine.Path, @"AppData\\Roaming\\Pyrovision")' in cs
++          and 'OthersIn(Path.Combine(mine.Path, @"AppData\\Local\\Pyrovision"), Below(appKnown, @"AppData\\Local\\Pyrovision"))' in cs,
++          "each folder's names are matched in that folder only (Local\\Pyrovision\\logs isn't hidden by a name)")
+ 
+ 
+ @section
+-- 
+2.56.0
+

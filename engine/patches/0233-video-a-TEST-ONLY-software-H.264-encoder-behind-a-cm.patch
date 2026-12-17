@@ -1,0 +1,164 @@
+From 9674daed28885fc61a530e791f41c231a991aeb2 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:57:26 +0000
+Subject: [PATCH] video: a TEST ONLY software H.264 encoder behind a cmake
+ option, off by default
+
+PYROVISION_TEST_SOFTWARE_ENCODER (cmake, default OFF) defines the build macro
+SUNSHINE_BUILD_TEST_SOFTWARE_ENCODER, which adds the software encoder (FFmpeg's libx264, H.264
+only) to the probe's list after the hardware encoders, and logs a TEST ONLY line at each probe.
+It is for the GNOME/KDE test VMs, which have no hardware encoder (virtio-gpu), so a stand-in
+client can stream from them. It needs an FFmpeg with x264 (engine/scripts/build.sh
+--test-swenc). Release builds keep it OFF: they stay hardware only (owner decision 2026-11-22;
+patch 0196's list and its test are unchanged), and scripts/ci/check-licences.sh refuses a
+package whose engine has it. The macro is a SUNSHINE_BUILD_* name like SUNSHINE_BUILD_CUDA: a
+build switch, not a PYROVISION_* environment setting for pyrovision_test_settings.h.
+---
+ cmake/compile_definitions/common.cmake        |  6 ++
+ cmake/prep/options.cmake                      |  6 ++
+ src/video.cpp                                 |  7 ++
+ tests/CMakeLists.txt                          |  3 +
+ .../test_pyrovision_test_software_encoder.py  | 65 +++++++++++++++++++
+ 5 files changed, 87 insertions(+)
+ create mode 100644 tests/unit/test_pyrovision_test_software_encoder.py
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 674a644..555f2e5 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -275,6 +275,12 @@ list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_PUBLISHER_NAME="${SUNSHINE_PUBLISHER_N
+ list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_PUBLISHER_WEBSITE="${SUNSHINE_PUBLISHER_WEBSITE}")
+ list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_PUBLISHER_ISSUE_URL="${SUNSHINE_PUBLISHER_ISSUE_URL}")
+ list(APPEND SUNSHINE_DEFINITIONS SETUP_AV_LOGGING="1")
++# Pyrovision: TEST ONLY software encoder (cmake/prep/options.cmake)
++if(PYROVISION_TEST_SOFTWARE_ENCODER)
++    message(WARNING "PYROVISION_TEST_SOFTWARE_ENCODER is ON: a TEST ONLY engine with the software "
++            "H.264 encoder. Never ship it.")
++    list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_BUILD_TEST_SOFTWARE_ENCODER=1)
++endif()
+ list(APPEND SUNSHINE_DEFINITIONS SETUP_LIBDISPLAYDEVICE_LOGGING="1")
+ 
+ include_directories(BEFORE "${CMAKE_SOURCE_DIR}")
+diff --git a/cmake/prep/options.cmake b/cmake/prep/options.cmake
+index f4a6c2d..100ed68 100644
+--- a/cmake/prep/options.cmake
++++ b/cmake/prep/options.cmake
+@@ -37,6 +37,12 @@ else()
+     option(SUNSHINE_ENABLE_PYROWAVE "Enable the PyroWave video codec." OFF)
+ endif()
+ 
++# Pyrovision: TEST ONLY. Probes the software encoder (FFmpeg's libx264, H.264 only) after the
++# hardware ones, for test VMs that have no hardware encoder. Needs an FFmpeg built with x264
++# (engine/scripts/build.sh --test-swenc). Release builds keep it OFF: they are hardware only
++# (owner decision 2026-11-22), and scripts/ci/check-licences.sh refuses a package with it.
++option(PYROVISION_TEST_SOFTWARE_ENCODER "TEST ONLY: probe the software H.264 encoder (libx264)." OFF)
++
+ option(SUNSHINE_SYSTEM_VULKAN_HEADERS "Use system installation of vulkan-headers rather than the submodule." OFF)
+ option(SUNSHINE_SYSTEM_WAYLAND_PROTOCOLS "Use system installation of wayland-protocols rather than the submodule." OFF)
+ 
+diff --git a/src/video.cpp b/src/video.cpp
+index b8a9084..b0d621e 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -8382,6 +8382,13 @@ namespace video {
+     });
+ 
+     auto encoder_list = encoders;
++#ifdef SUNSHINE_BUILD_TEST_SOFTWARE_ENCODER
++    // Pyrovision: TEST ONLY build (the cmake option of cmake/prep/options.cmake, build.sh --test-swenc):
++    // the software encoder (libx264, H.264 only) after the hardware ones, for test VMs without a
++    // hardware encoder. Release builds never have it (scripts/ci/check-licences.sh).
++    encoder_list.push_back(&software);
++    BOOST_LOG(warning) << "Pyrovision TEST ONLY build: the software H.264 encoder (libx264) is probed after the hardware encoders; never ship this build"sv;
++#endif
+ #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
+     const auto nvenc_selection_policy = nvenc::encoder_selection_policy(config::video.encoder);
+     if (!nvenc_selection_policy.include_native) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index cdde3ee..3097b1e 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1515,6 +1515,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: hardware encoders only, never the software encoder; the Host's no-encoder line
+     add_test(NAME regression_hardware_only_encoders
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_hardware_only.py")
++    # Pyrovision: the TEST ONLY software encoder is behind its cmake option, OFF by default
++    add_test(NAME regression_test_software_encoder_option
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_test_software_encoder.py")
+     # Pyrovision: dscp_tagging turns DSCP tags off on the stream sockets
+     add_test(NAME regression_dscp_tagging
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_dscp_tagging.py")
+diff --git a/tests/unit/test_pyrovision_test_software_encoder.py b/tests/unit/test_pyrovision_test_software_encoder.py
+new file mode 100644
+index 0000000..e5daef9
+--- /dev/null
++++ b/tests/unit/test_pyrovision_test_software_encoder.py
+@@ -0,0 +1,65 @@
++#!/usr/bin/env python3
++"""Pyrovision TEST ONLY software encoder: behind a cmake option that is OFF by default.
++
++Source checks (the probe isn't built into a unit test):
++- cmake/prep/options.cmake declares PYROVISION_TEST_SOFTWARE_ENCODER, default OFF.
++- cmake/compile_definitions/common.cmake defines SUNSHINE_BUILD_TEST_SOFTWARE_ENCODER (a build
++  macro, as SUNSHINE_BUILD_CUDA; not a PYROVISION_* environment setting) only when the option is ON.
++- video.cpp adds &software to the probe's list only inside #ifdef SUNSHINE_BUILD_TEST_SOFTWARE_ENCODER,
++  after the copy of the hardware list (so it is probed last), and logs the TEST ONLY line there.
++  Nowhere else does &software reach a list. test_pyrovision_hardware_only.py still checks the
++  hardware list itself.
++"""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++def guarded_blocks(text, macro):
++    """The text of each `#ifdef <macro>` ... matching `#endif` block (no nesting inside them)."""
++    blocks = []
++    for match in re.finditer(r"^#ifdef " + re.escape(macro) + r"\n(.*?)^#endif", text, re.M | re.S):
++        blocks.append(match.group(1))
++    return blocks
++
++
++options = (ROOT / "cmake/prep/options.cmake").read_text(encoding="utf-8")
++check(
++    re.search(r'^option\(PYROVISION_TEST_SOFTWARE_ENCODER "[^"]*" OFF\)$', options, re.M) is not None,
++    "options.cmake: PYROVISION_TEST_SOFTWARE_ENCODER is not an option with default OFF",
++)
++
++common = (ROOT / "cmake/compile_definitions/common.cmake").read_text(encoding="utf-8")
++guarded = re.search(r"^if\(PYROVISION_TEST_SOFTWARE_ENCODER\)\n(.*?)^endif\(\)", common, re.M | re.S)
++check(guarded is not None, "common.cmake: no if(PYROVISION_TEST_SOFTWARE_ENCODER) block")
++definition = "list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_BUILD_TEST_SOFTWARE_ENCODER=1)"
++check(common.count(definition) == 1, "common.cmake: the definition is missing or repeated")
++check(guarded is not None and definition in guarded.group(1), "common.cmake: the definition is outside the option's block")
++
++video = (ROOT / "src/video.cpp").read_text(encoding="utf-8")
++blocks = guarded_blocks(video, "SUNSHINE_BUILD_TEST_SOFTWARE_ENCODER")
++check(len(blocks) == 1, f"video.cpp: expected one #ifdef SUNSHINE_BUILD_TEST_SOFTWARE_ENCODER block, found {len(blocks)}")
++push = "encoder_list.push_back(&software);"
++check(video.count(push) == 1, "video.cpp: the software encoder is added to the probe list more or less than once")
++check(bool(blocks) and push in blocks[0], "video.cpp: the software encoder is added outside the test-only block")
++line = "Pyrovision TEST ONLY build: the software H.264 encoder (libx264) is probed after the hardware encoders; never ship this build"
++check(video.count(line) == 1, "video.cpp: the TEST ONLY line is missing or repeated")
++check(bool(blocks) and line in blocks[0], "video.cpp: the TEST ONLY line is outside the test-only block")
++copy = video.find("auto encoder_list = encoders;")
++check(0 <= copy < video.find(push), "video.cpp: the software encoder is not added after the hardware list is copied")
++# No other code puts the software encoder into a list or picks it
++others = [m.start() for m in re.finditer(r"&software\b", video)]
++check(len(others) == 1, f"video.cpp: &software appears {len(others)} times (only the test-only push_back may name it)")
++
++for failure in failures:
++    print(f"FAIL: {failure}")
++sys.exit(1 if failures else 0)
+-- 
+2.56.0
+

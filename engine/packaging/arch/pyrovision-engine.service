@@ -1,0 +1,33 @@
+[Unit]
+Description=Pyrovision streaming service
+Documentation=https://pyrovision.app
+StartLimitIntervalSec=0
+PartOf=graphical-session.target
+After=graphical-session.target xdg-desktop-autostart.target
+
+[Service]
+# The engine reads only ~/.config/pyrovision/engine/engine.conf; without it, it runs upstream's
+# defaults (native NVENC, which cannot take wlr frames). Copy our defaults in once; an existing
+# config is never touched. Skip while an older version's folder exists, even as a dangling link:
+# the engine moves it here itself (patch 0061), and a new folder here would stop that.
+ExecStartPre=-/bin/sh -c 'b="$${XDG_CONFIG_HOME:-$$HOME/.config}"; c="$$b/pyrovision/engine"; test -e "$$c/engine.conf" || test -L "$$c" || test -e "$$b/vibepollo" || test -L "$$b/vibepollo" || { mkdir -p "$$c" && cp /usr/share/pyrovision/engine.conf "$$c/engine.conf"; }'
+ExecStart=/usr/bin/pyrovision-engine
+# The kernel cuts process names to 15 characters ("pyrovision-engi"); find the process by
+# /proc/<pid>/exe, not by name. The journal keeps the full name.
+SyslogIdentifier=pyrovision-engine
+Restart=on-failure
+RestartSec=5s
+# A crash loop backs off instead of hammering a compositor that is still coming up
+RestartSteps=7
+RestartMaxDelaySec=5min
+TimeoutStartSec=infinity
+# Engine and game share the user's app.slice, so a weight above the default 100 gives the
+# stream's threads the bigger share when the CPU is contended, and nothing when the CPU is
+# idle. MemoryLow keeps the engine's memory from being reclaimed first. No privileges needed:
+# the user manager delegates the cpu and memory controllers (not io, so no IOWeight). Override
+# with `systemctl --user edit`.
+CPUWeight=1000
+MemoryLow=256M
+
+[Install]
+WantedBy=graphical-session.target

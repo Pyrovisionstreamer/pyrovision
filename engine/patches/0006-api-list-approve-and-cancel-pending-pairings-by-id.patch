@@ -1,0 +1,456 @@
+From bb17cbbf00e6d85c368105596c5d8cd5a89ba2ac Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 21 Oct 2026 20:20:07 +0000
+Subject: [PATCH 06/13] api: list, approve and cancel pending pairings by id
+
+Vibepollo's POST /api/pin takes {pin, name} and applies it to the single
+pending Moonlight pairing request, answering as soon as the PIN has been
+handed over, so a caller cannot tell which request it approved or whether
+the client finished. The Pyrovision Host needs the pairing-id API that
+Sunshine has.
+
+Each pending request now gets an unguessable 32-hex id and remembers the
+address it came from:
+  GET    /api/pin   {"pairings": [{"id", "name", "address"}]}, oldest first
+  POST   /api/pin   {"pairing_id", "pin", "name"}: hands the PIN to that
+                    request and answers only when the client's handshake
+                    finishes, true if it paired, false for a wrong PIN, a
+                    cancel, a replaced request or no finish within
+                    ping_timeout
+  DELETE /api/pin   {"pairing_id"}: cancels the request; the waiting
+                    client is told
+
+POST without a pairing_id behaves as in Vibepollo, so its web UI is
+unaffected. The admission policy is unchanged (one pending request at a
+time). The handshake result is published through a per-session completion
+that remove_session(), expiry, replacement and the success path of
+clientpairingsecret() all set. POST /api/pin moves to the blocking-route
+pool, with its own worker, because it can wait up to ping_timeout.
+
+---
+ src/confighttp.cpp            |  22 ++++-
+ src/confighttp_pyrovision.cpp |  59 ++++++++++++++
+ src/nvhttp.cpp                | 147 ++++++++++++++++++++++++++++++++++
+ src/nvhttp.h                  |  53 ++++++++++++
+ 4 files changed, 279 insertions(+), 2 deletions(-)
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 7976ecd..1f89499 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -623,6 +623,8 @@ namespace confighttp {
+   void getDisplays(resp_https_t response, req_https_t request);
+   void switchDisplay(resp_https_t response, req_https_t request);
+   void getSession(resp_https_t response, req_https_t request);
++  void getPendingPairings(resp_https_t response, req_https_t request);
++  void cancelPairing(resp_https_t response, req_https_t request);
+   void getStats(resp_https_t response, req_https_t request);
+ 
+   // Steam provider endpoints are available on every supported host. The
+@@ -4920,7 +4922,17 @@ namespace confighttp {
+       nlohmann::json output_tree;
+       std::string pin = input_tree.value("pin", "");
+       std::string name = input_tree.value("name", "");
+-      output_tree["status"] = nvhttp::pin(pin, name);
++      // Pyrovision: a pairing_id picks the pending request (GET /api/pin) and the answer waits
++      // for the client's handshake. Without one, Vibepollo's own flow: the single pending request.
++      if (const std::string pairing_id = input_tree.value("pairing_id", ""); !pairing_id.empty()) {
++        if (!nvhttp::is_valid_pairing_id(pairing_id)) {
++          bad_request(response, request, "pairing_id must contain exactly 32 hexadecimal characters");
++          return;
++        }
++        output_tree["status"] = nvhttp::pin(pairing_id, pin, name);
++      } else {
++        output_tree["status"] = nvhttp::pin(pin, name);
++      }
+       if (!output_tree["status"].get<bool>()) {
+         BOOST_LOG(warning) << "SavePin: no pending Moonlight pairing request accepted the submitted PIN";
+       }
+@@ -6212,6 +6224,8 @@ namespace confighttp {
+     blocking_route_pool.start(1);
+     thread_pool_util::ThreadPool metadata_route_pool;
+     metadata_route_pool.start(1);
++    thread_pool_util::ThreadPool pairing_route_pool;
++    pairing_route_pool.start(1);
+     clear_token_route_catalog();
+     auto register_api_route = [&](const char *pattern, const char *method, const auto &handler) {
+       server.resource[pattern][method] = [method, handler](resp_https_t response, req_https_t request) {
+@@ -6246,7 +6260,11 @@ namespace confighttp {
+       });
+     };
+ 
+-    register_api_route("^/api/pin$", "POST", savePin);
++    // With a pairing_id this answers only after the client's handshake, so it must not hold
++    // the HTTPS event loop; the pending list and cancel are quick.
++    register_blocking_api_route("^/api/pin$", "POST", savePin, &pairing_route_pool);
++    register_api_route("^/api/pin$", "GET", getPendingPairings);
++    register_api_route("^/api/pin$", "DELETE", cancelPairing);
+     register_api_route("^/api/otp$", "POST", getOTP);
+     register_api_route("^/api/apps$", "GET", getApps);
+     register_api_route("^/api/logs$", "GET", getLogs);
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index e8ef41c..ce8cf6c 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -20,6 +20,7 @@
+ // local includes
+ #include "confighttp.h"
+ #include "globals.h"
++#include "nvhttp.h"
+ #include "process.h"
+ #include "rtsp.h"
+ #include "stream.h"
+@@ -201,4 +202,62 @@ namespace confighttp {
+     output_tree["encoder"] = video::active_encoder_name();
+     send_response(response, output_tree);
+   }
++
++  /**
++   * @brief List client pairing requests that are waiting for their PIN, oldest first.
++   * @param response The HTTP response object.
++   * @param request The HTTP request object.
++   *
++   * @api_examples{/api/pin| GET| null}
++   */
++  void getPendingPairings(resp_https_t response, req_https_t request) {
++    if (!authenticate(response, request)) {
++      return;
++    }
++
++    nlohmann::json output_tree;
++    output_tree["pairings"] = nlohmann::json::array();
++    for (const auto &pairing : nvhttp::get_pending_pairings()) {
++      output_tree["pairings"].push_back({
++        {"id", pairing.id},
++        {"name", pairing.name},
++        {"address", pairing.address},
++      });
++    }
++    output_tree["status"] = true;
++    send_response(response, output_tree);
++  }
++
++  /**
++   * @brief Cancel a client pairing request that is waiting for its PIN.
++   * @param response The HTTP response object.
++   * @param request The HTTP request object.
++   *
++   * The body is `{"pairing_id": "<32 hex characters>"}`. The waiting client is told its
++   * request was cancelled. `status` is false when no such request is pending any more.
++   *
++   * @api_examples{/api/pin| DELETE| {"pairing_id":"0123456789abcdef0123456789abcdef"}}
++   */
++  void cancelPairing(resp_https_t response, req_https_t request) {
++    if (!check_content_type(response, request, "application/json") || !authenticate(response, request)) {
++      return;
++    }
++
++    try {
++      std::stringstream ss;
++      ss << request->content.rdbuf();
++      const nlohmann::json input_tree = nlohmann::json::parse(ss.str());
++      const std::string pairing_id = input_tree.value("pairing_id", "");
++      if (!nvhttp::is_valid_pairing_id(pairing_id)) {
++        bad_request(response, request, "pairing_id must contain exactly 32 hexadecimal characters");
++        return;
++      }
++
++      nlohmann::json output_tree;
++      output_tree["status"] = nvhttp::cancel_pairing(pairing_id);
++      send_response(response, output_tree);
++    } catch (const std::exception &e) {
++      bad_request(response, request, e.what());
++    }
++  }
+ }  // namespace confighttp
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 150007b..a188a6b 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -3119,7 +3119,27 @@ namespace nvhttp {
+       return make_launch_session_from_snapshot(host_audio, input_only, args, verified_client, resolved_client_identity, nullptr);
+     }
+ 
++    /**
++     * @brief Publish the final result of a pairing handshake to a PIN submitter waiting for it.
++     * @param sess The session. Only the first result counts, so a failure after success is ignored.
++     * @param success Whether the client finished pairing.
++     */
++    void complete_pairing(const pair_session_t &sess, const bool success) {
++      if (!sess.completion) {
++        return;
++      }
++      {
++        std::lock_guard lock {sess.completion->mutex};
++        if (sess.completion->result.has_value()) {
++          return;
++        }
++        sess.completion->result = success;
++      }
++      sess.completion->condition.notify_all();
++    }
++
+     void remove_session(const pair_session_t &sess) {
++      complete_pairing(sess, false);
+       const std::string unique_id = sess.client.uniqueID;
+       map_id_sess.erase(unique_id);
+     }
+@@ -3160,6 +3180,7 @@ namespace nvhttp {
+           continue;
+         }
+         close_pending_pairing_response(session->second, 408, "Pairing request expired"sv);
++        complete_pairing(session->second, false);
+         session = map_id_sess.erase(session);
+       }
+     }
+@@ -3356,6 +3377,7 @@ namespace nvhttp {
+         if (pending_certs) {
+           pending_certs->raise(crypto::x509(named_cert_p->cert));
+         }
++        complete_pairing(sess, true);
+       } else {
+         tree.put("root.paired", 0);
+         BOOST_LOG(warning) << "Pair attempt failed due to same_hash: " << same_hash << ", verify: " << verify;
+@@ -3550,6 +3572,7 @@ namespace nvhttp {
+           }
+           if (replacing) {
+             close_pending_pairing_response(existing->second, 409, "Pairing request replaced by a newer request from the same client"sv);
++            complete_pairing(existing->second, false);
+             map_id_sess.erase(existing);
+           }
+           pair_session_t sess;
+@@ -3574,6 +3597,8 @@ namespace nvhttp {
+           }
+ 
+           ptr->second.async_insert_pin.salt = salt;
++          ptr->second.async_insert_pin.id = crypto::rand_alphabet(32, "0123456789abcdef"sv);
++          ptr->second.async_insert_pin.address = net::addr_to_normalized_string(request->remote_endpoint().address());
+ 
+           auto it = args.find("otpauth");
+           if (it != std::end(args)) {
+@@ -3735,6 +3760,128 @@ namespace nvhttp {
+       return true;
+     }
+ 
++    bool is_valid_pairing_id(const std::string_view pairing_id) {
++      return pairing_id.size() == 32 && std::all_of(pairing_id.begin(), pairing_id.end(), [](const char c) {
++               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
++             });
++    }
++
++    std::vector<pending_pairing_t> get_pending_pairings() {
++      std::lock_guard pairing_lock {pairing_sessions_mutex};
++      expire_pairing_sessions_locked(std::chrono::steady_clock::now());
++
++      std::vector<const pair_session_t *> pending;
++      for (const auto &[unique_id, sess] : map_id_sess) {
++        // Waiting for the PIN: the request is open and the handshake has not started
++        if (sess.last_phase == PAIR_PHASE::NONE && !sess.async_insert_pin.id.empty()) {
++          pending.push_back(&sess);
++        }
++      }
++      std::sort(pending.begin(), pending.end(), [](const pair_session_t *a, const pair_session_t *b) {
++        return a->created_at < b->created_at;
++      });
++
++      std::vector<pending_pairing_t> result;
++      result.reserve(pending.size());
++      for (const auto *sess : pending) {
++        result.push_back({sess->async_insert_pin.id, sess->client.name, sess->async_insert_pin.address});
++      }
++      return result;
++    }
++
++    bool cancel_pairing(const std::string_view pairing_id) {
++      if (!is_valid_pairing_id(pairing_id)) {
++        return false;
++      }
++
++      std::lock_guard pairing_lock {pairing_sessions_mutex};
++      expire_pairing_sessions_locked(std::chrono::steady_clock::now());
++
++      const auto sess_it = std::find_if(map_id_sess.begin(), map_id_sess.end(), [&](const auto &entry) {
++        return entry.second.last_phase == PAIR_PHASE::NONE && boost::iequals(entry.second.async_insert_pin.id, pairing_id);
++      });
++      if (sess_it == map_id_sess.end()) {
++        return false;
++      }
++
++      close_pending_pairing_response(sess_it->second, 400, "Pairing request cancelled by operator"sv);
++      complete_pairing(sess_it->second, false);
++      map_id_sess.erase(sess_it);
++      return true;
++    }
++
++    bool pin(const std::string_view pairing_id, const std::string &pin, std::string name) {
++      if (!is_valid_pairing_id(pairing_id) || pin.size() != 4 || !std::all_of(pin.begin(), pin.end(), ::isdigit) || name.size() > 128) {
++        return false;
++      }
++
++      std::shared_ptr<pairing_completion_t> completion;
++      auto completion_deadline = std::chrono::steady_clock::time_point::min();
++      {
++        std::lock_guard pairing_lock {pairing_sessions_mutex};
++        const auto now = std::chrono::steady_clock::now();
++        expire_pairing_sessions_locked(now);
++        const auto sess_it = std::find_if(map_id_sess.begin(), map_id_sess.end(), [&](const auto &entry) {
++          return entry.second.last_phase == PAIR_PHASE::NONE && boost::iequals(entry.second.async_insert_pin.id, pairing_id);
++        });
++        if (sess_it == map_id_sess.end()) {
++          BOOST_LOG(warning) << "PIN submitted for an unknown or no longer pending pairing request";
++          return false;
++        }
++
++        auto &sess = sess_it->second;
++        if (sess.async_insert_pin.salt.size() < 32) {
++          BOOST_LOG(warning) << "PIN submitted but pending pairing session has an invalid salt";
++          remove_session(sess);
++          return false;
++        }
++
++        pt::ptree tree;
++        getservercert(sess, tree, pin);
++        if (!name.empty()) {
++          sess.client.name = std::move(name);
++        }
++
++        // Answer the client's open getservercert request; Moonlight waits for a complete body.
++        std::ostringstream data;
++        pt::write_xml(data, tree);
++        auto &async_response = sess.async_insert_pin.response;
++        if (async_response.has_left() && async_response.left()) {
++          async_response.left()->write(data.str());
++        } else if (async_response.has_right() && async_response.right()) {
++          async_response.right()->write(data.str());
++        } else {
++          BOOST_LOG(warning) << "PIN submitted but pending pairing session has no response channel";
++          remove_session(sess);
++          return false;
++        }
++        async_response = std::decay_t<decltype(async_response.left())>();
++
++        completion = sess.completion;
++        completion_deadline = std::min(sess.created_at + pairing_session_expiry, now + config::stream.ping_timeout);
++      }
++
++      {
++        // The rest of the handshake runs on other requests, which take pairing_sessions_mutex.
++        std::unique_lock lock {completion->mutex};
++        if (completion->condition.wait_until(lock, completion_deadline, [&completion]() {
++              return completion->result.has_value();
++            })) {
++          return *completion->result;
++        }
++      }
++
++      // The client did not finish in time: drop its session so it has to start over.
++      std::lock_guard pairing_lock {pairing_sessions_mutex};
++      if (const auto sess_it = std::find_if(map_id_sess.begin(), map_id_sess.end(), [&](const auto &entry) {
++            return entry.second.completion == completion;
++          });
++          sess_it != map_id_sess.end()) {
++        remove_session(sess_it->second);
++      }
++      return false;
++    }
++
+     template<class T>
+     void serverinfo(std::shared_ptr<typename SimpleWeb::ServerBase<T>::Response> response, std::shared_ptr<typename SimpleWeb::ServerBase<T>::Request> request) {
+       print_req<T>(request);
+diff --git a/src/nvhttp.h b/src/nvhttp.h
+index 75d8728..acaf0b8 100644
+--- a/src/nvhttp.h
++++ b/src/nvhttp.h
+@@ -7,13 +7,16 @@
+ 
+ // standard includes
+ #include <chrono>
++#include <condition_variable>
+ #include <cstdint>
+ #include <list>
++#include <memory>
+ #include <mutex>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+ #include <unordered_map>
++#include <vector>
+ 
+ // lib includes
+ #include <boost/property_tree/ptree.hpp>
+@@ -105,6 +108,15 @@ namespace nvhttp {
+     CLIENTPAIRINGSECRET  ///< Sunshine is in the client pairing secret phase
+   };
+ 
++  /**
++   * @brief The final result of a pairing handshake, for a PIN submitter that waits for it.
++   */
++  struct pairing_completion_t {
++    std::mutex mutex;
++    std::condition_variable condition;
++    std::optional<bool> result;  ///< Set once: `true` when the client finished pairing.
++  };
++
+   struct pair_session_t {
+     std::chrono::steady_clock::time_point created_at = std::chrono::steady_clock::now();
+ 
+@@ -126,8 +138,12 @@ namespace nvhttp {
+         std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Response>>
+         response;
+       std::string salt = {};
++      std::string id = {};  ///< Unguessable identifier the operator approves the request by (GET /api/pin).
++      std::string address = {};  ///< Network address the request came from.
+     } async_insert_pin;
+ 
++    std::shared_ptr<pairing_completion_t> completion = std::make_shared<pairing_completion_t>();
++
+     /**
+      * @brief used as a security measure to prevent out of order calls
+      */
+@@ -209,6 +225,43 @@ namespace nvhttp {
+    */
+   bool pin(std::string pin, std::string name);
+ 
++  /**
++   * @brief A pairing request waiting for its PIN, as listed by GET /api/pin.
++   */
++  struct pending_pairing_t {
++    std::string id;  ///< Unguessable approval identifier.
++    std::string name;  ///< Untrusted device name reported by the pairing client.
++    std::string address;  ///< Network address the request came from.
++  };
++
++  /**
++   * @brief Validate a pairing approval identifier received from the REST API.
++   * @param pairing_id Identifier to validate.
++   * @return `true` for exactly 32 hexadecimal characters.
++   */
++  bool is_valid_pairing_id(std::string_view pairing_id);
++
++  /**
++   * @brief List the pairing requests that are waiting for a PIN, oldest first.
++   */
++  std::vector<pending_pairing_t> get_pending_pairings();
++
++  /**
++   * @brief Cancel a pairing request that is waiting for its PIN.
++   * @param pairing_id Identifier from @ref get_pending_pairings.
++   * @return `true` if the pending request was found and cancelled; the waiting client is told.
++   */
++  bool cancel_pairing(std::string_view pairing_id);
++
++  /**
++   * @brief Hand a PIN to one pending pairing request and wait for its handshake.
++   * @param pairing_id Identifier from @ref get_pending_pairings.
++   * @param pin The user supplied pin.
++   * @param name Client name to store; empty keeps the name the device reported.
++   * @return `true` only if the client then finished pairing, within `ping_timeout`.
++   */
++  bool pin(std::string_view pairing_id, const std::string &pin, std::string name);
++
+   /**
+    * @brief Pick the client label used for display-facing behavior.
+    */
+-- 
+2.56.0
+

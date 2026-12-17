@@ -1,0 +1,301 @@
+# Build checks for the public source snapshots. Each snapshot is pushed to `staging` first and
+# moves to `main` only once `checks-passed` is green on that commit. Release builds are made
+# elsewhere; these jobs check that the published source builds and its tests pass.
+#   tv      Pyrovision TV: Gradle unit tests, debug and release APKs, size budget, licence files
+#   engine  The Arch package (pinned Vibepollo + engine/patches, and the Host app, which the
+#           PKGBUILD builds when host/ is in the checkout), with the engine's unit tests, the
+#           size budget, the engine's and the app's licence files and the auto-installer's rules
+#   host    Pyrovision Host (host/app): cargo fmt --check, the third-party notices against the
+#           lock files, the web UI build and the Rust tests. client/ (the decoder patches for
+#           the other Moonlight clients) has no build here; a change there runs this job
+# A job runs when its part changed against main (all jobs on main itself and when run by hand).
+name: checks
+
+on:
+  push:
+    branches: [staging]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      tv: ${{ steps.diff.outputs.tv }}
+      engine: ${{ steps.diff.outputs.engine }}
+      host: ${{ steps.diff.outputs.host }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: diff
+        shell: bash
+        run: |
+          all() { printf '%s\n' tv=true engine=true host=true >> "$GITHUB_OUTPUT"; }
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]] || ! git rev-parse -q --verify origin/main > /dev/null; then
+            all; exit 0
+          fi
+          base=$(git merge-base origin/main HEAD)
+          files=$(git diff --name-only --no-renames "$base" HEAD)
+          printf '%s\n' "$files"
+          ci='^(\.github/workflows/checks\.yml|scripts/ci/)'
+          grep -Eq "^tv/|$ci" <<< "$files" && echo "tv=true" >> "$GITHUB_OUTPUT" || echo "tv=false" >> "$GITHUB_OUTPUT"
+          # The package holds the Host too (host/, its notices script, the cargo settings)
+          app='^host/|^scripts/host-notices\.py$|^\.cargo/'
+          grep -Eq "^engine/|^VERSION$|$app|$ci" <<< "$files" && echo "engine=true" >> "$GITHUB_OUTPUT" || echo "engine=false" >> "$GITHUB_OUTPUT"
+          # Files outside host/ that Host tests read: the firewall rules of patch 0057, the Windows
+          # install of 0077, the public issue form and pyrovision.install (tests/leftovers.rs pins
+          # its leftovers); and the other files of the PKGBUILD's Host part: the PKGBUILD itself
+          # (how the app is built and what it depends on) and the app's desktop entry
+          reads='^engine/patches/(0057|0077)-|^\.github/ISSUE_TEMPLATE/report\.yml$|^engine/packaging/arch/(PKGBUILD|pyrovision\.desktop|pyrovision\.install)$'
+          grep -Eq "$app|^client/|^LICENSE$|$reads|$ci" <<< "$files" && echo "host=true" >> "$GITHUB_OUTPUT" || echo "host=false" >> "$GITHUB_OUTPUT"
+
+  tv:
+    needs: changes
+    if: needs.changes.outputs.tv == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      JAVA_VERSION: '17'
+      # Match compileSdk / ndkVersion in tv/app/build.gradle
+      ANDROID_PACKAGES: >-
+        platform-tools
+        platforms;android-37.0
+        build-tools;37.0.0
+        ndk;30.0.16248370
+      CMDLINE_TOOLS_ZIP: commandlinetools-linux-16111833_latest.zip
+      ANDROID_HOME: /opt/android-sdk
+      TV_APK_BUDGET_MB: '30'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+      - name: Cache the Android SDK and Gradle
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: tv-${{ env.CMDLINE_TOOLS_ZIP }}-${{ hashFiles('tv/**/*.gradle', 'tv/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: tv-${{ env.CMDLINE_TOOLS_ZIP }}-
+      - name: Install the Android SDK and NDK
+        run: |
+          sdkmanager=$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager
+          if [[ ! -x $sdkmanager ]]; then
+            sudo mkdir -p "$ANDROID_HOME" && sudo chown "$(id -u):$(id -g)" "$ANDROID_HOME"
+            curl -sSfLo "$RUNNER_TEMP/cmdline-tools.zip" "https://dl.google.com/android/repository/$CMDLINE_TOOLS_ZIP"
+            unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$RUNNER_TEMP/cmdline-tools"
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            mv "$RUNNER_TEMP/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          fi
+          # Newer command-line tools no longer need (or accept) --licenses
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          # shellcheck disable=SC2086
+          "$sdkmanager" --install $ANDROID_PACKAGES
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+      - name: Build and test
+        working-directory: tv
+        run: |
+          rm -f local.properties
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleDebug assembleRelease
+      - name: Size budget and licence files (release APK)
+        run: |
+          shopt -s nullglob
+          apks=(tv/app/build/outputs/apk/release/*.apk)
+          (( ${#apks[@]} )) || { echo "::error::no release APK"; exit 1; }
+          status=0
+          scripts/ci/check-size.sh 'TV APK' "$TV_APK_BUDGET_MB" "${apks[@]}" || status=1
+          scripts/ci/check-licences.sh tv "${apks[@]}" || status=1
+          exit $status
+      # One file (the report is about 145); also when the tests failed. No report (Gradle
+      # stopped before the tests) or a failed tar is a warning, not a failure
+      - name: Pack the test report
+        if: always()
+        run: |
+          reports=tv/app/build/reports/tests
+          if [[ ! -d $reports/testDebugUnitTest ]]; then
+            echo "::warning::no test report ($reports/testDebugUnitTest)"
+          elif ! tar -C "$reports" -czf "$reports/tv-test-report.tar.gz" testDebugUnitTest; then
+            rm -f "$reports/tv-test-report.tar.gz"
+            echo "::warning::could not pack the test report"
+          fi
+      - name: Keep the test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tv-test-report
+          path: tv/app/build/reports/tests/tv-test-report.tar.gz
+          if-no-files-found: ignore
+          retention-days: 14
+
+  engine:
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    container:
+      image: archlinux:base-devel-20261108.0.623074
+      # The TLS identity tests hold about 4,000 sockets open; Docker's default soft limit is
+      # 1024 (engine/scripts/build.sh raises the soft limit to this hard one)
+      options: --ulimit nofile=65536:65536
+      # The runner's preinstalled SDKs, mounted so the first step can free their disk space
+      # (the build needs about 15 GB)
+      volumes:
+        - /usr/share/dotnet:/host-free/dotnet
+        - /usr/local/lib/android:/host-free/android
+        - /opt/ghc:/host-free/ghc
+        - /usr/local/.ghcup:/host-free/ghcup
+    env:
+      # One architecture is enough to check that the source builds; releases build `dist`
+      CUDA_ARCHITECTURES: '86'
+      # Fewer tests at once than compile jobs: the package-installer tests have 15 s steps
+      # that time out on a busy runner (2 vCPU and 8 GB while the repo is private, 4 and 16
+      # once it is public)
+      CTEST_PARALLEL_LEVEL: '2'
+      # The package with the Host app in it
+      PACKAGE_BUDGET_MB: '35'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Free disk space
+        run: |
+          df -h /
+          rm -rf /host-free/*/* || true
+          df -h /
+      # JavaScript actions run inside this container, so node goes in first
+      - name: Install build dependencies
+        run: |
+          pacman -Syy --noconfirm --needed archlinux-keyring
+          pacman -Syu --noconfirm --needed \
+            git nodejs npm jq xorg-server-xvfb cmake ninja cuda python python-jinja shaderc \
+            appstream appstream-glib desktop-file-utils rust webkit2gtk-4.1 libsoup3 \
+            avahi curl gcc-libs glib2 gtk3 hicolor-icon-theme libayatana-appindicator libcap \
+            libdrm libevdev libglvnd libmfx libnotify libpipewire libpulse libva libx11 \
+            libxcb libxext libxfixes libxrandr libxtst mesa miniupnpc numactl openssl opus \
+            qt6-base qt6-svg sqlite udev vulkan-headers vulkan-icd-loader wayland which boost zstd \
+            openssl-3
+          pacman -Scc --noconfirm
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # makepkg refuses to run as root; the PKGBUILD builds the repo it sits in, at a branch
+      - name: Prepare the build user
+        run: |
+          useradd -m builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          git config --system --add safe.directory '*'
+          git branch -f ci-build HEAD
+          echo "PYROVISION_SOURCE=git+file://$GITHUB_WORKSPACE#branch=ci-build" >> "$GITHUB_ENV"
+          # Compile jobs for the memory this job may use, 2.5 GB each (scripts/ci/build-jobs.sh)
+          echo "BUILD_JOBS=$(bash scripts/ci/build-jobs.sh)" >> "$GITHUB_ENV"
+      - name: Fetch sources and apply patches (makepkg --nobuild)
+        working-directory: engine/packaging/arch
+        run: runuser -u builder -- env PYROVISION_SOURCE="$PYROVISION_SOURCE" makepkg --nobuild --noconfirm
+      - name: Cache cmake dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: engine/packaging/arch/src/pyrovision/engine/work/build/_deps
+          key: engine-deps-${{ hashFiles('engine/UPSTREAM') }}
+      - name: Build, test and package (makepkg --noextract)
+        working-directory: engine/packaging/arch
+        env:
+          DISPLAY: ':1'
+        run: |
+          source /etc/profile  # cuda's PATH
+          Xvfb "$DISPLAY" -screen 0 1024x768x24 &
+          chown -R builder: src
+          runuser -u builder -- env PYROVISION_SOURCE="$PYROVISION_SOURCE" DISPLAY="$DISPLAY" \
+            CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS" CTEST_PARALLEL_LEVEL="$CTEST_PARALLEL_LEVEL" \
+            _run_unit_tests=true _cuda_architectures="$CUDA_ARCHITECTURES" makepkg --noextract --noconfirm
+          rm -f pyrovision-debug-*.pkg.tar.zst
+          ls -l -- *.pkg.tar.zst
+          engine=(pyrovision-[0-9]*.pkg.tar.zst)
+          (( ${#engine[@]} == 1 )) || { echo "::error::expected one package, got: $(echo *.pkg.tar.zst)"; exit 1; }
+          echo "ENGINE_PACKAGE=engine/packaging/arch/${engine[0]}" >> "$GITHUB_ENV"
+      - name: Size budget, licence files and the auto-installer's rules
+        run: |
+          status=0
+          scripts/ci/check-size.sh 'Package' "$PACKAGE_BUDGET_MB" "$ENGINE_PACKAGE" || status=1
+          scripts/ci/check-licences.sh engine "$ENGINE_PACKAGE" || status=1
+          scripts/ci/check-licences.sh host "$ENGINE_PACKAGE" || status=1
+          python3 scripts/ci/check-engine-package.py "$ENGINE_PACKAGE" || status=1
+          python3 scripts/ci/check-package-openssl.py "$ENGINE_PACKAGE" || status=1
+          exit $status
+      # As the build user: the engine's startup capability check refuses root with the
+      # container's default capabilities, and the engine always runs as an ordinary user
+      - name: Show the version
+        run: runuser -u builder -- engine/packaging/arch/src/pyrovision/engine/work/build/vibepollo --version
+
+  # The Host's own checks; the engine job builds its release binary into the package
+  host:
+    needs: changes
+    if: needs.changes.outputs.host == 'true'
+    # scripts/ci/host-packages.sh installs Ubuntu 24.04's packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUST_VERSION: '1.100.0'
+      NODE_VERSION: '24'
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system packages and Rust (rustfmt)
+        run: |
+          scripts/ci/host-packages.sh
+          scripts/ci/rust.sh rustfmt
+      - name: cargo fmt --check
+        working-directory: host/app
+        run: cargo fmt --all --check
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      # The Tauri crate embeds the built web UI (dist/), so build it first. The notices come from
+      # the lock files and node_modules; cargo metadata --offline needs every platform's crates
+      - name: Build the web UI, third-party notices are up to date
+        working-directory: host/app
+        run: |
+          npm ci --no-audit --no-fund --ignore-scripts
+          npm run build
+          cargo fetch --locked
+          python3 "$GITHUB_WORKSPACE/scripts/host-notices.py" --check
+          python3 "$GITHUB_WORKSPACE/scripts/host-notices.py" --check --target x86_64-pc-windows-msvc --output THIRD-PARTY-NOTICES.windows
+      - name: Tests (cargo test)
+        working-directory: host/app
+        run: cargo test --workspace --locked --no-fail-fast
+
+  # The one check the main branch requires: green when every job that ran passed
+  checks-passed:
+    needs: [changes, tv, engine, host]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS"
+          python3 - <<'EOF'
+          import json, os, sys
+          needs = json.loads(os.environ["RESULTS"])
+          bad = {k: v["result"] for k, v in needs.items() if v["result"] not in ("success", "skipped")}
+          if bad:
+              print(f"::error::failed or cancelled: {bad}")
+              sys.exit(1)
+          EOF

@@ -1,0 +1,112 @@
+From: Pyrovision
+Subject: [PATCH] C API: the decoder's self-test result, and the device's pipeline cache file
+
+pyrowave_decoder_get_pv_selftest() reports patch 0015's init-time self-test of F2 and F3, so
+the client can log it (the C API's null logger swallows the decoder's own line).
+pyrowave_device_load_pipeline_cache() and pyrowave_device_get_pipeline_cache() give the client
+the device's Vulkan pipeline cache as a file it keeps per GPU and driver version (format and
+checks: patch 0015's pv_pipeline_cache.hpp); a damaged or foreign file is ignored.
+Client only (the fork's pyrowave_c.cpp); needs patches 0015 and 0016.
+
+New code (c) 2026 Pyrovision Inc., MIT.
+
+diff -u a/pyrowave.h b/pyrowave.h
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -640,6 +640,40 @@
+ PYROWAVE_PUBLIC_API void
+ pyrowave_decoder_get_pv_decode_fixes(pyrowave_decoder decoder, pyrowave_pv_decode_fixes *fixes);
+ 
++// Pyrovision (patch 0017): the decoder's init-time self-test of F2 and F3 (patch 0015). When
++// either is asked for, decoder creation decodes a small test frame with and without each and
++// keeps a fix only if its planes are identical; a failed fix is off (active_f2/active_f3 false
++// above). Results: "not run", "passed", "OUTPUT DIFFERS (off)", "TEST DECODE FAILED (off)",
++// "REFERENCE DECODE FAILED (off)" (static strings).
++typedef struct pyrowave_pv_selftest
++{
++	bool ran;
++	bool reference_ok;
++	float reference_psnr_y; // dB, the decode without the fixes against the test picture
++	float ms;               // the whole self-test (CPU wall time, includes pipeline creation)
++	const char *f2;
++	const char *f3;
++} pyrowave_pv_selftest;
++
++PYROWAVE_PUBLIC_API void
++pyrowave_decoder_get_pv_selftest(pyrowave_decoder decoder, pyrowave_pv_selftest *result);
++
++// Pyrovision (patch 0017): the device's Vulkan pipeline cache, which the client keeps as a file
++// per GPU and driver version so a stream's start doesn't compile the decoder's pipelines again
++// (patch 0015's pv_pipeline_cache.hpp has the format).
++// Call pyrowave_device_load_pipeline_cache() once, right after creating the device and before
++// creating any codec on it, with the file's contents (or NULL, 0 when there is none). It returns
++// true when the file was used; otherwise the device gets an empty cache and *reason (when
++// non-null) a static string saying why (no file, truncated, corrupt, another GPU or driver...).
++PYROWAVE_PUBLIC_API bool
++pyrowave_device_load_pipeline_cache(pyrowave_device device, const void *data, size_t size, const char **reason);
++
++// The device's pipeline cache as a file. With data NULL, returns the size needed; otherwise
++// writes up to size bytes and returns the bytes written (0: nothing to save, or size too small).
++// Call it when the codecs are destroyed (no decode in flight), before destroying the device.
++PYROWAVE_PUBLIC_API size_t
++pyrowave_device_get_pipeline_cache(pyrowave_device device, void *data, size_t size);
++
+ // Throws away all queued packets.
+ PYROWAVE_PUBLIC_API void pyrowave_decoder_clear(pyrowave_decoder decoder);
+ 
+diff -u a/pyrowave_c.cpp b/pyrowave_c.cpp
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -8,6 +8,7 @@
+ #include "pyrowave.h"
+ #include "pyrowave_d3d11_interop.hpp"
+ #include "pyrowave_decoder.hpp"
++#include "pv_pipeline_cache.hpp"
+ #include "pyrowave_encoder.hpp"
+ #include "logging.hpp"
+ #include "slangmosh_scaler.hpp"
+@@ -515,6 +516,25 @@
+ 	return PYROWAVE_SUCCESS;
+ }
+ 
++// Pyrovision (patch 0017): the pipeline cache file (pv_pipeline_cache.hpp, patch 0015).
++bool pyrowave_device_load_pipeline_cache(pyrowave_device device, const void *data, size_t size, const char **reason)
++{
++	Util::set_thread_logging_interface(&null_logger);
++	return PyroWave::PvPipelineCache::load(device->device, data, size, reason);
++}
++
++size_t pyrowave_device_get_pipeline_cache(pyrowave_device device, void *data, size_t size)
++{
++	Util::set_thread_logging_interface(&null_logger);
++	auto file = PyroWave::PvPipelineCache::save(device->device);
++	if (!data)
++		return file.size();
++	if (file.empty() || file.size() > size)
++		return 0;
++	memcpy(data, file.data(), file.size());
++	return file.size();
++}
++
+ void pyrowave_device_destroy(pyrowave_device device)
+ {
+ 	Util::set_thread_logging_interface(&null_logger);
+@@ -1633,6 +1653,18 @@
+ 	std::vector<CachedOutput> output_views;
+ };
+ 
++void pyrowave_decoder_get_pv_selftest(pyrowave_decoder decoder, pyrowave_pv_selftest *result)
++{
++	Util::set_thread_logging_interface(&null_logger);
++	auto t = decoder->decoder.get_selftest();
++	result->ran = t.ran;
++	result->reference_ok = t.reference_ok;
++	result->reference_psnr_y = float(t.reference_psnr_y);
++	result->ms = float(t.ms);
++	result->f2 = PyroWave::Decoder::selftest_result_name(t.f2);
++	result->f3 = PyroWave::Decoder::selftest_result_name(t.f3);
++}
++
+ void pyrowave_decoder_get_pv_decode_fixes(pyrowave_decoder decoder, pyrowave_pv_decode_fixes *fixes)
+ {
+ 	Util::set_thread_logging_interface(&null_logger);

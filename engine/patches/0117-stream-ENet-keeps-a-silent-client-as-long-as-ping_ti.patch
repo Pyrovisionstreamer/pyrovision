@@ -1,0 +1,187 @@
+From f7afb6c81e2e3cdac699bbe74a27cad8846ad266 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 14:43:50 +0000
+Subject: [PATCH 117/120] stream: ENet keeps a silent client as long as
+ ping_timeout does
+
+Pyrovision. Nothing set the control stream's peer timeout, so ENet's defaults
+applied (limit 32, minimum 5000 ms, maximum 30000 ms). Moonlight's ENet resends
+grow linearly from the round trip time, so a client that stops answering
+reaches the attempt limit within a second and is dropped once 5 s have passed:
+a Wi-Fi client quiet for 5 to 10 s lost its stream (0046 saw the DISCONNECT
+5.8 s after a client vanished), although the session's own ping_timeout (10 s)
+would have waited. At the control stream's CONNECT the peer gets
+enet_peer_timeout(32, ping_timeout, max(ping_timeout, 30 s))
+(src/pyrovision_control_timeout.h); a ping_timeout of 0 or less keeps ENet's
+own. A client that stays silent still ends as a drop (0046), now at
+ping_timeout.
+
+Not done: resending queued control messages as soon as a silent client is
+heard again. ENet's backoff is in the moonlight-common-c submodule's ENet, which
+the patch queue doesn't reach; nudging its sent commands from stream.cpp would
+need a loss test first.
+
+Test: test_component_pyrovision_control_timeout.
+
+---
+ cmake/compile_definitions/common.cmake        |  1 +
+ src/pyrovision_control_timeout.h              | 41 +++++++++++++++++++
+ src/stream.cpp                                | 14 +++++--
+ tests/CMakeLists.txt                          |  1 +
+ .../unit/test_pyrovision_control_timeout.cpp  | 36 ++++++++++++++++
+ 5 files changed, 90 insertions(+), 3 deletions(-)
+ create mode 100644 src/pyrovision_control_timeout.h
+ create mode 100644 tests/unit/test_pyrovision_control_timeout.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index d34c9cc..c9be099 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -136,6 +136,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_admission_wait.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_control_wake.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_control_wake.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_control_timeout.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_client_record.h"
+diff --git a/src/pyrovision_control_timeout.h b/src/pyrovision_control_timeout.h
+new file mode 100644
+index 0000000..cc72020
+--- /dev/null
++++ b/src/pyrovision_control_timeout.h
+@@ -0,0 +1,41 @@
++/**
++ * @file src/pyrovision_control_timeout.h
++ * @brief Pyrovision: ENet keeps a silent client's control stream as long as ping_timeout does.
++ *
++ * Nothing set the peer timeout, so ENet's defaults applied (enet.h: limit 32, minimum 5000 ms,
++ * maximum 30000 ms). Moonlight's ENet resends grow linearly from the round trip time, so a peer
++ * that stops answering reaches the attempt limit within a second and is dropped once 5 s have
++ * passed since its first unanswered packet: a Wi-Fi client that went quiet for 5 to 10 s lost its
++ * stream (0046 saw the DISCONNECT 5.8 s after a client vanished), although the stream's own
++ * ping_timeout (10 s) would have waited for it. The minimum is now ping_timeout and the maximum
++ * at least that, so the control stream ends no sooner than the rest of the session.
++ */
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <limits>
++
++namespace pyrovision_control_timeout {
++  struct enet_timeout_t {
++    std::uint32_t limit = 0;  ///< enet_peer_timeout's timeoutLimit (0: ENet's default)
++    std::uint32_t minimum_ms = 0;  ///< timeoutMinimum (0: ENet's default, 5000)
++    std::uint32_t maximum_ms = 0;  ///< timeoutMaximum (0: ENet's default, 30000)
++
++    friend bool operator==(const enet_timeout_t &, const enet_timeout_t &) = default;
++  };
++
++  /// ENet's ENET_PEER_TIMEOUT_LIMIT and ENET_PEER_TIMEOUT_MAXIMUM
++  inline constexpr std::uint32_t enet_default_limit = 32;
++  inline constexpr std::uint32_t enet_default_maximum_ms = 30000;
++
++  /// The peer timeout for a stream whose client may be silent for @p ping_timeout
++  inline enet_timeout_t for_ping_timeout(const std::chrono::milliseconds ping_timeout) {
++    if (ping_timeout <= std::chrono::milliseconds::zero()) {
++      return {};  // ENet's own
++    }
++    const auto ms = static_cast<std::uint32_t>(std::min<std::chrono::milliseconds::rep>(ping_timeout.count(), std::numeric_limits<std::uint32_t>::max()));
++    return {enet_default_limit, ms, std::max(ms, enet_default_maximum_ms)};
++  }
++}  // namespace pyrovision_control_timeout
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 9cac21a..8121fd7 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -56,6 +56,7 @@ extern "C" {
+ #include "pyrowave_policy.h"
+ #include "pyrowave_bandwidth.h"
+ #include "pyrowave_protocol.h"
++#include "pyrovision_control_timeout.h"
+ #include "pyrovision_control_wake.h"
+ #include "pyrovision_decoder_nudge.h"
+ #include "pyrovision_idr_limiter.h"
+@@ -1271,13 +1272,20 @@ namespace stream {
+           }
+           break;
+         case ENET_EVENT_TYPE_CONNECT:
+-          BOOST_LOG(info) << "CLIENT CONNECTED"sv;
++          {
++            BOOST_LOG(info) << "CLIENT CONNECTED"sv;
++            // Pyrovision: ENet keeps a silent client as long as ping_timeout does
++            // (pyrovision_control_timeout.h); its defaults dropped one after about 5 s
++            const auto timeout = pyrovision_control_timeout::for_ping_timeout(config::stream.ping_timeout);
++            enet_peer_timeout(event.peer, timeout.limit, timeout.minimum_ms, timeout.maximum_ms);
++          }
+           break;
+         case ENET_EVENT_TYPE_DISCONNECT:
+           BOOST_LOG(info) << "CLIENT DISCONNECTED"sv;
+           session->client_disconnected.store(true, std::memory_order_release);
+-          // Pyrovision (0046): ENet gives up on a vanished peer after about 5 s, well before the
+-          // ping timeout: a disconnect after a silence is a network drop, not a quit
++          // Pyrovision (0046): ENet gives up on a vanished peer after a silence (since
++          // pyrovision_control_timeout.h, once ping_timeout has passed): a disconnect after a
++          // silence is a network drop, not a quit
+           if (was_silent) {
+             session->pyro_dropped.store(true, std::memory_order_release);
+             BOOST_LOG(info) << "The client went silent before it disconnected: a network drop"sv;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index f3c279e..66a1ce0 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -942,6 +942,7 @@ sunshine_register_component(NAME test_component_pyrovision_quiet_host TEST_SOURC
+     # config.cpp's video_t initializer is read from the source (no test target links config.cpp)
+     DEFINITIONS "PYROVISION_CONFIG_CPP=\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src/config.cpp\"")
+ sunshine_register_component(NAME test_component_pyrovision_nvenc_wait TEST_SOURCE unit/test_pyrovision_nvenc_wait.cpp)
++sunshine_register_component(NAME test_component_pyrovision_control_timeout TEST_SOURCE unit/test_pyrovision_control_timeout.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_output_mode TEST_SOURCE unit/test_pyrovision_output_mode.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/video_policy.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json)
+diff --git a/tests/unit/test_pyrovision_control_timeout.cpp b/tests/unit/test_pyrovision_control_timeout.cpp
+new file mode 100644
+index 0000000..eaa65ba
+--- /dev/null
++++ b/tests/unit/test_pyrovision_control_timeout.cpp
+@@ -0,0 +1,36 @@
++/**
++ * @file tests/unit/test_pyrovision_control_timeout.cpp
++ * @brief ENet keeps a silent client's control stream as long as ping_timeout does.
++ */
++#include "../tests_common.h"
++
++#include "src/pyrovision_control_timeout.h"
++
++#include <chrono>
++#include <cstdint>
++
++using namespace std::chrono_literals;
++using pyrovision_control_timeout::enet_timeout_t;
++using pyrovision_control_timeout::for_ping_timeout;
++
++TEST(PyrovisionControlTimeout, TheShippedPingTimeout) {
++  // 10 s (config.cpp): ENet's 5 s minimum dropped the client first
++  EXPECT_EQ(for_ping_timeout(10s), (enet_timeout_t {32, 10000, 30000}));
++}
++
++TEST(PyrovisionControlTimeout, ALongerPingTimeoutRaisesTheMaximumToo) {
++  EXPECT_EQ(for_ping_timeout(30s), (enet_timeout_t {32, 30000, 30000}));
++  EXPECT_EQ(for_ping_timeout(60s), (enet_timeout_t {32, 60000, 60000}));
++  EXPECT_EQ(for_ping_timeout(std::chrono::milliseconds {INT32_MAX}), (enet_timeout_t {32, INT32_MAX, INT32_MAX}));
++  EXPECT_EQ(for_ping_timeout(std::chrono::milliseconds {INT64_MAX}), (enet_timeout_t {32, UINT32_MAX, UINT32_MAX}));
++}
++
++TEST(PyrovisionControlTimeout, AShortPingTimeoutKeepsENetsMaximum) {
++  EXPECT_EQ(for_ping_timeout(2s), (enet_timeout_t {32, 2000, 30000}));
++  EXPECT_EQ(for_ping_timeout(1ms), (enet_timeout_t {32, 1, 30000}));
++}
++
++TEST(PyrovisionControlTimeout, NoPingTimeoutLeavesENetsOwn) {
++  EXPECT_EQ(for_ping_timeout(0ms), (enet_timeout_t {0, 0, 0}));
++  EXPECT_EQ(for_ping_timeout(-1ms), (enet_timeout_t {0, 0, 0}));
++}
+-- 
+2.56.0
+

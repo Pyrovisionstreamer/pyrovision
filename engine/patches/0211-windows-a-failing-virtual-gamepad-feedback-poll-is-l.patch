@@ -1,0 +1,466 @@
+From f907f6e158e4766331f88ee30512e80abd65eeb2 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 17:21:38 +0000
+Subject: [PATCH] windows: a failing virtual gamepad feedback poll is
+ logged once a run and backed off
+
+The virtual gamepad driver's feedback is polled on every round of the
+feedback loop (8 ms apart). Upstream logged every failed poll at debug and
+polled on: on the 2026-11-25 Windows pad test a controller the system took
+away while Windows went to sleep wrote 582 "feedback poll failed [00000651]"
+lines, 539 of them in the 5 s before the suspend.
+
+src/pyrovision_feedback_poll.h keeps each controller's run of failures. The
+first failure of a run is logged (now at warning, still with
+" feedback poll failed [" and the status), the rest are not; after 3 failed
+polls in a row the controller is polled again only 1 s after its last failed
+poll, by the clock, so neither the round's length nor an early wake of the
+loop changes the rate; the first poll that answers (a report, or nothing
+pending) ends the run and logs, at info, how many polls failed and over how
+many ms. A controller removed during a run logs the run the same way before
+its slot is reset, so the log shows the backoff's rate either way. A
+controller made again starts over. The DualSense audio drain is not backed
+off.
+
+Polling never stops: whether a controller the system removed can answer
+again without being made again (a stream kept through a sleep) has not been
+tested, and a controller that comes back keeps its rumble, about a second
+late at most.
+
+Test: test_component_pyrovision_feedback_poll (the rule, with rounds of 8,
+9, 24 and 100 ms) and regression_feedback_poll_wiring (source checks of the
+loop and of free()). The Windows lines (vhf_gamepad.cpp) are not built on
+Linux.
+
+---
+ src/platform/windows/vhf_gamepad.cpp          |  40 +++++-
+ src/pyrovision_feedback_poll.h                |  91 +++++++++++++
+ tests/CMakeLists.txt                          |   5 +
+ tests/unit/test_pyrovision_feedback_poll.cpp  | 125 ++++++++++++++++++
+ .../test_pyrovision_feedback_poll_wiring.py   |  75 +++++++++++
+ 5 files changed, 332 insertions(+), 4 deletions(-)
+ create mode 100644 src/pyrovision_feedback_poll.h
+ create mode 100644 tests/unit/test_pyrovision_feedback_poll.cpp
+ create mode 100644 tests/unit/test_pyrovision_feedback_poll_wiring.py
+
+diff --git a/src/platform/windows/vhf_gamepad.cpp b/src/platform/windows/vhf_gamepad.cpp
+index 8e746a3..f3007ff 100644
+--- a/src/platform/windows/vhf_gamepad.cpp
++++ b/src/platform/windows/vhf_gamepad.cpp
+@@ -26,6 +26,7 @@
+ 
+ // local includes
+ #include "src/logging.h"
++#include "src/pyrovision_feedback_poll.h"
+ #include "src/utility.h"
+ #include "vhf_gamepad.h"
+ #include "dualsense_haptics.h"
+@@ -86,6 +87,8 @@ namespace platf {
+       vhf_gamepad::rumble_rgb_t last_feedback {};
+       // Pyrovision: a feedback report decode_rumble_rgb does not take has been logged
+       bool unread_feedback_logged {};
++      // Pyrovision: failed polls of this controller, logged once a run and backed off
++      pyrovision_feedback_poll::slot_t feedback_poll {};
+ 
+       void reset() {
+         active = false;
+@@ -98,8 +101,19 @@ namespace platf {
+         have_feedback = false;
+         last_feedback = {};
+         unread_feedback_logged = false;
++        feedback_poll = {};
+       }
+     };
++
++    /**
++     * @brief Pyrovision: logs a run of failed feedback polls (how many, over how long, the last status),
++     *        so the log shows the rate the backoff polls at.
++     */
++    void log_feedback_poll_run(const int nr, const std::string_view what, const pyrovision_feedback_poll::run_t &run, const std::uint32_t last_status) {
++      BOOST_LOG(info) << "VHF gamepad "sv << nr << what << run.failures << " failed polls in "sv
++                      << std::chrono::duration_cast<std::chrono::milliseconds>(run.length).count() << " ms (last ["sv
++                      << util::hex(last_status).to_string_view() << "])"sv;
++    }
+   }  // namespace
+ 
+   namespace {
+@@ -343,15 +357,29 @@ namespace platf {
+             slots[nr].feedback_queue->try_raise(std::move(msg));
+           }
+         }
++        // Pyrovision: a controller whose poll keeps failing (one the system removed while Windows
++        // went to sleep) is polled about once a second, and logged once a run, not once a poll
++        auto &poll = slots[nr].feedback_poll;
++        const auto now = pyrovision_feedback_poll::clock::now();
++        if (!poll.due(now)) {
++          continue;
++        }
+         lvg::feedback_event event {};
+         const DWORD status = client.poll_feedback(static_cast<std::uint32_t>(nr), &event);
+-        if (status != ERROR_SUCCESS) {
+-          if (status != ERROR_NO_MORE_ITEMS) {
+-            BOOST_LOG(debug) << "VHF gamepad "sv << nr << " feedback poll failed ["sv
+-                             << util::hex(status).to_string_view() << ']';
++        if (status != ERROR_SUCCESS && status != ERROR_NO_MORE_ITEMS) {
++          if (poll.failed(static_cast<std::uint32_t>(status), now)) {
++            BOOST_LOG(warning) << "VHF gamepad "sv << nr << " feedback poll failed ["sv
++                               << util::hex(status).to_string_view()
++                               << "]; after 3 failed polls in a row it is polled about once a second, and not logged again until it answers"sv;
+           }
+           continue;
+         }
++        if (const auto run = poll.answered(now); run.failures > 0) {
++          log_feedback_poll_run(nr, " feedback poll answers again after "sv, run, poll.last_status);
++        }
++        if (status != ERROR_SUCCESS) {
++          continue;
++        }
+ 
+         vhf_gamepad::rumble_rgb_t feedback {};
+         if (!vhf_gamepad::decode_rumble_rgb(event, feedback)) {
+@@ -544,6 +572,10 @@ namespace platf {
+     }
+ 
+     dualsense_audio::set_slot(nr, false);
++    // Pyrovision: a run of failed polls still open (the 2026-11-25 sleep's) is logged as it ends
++    if (const auto run = slot.feedback_poll.open_run(pyrovision_feedback_poll::clock::now()); run.failures > 0) {
++      log_feedback_poll_run(nr, " removed during a run of "sv, run, slot.feedback_poll.last_status);
++    }
+     slot.reset();
+     if (impl->active_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+       BOOST_LOG(debug) << "Disconnecting from the virtual gamepad driver"sv;
+diff --git a/src/pyrovision_feedback_poll.h b/src/pyrovision_feedback_poll.h
+new file mode 100644
+index 0000000..9ae979c
+--- /dev/null
++++ b/src/pyrovision_feedback_poll.h
+@@ -0,0 +1,91 @@
++/**
++ * @file src/pyrovision_feedback_poll.h
++ * @brief Pyrovision: a virtual gamepad whose feedback poll keeps failing is logged once per run of
++ *        failures and polled less often until it answers again.
++ *
++ * The Windows virtual gamepad driver has no completion notification, so vhf_gamepad.cpp's feedback
++ * loop polls each controller on every round (it waits 8 ms between rounds). Upstream logged every
++ * failed poll (at debug) and polled on: a controller the system took away while Windows went to
++ * sleep wrote 582 "feedback poll failed" lines on the 2026-11-25 Windows pad test, 539 of them in
++ * the 5 s before the suspend (about 108 a second) and 43 in one burst after the wake.
++ *
++ * Now the first failure of a run is logged (with its status) and the rest are not; after
++ * backoff_after failures in a row the controller is polled again only once backoff_interval has
++ * passed since its last failed poll (by the clock, so the length of a round does not matter); the
++ * first poll that answers again (a report, or nothing pending) ends the run, and the loop logs how
++ * many polls failed and over how long. A run still open when the controller is removed is logged
++ * the same way. Polling never stops: whether a controller the system removed can answer again
++ * without being made again (a stream kept through a sleep) has not been tested, and a controller
++ * that comes back keeps its rumble, about a second late at most (one interval plus one round).
++ *
++ * Pure: the caller passes the time; the feedback thread owns each slot's state, and a controller made
++ * again starts from a fresh one.
++ */
++#pragma once
++
++#include <chrono>
++#include <cstdint>
++#include <limits>
++
++namespace pyrovision_feedback_poll {
++  using clock = std::chrono::steady_clock;
++
++  /// Failed polls in a row before the controller is polled less often
++  inline constexpr std::uint32_t backoff_after = 3;
++  /// While backed off, the time from a failed poll to the next one
++  inline constexpr std::chrono::milliseconds backoff_interval {1000};
++
++  /// A run of failed polls: how many, and from the first to the time it ended or was read
++  struct run_t {
++    std::uint32_t failures {};
++    clock::duration length {};
++  };
++
++  struct slot_t {
++    /// Failed polls in a row
++    std::uint32_t failures {};
++    /// The status of the last failed poll
++    std::uint32_t last_status {};
++    /// When the first failed poll of the run was made
++    clock::time_point first_failure {};
++    /// While backed off, the controller is not polled before this
++    clock::time_point next_poll {};
++
++    /// Whether the controller is to be polled at now
++    [[nodiscard]] bool due(const clock::time_point now) const noexcept {
++      return failures < backoff_after || now >= next_poll;
++    }
++
++    /// A poll at now failed with status. Returns true for the first failure of a run: the one to log.
++    bool failed(const std::uint32_t status, const clock::time_point now) noexcept {
++      last_status = status;
++      if (failures == 0) {
++        first_failure = now;
++      }
++      if (failures < std::numeric_limits<std::uint32_t>::max()) {
++        ++failures;
++      }
++      if (failures >= backoff_after) {
++        next_poll = now + backoff_interval;
++      }
++      return failures == 1;
++    }
++
++    /// The run open at now (failures 0: none), without ending it
++    [[nodiscard]] run_t open_run(const clock::time_point now) const noexcept {
++      if (failures == 0) {
++        return {};
++      }
++      return {failures, now - first_failure};
++    }
++
++    /// A poll at now answered (a report, or nothing pending). Returns the run it ended: failures not
++    /// 0 is a run to log.
++    run_t answered(const clock::time_point now) noexcept {
++      const auto ended = open_run(now);
++      failures = 0;
++      next_poll = {};
++      return ended;
++    }
++  };
++}  // namespace pyrovision_feedback_poll
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 5e1a394..6448dbc 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -980,6 +980,8 @@ sunshine_register_component(NAME test_component_pyrovision_wifi_pacing TEST_SOUR
+ sunshine_register_component(NAME test_component_pyrovision_link_rate TEST_SOURCE unit/test_pyrovision_link_rate.cpp)
+ # Pyrovision (N6): the burst guard and the pace latch
+ sunshine_register_component(NAME test_component_pyrovision_burst_latch TEST_SOURCE unit/test_pyrovision_burst_latch.cpp)
++# Pyrovision (0211): a failing virtual gamepad feedback poll logged once a run and backed off
++sunshine_register_component(NAME test_component_pyrovision_feedback_poll TEST_SOURCE unit/test_pyrovision_feedback_poll.cpp)
+ # Pyrovision (N6): the link-rate controller and the latch on our own traffic (a model of a hop)
+ sunshine_register_component(NAME test_component_pyrovision_link_rate_sim TEST_SOURCE unit/test_pyrovision_link_rate_sim.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp"
+@@ -1528,6 +1530,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision (0210): a pad's first rumble reaches the log at the default level
+     add_test(NAME regression_rumble_log
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_rumble_log.py")
++    # Pyrovision (0211): the Windows virtual gamepad's failing feedback poll, logged once a run and backed off
++    add_test(NAME regression_feedback_poll_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_feedback_poll_wiring.py")
+     # Pyrovision (0191): inputtino's keyboard repeat thread parked, the keyboard made once per engine
+     add_test(NAME regression_keyboard_repeat_parked
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_keyboard_repeat_parked.py")
+diff --git a/tests/unit/test_pyrovision_feedback_poll.cpp b/tests/unit/test_pyrovision_feedback_poll.cpp
+new file mode 100644
+index 0000000..3e616a6
+--- /dev/null
++++ b/tests/unit/test_pyrovision_feedback_poll.cpp
+@@ -0,0 +1,125 @@
++/**
++ * @file tests/unit/test_pyrovision_feedback_poll.cpp
++ * @brief Pyrovision: a failing virtual gamepad feedback poll, logged once a run and backed off
++ *        (pyrovision_feedback_poll.h).
++ */
++#include "src/pyrovision_feedback_poll.h"
++
++#include <gtest/gtest.h>
++
++namespace fp = pyrovision_feedback_poll;
++using namespace std::chrono_literals;
++
++namespace {
++  constexpr std::uint32_t removed = 0x651;  // the status the 2026-11-25 sleep test logged
++  constexpr std::uint32_t other = 0x1F;
++  const fp::clock::time_point start = fp::clock::time_point {} + 1h;
++
++  struct outcome_t {
++    int polls {};
++    int logged {};
++  };
++
++  /// Runs the loop on a slot whose every poll fails, one round each `round` from `from` for `length`
++  outcome_t fail_for(fp::slot_t &slot, const fp::clock::time_point from, const fp::clock::duration length, const fp::clock::duration round, const std::uint32_t status = removed) {
++    outcome_t out;
++    for (auto now = from; now < from + length; now += round) {
++      if (!slot.due(now)) {
++        continue;
++      }
++      ++out.polls;
++      out.logged += slot.failed(status, now) ? 1 : 0;
++    }
++    return out;
++  }
++}  // namespace
++
++TEST(PyrovisionFeedbackPoll, AHealthyControllerIsPolledEveryRoundAndNothingIsLogged) {
++  fp::slot_t slot;
++  for (int round = 0; round < 1000; ++round) {
++    const auto now = start + round * 8ms;
++    ASSERT_TRUE(slot.due(now));
++    EXPECT_EQ(slot.answered(now).failures, 0u);
++  }
++}
++
++TEST(PyrovisionFeedbackPoll, ARunOfFailuresIsLoggedOnceWithItsStatus) {
++  fp::slot_t slot;
++  const auto out = fail_for(slot, start, 10s, 8ms);
++  EXPECT_EQ(out.logged, 1);
++  EXPECT_EQ(slot.last_status, removed);
++  EXPECT_EQ(slot.failures, static_cast<std::uint32_t>(out.polls));
++}
++
++TEST(PyrovisionFeedbackPoll, AFailingControllerIsPolledOnceABackoffIntervalWhateverTheRoundLength) {
++  // The 2026-11-25 sleep: 539 failed polls in about 5 s before the suspend, rounds of about 9 ms.
++  // The backoff is by the clock: rounds of 8, 9, 24 or 100 ms all give one poll a second after the
++  // first backoff_after.
++  for (const auto round : {8ms, 9ms, 24ms, 100ms}) {
++    fp::slot_t slot;
++    const auto out = fail_for(slot, start, 15s, round);
++    EXPECT_EQ(out.logged, 1) << round.count();
++    // backoff_after polls at once, then one a backoff interval (each rounded up to a whole round)
++    EXPECT_GE(out.polls, static_cast<int>(fp::backoff_after) + 15 * 1000 / (1000 + static_cast<int>(round.count())) - 1) << round.count();
++    EXPECT_LE(out.polls, static_cast<int>(fp::backoff_after) + 15) << round.count();
++  }
++}
++
++TEST(PyrovisionFeedbackPoll, ABackedOffControllerIsNotPolledBeforeItsInterval) {
++  fp::slot_t slot;
++  auto now = start;
++  for (std::uint32_t n = 0; n < fp::backoff_after; ++n) {
++    ASSERT_TRUE(slot.due(now));
++    slot.failed(removed, now);
++  }
++  EXPECT_FALSE(slot.due(now));
++  EXPECT_FALSE(slot.due(now + fp::backoff_interval - 1ms));
++  EXPECT_TRUE(slot.due(now + fp::backoff_interval));
++}
++
++TEST(PyrovisionFeedbackPoll, FewerFailuresThanTheThresholdKeepEveryRound) {
++  fp::slot_t slot;
++  for (std::uint32_t n = 1; n < fp::backoff_after; ++n) {
++    ASSERT_TRUE(slot.due(start));
++    slot.failed(other, start);
++  }
++  EXPECT_TRUE(slot.due(start));
++}
++
++TEST(PyrovisionFeedbackPoll, AnAnswerEndsTheRunReportsItsCountAndLengthAndPollsEveryRoundAgain) {
++  fp::slot_t slot;
++  const auto out = fail_for(slot, start, 5s, 8ms);
++  ASSERT_EQ(out.logged, 1);
++  const auto answer = start + 5s + fp::backoff_interval;
++  ASSERT_TRUE(slot.due(answer));
++  const auto run = slot.answered(answer);
++  EXPECT_EQ(run.failures, static_cast<std::uint32_t>(out.polls));
++  EXPECT_EQ(run.length, answer - start);
++  EXPECT_EQ(slot.answered(answer).failures, 0u);
++  for (int round = 0; round < 10; ++round) {
++    EXPECT_TRUE(slot.due(answer + round * 8ms));
++  }
++  // A new run is logged again, and its length starts at its own first failure
++  EXPECT_TRUE(slot.failed(other, answer + 1s));
++  EXPECT_FALSE(slot.failed(other, answer + 2s));
++  EXPECT_EQ(slot.open_run(answer + 3s).length, 2s);
++}
++
++TEST(PyrovisionFeedbackPoll, AnOpenRunIsReadWithoutEndingIt) {
++  fp::slot_t slot;
++  EXPECT_EQ(slot.open_run(start).failures, 0u);
++  const auto out = fail_for(slot, start, 3s, 8ms);
++  const auto run = slot.open_run(start + 4s);
++  EXPECT_EQ(run.failures, static_cast<std::uint32_t>(out.polls));
++  EXPECT_EQ(run.length, 4s);
++  EXPECT_EQ(slot.failures, static_cast<std::uint32_t>(out.polls));
++  EXPECT_FALSE(slot.due(start + 3s));
++}
++
++TEST(PyrovisionFeedbackPoll, AFreshSlotForAControllerMadeAgainStartsOver) {
++  fp::slot_t slot;
++  fail_for(slot, start, 5s, 8ms);
++  slot = {};
++  EXPECT_TRUE(slot.due(start + 5s));
++  EXPECT_TRUE(slot.failed(removed, start + 5s));
++}
+diff --git a/tests/unit/test_pyrovision_feedback_poll_wiring.py b/tests/unit/test_pyrovision_feedback_poll_wiring.py
+new file mode 100644
+index 0000000..1682189
+--- /dev/null
++++ b/tests/unit/test_pyrovision_feedback_poll_wiring.py
+@@ -0,0 +1,75 @@
++#!/usr/bin/env python3
++"""Pyrovision (0211): the Windows virtual gamepad's feedback loop uses pyrovision_feedback_poll.
++
++Source checks (the loop needs the Windows driver; the rule itself is
++test_component_pyrovision_feedback_poll):
++- Each round asks the slot whether it is due (by the clock) before it polls, after the DualSense audio
++  drain (that is not backed off).
++- A failed poll (not "nothing pending") goes to failed(), and only its first of a run is logged; the
++  text keeps " feedback poll failed [" (the Windows test kit looks for it).
++- Any answer, a report or nothing pending, goes to answered() and logs the end of a run, with its
++  count and length.
++- A controller removed during a run logs the run before its slot is reset; a controller made again
++  starts from a fresh state.
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++vhf = read("src/platform/windows/vhf_gamepad.cpp")
++check('#include "src/pyrovision_feedback_poll.h"' in vhf, "vhf_gamepad.cpp: includes pyrovision_feedback_poll.h")
++check("pyrovision_feedback_poll::slot_t feedback_poll {};" in body(vhf, "struct slot_t {", "void reset() {"),
++      "vhf_gamepad.cpp: each slot has its poll state")
++check("feedback_poll = {};" in body(vhf, "void reset() {", "}\n"), "vhf_gamepad.cpp: a slot made again starts over")
++
++loop = body(vhf, "void vhf_gamepad_t::impl_t::feedback_loop() {", "vhf_gamepad_t::vhf_gamepad_t():")
++drain = loop.find("dualsense_audio::drain(nr)")
++now = loop.find("const auto now = pyrovision_feedback_poll::clock::now();")
++due = loop.find("if (!poll.due(now)) {\n          continue;\n        }")
++poll = loop.find("client.poll_feedback(")
++check(0 <= drain < now < due < poll, "vhf_gamepad.cpp: the audio drain, then the time, the due check, then the poll")
++check(loop.count("client.poll_feedback(") == 1, "vhf_gamepad.cpp: the loop polls in one place")
++
++failed = body(loop, "if (status != ERROR_SUCCESS && status != ERROR_NO_MORE_ITEMS) {", "if (const auto run = poll.answered(now); run.failures > 0) {")
++check("if (poll.failed(static_cast<std::uint32_t>(status), now)) {" in failed and failed.count("BOOST_LOG") == 1 and
++      '" feedback poll failed ["sv' in failed and "continue;" in failed,
++      "vhf_gamepad.cpp: a failed poll is counted, its first of a run logged with the kit's text, and skipped")
++answered = body(loop, "if (const auto run = poll.answered(now); run.failures > 0) {", "vhf_gamepad::rumble_rgb_t feedback {};")
++check(answered.count("log_feedback_poll_run(nr, \" feedback poll answers again after \"sv, run, poll.last_status);") == 1 and
++      "if (status != ERROR_SUCCESS) {\n          continue;\n        }" in answered,
++      "vhf_gamepad.cpp: an answer (a report or nothing pending) ends a run, logged at info; nothing pending reads nothing")
++check(loop.count("feedback poll failed") == 1, "vhf_gamepad.cpp: no other line logs a failed poll")
++
++helper = body(vhf, "void log_feedback_poll_run(", "\n    }\n")
++check(helper.count("BOOST_LOG(info)") == 1 and '" failed polls in "sv' in helper and "run.failures" in helper and
++      "duration_cast<std::chrono::milliseconds>(run.length).count()" in helper and "util::hex(last_status)" in helper,
++      "vhf_gamepad.cpp: a run is logged at info with its count, its length in ms and its last status")
++free = body(vhf, "void vhf_gamepad_t::free(const int nr) {", "\n  }\n")
++logged = free.find('log_feedback_poll_run(nr, " removed during a run of "sv, run, slot.feedback_poll.last_status);')
++check("if (const auto run = slot.feedback_poll.open_run(pyrovision_feedback_poll::clock::now()); run.failures > 0) {" in free and
++      0 <= logged < free.find("slot.reset();"),
++      "vhf_gamepad.cpp: free() logs a run still open before it resets the slot")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+-- 
+2.56.0
+

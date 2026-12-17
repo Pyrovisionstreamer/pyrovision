@@ -1,0 +1,124 @@
+From 2c677e02471fad8805e1f3ea768fe1fabf930adc Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 14:27:01 +0000
+Subject: [PATCH 63/68] api: every unknown route is a 404, behind the key
+
+Upstream's default handlers answered 400 to any method but GET on a route
+that isn't registered (POST /api/nope: 400), and the GET one 404 without
+looking at the key. Every method now gets the same answer: 401 without the
+key, as every real route answers then, so a program without the key can't
+tell which routes exist; 404 with it. That includes a known path with
+another method (GET /api/clients/update).
+
+Test: test_component_pyrovision_control_key (AnUnknownRouteIsNotFoundOnlyWithTheKey).
+---
+ src/confighttp.cpp                         | 37 +++++++++++-----------
+ src/pyrovision_control_key.h               | 12 +++++++
+ tests/unit/test_pyrovision_control_key.cpp | 13 ++++++++
+ 3 files changed, 44 insertions(+), 18 deletions(-)
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index f9e1288..818e24c 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -1568,23 +1568,24 @@ namespace confighttp {
+     auto port_https = net::map_port(PORT_HTTPS);
+ 
+     https_server_t server(config::nvhttp.cert, config::nvhttp.pkey);
+-    server.default_resource["DELETE"] = [](resp_https_t response, req_https_t request) {
+-      bad_request(response, request);
+-    };
+-    server.default_resource["PATCH"] = [](resp_https_t response, req_https_t request) {
+-      bad_request(response, request);
+-    };
+-    server.default_resource["POST"] = [](resp_https_t response, req_https_t request) {
+-      bad_request(response, request);
+-    };
+-    server.default_resource["PUT"] = [](resp_https_t response, req_https_t request) {
+-      bad_request(response, request);
+-    };
+-
+-    // Pyrovision: no website. Anything that isn't one of the Host's routes doesn't exist.
+-    server.default_resource["GET"] = [](resp_https_t response, req_https_t request) {
+-      not_found(response, request);
+-    };
++    // Pyrovision: no website. Anything that isn't one of the Host's routes doesn't exist, whatever
++    // the method (upstream answered 400 to all but GET): 404, behind the key like every route, so
++    // a program without the key can't find out which routes there are.
++    for (const auto method : pyrovision_control_key::unknown_route_methods) {
++      server.default_resource[std::string(method)] = [](resp_https_t response, req_https_t request) {
++        std::string authorization;
++        if (const auto header = request->header.find("authorization"); header != request->header.end()) {
++          authorization = header->second;
++        }
++        if (pyrovision_control_key::unknown_route_status(authorization, pyrovision_control_key::current_key()) == 401) {
++          SimpleWeb::CaseInsensitiveMultimap headers;
++          headers.emplace("Content-Type", "application/json");
++          response->write(StatusCode::client_error_unauthorized, R"({"error":"Unauthorized","status":false})", headers);
++          return;
++        }
++        not_found(response, request);
++      };
++    }
+     thread_pool_util::ThreadPool blocking_route_pool;
+     blocking_route_pool.start(1);
+     thread_pool_util::ThreadPool metadata_route_pool;
+@@ -1652,7 +1653,7 @@ namespace confighttp {
+     register_blocking_api_route("^/api/displays$", "GET", getDisplays);
+     register_blocking_api_route("^/api/display$", "POST", switchDisplay);
+ #ifdef _WIN32
+-    // Only Windows has this; elsewhere the route isn't registered, so a POST gets a plain 400
++    // Only Windows has this; elsewhere the route isn't registered, so a POST gets a 404
+     register_blocking_api_route("^/api/display/terminate_virtual$", "POST", postTerminateVirtualDisplay, &display_recovery_route_pool);
+ #endif
+     register_api_route("^/api/session$", "GET", getSession);
+diff --git a/src/pyrovision_control_key.h b/src/pyrovision_control_key.h
+index a7a9b96..7875af7 100644
+--- a/src/pyrovision_control_key.h
++++ b/src/pyrovision_control_key.h
+@@ -100,6 +100,18 @@ namespace pyrovision_control_key {
+     return same_text(header.substr(bearer_prefix.size()), key);
+   }
+ 
++  /**
++   * The answer to a request no route takes (an unknown path, or a known one with another method),
++   * whatever its method: 401 without the key, as every route answers then, so nobody without it
++   * can tell which routes exist; 404 with it.
++   */
++  inline int unknown_route_status(std::string_view authorization_header, std::string_view key) {
++    return header_valid(authorization_header, key) ? 404 : 401;
++  }
++
++  /** The methods an unknown route answers (the server leaves any other unanswered). */
++  inline constexpr std::array<std::string_view, 6> unknown_route_methods {"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"};
++
+   /**
+    * The settings the Host writes on Windows. There the engine runs as SYSTEM and starts `elevated`
+    * commands with the signed-in user's admin token, so an unelevated program mustn't set anything
+diff --git a/tests/unit/test_pyrovision_control_key.cpp b/tests/unit/test_pyrovision_control_key.cpp
+index 3a047ae..a460765 100644
+--- a/tests/unit/test_pyrovision_control_key.cpp
++++ b/tests/unit/test_pyrovision_control_key.cpp
+@@ -51,6 +51,19 @@ TEST(PyrovisionControlKey, RegisteredPatternsFollowTheRoutes) {
+   EXPECT_FALSE(key::pattern_allowed("^/api/config$", "POST"));
+ }
+ 
++TEST(PyrovisionControlKey, AnUnknownRouteIsNotFoundOnlyWithTheKey) {
++  // With the key: it doesn't exist, whatever the method (upstream answered 400 to all but GET)
++  EXPECT_EQ(key::unknown_route_status("Bearer abc", "abc"), 404);
++  // Without it, the same 401 as a real route: no finding out which routes exist
++  EXPECT_EQ(key::unknown_route_status("", "abc"), 401);
++  EXPECT_EQ(key::unknown_route_status("Bearer abd", "abc"), 401);
++  // No key published yet
++  EXPECT_EQ(key::unknown_route_status("Bearer ", ""), 401);
++  for (const auto *method : {"GET", "POST", "PUT", "PATCH", "DELETE"}) {
++    EXPECT_NE(std::find(key::unknown_route_methods.begin(), key::unknown_route_methods.end(), method), key::unknown_route_methods.end()) << method;
++  }
++}
++
+ TEST(PyrovisionControlKey, ASettingStaysOneSetting) {
+   EXPECT_TRUE(key::setting_problem("max_bitrate", "40000", false).empty());
+   // The ways to smuggle a setting into a file that's written as text and read back
+-- 
+2.56.0
+

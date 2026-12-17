@@ -1,0 +1,403 @@
+From 91b0c907b6672baa47f88152be0dd7d18528295c Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 22 Oct 2026 02:59:11 +0000
+Subject: [PATCH 14/15] video: apply runtime bitrate changes to FFmpeg NVENC
+ without a rebuild
+
+A runtime bitrate change (GET /bitrate) on an avcodec encoder tore the
+encode session down and opened a new one: about 40 ms without frames at
+the client on nvenc_legacy (the only NVENC that works with wlr capture),
+plus a forced IDR. FFmpeg's NVENC wrapper compares bit_rate, rc_max_rate
+and rc_buffer_size with its configuration before every frame and calls
+nvEncReconfigureEncoder() (resetEncoder + forceIDR) when they differ, so
+avcodec_encode_session_t::set_bitrate now writes the new fields into the
+live context and reports success for *_nvenc codecs. Every other avcodec
+encoder still answers false and is rebuilt as before.
+
+The rate-control rule (CBR_WITH_VBR, NO_RC_BUF_LIMIT, the 1.5-frame
+software buffer, the NVENC VBV increase) moves into
+src/pyrovision_avcodec_rate.cpp, used both when the encoder opens and on a
+change, with unit tests (test_component_pyrovision_avcodec_rate).
+
+FFmpeg skips the reconfigure when the GPU lacks
+NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE and only logs a failed
+nvEncReconfigureEncoder ("failed to reconfigure nvenc"); every NVENC GPU
+since Kepler has the capability.
+
+---
+ cmake/compile_definitions/common.cmake      |  2 +
+ src/pyrovision_avcodec_rate.cpp             | 44 +++++++++++
+ src/pyrovision_avcodec_rate.h               | 51 +++++++++++++
+ src/video.cpp                               | 83 ++++++++++++++-------
+ tests/CMakeLists.txt                        |  2 +
+ tests/unit/test_pyrovision_avcodec_rate.cpp | 67 +++++++++++++++++
+ 6 files changed, 220 insertions(+), 29 deletions(-)
+ create mode 100644 src/pyrovision_avcodec_rate.cpp
+ create mode 100644 src/pyrovision_avcodec_rate.h
+ create mode 100644 tests/unit/test_pyrovision_avcodec_rate.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 3279bfc..cad4d2f 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -123,6 +123,8 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/confighttp_pyrovision.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_pairing.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_pairing.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_avcodec_rate.cpp"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_avcodec_rate.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/pyrovision_avcodec_rate.cpp b/src/pyrovision_avcodec_rate.cpp
+new file mode 100644
+index 0000000..dd9e92f
+--- /dev/null
++++ b/src/pyrovision_avcodec_rate.cpp
+@@ -0,0 +1,44 @@
++/**
++ * @file src/pyrovision_avcodec_rate.cpp
++ * @brief Pyrovision Engine: rate-control fields of an FFmpeg encoder (see the header).
++ */
++// local includes
++#include "pyrovision_avcodec_rate.h"
++
++namespace pyrovision_avcodec_rate {
++  fields_t fields_for(int bitrate_kbps, const shape_t &shape) {
++    fields_t fields;
++    // int arithmetic, as the encoder setup has always done it (the /bitrate API caps the
++    // value at 500000 kbps, so bitrate_kbps * 1000 fits)
++    const int bitrate = bitrate_kbps * 1000;
++    fields.rc_max_rate = bitrate;
++    fields.bit_rate = bitrate;
++
++    if (shape.cbr_with_vbr) {
++      // rc_max_rate != bit_rate forces VBR mode
++      fields.bit_rate--;
++    } else {
++      fields.rc_min_rate = bitrate;
++      fields.set_rc_min_rate = true;
++    }
++
++    if (!shape.no_rc_buf_limit && shape.framerate > 0) {
++      fields.set_rc_buffer_size = true;
++      if (shape.software_large_buffer) {
++        // libx264/libx265 degrade badly with a small buffer: 1.5 frames
++        fields.rc_buffer_size = bitrate / ((shape.framerate * 10) / 15);
++      } else {
++        fields.rc_buffer_size = bitrate / shape.framerate;
++        if (shape.vbv_percentage_increase > 0) {
++          fields.rc_buffer_size += fields.rc_buffer_size * shape.vbv_percentage_increase / 100;
++        }
++      }
++    }
++    return fields;
++  }
++
++  bool applies_live_bitrate(std::string_view codec_name) {
++    constexpr std::string_view suffix = "_nvenc";
++    return codec_name.size() > suffix.size() && codec_name.substr(codec_name.size() - suffix.size()) == suffix;
++  }
++}  // namespace pyrovision_avcodec_rate
+diff --git a/src/pyrovision_avcodec_rate.h b/src/pyrovision_avcodec_rate.h
+new file mode 100644
+index 0000000..c27a7e4
+--- /dev/null
++++ b/src/pyrovision_avcodec_rate.h
+@@ -0,0 +1,51 @@
++/**
++ * @file src/pyrovision_avcodec_rate.h
++ * @brief Pyrovision Engine: rate-control fields of an FFmpeg (avcodec) encoder, and whether
++ *        a bitrate change can be applied to a live one.
++ * @details One rule for both places that need it: opening the encoder and a runtime bitrate
++ *          change (GET /bitrate). FFmpeg's NVENC wrapper (h264_nvenc, hevc_nvenc, av1_nvenc;
++ *          the `nvenc_legacy` encoder on Linux) compares `bit_rate`, `rc_max_rate` and
++ *          `rc_buffer_size` with its configuration before every frame and calls
++ *          nvEncReconfigureEncoder() (with an IDR) when they differ, so a change needs no new
++ *          encoder. Other avcodec encoders ignore later changes and still need a rebuild.
++ *          Data-only so it can be tested without FFmpeg or a GPU.
++ */
++#pragma once
++
++// standard includes
++#include <cstdint>
++#include <string_view>
++
++namespace pyrovision_avcodec_rate {
++  /// What the rate fields depend on besides the bitrate (fixed for the life of an encoder).
++  struct shape_t {
++    int framerate = 60;  ///< Frames per second the encoder was opened with (> 0)
++    bool cbr_with_vbr = false;  ///< Encoder flag CBR_WITH_VBR: bit_rate one below the maximum, no minimum
++    bool no_rc_buf_limit = false;  ///< Encoder flag NO_RC_BUF_LIMIT: leave rc_buffer_size alone
++    bool software_large_buffer = false;  ///< Software encoder with slices or HEVC: 1.5 frames of buffer
++    int vbv_percentage_increase = 0;  ///< Extra VBV in percent (nv_legacy.vbv_percentage_increase, where it applies)
++  };
++
++  /// The AVCodecContext rate-control fields; a field marked unset is left as it is.
++  struct fields_t {
++    std::int64_t bit_rate = 0;
++    std::int64_t rc_max_rate = 0;
++    std::int64_t rc_min_rate = 0;
++    bool set_rc_min_rate = false;
++    int rc_buffer_size = 0;
++    bool set_rc_buffer_size = false;
++  };
++
++  /**
++   * @brief The rate-control fields for a bitrate, exactly as the encoder is opened with them.
++   * @param bitrate_kbps Encoder bitrate in kbps (> 0).
++   * @param shape The encoder's fixed parameters.
++   */
++  fields_t fields_for(int bitrate_kbps, const shape_t &shape);
++
++  /**
++   * @brief Whether an open FFmpeg encoder applies changed rate fields by itself (FFmpeg NVENC).
++   * @param codec_name `AVCodec::name`, e.g. "hevc_nvenc".
++   */
++  bool applies_live_bitrate(std::string_view codec_name);
++}  // namespace pyrovision_avcodec_rate
+diff --git a/src/video.cpp b/src/video.cpp
+index d1f70ba..7ca7e97 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -46,6 +46,7 @@ extern "C" {
+ #include "nvenc/nvenc_base.h"
+ #include "platform/common.h"
+ #include "process.h"
++#include "pyrovision_avcodec_rate.h"
+ #include "pyrowave_host.h"
+ #include "sync.h"
+ #include "video.h"
+@@ -1120,6 +1121,18 @@ namespace video {
+     OWNER_THREAD_TEARDOWN = 1 << 13,  ///< Conversion resources require their current graphics context during destruction
+   };
+ 
++  /// Write rate-control fields (pyrovision_avcodec_rate::fields_for) into an encoder context.
++  static void apply_avcodec_rate(AVCodecContext *ctx, const pyrovision_avcodec_rate::fields_t &fields) {
++    ctx->rc_max_rate = fields.rc_max_rate;
++    ctx->bit_rate = fields.bit_rate;
++    if (fields.set_rc_min_rate) {
++      ctx->rc_min_rate = fields.rc_min_rate;
++    }
++    if (fields.set_rc_buffer_size) {
++      ctx->rc_buffer_size = fields.rc_buffer_size;
++    }
++  }
++
+   class avcodec_encode_session_t: public encode_session_t {
+   public:
+     avcodec_encode_session_t() = default;
+@@ -1152,6 +1165,7 @@ namespace video {
+       vps = std::move(other.vps);
+ 
+       inject = other.inject;
++      rate_shape = other.rate_shape;
+ 
+       return *this;
+     }
+@@ -1184,6 +1198,22 @@ namespace video {
+       request_idr_frame();
+     }
+ 
++    /**
++     * @brief Apply a runtime bitrate change without a new encoder where FFmpeg allows it.
++     * @details FFmpeg's NVENC wrapper notices changed rate fields before the next frame and
++     *          reconfigures the live encoder (nvEncReconfigureEncoder with an IDR) instead of
++     *          Sunshine tearing the session down and opening a new one. Every other avcodec
++     *          encoder reads the fields only when it opens, so it answers false and is rebuilt.
++     */
++    bool set_bitrate(int bitrate_kbps) override {
++      if (!avcodec_ctx || !avcodec_ctx->codec || bitrate_kbps <= 0 ||
++          !pyrovision_avcodec_rate::applies_live_bitrate(avcodec_ctx->codec->name)) {
++        return false;
++      }
++      apply_avcodec_rate(avcodec_ctx.get(), pyrovision_avcodec_rate::fields_for(bitrate_kbps, rate_shape));
++      return true;
++    }
++
+     void set_hdr_metadata(const SS_HDR_METADATA &metadata) override {
+       if (!device || !device->frame) {
+         return;
+@@ -1235,6 +1265,9 @@ namespace video {
+ 
+     // inject sps/vps data into idr pictures
+     int inject;
++
++    // What the rate-control fields were opened with besides the bitrate (set_bitrate)
++    pyrovision_avcodec_rate::shape_t rate_shape;
+   };
+ 
+   class nvenc_encode_session_t: public encode_session_t {
+@@ -4104,6 +4137,7 @@ namespace video {
+     // fallback options, we may need to allow more retries
+     // to try applying each set.
+     avcodec_ctx_t ctx;
++    pyrovision_avcodec_rate::shape_t rate_shape;
+     for (int retries = 0; retries < 2; retries++) {
+ #ifdef _WIN32
+       std::optional<amf_main10_compatibility_override_t> amf_main10_compatibility_override;
+@@ -4333,39 +4367,28 @@ namespace video {
+         }
+       }
+ 
+-      auto bitrate = config.bitrate * 1000;
+-      ctx->rc_max_rate = bitrate;
+-      ctx->bit_rate = bitrate;
+-
+-      if (encoder.flags & CBR_WITH_VBR) {
+-        // Ensure rc_max_bitrate != bit_rate to force VBR mode
+-        ctx->bit_rate--;
+-      } else {
+-        ctx->rc_min_rate = bitrate;
++      // Rate control (pyrovision_avcodec_rate.cpp; avcodec_encode_session_t::set_bitrate
++      // recomputes the same fields for a runtime bitrate change)
++      rate_shape.framerate = config.framerate;
++      rate_shape.cbr_with_vbr = encoder.flags & CBR_WITH_VBR;
++      rate_shape.no_rc_buf_limit = encoder.flags & NO_RC_BUF_LIMIT;
++      // Use a larger rc_buffer_size for software encoding when slices are enabled,
++      // because libx264 can severely degrade quality if the buffer is too small.
++      // libx265 encounters this issue more frequently, so always scale the
++      // buffer by 1.5x for software HEVC encoding.
++      rate_shape.software_large_buffer = !hardware && (ctx->slices > 1 || config.videoFormat == 1);
++      rate_shape.vbv_percentage_increase = 0;
++#ifndef __APPLE__
++      if (encoder.name == "nvenc") {
++        rate_shape.vbv_percentage_increase = config::video.nv_legacy.vbv_percentage_increase;
+       }
++#endif
++      apply_avcodec_rate(ctx.get(), pyrovision_avcodec_rate::fields_for(config.bitrate, rate_shape));
+ 
+       if (encoder.flags & RELAXED_COMPLIANCE) {
+         ctx->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
+       }
+ 
+-      if (!(encoder.flags & NO_RC_BUF_LIMIT)) {
+-        if (!hardware && (ctx->slices > 1 || config.videoFormat == 1)) {
+-          // Use a larger rc_buffer_size for software encoding when slices are enabled,
+-          // because libx264 can severely degrade quality if the buffer is too small.
+-          // libx265 encounters this issue more frequently, so always scale the
+-          // buffer by 1.5x for software HEVC encoding.
+-          ctx->rc_buffer_size = bitrate / ((config.framerate * 10) / 15);
+-        } else {
+-          ctx->rc_buffer_size = bitrate / config.framerate;
+-
+-#ifndef __APPLE__
+-          if (encoder.name == "nvenc" && config::video.nv_legacy.vbv_percentage_increase > 0) {
+-            ctx->rc_buffer_size += ctx->rc_buffer_size * config::video.nv_legacy.vbv_percentage_increase / 100;
+-          }
+-#endif
+-        }
+-      }
+-
+       // Allow the encoding device a final opportunity to set/unset or override any options
+       encode_device->init_codec_options(ctx.get(), &options);
+ 
+@@ -4466,6 +4489,7 @@ namespace video {
+       // 0 ==> don't inject, 1 ==> inject for h264, 2 ==> inject for hevc
+       config.videoFormat <= 1 ? (1 - (int) video_format[encoder_t::VUI_PARAMETERS]) * (1 + config.videoFormat) : 0
+     );
++    session->rate_shape = rate_shape;
+ 
+     return session;
+   }
+@@ -5427,8 +5451,9 @@ namespace video {
+ 
+       // Apply any runtime bitrate change, coalescing rapid ABR updates to the latest value so a
+       // burst of requests causes at most one reconfigure/rebuild. NVENC reconfigures the live
+-      // encoder seamlessly; encoders that cannot (avcodec-based) report failure and we rebuild this
+-      // session by breaking out, so capture_async re-enters with config (held by reference) anew.
++      // encoder seamlessly, and so does FFmpeg NVENC (with an IDR); encoders that cannot (the other
++      // avcodec-based ones) report failure and we rebuild this session by breaking out, so
++      // capture_async re-enters with config (held by reference) anew.
+       std::optional<int> latest_bitrate;
+       while (bitrate_events->peek()) {
+         if (auto new_bitrate = bitrate_events->pop(0ms)) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index b414d3f..ec7c230 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -920,6 +920,8 @@ sunshine_register_component(NAME test_component_pyrovision_pairing TEST_SOURCE u
+         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/http_pairing_policy.cpp"
+         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/crypto.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json OpenSSL::Crypto)
++sunshine_register_component(NAME test_component_pyrovision_avcodec_rate TEST_SOURCE unit/test_pyrovision_avcodec_rate.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_avcodec_rate.cpp")
+ sunshine_register_component(NAME test_component_tls_client_identity TEST_SOURCE unit/test_tls_client_identity.cpp
+     PRODUCT_SOURCES
+         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/tls_client_identity.cpp"
+diff --git a/tests/unit/test_pyrovision_avcodec_rate.cpp b/tests/unit/test_pyrovision_avcodec_rate.cpp
+new file mode 100644
+index 0000000..078748d
+--- /dev/null
++++ b/tests/unit/test_pyrovision_avcodec_rate.cpp
+@@ -0,0 +1,67 @@
++/**
++ * @file tests/unit/test_pyrovision_avcodec_rate.cpp
++ * @brief Rate-control fields of FFmpeg encoders, at open and on a runtime bitrate change.
++ */
++#include <gtest/gtest.h>
++#include <src/pyrovision_avcodec_rate.h>
++
++namespace {
++  namespace rate = pyrovision_avcodec_rate;
++}  // namespace
++
++TEST(PyrovisionAvcodecRate, NvencLegacyIsCbrWithOneFrameOfBuffer) {
++  // nvenc_legacy on Linux: no CBR_WITH_VBR, no NO_RC_BUF_LIMIT, hardware
++  const rate::shape_t shape {.framerate = 60};
++  const auto f = rate::fields_for(10000, shape);
++  EXPECT_EQ(f.bit_rate, 10'000'000);
++  EXPECT_EQ(f.rc_max_rate, 10'000'000);
++  EXPECT_TRUE(f.set_rc_min_rate);
++  EXPECT_EQ(f.rc_min_rate, 10'000'000);
++  EXPECT_TRUE(f.set_rc_buffer_size);
++  EXPECT_EQ(f.rc_buffer_size, 10'000'000 / 60);
++}
++
++TEST(PyrovisionAvcodecRate, FieldsFollowTheBitrate) {
++  const rate::shape_t shape {.framerate = 120};
++  for (const int kbps : {500, 4000, 6000, 40000, 150000, 500000}) {
++    const auto f = rate::fields_for(kbps, shape);
++    EXPECT_EQ(f.bit_rate, static_cast<std::int64_t>(kbps) * 1000) << kbps;
++    EXPECT_EQ(f.rc_max_rate, f.bit_rate) << kbps;
++    EXPECT_EQ(f.rc_min_rate, f.bit_rate) << kbps;
++    EXPECT_EQ(f.rc_buffer_size, kbps * 1000 / 120) << kbps;
++  }
++}
++
++TEST(PyrovisionAvcodecRate, CbrWithVbrKeepsTheAverageBelowTheMaximumAndSetsNoMinimum) {
++  const rate::shape_t shape {.framerate = 60, .cbr_with_vbr = true};
++  const auto f = rate::fields_for(8000, shape);
++  EXPECT_EQ(f.rc_max_rate, 8'000'000);
++  EXPECT_EQ(f.bit_rate, 8'000'000 - 1);
++  EXPECT_FALSE(f.set_rc_min_rate);
++}
++
++TEST(PyrovisionAvcodecRate, NoRcBufLimitLeavesTheBufferAlone) {
++  const rate::shape_t shape {.framerate = 60, .no_rc_buf_limit = true};
++  EXPECT_FALSE(rate::fields_for(8000, shape).set_rc_buffer_size);
++}
++
++TEST(PyrovisionAvcodecRate, SoftwareEncodersGetOneAndAHalfFrames) {
++  const rate::shape_t shape {.framerate = 60, .software_large_buffer = true, .vbv_percentage_increase = 50};
++  // 60 * 10 / 15 = 40: 1.5 frames; the NVENC VBV increase does not apply here
++  EXPECT_EQ(rate::fields_for(12000, shape).rc_buffer_size, 12'000'000 / 40);
++}
++
++TEST(PyrovisionAvcodecRate, VbvIncreaseAddsAPercentage) {
++  const rate::shape_t shape {.framerate = 60, .vbv_percentage_increase = 100};
++  EXPECT_EQ(rate::fields_for(6000, shape).rc_buffer_size, 2 * (6'000'000 / 60));
++}
++
++TEST(PyrovisionAvcodecRate, OnlyFfmpegNvencAppliesALiveChange) {
++  EXPECT_TRUE(rate::applies_live_bitrate("h264_nvenc"));
++  EXPECT_TRUE(rate::applies_live_bitrate("hevc_nvenc"));
++  EXPECT_TRUE(rate::applies_live_bitrate("av1_nvenc"));
++  for (const char *name : {"h264_vaapi", "hevc_vaapi", "libx264", "libx265", "libsvtav1", "h264_amf", "hevc_qsv",
++                           "h264_vulkan", "_nvenc", "nvenc", "", "hevc_nvenc_x"}) {
++    EXPECT_FALSE(rate::applies_live_bitrate(name)) << name;
++  }
++}
+-- 
+2.56.0
+

@@ -1,0 +1,116 @@
+From c2c63a53655c60fa5c3bee809ec8941add26297c Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 23:28:18 +0000
+Subject: [PATCH] pyrowave: the Windows encoder refuses a frame whose block
+ index would wrap
+
+0252 made the Linux core refuse a frame with more 32x32 blocks than the
+rate control's 16-bit block index holds (8K at 4:4:4, 98085 blocks).
+The Windows core (pyrowave_d3d11_core.cpp) had no such check, so the
+same frame would corrupt its rate control.
+
+core_t::create now compares pyrowave::policy::total_block_count of the
+encode size with max_block_count after the size check and returns no
+core, with an error that names the size and the count, before any
+Direct3D 11 or Vulkan work. The message matches the Linux core's.
+
+The Windows build was not compiled with this change. Covered by
+regression_pyrowave_block_count_guard (source checks of both cores).
+---
+ src/platform/windows/pyrowave_d3d11_core.cpp  |  9 ++++
+ tests/CMakeLists.txt                          |  3 ++
+ tests/unit/test_pyrowave_block_count_guard.py | 48 +++++++++++++++++++
+ 3 files changed, 60 insertions(+)
+ create mode 100755 tests/unit/test_pyrowave_block_count_guard.py
+
+diff --git a/src/platform/windows/pyrowave_d3d11_core.cpp b/src/platform/windows/pyrowave_d3d11_core.cpp
+index d671d9b..b70578a 100644
+--- a/src/platform/windows/pyrowave_d3d11_core.cpp
++++ b/src/platform/windows/pyrowave_d3d11_core.cpp
+@@ -566,6 +566,15 @@ namespace pyrowave::d3d11 {
+       impl.error("invalid encode size " + std::to_string(config.width) + "x" + std::to_string(config.height));
+       return nullptr;
+     }
++    // Pyrovision (0256): the encoder keeps a block's index in 16 bits; a frame with more blocks
++    // (8K at 4:4:4) would wrap it, so it is refused before any GPU work, as the Linux core does (0252)
++    if (const auto blocks = pyrowave::policy::total_block_count(std::uint32_t(config.width), std::uint32_t(config.height), config.yuv444);
++        blocks > pyrowave::policy::max_block_count) {
++      impl.error("frame too large for PyroWave (" + std::to_string(config.width) + "x" + std::to_string(config.height) +
++                 (config.yuv444 ? " 4:4:4" : " 4:2:0") + ": " + std::to_string(blocks) + " blocks, at most " +
++                 std::to_string(pyrowave::policy::max_block_count) + ")");
++      return nullptr;
++    }
+ 
+     if (!impl.create_d3d11(adapter) ||
+         !impl.create_pyrowave(adapter) ||
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index fdb254a..2476e27 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1571,6 +1571,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision (0123): the stream's display held 15 s after a dropped session
+     add_test(NAME regression_display_hold_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_display_hold_wiring.py")
++    # Pyrovision (0252, 0256): both PyroWave cores refuse a frame with more blocks than 16 bits index
++    add_test(NAME regression_pyrowave_block_count_guard
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrowave_block_count_guard.py")
+     # Pyrovision (0121): PyroWave's rate control counts only the saving an RDOperation carries
+     add_test(NAME regression_pyrowave_rdo_saving_clamp
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrowave_rdo_saving_clamp.py")
+diff --git a/tests/unit/test_pyrowave_block_count_guard.py b/tests/unit/test_pyrowave_block_count_guard.py
+new file mode 100755
+index 0000000..0b06d23
+--- /dev/null
++++ b/tests/unit/test_pyrowave_block_count_guard.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""Pyrovision (0252, 0256): both PyroWave cores refuse a frame whose block index would wrap.
++
++Source checks (the Windows core is not built on Linux):
++- The Linux core's init (pyrowave_core.cpp) and the Windows core's create
++  (pyrowave_d3d11_core.cpp) compare policy::total_block_count of the encode size with
++  policy::max_block_count and fail, before any GPU work (the Vulkan loader on Linux,
++  create_d3d11 on Windows).
++The count itself is covered by PyroWavePolicy.TotalBlockCountMatchesTheWaveletLayout.
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def check(ok, what):
++    if not ok:
++        failures.append(what)
++
++
++def guarded_before(text, first_gpu_call, what):
++    guard = text.find("total_block_count(")
++    limit = text.find("max_block_count", guard) if guard >= 0 else -1
++    gpu = text.find(first_gpu_call, guard) if guard >= 0 else -1
++    check(guard >= 0 and limit > guard and gpu > limit, what)
++
++
++guarded_before(read("src/platform/linux/pyrowave_core.cpp"), "Vulkan::Context::init_loader(",
++               "the Linux core refuses too many blocks before the Vulkan loader")
++
++windows = read("src/platform/windows/pyrowave_d3d11_core.cpp")
++create = windows[windows.find("core_t::create("):]
++guarded_before(create, "impl.create_d3d11(", "the Windows core refuses too many blocks before create_d3d11")
++check("return nullptr;" in create[create.find("total_block_count("):create.find("impl.create_d3d11(")],
++      "the Windows core's create returns no core for too many blocks")
++
++if failures:
++    for f in failures:
++        print("FAIL:", f)
++    sys.exit(1)
++print("OK: PyroWave block-count guard in both cores")
+-- 
+2.56.1
+

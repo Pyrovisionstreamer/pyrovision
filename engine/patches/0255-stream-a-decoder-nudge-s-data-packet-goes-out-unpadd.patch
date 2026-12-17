@@ -1,0 +1,245 @@
+From d3f88967e871f6c23b0e5749dff8db82abdf32e6 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 18:02:14 +0000
+Subject: [PATCH 255/255] stream: a decoder nudge's data packet goes out
+ unpadded
+
+A decoder nudge (tens of bytes) went out as a full packet, zero-padded
+to the stream's packet size (1,408 bytes of UDP payload at the default
+size), plus its two full parity packets: three full datagrams for each
+nudge. The H.264/HEVC client also handed the 1,344 zero bytes to its
+decoder (moonlight-common-c trims the last packet only for other
+codecs).
+
+The nudge's data packet now goes out at its own length
+(stream::video_shard_wire_bytes): moonlight-common-c takes a short
+packet that ends a frame (FLAG_EOF; RtpVideoQueue.c checks every other
+packet against the full size), zero-pads it itself before any FEC
+recovery, which is how its parity was made, and cuts the frame at the
+header's lastPayloadLen. With video encryption the tag covers the short
+packet. The parity packets stay full size and the parity count is
+unchanged: a parity packet shorter than the full size fails that check
+in a debug client, and a nudge sent without parity would, when lost,
+leave a gap in the frame numbers and a recovery (RFI or IDR), as it is
+a P-frame the next frame references. Real frames are unchanged. The
+timing trace's kind=rtp lines carry wire_bytes= (the frame's UDP
+payload bytes before encryption).
+
+Measured on a Linux test instance (VA-API HEVC, still desktop,
+test-loopback.sh nudge 30 with the TV's moonlight-common-c, one run per
+arm): per nudge 4,224 -> 2,880 wire bytes (-32 %), 30 -> 21 kbps at that
+run's 0.9 nudges a second; at 60 nudges a second that is about 2.0 ->
+1.4 Mbit/s. The client got 24-byte nudges instead of 1,368, with no
+decode errors and no frame numbers lost (0 RFI, 1 IDR at the start, as
+before). Covered by VideoShardWireBytes.OnlyANudgesLastDataPacketIsShort.
+---
+ src/stream.cpp                                | 42 +++++++++++++++++--
+ src/stream_protocol.h                         | 24 +++++++++++
+ tests/unit/pyrovision_n6_lines.py             | 17 ++++++++
+ ...est_pyrovision_link_rate_session_wiring.py |  5 +++
+ tests/unit/test_stream.cpp                    | 18 ++++++++
+ 5 files changed, 102 insertions(+), 4 deletions(-)
+
+diff --git a/src/stream.cpp b/src/stream.cpp
+index b4d6147..dc72cc4 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -4100,6 +4100,8 @@ namespace stream {
+         auto ratecontrol_frame_start = std::max(ratecontrol_next_frame_start, std::chrono::steady_clock::now());
+ 
+         size_t ratecontrol_frame_packets_sent = 0;
++        // Pyrovision: the frame's UDP payload bytes before encryption (the trace's wire_bytes=)
++        std::size_t frame_wire_bytes = 0;
+         size_t ratecontrol_group_packets_sent = 0;
+ 
+         // RTP uses the paced presentation timestamp, while the remaining
+@@ -4219,6 +4221,17 @@ namespace stream {
+ 
+           size_t next_shard_to_send = 0;
+ 
++          // Pyrovision: a decoder nudge's data packet goes out at its own length, not padded to
++          // a full packet (stream::video_shard_wire_bytes); its parity stays full size, as the
++          // client checks every packet but a frame's last data packet against the full size
++          const auto shard_bytes = [&](std::size_t x) {
++            return stream::video_shard_wire_bytes(decoder_nudge, x, shards.data_shards, current_payload.size(), blocksize);
++          };
++          const std::size_t short_shard = shards.data_shards > 0 && shard_bytes(shards.data_shards - 1) < blocksize ?
++                                            shards.data_shards - 1 :
++                                            shards.size();
++          frame_wire_bytes += shards.size() * blocksize - (short_shard < shards.size() ? blocksize - shard_bytes(short_shard) : 0);
++
+           // set FEC info now that we know for sure what our percentage will be for this frame
+           for (auto x = 0; x < shards.size(); ++x) {
+             auto *inspect = (video_packet_raw_t *) shards.data(x);
+@@ -4253,10 +4266,11 @@ namespace stream {
+               auto *prefix = (video_packet_enc_prefix_t *) shards.prefix(x);
+               prefix->frameNumber = (std::uint32_t) packet->frame_index();
+               std::copy(std::begin(iv), std::end(iv), prefix->iv);
+-              session->video.cipher->encrypt(std::string_view {(char *) inspect, (size_t) blocksize}, prefix->tag, (uint8_t *) inspect, &iv);
++              session->video.cipher->encrypt(std::string_view {(char *) inspect, shard_bytes(x)}, prefix->tag, (uint8_t *) inspect, &iv);
+             }
+ 
+-            if (x - next_shard_to_send + 1 >= send_batch_size ||
++            // (the short packet goes alone: a batch sends packets of one size)
++            if (x - next_shard_to_send + 1 >= send_batch_size || std::size_t(x) == short_shard || std::size_t(x) + 1 == short_shard ||
+                 x + 1 == shards.size()) {
+               if (send_cancelled()) {
+                 throw video_send_failed_t {true, unsigned(blockIndex), 0};
+@@ -4315,7 +4329,26 @@ namespace stream {
+               const auto send_result = send_video_batch(
+                 current_batch_size,
+                 batch_info.allow_fallback,
+-                [&] { return !test_refused && platf::send_batch(batch_info); },
++                [&] {
++                  if (test_refused) {
++                    return false;
++                  }
++                  if (next_shard_to_send == short_shard) {
++                    auto send_info = platf::send_info_t {
++                      shards.prefix(short_shard),
++                      shards.prefixsize,
++                      shards.data(short_shard),
++                      shard_bytes(short_shard),
++                      (uintptr_t) sock.native_handle(),
++                      peer_address,
++                      session->video.peer.port(),
++                      session->localAddress,
++                    };
++                    send_info.send_cancelled = send_cancelled;
++                    return platf::send(send_info);
++                  }
++                  return platf::send_batch(batch_info);
++                },
+                 [&](std::size_t y) {
+                   if (test_refused) {
+                     return false;
+@@ -4324,7 +4357,7 @@ namespace stream {
+                     shards.prefix(next_shard_to_send + y),
+                     shards.prefixsize,
+                     shards.data(next_shard_to_send + y),
+-                    shards.blocksize,
++                    shard_bytes(next_shard_to_send + y),
+                     (uintptr_t) sock.native_handle(),
+                     peer_address,
+                     session->video.peer.port(),
+@@ -4454,6 +4487,7 @@ namespace stream {
+                   << " pop_ns=" << ns(packet_pop_timestamp)
+                   << " bytes=" << trace_frame_bytes
+                   << " packets=" << ratecontrol_frame_packets_sent
++                  << " wire_bytes=" << frame_wire_bytes
+                   << " idr=" << (packet->is_idr() ? 1 : 0);
+             if (decoder_nudge) {
+               trace << " nudge=1";
+diff --git a/src/stream_protocol.h b/src/stream_protocol.h
+index 679fbbf..1c229d6 100644
+--- a/src/stream_protocol.h
++++ b/src/stream_protocol.h
+@@ -112,4 +112,28 @@ namespace stream {
+     std::string_view data1,
+     std::string_view data2
+   );
++
++  /**
++   * @brief Pyrovision: the bytes one video packet of a block carries before encryption. Every
++   * packet is the block's full size (Reed-Solomon codes shards of one size), except the last data
++   * packet of a decoder nudge, which goes out at its own length (tens of bytes, not a full
++   * packet). The client takes a short packet that ends a frame (FLAG_EOF), pads it with zeros
++   * before any recovery (moonlight-common-c RtpVideoQueue.c), which is how its parity was made,
++   * and cuts the frame at the header's lastPayloadLen.
++   * @param decoder_nudge The frame is a decoder nudge.
++   * @param shard The packet's index in its block (parity packets follow the data packets).
++   * @param data_shards The block's data packets.
++   * @param block_bytes The block's data before padding (headers included).
++   * @param blocksize The full packet size.
++   */
++  inline std::size_t video_shard_wire_bytes(bool decoder_nudge, std::size_t shard, std::size_t data_shards,
++                                            std::size_t block_bytes, std::size_t blocksize) {
++    if (decoder_nudge && data_shards > 0 && shard + 1 == data_shards && block_bytes > (data_shards - 1) * blocksize) {
++      const auto last = block_bytes - (data_shards - 1) * blocksize;
++      if (last < blocksize) {
++        return last;
++      }
++    }
++    return blocksize;
++  }
+ }  // namespace stream
+diff --git a/tests/unit/pyrovision_n6_lines.py b/tests/unit/pyrovision_n6_lines.py
+index c80d462..9b22cde 100644
+--- a/tests/unit/pyrovision_n6_lines.py
++++ b/tests/unit/pyrovision_n6_lines.py
+@@ -762,3 +762,20 @@ REPLACED_0251 = [
+     ('        meta.target_fps = session.stream_fps;\n        meta.encoder_bitrate_kbps = load_bitrate_field(session.config.monitor.bitrate);\n        const auto requested_kbps = load_bitrate_field(session.config.monitor.client_requested_bitrate);\n        meta.requested_bitrate_kbps = requested_kbps ? requested_kbps : meta.encoder_bitrate_kbps;\n        meta.codec = std::string(video_format_name(session.config.monitor.videoFormat));\n',
+      '        meta.target_fps = session.stream_fps;\n        meta.encoder_bitrate_kbps = session.config.monitor.bitrate;\n        meta.requested_bitrate_kbps = session.config.monitor.client_requested_bitrate\n                                        ? session.config.monitor.client_requested_bitrate\n                                        : session.config.monitor.bitrate;\n        meta.codec = std::string(video_format_name(session.config.monitor.videoFormat));\n'),
+ ]
++# 0255 (not N6): its changed chunks in stream.cpp's videoSendThread, (new text, release 84 text) each: a
++# decoder nudge's data packet sent at its own length, and the trace's wire_bytes=. The pinning tests
++# put the release 84 text back before their pins.
++REPLACED_0255 = [
++    ("\n        size_t ratecontrol_frame_packets_sent = 0;\n        // Pyrovision: the frame's UDP payload bytes before encryption (the trace's wire_bytes=)\n        std::size_t frame_wire_bytes = 0;\n        size_t ratecontrol_group_packets_sent = 0;\n\n",
++     '\n        size_t ratecontrol_frame_packets_sent = 0;\n        size_t ratecontrol_group_packets_sent = 0;\n\n'),
++    ("          size_t next_shard_to_send = 0;\n\n          // Pyrovision: a decoder nudge's data packet goes out at its own length, not padded to\n          // a full packet (stream::video_shard_wire_bytes); its parity stays full size, as the\n          // client checks every packet but a frame's last data packet against the full size\n          const auto shard_bytes = [&](std::size_t x) {\n            return stream::video_shard_wire_bytes(decoder_nudge, x, shards.data_shards, current_payload.size(), blocksize);\n          };\n          const std::size_t short_shard = shards.data_shards > 0 && shard_bytes(shards.data_shards - 1) < blocksize ?\n                                            shards.data_shards - 1 :\n                                            shards.size();\n          frame_wire_bytes += shards.size() * blocksize - (short_shard < shards.size() ? blocksize - shard_bytes(short_shard) : 0);\n\n          // set FEC info now that we know for sure what our percentage will be for this frame\n          for (auto x = 0; x < shards.size(); ++x) {\n",
++     '          size_t next_shard_to_send = 0;\n\n          // set FEC info now that we know for sure what our percentage will be for this frame\n          for (auto x = 0; x < shards.size(); ++x) {\n'),
++    ('              prefix->frameNumber = (std::uint32_t) packet->frame_index();\n              std::copy(std::begin(iv), std::end(iv), prefix->iv);\n              session->video.cipher->encrypt(std::string_view {(char *) inspect, shard_bytes(x)}, prefix->tag, (uint8_t *) inspect, &iv);\n            }\n\n            // (the short packet goes alone: a batch sends packets of one size)\n            if (x - next_shard_to_send + 1 >= send_batch_size || std::size_t(x) == short_shard || std::size_t(x) + 1 == short_shard ||\n                x + 1 == shards.size()) {\n              if (send_cancelled()) {\n',
++     '              prefix->frameNumber = (std::uint32_t) packet->frame_index();\n              std::copy(std::begin(iv), std::end(iv), prefix->iv);\n              session->video.cipher->encrypt(std::string_view {(char *) inspect, (size_t) blocksize}, prefix->tag, (uint8_t *) inspect, &iv);\n            }\n\n            if (x - next_shard_to_send + 1 >= send_batch_size ||\n                x + 1 == shards.size()) {\n              if (send_cancelled()) {\n'),
++    ('                current_batch_size,\n                batch_info.allow_fallback,\n                [&] {\n                  if (test_refused) {\n                    return false;\n                  }\n                  if (next_shard_to_send == short_shard) {\n                    auto send_info = platf::send_info_t {\n                      shards.prefix(short_shard),\n                      shards.prefixsize,\n                      shards.data(short_shard),\n                      shard_bytes(short_shard),\n                      (uintptr_t) sock.native_handle(),\n                      peer_address,\n                      session->video.peer.port(),\n                      session->localAddress,\n                    };\n                    send_info.send_cancelled = send_cancelled;\n                    return platf::send(send_info);\n                  }\n                  return platf::send_batch(batch_info);\n                },\n                [&](std::size_t y) {\n                  if (test_refused) {\n',
++     '                current_batch_size,\n                batch_info.allow_fallback,\n                [&] { return !test_refused && platf::send_batch(batch_info); },\n                [&](std::size_t y) {\n                  if (test_refused) {\n'),
++    ('                    shards.prefixsize,\n                    shards.data(next_shard_to_send + y),\n                    shard_bytes(next_shard_to_send + y),\n                    (uintptr_t) sock.native_handle(),\n                    peer_address,\n',
++     '                    shards.prefixsize,\n                    shards.data(next_shard_to_send + y),\n                    shards.blocksize,\n                    (uintptr_t) sock.native_handle(),\n                    peer_address,\n'),
++    ('                  << " bytes=" << trace_frame_bytes\n                  << " packets=" << ratecontrol_frame_packets_sent\n                  << " wire_bytes=" << frame_wire_bytes\n                  << " idr=" << (packet->is_idr() ? 1 : 0);\n            if (decoder_nudge) {\n',
++     '                  << " bytes=" << trace_frame_bytes\n                  << " packets=" << ratecontrol_frame_packets_sent\n                  << " idr=" << (packet->is_idr() ? 1 : 0);\n            if (decoder_nudge) {\n'),
++]
+diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+index 7857007..855e986 100644
+--- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+@@ -72,6 +72,7 @@ VIDEO_0176 = N6_LINES["VIDEO_0176"]  # 0176's lines in the encoders' loops (the
+ RTSP_0176_REPLACED = N6_LINES["RTSP_0176_REPLACED"]  # 0176's one changed line in the ANNOUNCE's N6 block (its log line)
+ RELEASE_38_0153 = N6_LINES["RELEASE_38_0153"]
+ REPLACED_0251 = N6_LINES["REPLACED_0251"]  # 0251 (not N6): its changed chunks, put back before the pins
++REPLACED_0255 = N6_LINES["REPLACED_0255"]  # 0255 (not N6): its changed chunks, put back before the pins
+ # 0190 (not N6): its inserted lines in the pinned functions it edits, taken out before N6's rules
+ LINES_0190 = N6_LINES["LINES_0190"]
+ LINES_0190_UNCOMMENTED = N6_LINES["LINES_0190_UNCOMMENTED"]
+@@ -238,6 +239,10 @@ stream = read("src/stream.cpp")
+ for _new, _old in REPLACED_0251:
+     check(stream.count(_new) == 1, f"stream.cpp: 0251's chunk is there once ({stream.count(_new)}): {_new.strip().splitlines()[0][:80]}")
+     stream = stream.replace(_new, _old, 1)
++# 0255 (not N6): a nudge's unpadded data packet and the trace's wire_bytes=, put back to release 84's text
++for _new, _old in REPLACED_0255:
++    check(stream.count(_new) == 1, f"stream.cpp: 0255's chunk is there once ({stream.count(_new)}): {_new.strip().splitlines()[0][:80]}")
++    stream = stream.replace(_new, _old, 1)
+ ALLOC = """      // Pyrovision (N6, pyrovision_link_rate_session.h): what the ANNOUNCE decided, and where the
+       // encoder publishes its rate control as it opens; nothing for a Pyrovision client or PyroWave
+       session->link_rate.announce = config.pyrovision_link_rate;
+diff --git a/tests/unit/test_stream.cpp b/tests/unit/test_stream.cpp
+index 12950b5..798a208 100644
+--- a/tests/unit/test_stream.cpp
++++ b/tests/unit/test_stream.cpp
+@@ -507,6 +507,24 @@ TEST(ConcatAndInsertTests, ConcatSmallStrideTest) {
+   ASSERT_EQ(res, expected);
+ }
+ 
++TEST(VideoShardWireBytes, OnlyANudgesLastDataPacketIsShort) {
++  constexpr std::size_t block = 1408;
++  // A nudge: one data packet of 53 bytes (header and frame), two parity packets
++  EXPECT_EQ(stream::video_shard_wire_bytes(true, 0, 1, 53, block), 53u);
++  EXPECT_EQ(stream::video_shard_wire_bytes(true, 1, 1, 53, block), block);
++  EXPECT_EQ(stream::video_shard_wire_bytes(true, 2, 1, 53, block), block);
++  // A real frame of the same size is padded as before
++  EXPECT_EQ(stream::video_shard_wire_bytes(false, 0, 1, 53, block), block);
++  // A nudge of two packets: the first is full, the last carries the rest
++  EXPECT_EQ(stream::video_shard_wire_bytes(true, 0, 2, block + 10, block), block);
++  EXPECT_EQ(stream::video_shard_wire_bytes(true, 1, 2, block + 10, block), 10u);
++  // Exactly full, empty or inconsistent: the full size
++  EXPECT_EQ(stream::video_shard_wire_bytes(true, 0, 1, block, block), block);
++  EXPECT_EQ(stream::video_shard_wire_bytes(true, 0, 1, 0, block), block);
++  EXPECT_EQ(stream::video_shard_wire_bytes(true, 0, 0, 53, block), block);
++  EXPECT_EQ(stream::video_shard_wire_bytes(true, 1, 2, block, block), block);
++}
++
+ TEST(ControlPacketParsing, RejectsRuntPacketsBeforeReadingType) {
+   EXPECT_FALSE(stream::decode_control_packet({}));
+ 
+-- 
+2.56.1
+

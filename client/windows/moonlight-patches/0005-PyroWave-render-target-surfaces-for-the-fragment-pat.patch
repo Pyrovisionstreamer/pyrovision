@@ -1,0 +1,522 @@
+From 70a3c40826c60036cc1d451b4bf987accfefd83e Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 04 Nov 2026 12:57:09 +0000
+Subject: [PATCH 5/5] PyroWave: render-target surfaces for the fragment path;
+ log failures
+
+On Qualcomm (and Arm Mali) drivers PyroWave decodes with its fragment path
+(Decoder::device_prefers_fragment_path), which wraps the output planes with
+COLOR_ATTACHMENT usage and renders into them. On Windows the planes were D3D11
+SRV|UAV textures imported as STORAGE|SAMPLED Vulkan images, and the interop check
+queried only STORAGE|SAMPLED: invalid usage that nothing had run before, since
+PyroWave on Windows was x64-only (NVIDIA/AMD/Intel take the compute path).
+
+- D3D11PyroWaveSurfaces decides from the adapter's PCI vendor (Qualcomm 0x5143,
+  Arm 0x13B5) whether the planes are also D3D11_BIND_RENDER_TARGET, because the
+  renderer creates them before the decoder's device exists. Every other vendor
+  gets exactly the flags it had.
+- The decoder takes the fragment path only when the driver prefers it and the
+  surfaces are render targets; then it imports the planes with COLOR_ATTACHMENT
+  as well and checks interop for that usage
+  (pyrowave_device_confirm_d3d11_interop_support_for_usage; vendored as
+  pyrowave/patches/0014-d3d11-interop-usage.patch). The calibrator's adapter
+  check uses the same usage; its FormatTester goes through the same pool and
+  decoder.
+- PV_PYROWAVE_FORCE_COMPUTE=1 takes the compute path (storage images) on
+  Qualcomm too, to compare the two.
+- Logs: the surfaces' usage and why, the decode path and why, and the Vulkan
+  device and driver before the interop check, so a rejection names them; the
+  calibrator logs each adapter it skips with the device, driver and reasons.
+---
+ .../video/ffmpeg-renderers/d3d11pyrowave.cpp  | 43 ++++++++-
+ .../video/ffmpeg-renderers/d3d11pyrowave.h    |  8 ++
+ .../video/pyrowave/pyrowavecalibrator.cpp     | 26 +++++-
+ .../video/pyrowave/pyrowavedecoder.cpp        | 62 ++++++++++---
+ .../video/pyrowave/pyrowavesurfaces.h         | 14 +++
+ pyrowave/VENDOR.txt                           |  3 +
+ .../patches/0014-d3d11-interop-usage.patch    | 92 +++++++++++++++++++
+ pyrowave/pyrowave/pyrowave.h                  |  6 ++
+ pyrowave/pyrowave/pyrowave_c.cpp              | 11 ++-
+ pyrowave/pyrowave/pyrowave_d3d11_interop.hpp  | 13 ++-
+ pyrowave/vendor-pyrowave.ps1                  |  3 +
+ 11 files changed, 259 insertions(+), 22 deletions(-)
+ create mode 100644 pyrowave/patches/0014-d3d11-interop-usage.patch
+
+diff --git a/app/streaming/video/ffmpeg-renderers/d3d11pyrowave.cpp b/app/streaming/video/ffmpeg-renderers/d3d11pyrowave.cpp
+index ffc63c1a..b153a227 100644
+--- a/app/streaming/video/ffmpeg-renderers/d3d11pyrowave.cpp
++++ b/app/streaming/video/ffmpeg-renderers/d3d11pyrowave.cpp
+@@ -6,6 +6,23 @@
+ 
+ using Microsoft::WRL::ComPtr;
+ 
++bool D3D11PyroWaveSurfaces::renderTargetsFor(UINT vendorId, const char** why)
++{
++    // The PCI vendors whose Vulkan drivers PyroWave sends down its fragment path
++    // (Decoder::device_prefers_fragment_path: Qualcomm proprietary, Arm Mali).
++    const bool fragmentDriver = vendorId == 0x5143 /* Qualcomm */ || vendorId == 0x13B5 /* Arm */;
++    if (!fragmentDriver) {
++        *why = "this GPU's driver decodes with compute";
++        return false;
++    }
++    if (pyroWaveForceCompute()) {
++        *why = "PV_PYROWAVE_FORCE_COMPUTE=1";
++        return false;
++    }
++    *why = "this GPU's driver decodes with the fragment path";
++    return true;
++}
++
+ bool D3D11PyroWaveSurfaces::initialize(ID3D11Device5* device, const LUID& adapterLuid,
+                                        int width, int height, bool chroma444, bool tenBit)
+ {
+@@ -14,6 +31,26 @@ bool D3D11PyroWaveSurfaces::initialize(ID3D11Device5* device, const LUID& adapte
+     m_AdapterLuid = adapterLuid;
+     m_PlaneFormat = tenBit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+ 
++    // The surfaces exist before the decoder picks its path, so decide here from
++    // the adapter's vendor whether they must also be render targets.
++    UINT vendorId = 0;
++    {
++        ComPtr<IDXGIDevice> dxgiDevice;
++        ComPtr<IDXGIAdapter> adapter;
++        DXGI_ADAPTER_DESC adapterDesc = {};
++        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgiDevice))) &&
++                SUCCEEDED(dxgiDevice->GetAdapter(&adapter)) &&
++                SUCCEEDED(adapter->GetDesc(&adapterDesc))) {
++            vendorId = adapterDesc.VendorId;
++        }
++    }
++    const char* why = nullptr;
++    m_RenderTargets = renderTargetsFor(vendorId, &why);
++    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                "PyroWave surfaces: %s (adapter vendor %04x: %s)",
++                m_RenderTargets ? "storage + render target" : "storage",
++                vendorId, why);
++
+     const UINT chromaWidth = chroma444 ? width : (width + 1) / 2;
+     const UINT chromaHeight = chroma444 ? height : (height + 1) / 2;
+ 
+@@ -28,8 +65,10 @@ bool D3D11PyroWaveSurfaces::initialize(ID3D11Device5* device, const LUID& adapte
+             desc.Format = m_PlaneFormat;
+             desc.SampleDesc.Count = 1;
+             desc.Usage = D3D11_USAGE_DEFAULT;
+-            // Vulkan writes the planes as storage images, which needs UAV support
+-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
++            // Vulkan writes the planes as storage images, which needs UAV support;
++            // the fragment path renders into them as colour attachments.
++            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS |
++                             (m_RenderTargets ? D3D11_BIND_RENDER_TARGET : 0);
+             desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+ 
+             hr = device->CreateTexture2D(&desc, nullptr, &surface.planes[plane]);
+diff --git a/app/streaming/video/ffmpeg-renderers/d3d11pyrowave.h b/app/streaming/video/ffmpeg-renderers/d3d11pyrowave.h
+index 93616a69..e38ec9cb 100644
+--- a/app/streaming/video/ffmpeg-renderers/d3d11pyrowave.h
++++ b/app/streaming/video/ffmpeg-renderers/d3d11pyrowave.h
+@@ -32,6 +32,13 @@ public:
+     bool exportPyroWaveSurface(int index, PyroWaveSharedPlane planes[3]) override;
+     uintptr_t exportPyroWaveDecodeFence() override;
+     uintptr_t exportPyroWaveReleaseFence() override;
++    bool pyroWaveRenderTargets() const override { return m_RenderTargets; }
++
++    // Whether surfaces on an adapter of this PCI vendor are also made render
++    // targets: Qualcomm (and Arm Mali) Vulkan drivers take PyroWave's fragment
++    // decode path, which renders into the planes. Every other vendor decodes with
++    // compute into storage images and gets no new flags. `why` gets the reason.
++    static bool renderTargetsFor(UINT vendorId, const char** why);
+ 
+     // Queues a GPU wait for the frame's decode on the render context.
+     bool waitForDecode(ID3D11DeviceContext4* context, const PyroWaveFrameRef* ref);
+@@ -55,6 +62,7 @@ private:
+ 
+     LUID m_AdapterLuid = {};
+     DXGI_FORMAT m_PlaneFormat = DXGI_FORMAT_R8_UNORM;
++    bool m_RenderTargets = false;
+     std::vector<Surface> m_Surfaces;
+     Microsoft::WRL::ComPtr<ID3D11Fence> m_DecodeFence;
+     Microsoft::WRL::ComPtr<ID3D11Fence> m_ReleaseFence;
+diff --git a/app/streaming/video/pyrowave/pyrowavecalibrator.cpp b/app/streaming/video/pyrowave/pyrowavecalibrator.cpp
+index 5c5300e8..479200d5 100644
+--- a/app/streaming/video/pyrowave/pyrowavecalibrator.cpp
++++ b/app/streaming/video/pyrowave/pyrowavecalibrator.cpp
+@@ -257,9 +257,31 @@ struct Renderer {
+                 &decodeDevice) == PYROWAVE_SUCCESS;
+             // Adapter selection accepts a usable plane family. Each SDR/HDR
+             // FormatTester then validates its actual format in Decoder::initialize.
++            // Check the usage the decoder will import with: the fragment path also
++            // renders into the planes (see D3D11PyroWaveSurfaces::renderTargetsFor).
++            const char* pathWhy = nullptr;
++            const bool fragment = compatible &&
++                pyrowave_decoder_device_prefers_fragment_path(decodeDevice) &&
++                D3D11PyroWaveSurfaces::renderTargetsFor(description.VendorId, &pathWhy);
++            const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
++                (fragment ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
++            const char* r8Failure = nullptr;
++            const char* r16Failure = nullptr;
+             const bool interop = compatible &&
+-                (pyrowave_device_confirm_d3d11_interop_support(decodeDevice, VK_FORMAT_R8_UNORM, nullptr) ||
+-                 pyrowave_device_confirm_d3d11_interop_support(decodeDevice, VK_FORMAT_R16_UNORM, nullptr));
++                (pyrowave_device_confirm_d3d11_interop_support_for_usage(decodeDevice, VK_FORMAT_R8_UNORM, usage, &r8Failure) ||
++                 pyrowave_device_confirm_d3d11_interop_support_for_usage(decodeDevice, VK_FORMAT_R16_UNORM, usage, &r16Failure));
++            if (!interop) {
++                // Once per adapter tried: which device and driver, and why
++                pyrowave_device_info info = {};
++                if (decodeDevice) pyrowave_device_get_info(decodeDevice, &info);
++                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
++                            "PyroWave calibration: adapter %04x:%04x skipped: %s%s%s (Vulkan device %s, driver %s %s, version 0x%08x)",
++                            description.VendorId, description.DeviceId,
++                            !compatible ? "no Vulkan device" : (r8Failure ? r8Failure : "R8 rejected"),
++                            compatible ? "; " : "",
++                            compatible ? (r16Failure ? r16Failure : "R16 rejected") : "",
++                            info.device_name, info.driver_name, info.driver_info, info.driver_version);
++            }
+             if (decodeDevice) pyrowave_device_destroy(decodeDevice);
+             if (!interop) {
+                 device.Reset();
+diff --git a/app/streaming/video/pyrowave/pyrowavedecoder.cpp b/app/streaming/video/pyrowave/pyrowavedecoder.cpp
+index 27a43e46..f0eba496 100644
+--- a/app/streaming/video/pyrowave/pyrowavedecoder.cpp
++++ b/app/streaming/video/pyrowave/pyrowavedecoder.cpp
+@@ -19,6 +19,18 @@ namespace {
+ 
+ constexpr unsigned kFrameContexts = 4;
+ 
++// Which of several Vulkan drivers for the adapter decodes (e.g. Qualcomm's own
++// or Microsoft's Dozen on Snapdragon); logged once per decoder initialisation.
++void logPyroWaveDevice(pyrowave_device device)
++{
++    pyrowave_device_info info = {};
++    pyrowave_device_get_info(device, &info);
++    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                "PyroWave Vulkan device: %s (%04x:%04x), driver %s %s (id %u, version 0x%08x)",
++                info.device_name, info.vendor_id, info.device_id,
++                info.driver_name, info.driver_info, info.driver_id, info.driver_version);
++}
++
+ class DecodePhaseTimer {
+ public:
+     explicit DecodePhaseTimer(PyroWaveDecoder::DecodeDiagnostics* diagnostics)
+@@ -144,6 +156,8 @@ struct PyroWaveDecoder::Impl {
+     };
+     std::vector<Surface> surfaces;
+     std::shared_ptr<SurfaceFreeList> freeList = std::make_shared<SurfaceFreeList>();
++    // The fragment decode path renders into the planes (COLOR_ATTACHMENT import)
++    bool fragmentPath = false;
+ #else
+     IPyroWaveVulkanPool* vulkanPool = nullptr;
+ #endif
+@@ -238,7 +252,8 @@ struct PyroWaveDecoder::Impl {
+             imageInfo.arrayLayers = 1;
+             imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+             imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+-            imageInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++            imageInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
++                              (fragmentPath ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
+             imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+             imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+ 
+@@ -345,10 +360,34 @@ bool PyroWaveDecoder::initialize(const Config& config, IPyroWaveSurfacePool* poo
+                      resultString(result));
+         return false;
+     }
++    // Before the checks below, so a rejection names the device and driver too
++    logPyroWaveDevice(impl->device);
++
++    // The fragment path renders into the planes, so it needs surfaces the renderer
++    // made as render targets (d3d11pyrowave.cpp decides from the adapter vendor).
++    const char* pathReason;
++    if (!pyrowave_decoder_device_prefers_fragment_path(impl->device)) {
++        pathReason = "the driver prefers compute";
++    }
++    else if (pyroWaveForceCompute()) {
++        pathReason = "PV_PYROWAVE_FORCE_COMPUTE=1";
++    }
++    else if (!pool->pyroWaveRenderTargets()) {
++        pathReason = "the driver prefers fragment, but the surfaces aren't render targets";
++    }
++    else {
++        impl->fragmentPath = true;
++        pathReason = "the driver prefers fragment";
++    }
++    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PyroWave decode path: %s (%s)",
++                impl->fragmentPath ? "fragment" : "compute", pathReason);
+ 
+     const char* interopFailure = nullptr;
+-    if (!pyrowave_device_confirm_d3d11_interop_support(impl->device,
+-            config.tenBit ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM, &interopFailure)) {
++    if (!pyrowave_device_confirm_d3d11_interop_support_for_usage(impl->device,
++            config.tenBit ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM,
++            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
++                (impl->fragmentPath ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0),
++            &interopFailure)) {
+         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                      "PyroWave: D3D11 interoperability rejected: %s", interopFailure);
+         return false;
+@@ -407,18 +446,15 @@ bool PyroWaveDecoder::initialize(const Config& config, IPyroWaveSurfacePool* poo
+     decoderInfo.width = config.width;
+     decoderInfo.height = config.height;
+     decoderInfo.chroma = config.chroma444 ? PYROWAVE_CHROMA_SUBSAMPLING_444 : PYROWAVE_CHROMA_SUBSAMPLING_420;
++#ifdef _WIN32
++    // Chosen above, with the surfaces' usage
++    decoderInfo.fragment_path = impl->fragmentPath;
++#else
+     decoderInfo.fragment_path = pyrowave_decoder_device_prefers_fragment_path(impl->device);
+-
+-    // Which of several Vulkan drivers for the adapter decodes (e.g. Qualcomm's own
+-    // or Microsoft's Dozen on Snapdragon), and how
+-    pyrowave_device_info usedDevice = {};
+-    pyrowave_device_get_info(impl->device, &usedDevice);
+-    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+-                "PyroWave Vulkan device: %s (%04x:%04x), driver %s %s (id %u, version 0x%08x), %s decode path",
+-                usedDevice.device_name, usedDevice.vendor_id, usedDevice.device_id,
+-                usedDevice.driver_name, usedDevice.driver_info,
+-                usedDevice.driver_id, usedDevice.driver_version,
++    logPyroWaveDevice(impl->device);
++    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PyroWave decode path: %s",
+                 decoderInfo.fragment_path ? "fragment" : "compute");
++#endif
+ 
+     // Keep PyroWave's default graphics queue. A separate compute queue still
+     // competes for shader cores with the compositor after our Present returns.
+diff --git a/app/streaming/video/pyrowave/pyrowavesurfaces.h b/app/streaming/video/pyrowave/pyrowavesurfaces.h
+index 8365325f..7e61edff 100644
+--- a/app/streaming/video/pyrowave/pyrowavesurfaces.h
++++ b/app/streaming/video/pyrowave/pyrowavesurfaces.h
+@@ -10,6 +10,8 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
+ 
+ extern "C" {
+ #include <libavutil/frame.h>
+@@ -45,8 +47,20 @@ public:
+     // decode fence; the renderer signals the release fence.
+     virtual uintptr_t exportPyroWaveDecodeFence() = 0;
+     virtual uintptr_t exportPyroWaveReleaseFence() = 0;
++
++    // The surfaces are also render targets (D3D11 RENDER_TARGET), which the
++    // fragment decode path needs. Only made where a driver may take that path.
++    virtual bool pyroWaveRenderTargets() const { return false; }
+ };
+ 
++// PV_PYROWAVE_FORCE_COMPUTE=1: decode with the compute path even where the
++// driver prefers the fragment path (Qualcomm), to compare the two.
++inline bool pyroWaveForceCompute()
++{
++    const char* value = std::getenv("PV_PYROWAVE_FORCE_COMPUTE");
++    return value != nullptr && std::strcmp(value, "1") == 0;
++}
++
+ // Owned by each PyroWave AVFrame through frame->buf[0]. Freeing the last
+ // reference returns the surface to the decoder with the release fence value
+ // that makes it safe to overwrite.
+diff --git a/pyrowave/VENDOR.txt b/pyrowave/VENDOR.txt
+index 761afa52..39ac3dea 100644
+--- a/pyrowave/VENDOR.txt
++++ b/pyrowave/VENDOR.txt
+@@ -27,3 +27,6 @@ ARM64, which defines neither __ARM_NEON nor __aarch64__ (simd_headers.hpp only).
+ Local patch 0013-prefer-vendor-driver-device-info.patch makes device selection by
+ LUID try Qualcomm's own driver first and Microsoft's Dozen last (both expose the
+ same Snapdragon adapter), and adds pyrowave_device_get_info for logging.
++
++Local patch 0014-d3d11-interop-usage.patch lets the D3D11 interop check query the
++usage the planes are imported with (COLOR_ATTACHMENT for the fragment path).
+diff --git a/pyrowave/patches/0014-d3d11-interop-usage.patch b/pyrowave/patches/0014-d3d11-interop-usage.patch
+new file mode 100644
+index 00000000..248da2fa
+--- /dev/null
++++ b/pyrowave/patches/0014-d3d11-interop-usage.patch
+@@ -0,0 +1,92 @@
++From: Pyrovision
++Subject: [PATCH] D3D11 interop check for the import usage
++
++The fragment decode path renders into the decoder's output planes, so on Windows
++they are imported with COLOR_ATTACHMENT as well as STORAGE | SAMPLED. The interop
++check queried only STORAGE | SAMPLED and so passed without covering that.
++checkD3D11Interop takes the usage (default unchanged), and
++pyrowave_device_confirm_d3d11_interop_support_for_usage checks it.
++
++New code (c) 2026 Pyrovision Inc., MIT.
++
++diff --git a/pyrowave.h b/pyrowave.h
++index 693b523d..ad7476ea 100644
++--- a/pyrowave.h
+++++ b/pyrowave.h
++@@ -212,6 +212,12 @@ pyrowave_device_confirm_interop_support(pyrowave_device device);
++ PYROWAVE_PUBLIC_API bool
++ pyrowave_device_confirm_d3d11_interop_support(pyrowave_device device, VkFormat format, const char **reason);
++ 
+++// The same for planes imported with `usage` (the call above checks STORAGE | SAMPLED): the
+++// fragment decode path also needs COLOR_ATTACHMENT, as it renders into the planes.
+++PYROWAVE_PUBLIC_API bool
+++pyrowave_device_confirm_d3d11_interop_support_for_usage(pyrowave_device device, VkFormat format,
+++                                                        VkImageUsageFlags usage, const char **reason);
+++
++ // The physical device and driver the device was created on, for logging.
++ typedef struct pyrowave_device_info
++ {
++diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
++index 262ca155..7711c3f7 100644
++--- a/pyrowave_c.cpp
+++++ b/pyrowave_c.cpp
++@@ -452,6 +452,13 @@ static bool pyrowave_device_confirm_external_memory_support(pyrowave_device devi
++ }
++ 
++ bool pyrowave_device_confirm_d3d11_interop_support(pyrowave_device device, VkFormat format, const char **reason)
+++{
+++    return pyrowave_device_confirm_d3d11_interop_support_for_usage(
+++        device, format, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, reason);
+++}
+++
+++bool pyrowave_device_confirm_d3d11_interop_support_for_usage(pyrowave_device device, VkFormat format,
+++                                                             VkImageUsageFlags usage, const char **reason)
++ {
++     const char *failure = "D3D11 interop requires Windows";
++ #ifdef _WIN32
++@@ -467,9 +474,9 @@ bool pyrowave_device_confirm_d3d11_interop_support(pyrowave_device device, VkFor
++         },
++         [&](const VkPhysicalDeviceExternalSemaphoreInfo *info, VkExternalSemaphoreProperties *properties) {
++             vkGetPhysicalDeviceExternalSemaphoreProperties(device->device.get_physical_device(), info, properties);
++-        });
+++        }, usage);
++ #else
++-    (void)device; (void)format;
+++    (void)device; (void)format; (void)usage;
++ #endif
++     if (reason) *reason = failure;
++     return failure == nullptr;
++diff --git a/pyrowave_d3d11_interop.hpp b/pyrowave_d3d11_interop.hpp
++index f9750ed4..62139e88 100644
++--- a/pyrowave_d3d11_interop.hpp
+++++ b/pyrowave_d3d11_interop.hpp
++@@ -5,7 +5,10 @@
++ namespace PyroWave {
++ template<class ImageQuery, class SemaphoreQuery>
++ const char* checkD3D11Interop(VkFormat format, bool externalAvailable,
++-                            ImageQuery imageQuery, SemaphoreQuery semaphoreQuery)
+++                            ImageQuery imageQuery, SemaphoreQuery semaphoreQuery,
+++                            // The usage the planes are imported with: the fragment
+++                            // decode path also renders into them (COLOR_ATTACHMENT).
+++                            VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
++ {
++     if (format != VK_FORMAT_R8_UNORM && format != VK_FORMAT_R16_UNORM)
++         return "invalid D3D11 plane format";
++@@ -17,11 +20,15 @@ const char* checkD3D11Interop(VkFormat format, bool externalAvailable,
++         VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
++     VkImageFormatProperties2 properties = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &imported};
++     if (!imageQuery(format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
++-                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
++-                    0, &external, &properties) ||
+++                    usage, 0, &external, &properties) ||
++         !(imported.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT))
+++    {
+++        if (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+++            return format == VK_FORMAT_R8_UNORM ? "R8 D3D11 NT texture import as a render target unavailable" :
+++                                                 "R16 D3D11 NT texture import as a render target unavailable";
++         return format == VK_FORMAT_R8_UNORM ? "R8 D3D11 NT texture import unavailable" :
++                                              "R16 D3D11 NT texture import unavailable";
+++    }
++     // D3D11 shared fences use D3D12_FENCE timeline handles. The legacy query
++     // intentionally has no semaphore-type pNext, matching the actual import.
++     VkPhysicalDeviceExternalSemaphoreInfo fence = {
+diff --git a/pyrowave/pyrowave/pyrowave.h b/pyrowave/pyrowave/pyrowave.h
+index 693b523d..ad7476ea 100644
+--- a/pyrowave/pyrowave/pyrowave.h
++++ b/pyrowave/pyrowave/pyrowave.h
+@@ -212,6 +212,12 @@ pyrowave_device_confirm_interop_support(pyrowave_device device);
+ PYROWAVE_PUBLIC_API bool
+ pyrowave_device_confirm_d3d11_interop_support(pyrowave_device device, VkFormat format, const char **reason);
+ 
++// The same for planes imported with `usage` (the call above checks STORAGE | SAMPLED): the
++// fragment decode path also needs COLOR_ATTACHMENT, as it renders into the planes.
++PYROWAVE_PUBLIC_API bool
++pyrowave_device_confirm_d3d11_interop_support_for_usage(pyrowave_device device, VkFormat format,
++                                                        VkImageUsageFlags usage, const char **reason);
++
+ // The physical device and driver the device was created on, for logging.
+ typedef struct pyrowave_device_info
+ {
+diff --git a/pyrowave/pyrowave/pyrowave_c.cpp b/pyrowave/pyrowave/pyrowave_c.cpp
+index 262ca155..7711c3f7 100644
+--- a/pyrowave/pyrowave/pyrowave_c.cpp
++++ b/pyrowave/pyrowave/pyrowave_c.cpp
+@@ -452,6 +452,13 @@ static bool pyrowave_device_confirm_external_memory_support(pyrowave_device devi
+ }
+ 
+ bool pyrowave_device_confirm_d3d11_interop_support(pyrowave_device device, VkFormat format, const char **reason)
++{
++    return pyrowave_device_confirm_d3d11_interop_support_for_usage(
++        device, format, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, reason);
++}
++
++bool pyrowave_device_confirm_d3d11_interop_support_for_usage(pyrowave_device device, VkFormat format,
++                                                             VkImageUsageFlags usage, const char **reason)
+ {
+     const char *failure = "D3D11 interop requires Windows";
+ #ifdef _WIN32
+@@ -467,9 +474,9 @@ bool pyrowave_device_confirm_d3d11_interop_support(pyrowave_device device, VkFor
+         },
+         [&](const VkPhysicalDeviceExternalSemaphoreInfo *info, VkExternalSemaphoreProperties *properties) {
+             vkGetPhysicalDeviceExternalSemaphoreProperties(device->device.get_physical_device(), info, properties);
+-        });
++        }, usage);
+ #else
+-    (void)device; (void)format;
++    (void)device; (void)format; (void)usage;
+ #endif
+     if (reason) *reason = failure;
+     return failure == nullptr;
+diff --git a/pyrowave/pyrowave/pyrowave_d3d11_interop.hpp b/pyrowave/pyrowave/pyrowave_d3d11_interop.hpp
+index f9750ed4..62139e88 100644
+--- a/pyrowave/pyrowave/pyrowave_d3d11_interop.hpp
++++ b/pyrowave/pyrowave/pyrowave_d3d11_interop.hpp
+@@ -5,7 +5,10 @@
+ namespace PyroWave {
+ template<class ImageQuery, class SemaphoreQuery>
+ const char* checkD3D11Interop(VkFormat format, bool externalAvailable,
+-                            ImageQuery imageQuery, SemaphoreQuery semaphoreQuery)
++                            ImageQuery imageQuery, SemaphoreQuery semaphoreQuery,
++                            // The usage the planes are imported with: the fragment
++                            // decode path also renders into them (COLOR_ATTACHMENT).
++                            VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+ {
+     if (format != VK_FORMAT_R8_UNORM && format != VK_FORMAT_R16_UNORM)
+         return "invalid D3D11 plane format";
+@@ -17,11 +20,15 @@ const char* checkD3D11Interop(VkFormat format, bool externalAvailable,
+         VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+     VkImageFormatProperties2 properties = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &imported};
+     if (!imageQuery(format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+-                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+-                    0, &external, &properties) ||
++                    usage, 0, &external, &properties) ||
+         !(imported.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT))
++    {
++        if (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
++            return format == VK_FORMAT_R8_UNORM ? "R8 D3D11 NT texture import as a render target unavailable" :
++                                                 "R16 D3D11 NT texture import as a render target unavailable";
+         return format == VK_FORMAT_R8_UNORM ? "R8 D3D11 NT texture import unavailable" :
+                                              "R16 D3D11 NT texture import unavailable";
++    }
+     // D3D11 shared fences use D3D12_FENCE timeline handles. The legacy query
+     // intentionally has no semaphore-type pNext, matching the actual import.
+     VkPhysicalDeviceExternalSemaphoreInfo fence = {
+diff --git a/pyrowave/vendor-pyrowave.ps1 b/pyrowave/vendor-pyrowave.ps1
+index 6eb9886b..85012e1f 100644
+--- a/pyrowave/vendor-pyrowave.ps1
++++ b/pyrowave/vendor-pyrowave.ps1
+@@ -149,6 +149,9 @@ ARM64, which defines neither __ARM_NEON nor __aarch64__ (simd_headers.hpp only).
+ Local patch 0013-prefer-vendor-driver-device-info.patch makes device selection by
+ LUID try Qualcomm's own driver first and Microsoft's Dozen last (both expose the
+ same Snapdragon adapter), and adds pyrowave_device_get_info for logging.
++
++Local patch 0014-d3d11-interop-usage.patch lets the D3D11 interop check query the
++usage the planes are imported with (COLOR_ATTACHMENT for the fragment path).
+ "@ | Set-Content -Encoding utf8 (Join-Path (Split-Path $Destination) "VENDOR.txt")
+ 
+ Write-Host "PyroWave vendored into $Destination"
+-- 
+2.56.0.windows.4
+

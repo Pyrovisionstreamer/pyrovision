@@ -1,0 +1,294 @@
+From df72416dda61fe1024b12c1c36fd50ad7d3a4a80 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:33:02 +0000
+Subject: [PATCH 202/203] kmsgrab: walk the cards by number, the boot display's
+ first for an empty output
+
+The KMS capture walked /dev/dri in readdir order, both when it lists monitors
+(kms_display_names) and when it starts (display_t::init), so with two GPUs
+"monitor 0" (an empty output_name) and the numeric aliases could name a
+different card from one boot to the next. Both walks now take the cards by
+number (render_device.h kms_cards: card2 before card10; only cardN names),
+and an empty output_name puts the boot display's card (device/boot_vga) first,
+so monitor 0 is on the boot display when it has an active plane. A named
+output is unchanged (matched by its card). An explicit "0" keeps number order,
+so it can differ from an empty name on a PC whose boot display isn't card 0's
+GPU.
+
+Test: test_render_device KmsCardsSortByNumberAndPreferTheBootDisplay.
+
+---
+ src/platform/linux/kmsgrab.cpp                | 36 +++++-----
+ src/platform/linux/kmsgrab_selection.h        | 31 +++++++++
+ src/platform/linux/render_device.h            | 36 ++++++++++
+ .../platform/linux/test_render_device.cpp     | 67 +++++++++++++++++++
+ 4 files changed, 153 insertions(+), 17 deletions(-)
+
+diff --git a/src/platform/linux/kmsgrab.cpp b/src/platform/linux/kmsgrab.cpp
+index 8e5b14e..dacf1ed 100644
+--- a/src/platform/linux/kmsgrab.cpp
++++ b/src/platform/linux/kmsgrab.cpp
+@@ -30,6 +30,7 @@
+ #include "kmsgrab_framebuffer.h"
+ #include "kmsgrab_pacing.h"
+ #include "kmsgrab_selection.h"
++#include "render_device.h"
+ #include "scoped_capability.h"
+ #include "src/config.h"
+ #include "src/drm_timing_trace.h"
+@@ -819,20 +820,18 @@ namespace platf {
+ 
+         std::uint32_t monitor = 0;
+ 
+-        fs::path card_dir {"/dev/dri"sv};
+-        for (auto &entry : fs::directory_iterator {card_dir}) {
+-          auto file = entry.path().filename();
++        // Pyrovision 0202: cards by number, the boot display's first for an empty name
++        // (kms_display_names walks the same order, so numeric aliases count the same monitors)
++        for (const auto &card_path : platf::drm_topology::kms_cards(display_name.empty())) {
++          auto file = card_path.filename();
+ 
+           auto filestring = file.generic_string();
+-          if (filestring.size() < 4 || std::string_view {filestring}.substr(0, 4) != "card"sv) {
+-            continue;
+-          }
+           if (selected_monitor && selected_monitor->card_path != filestring) {
+             continue;
+           }
+ 
+           kms::card_t card;
+-          if (card.init(entry.path().c_str())) {
++          if (card.init(card_path.c_str())) {
+             continue;
+           }
+ 
+@@ -906,7 +905,7 @@ namespace platf {
+ 
+             // Only an actual capture needs the renderer. Output discovery and
+             // resume readiness must not open a second GPU as a side effect.
+-            if (card.init_renderer(entry.path().c_str())) {
++            if (card.init_renderer(card_path.c_str())) {
+               return -1;
+             }
+ 
+@@ -920,7 +919,7 @@ namespace platf {
+             if (pos == std::end(card_descriptors)) {
+               // This code path shouldn't happen, but it's there just in case.
+               // card_descriptors is part of the guesswork after all.
+-              BOOST_LOG(error) << "Couldn't find ["sv << entry.path() << "]: This shouldn't have happened :/"sv;
++              BOOST_LOG(error) << "Couldn't find ["sv << card_path << "]: This shouldn't have happened :/"sv;
+               return -1;
+             }
+ 
+@@ -2561,17 +2560,15 @@ namespace platf {
+ 
+     std::vector<kms::card_descriptor_t> cds;
+ 
+-    fs::path card_dir {"/dev/dri"sv};
+-    for (auto &entry : fs::directory_iterator {card_dir}) {
+-      auto file = entry.path().filename();
++    // Pyrovision 0202: cards by number, as display_t::init walks them for a named or numbered output
++    // (an empty name walks the boot display's card first: see boot_display_first below)
++    for (const auto &card_path : platf::drm_topology::kms_cards(false)) {
++      auto file = card_path.filename();
+ 
+       auto filestring = file.generic_string();
+-      if (std::string_view {filestring}.substr(0, 4) != "card"sv) {
+-        continue;
+-      }
+ 
+       kms::card_t card;
+-      if (card.init(entry.path().c_str())) {
++      if (card.init(card_path.c_str())) {
+         continue;
+       }
+ 
+@@ -2707,13 +2704,18 @@ namespace platf {
+     // this name list. Keep an old numeric configuration working without
+     // publishing duplicate numeric entries: move that monitor's stable name to
+     // the default position for this enumeration.
+-    if (const auto numeric_alias = kms::selection::parse_numeric_alias(config::get_active_output_name()); numeric_alias) {
++    const auto active_output_name = config::get_active_output_name();
++    if (const auto numeric_alias = kms::selection::parse_numeric_alias(active_output_name); numeric_alias) {
+       const auto selected = std::ranges::find(named_monitors, *numeric_alias, [](const auto &named_monitor) {
+         return named_monitor.monitor.monitor_index;
+       });
+       if (selected != named_monitors.end()) {
+         std::rotate(named_monitors.begin(), selected, std::next(selected));
+       }
++    } else if (!kms::selection::names_a_monitor(active_output_name, named_monitors)) {
++      // Pyrovision 0202: a session without a matching name streams the first entry; make it the
++      // monitor display_t::init takes for an empty name (the encoder probe's), the boot display's
++      kms::selection::boot_display_first(named_monitors, platf::drm_topology::boot_vga_card());
+     }
+ 
+     std::vector<std::string> display_names;
+diff --git a/src/platform/linux/kmsgrab_selection.h b/src/platform/linux/kmsgrab_selection.h
+index 39700e1..1a3b871 100644
+--- a/src/platform/linux/kmsgrab_selection.h
++++ b/src/platform/linux/kmsgrab_selection.h
+@@ -136,6 +136,37 @@ namespace platf::kms::selection {
+     return named_monitors;
+   }
+ 
++  /**
++   * Pyrovision 0202: put the monitor display_t::init takes for an empty name (the first one on
++   * the boot display's card @p boot_card, cards walked boot display first) at the front of the
++   * list, so a session that streams display_names[0] captures and encodes on the GPU the encoder
++   * probe (which passes an empty name) validated. Monitor numbers (numeric aliases) are kept.
++   * Nothing moves when the boot display's card has no monitor in the list: init then takes the
++   * first card by number, already at the front.
++   */
++  inline void boot_display_first(std::vector<named_monitor_t> &named_monitors, std::string_view boot_card) {
++    if (boot_card.empty()) {
++      return;
++    }
++    const auto boot = std::ranges::find_if(named_monitors, [&](const named_monitor_t &named_monitor) {
++      return named_monitor.monitor.card_path == boot_card;
++    });
++    if (boot != named_monitors.end()) {
++      std::rotate(named_monitors.begin(), boot, std::next(boot));
++    }
++  }
++
++  /// Pyrovision 0202: whether @p output_name names one of @p named_monitors (ASCII case aside, as
++  /// the capture loop compares them); a session whose name matches nothing streams the first
++  inline bool names_a_monitor(std::string_view output_name, std::span<const named_monitor_t> named_monitors) {
++    const auto lower = [](char c) {
++      return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c;
++    };
++    return std::ranges::any_of(named_monitors, [&](const named_monitor_t &named_monitor) {
++      return std::ranges::equal(named_monitor.display_name, output_name, {}, lower, lower);
++    });
++  }
++
+   inline std::optional<monitor_t> resolve_named_monitor(
+     std::string_view display_name,
+     std::span<const named_monitor_t> named_monitors
+diff --git a/src/platform/linux/render_device.h b/src/platform/linux/render_device.h
+index 3eb62fd..1c3e5dd 100644
+--- a/src/platform/linux/render_device.h
++++ b/src/platform/linux/render_device.h
+@@ -399,4 +399,40 @@ namespace platf::drm_topology {
+     const auto scanout = output_render_device(output_name, physical_gpus(roots));
+     return "render " + gpu_identity(render_node, roots) + "|scanout " + gpu_identity(scanout.path, roots);
+   }
++
++  /// Pyrovision 0202: the cards a KMS capture walks (dri/cardN), by number (card2 before card10;
++  /// readdir order before, which can differ between boots). With @p boot_vga_first (an empty
++  /// output_name, "monitor 0") the boot display's card comes first, the others keep their order.
++  inline std::vector<std::filesystem::path> kms_cards(bool boot_vga_first, const roots_t &roots = {}) {
++    namespace fs = std::filesystem;
++    std::error_code ec;
++    std::vector<std::pair<unsigned long, std::string>> cards;
++    for (fs::directory_iterator it(roots.dri, ec), end; !ec && it != end; it.increment(ec)) {
++      auto name = it->path().filename().string();
++      if (numbered_node(name, "card")) {
++        cards.emplace_back(std::stoul(name.substr(4)), std::move(name));
++      }
++    }
++    std::ranges::sort(cards);
++    if (boot_vga_first) {
++      std::ranges::stable_partition(cards, [&](const auto &card) {
++        return first_word(roots.drm_class / card.second / "device/boot_vga") == "1";
++      });
++    }
++    std::vector<fs::path> paths;
++    for (const auto &card : cards) {
++      paths.push_back(roots.dri / card.second);
++    }
++    return paths;
++  }
++
++  /// Pyrovision 0202: the boot display's card ("card2"), empty when no card has boot_vga = 1
++  inline std::string boot_vga_card(const roots_t &roots = {}) {
++    for (const auto &card : kms_cards(false, roots)) {
++      if (first_word(roots.drm_class / card.filename() / "device/boot_vga") == "1") {
++        return card.filename().string();
++      }
++    }
++    return {};
++  }
+ }  // namespace platf::drm_topology
+diff --git a/tests/unit/platform/linux/test_render_device.cpp b/tests/unit/platform/linux/test_render_device.cpp
+index c01ef2c..287179d 100644
+--- a/tests/unit/platform/linux/test_render_device.cpp
++++ b/tests/unit/platform/linux/test_render_device.cpp
+@@ -1,3 +1,4 @@
++#include "src/platform/linux/kmsgrab_selection.h"
+ #include "src/platform/linux/render_device.h"
+ 
+ #include <cstdlib>
+@@ -263,3 +264,69 @@ TEST_F(RenderDevice, ProbeCacheKeyChangesWithTheGpu) {
+   EXPECT_EQ(platf::drm_topology::gpu_identity("AMD Radeon", roots()), "node=AMD Radeon");
+   EXPECT_EQ(platf::drm_topology::gpu_identity("", roots()), "none");
+ }
++
++// Pyrovision 0202: the KMS capture walks the cards by number, the boot display's first for an empty name
++TEST_F(RenderDevice, KmsCardsSortByNumberAndPreferTheBootDisplay) {
++  for (const char *name : {"card10", "card2", "card1"}) {
++    std::ofstream(root / "dri" / name) << "";
++    std::filesystem::create_directories(root / "class" / name / "device");
++  }
++  std::ofstream(root / "dri/card0fake") << "";
++  std::ofstream(root / "class/card2/device/boot_vga") << "1\n";
++  std::ofstream(root / "class/card1/device/boot_vga") << "0\n";
++  const auto names = [&](bool boot_vga_first) {
++    std::vector<std::string> result;
++    for (const auto &path : platf::drm_topology::kms_cards(boot_vga_first, roots())) {
++      EXPECT_EQ(path.parent_path(), root / "dri");
++      result.push_back(path.filename().string());
++    }
++    return result;
++  };
++  EXPECT_EQ(names(false), (std::vector<std::string> {"card1", "card2", "card10"}));
++  EXPECT_EQ(names(true), (std::vector<std::string> {"card2", "card1", "card10"}));
++  // No boot display: number order either way
++  std::filesystem::remove(root / "class/card2/device/boot_vga");
++  EXPECT_EQ(names(true), (std::vector<std::string> {"card1", "card2", "card10"}));
++}
++
++// Pyrovision 0202: with no matching output name, the session streams display_names[0] and the
++// encoder probe passes an empty name to display_t::init: both must capture the same card, or the
++// probe validates the card (AV1) while the session encodes on the iGPU
++TEST_F(RenderDevice, AnEmptyNameListsTheMonitorInitTakesFirst) {
++  // The iGPU is card1 with a monitor on the board's HDMI; the card is card2 and the boot display
++  for (const char *name : {"card1", "card2"}) {
++    std::ofstream(root / "dri" / name) << "";
++    std::filesystem::create_directories(root / "class" / name / "device");
++  }
++  std::ofstream(root / "class/card1/device/boot_vga") << "0\n";
++  std::ofstream(root / "class/card2/device/boot_vga") << "1\n";
++  // kms_display_names numbers the monitors walking the cards by number
++  std::vector<platf::kms::selection::monitor_t> monitors {
++    {"card1", "HDMI-A-1", 10, 0},
++    {"card2", "DP-1", 20, 1},
++    {"card2", "DP-2", 21, 2},
++  };
++  // display_t::init with an empty name takes monitor 0 of the walk kms_cards(true) gives
++  const auto init_card = platf::drm_topology::kms_cards(true, roots()).front().filename().string();
++  ASSERT_EQ(init_card, "card2");
++  auto named = platf::kms::selection::name_monitors(monitors);
++  ASSERT_FALSE(platf::kms::selection::names_a_monitor("", named));
++  platf::kms::selection::boot_display_first(named, platf::drm_topology::boot_vga_card(roots()));
++  EXPECT_EQ(named.front().monitor.card_path, init_card);
++  EXPECT_EQ(named.front().display_name, "DP-1");
++  // The monitor numbers (numeric aliases) are unchanged
++  EXPECT_EQ(named.front().monitor.monitor_index, 1u);
++  EXPECT_EQ(named.size(), 3u);
++  // A configured name that matches (any case) leaves the list to the name lookup; one that
++  // matches nothing streams the first entry, so it gets the same order
++  EXPECT_TRUE(platf::kms::selection::names_a_monitor("hdmi-a-1", named));
++  EXPECT_FALSE(platf::kms::selection::names_a_monitor("DP-3", named));
++  // The boot display's card has no monitor: init falls to card1, already first by number
++  named = platf::kms::selection::name_monitors({monitors.front()});
++  platf::kms::selection::boot_display_first(named, "card2");
++  EXPECT_EQ(named.front().monitor.card_path, "card1");
++  // No boot display at all: number order, as init walks it
++  std::filesystem::remove(root / "class/card2/device/boot_vga");
++  EXPECT_EQ(platf::drm_topology::boot_vga_card(roots()), "");
++  EXPECT_EQ(platf::drm_topology::kms_cards(true, roots()).front().filename(), "card1");
++}
+-- 
+2.56.0
+

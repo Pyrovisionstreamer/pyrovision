@@ -1,0 +1,661 @@
+From 03a2c2217efd20b271fd7c86585c2690ff1bcc00 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 23:48:40 +0000
+Subject: [PATCH] packaging: the SYSTEM scripts' helper precompiled; config\'s
+ lists set by handle, credentials\ first
+
+Second review of the step 4 fixes.
+
+- pyrovision-safe-fs.dll: PyrovisionSafeFs.cs (moved to packaging/windows/
+  safe-fs, so no source is installed) is compiled at build time by
+  build_safe_fs.ps1 (.NET Framework 4.8 csc, cmake target
+  pyrovision_safe_fs, a dependency of package_msi) and installed beside the
+  scripts. The scripts load it by full path ([Reflection.Assembly]::
+  LoadFile); nothing is compiled as SYSTEM in C:\Windows\Temp any more.
+  move-engine-state.ps1 loads it only where it is needed: the rollback of a
+  rename never does.
+- config\'s owners and lists by handle (SafeFs.SecureConfig), no icacls:
+  the tree is looked at first (a link or a file with more than one name
+  refuses it before anything changes); credentials\ is closed (SYSTEM and
+  Administrators) and its entries set before config\ and anything else, so
+  cakey.pem is never readable by Users; each entry is checked again on the
+  handle its owner (Administrators) and list are set on
+  (SetKernelObjectSecurity, no propagation), and a folder's list is set
+  before it is listed. Other entries get the inherited entries written as
+  Windows computes them. icacls config\* /reset /T, which reset
+  credentials\ to config\'s Users read until it was closed again, is gone.
+- The shared Vibepollo cache: an entry's MSI is read only when SYSTEM or
+  Administrators own it, checked by handle and held (read-shared only)
+  while it is read.
+- PlainFilesOnly keeps a file with more than one name; read-only is never
+  cleared on such a file.
+---
+ cmake/packaging/windows.cmake                 |  19 +++
+ .../windows/safe-fs/PyrovisionSafeFs.cs       | 160 +++++++++++++++++-
+ packaging/windows/safe-fs/build_safe_fs.ps1   |  17 ++
+ .../misc/migration/factory-reset-appdata.ps1  |  20 ++-
+ .../misc/migration/move-engine-state.ps1      |  79 ++++-----
+ tests/unit/test_windows_installer_policy.py   |  77 ++++++---
+ 6 files changed, 288 insertions(+), 84 deletions(-)
+ rename src_assets/windows/misc/migration/pyrovision-safe-fs.cs => packaging/windows/safe-fs/PyrovisionSafeFs.cs (69%)
+ create mode 100644 packaging/windows/safe-fs/build_safe_fs.ps1
+
+diff --git a/cmake/packaging/windows.cmake b/cmake/packaging/windows.cmake
+index 5e69c33..b0255b1 100644
+--- a/cmake/packaging/windows.cmake
++++ b/cmake/packaging/windows.cmake
+@@ -532,6 +532,25 @@ install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/service/"
+ install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/migration/"
+         DESTINATION "scripts"
+         COMPONENT assets)
++# Pyrovision: the by-handle file helper the SYSTEM scripts load by full path
++# (packaging/windows/safe-fs), compiled here, never on the user's PC
++set(PYROVISION_SAFE_FS_DLL "${CMAKE_BINARY_DIR}/pyrovision-safe-fs.dll")
++add_custom_command(
++    OUTPUT "${PYROVISION_SAFE_FS_DLL}"
++    COMMAND powershell -NoProfile -ExecutionPolicy Bypass
++            -File "${CMAKE_SOURCE_DIR}/packaging/windows/safe-fs/build_safe_fs.ps1"
++            -Source "${CMAKE_SOURCE_DIR}/packaging/windows/safe-fs/PyrovisionSafeFs.cs"
++            -Output "${PYROVISION_SAFE_FS_DLL}"
++    DEPENDS "${CMAKE_SOURCE_DIR}/packaging/windows/safe-fs/PyrovisionSafeFs.cs"
++            "${CMAKE_SOURCE_DIR}/packaging/windows/safe-fs/build_safe_fs.ps1"
++    COMMENT "Building pyrovision-safe-fs.dll")
++add_custom_target(pyrovision_safe_fs ALL DEPENDS "${PYROVISION_SAFE_FS_DLL}")
++if(TARGET package_msi)
++    add_dependencies(package_msi pyrovision_safe_fs)
++endif()
++install(FILES "${PYROVISION_SAFE_FS_DLL}"
++        DESTINATION "scripts"
++        COMPONENT assets)
+ install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/path/"
+         DESTINATION "scripts"
+         COMPONENT assets)
+diff --git a/src_assets/windows/misc/migration/pyrovision-safe-fs.cs b/packaging/windows/safe-fs/PyrovisionSafeFs.cs
+similarity index 69%
+rename from src_assets/windows/misc/migration/pyrovision-safe-fs.cs
+rename to packaging/windows/safe-fs/PyrovisionSafeFs.cs
+index 8ece3c4..df5a76f 100644
+--- a/src_assets/windows/misc/migration/pyrovision-safe-fs.cs
++++ b/packaging/windows/safe-fs/PyrovisionSafeFs.cs
+@@ -1,5 +1,7 @@
+ // Pyrovision: files and folders by handle, never through a link, for the scripts the MSI runs as
+-// SYSTEM (factory-reset-appdata.ps1, move-engine-state.ps1; Add-Type -Path, C# 5).
++// SYSTEM (factory-reset-appdata.ps1, move-engine-state.ps1). C# 5, compiled at build time into
++// pyrovision-safe-fs.dll (build_safe_fs.ps1, cmake target pyrovision_safe_fs), installed beside
++// the scripts in Program Files and loaded by its full path: nothing is compiled on the user's PC.
+ //
+ // A path names a folder only once: its handle is opened with FILE_FLAG_OPEN_REPARSE_POINT and
+ // checked (not a link, and the folder the handle reached is the path asked for, so no link above
+@@ -13,6 +15,7 @@ using System.Collections.Generic;
+ using System.ComponentModel;
+ using System.IO;
+ using System.Runtime.InteropServices;
++using System.Security.AccessControl;
+ using System.Security.Cryptography;
+ using System.Security.Principal;
+ using System.Text;
+@@ -25,14 +28,16 @@ namespace Pyrovision {
+     public const int RefuseLinks = 2;     // any link (or a file with more than one name) fails, the tree is looked at first
+     public const int AdminOwnedOnly = 4;  // every entry owned by SYSTEM or Administrators, else nothing is deleted
+ 
+-    const uint DELETE = 0x00010000, READ_CONTROL = 0x00020000, SYNCHRONIZE = 0x00100000;
++    const uint DELETE = 0x00010000, READ_CONTROL = 0x00020000, WRITE_DAC = 0x00040000, WRITE_OWNER = 0x00080000;
++    const uint SYNCHRONIZE = 0x00100000;
+     const uint FILE_LIST_DIRECTORY = 0x0001, FILE_READ_DATA = 0x0001;
+     const uint FILE_READ_ATTRIBUTES = 0x0080, FILE_WRITE_ATTRIBUTES = 0x0100;
+     const uint FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2;
+     const uint OPEN_EXISTING = 3;
+     const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000, FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+     const uint FILE_OPEN = 1;
+-    const uint FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020, FILE_OPEN_REPARSE_POINT = 0x00200000;
++    const uint FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020, FILE_OPEN_FOR_BACKUP_INTENT = 0x00004000;
++    const uint FILE_OPEN_REPARSE_POINT = 0x00200000;
+     const uint OBJ_CASE_INSENSITIVE = 0x40;
+     const uint ATTR_READONLY = 0x1, ATTR_DIRECTORY = 0x10, ATTR_NORMAL = 0x80, ATTR_REPARSE_POINT = 0x400;
+     const int FileBasicInfo = 0, FileStandardInfo = 1, FileDispositionInfo = 4, FileAttributeTagInfo = 9;
+@@ -42,7 +47,10 @@ namespace Pyrovision {
+     const int STATUS_OBJECT_NAME_NOT_FOUND = unchecked((int)0xC0000034);
+     const int STATUS_OBJECT_PATH_NOT_FOUND = unchecked((int)0xC000003A);
+     const int SE_FILE_OBJECT = 1;
+-    const uint OWNER_SECURITY_INFORMATION = 1;
++    const uint OWNER_SECURITY_INFORMATION = 1, DACL_SECURITY_INFORMATION = 4;
++    const uint PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000, UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000;
++    const int SE_TAKE_OWNERSHIP_PRIVILEGE = 9, SE_BACKUP_PRIVILEGE = 17, SE_RESTORE_PRIVILEGE = 18;
++    const int FullControl = 0x001F01FF, ReadAndExecute = 0x001200A9;
+ 
+     [StructLayout(LayoutKind.Sequential)]
+     struct UNICODE_STRING { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+@@ -74,6 +82,12 @@ namespace Pyrovision {
+     [DllImport("kernel32.dll")]
+     static extern IntPtr LocalFree(IntPtr memory);
+ 
++    [DllImport("advapi32.dll", SetLastError = true)]
++    static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint info, byte[] descriptor);
++
++    [DllImport("ntdll.dll")]
++    static extern int RtlAdjustPrivilege(int privilege, bool enable, bool currentThread, out bool wasEnabled);
++
+     [DllImport("ntdll.dll")]
+     static extern int NtCreateFile(out SafeFileHandle handle, uint access, ref OBJECT_ATTRIBUTES attributes, out IO_STATUS_BLOCK status,
+                                    IntPtr allocationSize, uint fileAttributes, uint share, uint disposition, uint options, IntPtr ea, uint eaLength);
+@@ -198,6 +212,7 @@ namespace Pyrovision {
+         uint attributes = Attributes(handle);
+         bool link = (attributes & ATTR_REPARSE_POINT) != 0, isFolder = (attributes & ATTR_DIRECTORY) != 0;
+         if ((rules & PlainFilesOnly) != 0 && (link || isFolder)) return "kept: not a plain file";
++        if ((rules & PlainFilesOnly) != 0 && LinkCount(handle) > 1) return "kept: a file with more than one name (a hard link)";
+         if (link) {
+           if ((rules & RefuseLinks) != 0) throw new IOException(name + " is a link: nothing was removed");
+           DeleteByHandle(handle, name);
+@@ -275,6 +290,129 @@ namespace Pyrovision {
+       }
+     }
+ 
++    // A plain file (no folder, no link, one name) in an open folder, owned by SYSTEM or
++    // Administrators, opened for reading and held so nobody can replace, rename or change it
++    // while it is open (share: read only); null when it isn't there or isn't such a file.
++    public static SafeFileHandle OpenAdminOwnedFile(SafeFileHandle folder, string name) {
++      SafeFileHandle handle = OpenIn(folder, name, FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ, 0);
++      if (handle == null) return null;
++      try {
++        uint attributes = Attributes(handle);
++        if ((attributes & (ATTR_REPARSE_POINT | ATTR_DIRECTORY)) == 0 && LinkCount(handle) == 1 && OwnedByAdministrators(handle)) {
++          return handle;
++        }
++      } catch {
++        handle.Dispose();
++        throw;
++      }
++      handle.Dispose();
++      return null;
++    }
++
++    // config\'s access lists, set through handles (consolidation plan section 5): config\ itself
++    // protected, SYSTEM and Administrators full control and Users read; credentials\ protected,
++    // SYSTEM and Administrators only, and set first, so its files are never readable by more;
++    // every other entry inherits (the inherited entries written as Windows would compute them,
++    // nothing explicit). Administrators own all of it. The tree is looked at first, and any link or
++    // file with more than one name refuses it before anything changes; each entry is then checked
++    // again through the handle its owner and list are set on, and a folder's own list is set
++    // before it is listed, so nothing planted meanwhile is followed or changed.
++    public static void SecureConfig(string path) {
++      bool was;
++      RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, true, false, out was);
++      RtlAdjustPrivilege(SE_TAKE_OWNERSHIP_PRIVILEGE, true, false, out was);
++      RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, true, false, out was);
++      string full = Full(path);
++      using (SafeFileHandle config = OpenFolderFor(full, READ_CONTROL | WRITE_DAC | WRITE_OWNER)) {
++        if (config == null) throw new IOException(full + " isn't there");
++        string found = FindLinkOrStranger(config, full, false);
++        if (found != null) throw new IOException(found + ": the access lists were not changed");
++        var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
++        var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
++        var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
++        var closed = new[] { new KeyValuePair<SecurityIdentifier, int>(system, FullControl), new KeyValuePair<SecurityIdentifier, int>(admins, FullControl) };
++        var open = new[] { closed[0], closed[1], new KeyValuePair<SecurityIdentifier, int>(users, ReadAndExecute) };
++        using (SafeFileHandle credentials = OpenIn(config, "credentials", SecureAccess, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_FOR_BACKUP_INTENT)) {
++          if (credentials != null) {
++            CheckEntry(credentials, full + "\\credentials");
++            if ((Attributes(credentials) & ATTR_DIRECTORY) == 0) throw new IOException(full + "\\credentials isn't a folder");
++            SetList(credentials, admins, closed, true, true);
++            SecureChildren(credentials, full + "\\credentials", admins, closed, null);
++          }
++        }
++        SetList(config, admins, open, true, true);
++        SecureChildren(config, full, admins, open, "credentials");
++      }
++    }
++
++    const uint SecureAccess = READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY;
++
++    static SafeFileHandle OpenFolderFor(string full, uint extra) {
++      SafeFileHandle check = OpenFolder(full);  // not a link, and where the path says
++      if (check == null) return null;
++      check.Dispose();
++      SafeFileHandle handle = CreateFileW(full, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE | extra,
++                                          FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING,
++                                          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
++      if (handle.IsInvalid) {
++        int error = Marshal.GetLastWin32Error();
++        handle.Dispose();
++        throw Fail("opening " + full, error);
++      }
++      try {
++        if ((Attributes(handle) & (ATTR_REPARSE_POINT | ATTR_DIRECTORY)) != ATTR_DIRECTORY) throw new IOException(full + " changed while it was opened");
++        if (!string.Equals(FinalPath(handle), full, StringComparison.OrdinalIgnoreCase)) throw new IOException(full + " moved while it was opened");
++        return handle;
++      } catch {
++        handle.Dispose();
++        throw;
++      }
++    }
++
++    static void CheckEntry(SafeFileHandle handle, string label) {
++      uint attributes = Attributes(handle);
++      if ((attributes & ATTR_REPARSE_POINT) != 0) throw new IOException(label + " is a link: stopped there");
++      if ((attributes & ATTR_DIRECTORY) == 0 && LinkCount(handle) > 1) throw new IOException(label + " has more than one name (a hard link): stopped there");
++    }
++
++    // Each entry below an open folder whose own list is set: checked, its owner and inherited list
++    // set through its handle, a folder before it is listed. `skip`: a name left alone (credentials).
++    static void SecureChildren(SafeFileHandle folder, string label, SecurityIdentifier owner,
++                               KeyValuePair<SecurityIdentifier, int>[] inheritable, string skip) {
++      foreach (string name in List(folder)) {
++        if (skip != null && string.Equals(name, skip, StringComparison.OrdinalIgnoreCase)) continue;
++        string at = label + "\\" + name;
++        using (SafeFileHandle handle = OpenIn(folder, name, SecureAccess, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_FOR_BACKUP_INTENT)) {
++          if (handle == null) continue;
++          CheckEntry(handle, at);
++          bool isFolder = (Attributes(handle) & ATTR_DIRECTORY) != 0;
++          SetList(handle, owner, inheritable, false, isFolder);
++          if (isFolder) SecureChildren(handle, at, owner, inheritable, null);
++        }
++      }
++    }
++
++    // Owner and list through the handle, as they are (NtSetSecurityObject, no propagation and no
++    // look at the parent): protected with the entries inheritable (a list's own top), or the
++    // entries marked inherited, as a child of that top gets them.
++    static void SetList(SafeFileHandle handle, SecurityIdentifier owner, KeyValuePair<SecurityIdentifier, int>[] entries,
++                        bool top, bool isFolder) {
++      var acl = new RawAcl(GenericAcl.AclRevision, entries.Length);
++      AceFlags flags = top ? AceFlags.ObjectInherit | AceFlags.ContainerInherit
++                           : (isFolder ? AceFlags.ObjectInherit | AceFlags.ContainerInherit | AceFlags.Inherited : AceFlags.Inherited);
++      for (int i = 0; i < entries.Length; i++) {
++        acl.InsertAce(i, new CommonAce(flags, AceQualifier.AccessAllowed, entries[i].Value, entries[i].Key, false, null));
++      }
++      ControlFlags control = ControlFlags.DiscretionaryAclPresent | ControlFlags.SelfRelative
++                             | (top ? ControlFlags.DiscretionaryAclProtected : ControlFlags.DiscretionaryAclAutoInherited);
++      var descriptor = new RawSecurityDescriptor(control, owner, null, null, acl);
++      var bytes = new byte[descriptor.BinaryLength];
++      descriptor.GetBinaryForm(bytes, 0);
++      uint info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
++                  | (top ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION);
++      if (!SetKernelObjectSecurity(handle, info, bytes)) throw Fail("setting an access list", Marshal.GetLastWin32Error());
++    }
++
+     // Copies the folder `from` names into the existing folder `to`, file by file through handles:
+     // any link (or file with more than one name) in the source fails the copy, nothing is
+     // overwritten, and each copied file is read back and compared (SHA-256) with the bytes read
+@@ -342,6 +480,10 @@ namespace Pyrovision {
+     }
+ 
+     static SafeFileHandle OpenIn(SafeFileHandle folder, string name, uint access) {
++      return OpenIn(folder, name, access, FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
++    }
++
++    static SafeFileHandle OpenIn(SafeFileHandle folder, string name, uint access, uint share, uint options) {
+       if (string.IsNullOrEmpty(name) || name == "." || name == ".." || name.IndexOfAny(new[] { '\\', '/', ':', '*', '?' }) >= 0) {
+         throw new ArgumentException("not a single name: " + name);
+       }
+@@ -359,8 +501,8 @@ namespace Pyrovision {
+         SafeFileHandle handle;
+         IO_STATUS_BLOCK status;
+         int result = NtCreateFile(out handle, access | SYNCHRONIZE, ref attributes, out status, IntPtr.Zero, 0,
+-                                  FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+-                                  FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT, IntPtr.Zero, 0);
++                                  share, FILE_OPEN,
++                                  FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT | options, IntPtr.Zero, 0);
+         if (result < 0) {
+           if (handle != null) handle.Dispose();
+           if (result == STATUS_OBJECT_NAME_NOT_FOUND || result == STATUS_OBJECT_PATH_NOT_FOUND) return null;
+@@ -415,7 +557,11 @@ namespace Pyrovision {
+         if (error != ERROR_INVALID_PARAMETER && error != ERROR_INVALID_FUNCTION && error != ERROR_NOT_SUPPORTED) throw Fail("removing " + label, error);
+         // Before Windows 10 1809, or a file system without it: read-only off, then the plain disposition
+         uint attributes = Attributes(handle);
+-        if ((attributes & ATTR_READONLY) != 0) SetAttributes(handle, attributes & ~ATTR_READONLY);
++        if ((attributes & ATTR_READONLY) != 0) {
++          // The attribute belongs to the file, not the name: never changed on one with other names
++          if (LinkCount(handle) > 1) throw new IOException(label + " is read-only and has more than one name: kept");
++          SetAttributes(handle, attributes & ~ATTR_READONLY);
++        }
+         Marshal.WriteInt32(buffer, 0, 1);  // FILE_DISPOSITION_INFO.DeleteFile
+         if (!SetFileInformationByHandle(handle, FileDispositionInfo, buffer, 1)) throw Fail("removing " + label, Marshal.GetLastWin32Error());
+       } finally {
+diff --git a/packaging/windows/safe-fs/build_safe_fs.ps1 b/packaging/windows/safe-fs/build_safe_fs.ps1
+new file mode 100644
+index 0000000..422da44
+--- /dev/null
++++ b/packaging/windows/safe-fs/build_safe_fs.ps1
+@@ -0,0 +1,17 @@
++#Requires -Version 5.1
++# Pyrovision: compiles PyrovisionSafeFs.cs into pyrovision-safe-fs.dll with the .NET Framework 4.8
++# compiler (C# 5), at build time (cmake target pyrovision_safe_fs). The MSI installs the DLL beside
++# the scripts that load it by full path (factory-reset-appdata.ps1, move-engine-state.ps1), so
++# nothing is compiled on the user's PC.
++param(
++    [Parameter(Mandatory = $true)][string]$Source,
++    [Parameter(Mandatory = $true)][string]$Output
++)
++$ErrorActionPreference = 'Stop'
++$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
++if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw "No .NET Framework 4 compiler at $csc" }
++$dir = Split-Path -Parent $Output
++if ($dir) { [void][System.IO.Directory]::CreateDirectory($dir) }
++& $csc /nologo /target:library /optimize+ /warnaserror+ "/out:$Output" $Source
++if ($LASTEXITCODE -ne 0) { throw "csc failed ($LASTEXITCODE) on $Source" }
++Write-Host "[safe-fs] built $Output"
+diff --git a/src_assets/windows/misc/migration/factory-reset-appdata.ps1 b/src_assets/windows/misc/migration/factory-reset-appdata.ps1
+index cba744d..7a56133 100644
+--- a/src_assets/windows/misc/migration/factory-reset-appdata.ps1
++++ b/src_assets/windows/misc/migration/factory-reset-appdata.ps1
+@@ -16,12 +16,13 @@ effort, before RemoveFiles) when any of these is 1:
+                             task when it starts our program
+ 
+ Only known names, never whatever a folder holds: a file someone else put there stays (the
+-uninstaller's done screen lists it). Everything goes by handle (pyrovision-safe-fs.cs): each folder
++uninstaller's done screen lists it). Everything goes by handle (pyrovision-safe-fs.dll, built from
++packaging/windows/safe-fs/PyrovisionSafeFs.cs and installed beside this script): each folder
+ is opened from the one above it without following a link, never entered unless SYSTEM or
+ Administrators own it, and each entry is checked and deleted through its own handle, so a folder
+ swapped for a junction after a check is never followed. A link is removed as itself. In the
+ system Temp folder, where any user can create files, folders and junctions, only a plain file
+-(no folder, no link) owned by SYSTEM or Administrators is deleted.
++(no folder, no link, one name) owned by SYSTEM or Administrators is deleted.
+ Each value arrives with a trailing "." (so an empty one is never a missing argument).
+ #>
+ param(
+@@ -68,8 +69,9 @@ function Test-SafeInstallRoot {
+     return $false
+ }
+ 
++# Precompiled, loaded by its full path in this (Program Files) folder: nothing is compiled here
+ if (-not ('Pyrovision.SafeFs' -as [type])) {
+-    Add-Type -Path (Join-Path $PSScriptRoot 'pyrovision-safe-fs.cs')
++    [void][System.Reflection.Assembly]::LoadFile((Join-Path $PSScriptRoot 'pyrovision-safe-fs.dll'))
+ }
+ 
+ # The known names in $Folder ("*" matches within the folder), by handle: $Folder is opened from
+@@ -206,8 +208,16 @@ if (Test-On $Logs) {
+                 $ours = $false
+                 try {
+                     foreach ($msiName in @('Vibepollo.msi', 'Pyrovision.msi')) {
+-                        $msi = Join-Path (Join-Path $shared $name) $msiName
+-                        if ((Test-Path -LiteralPath $msi -PathType Leaf) -and ((Get-MsiUpgradeCode $msi) -ieq $ourCode)) { $ours = $true }
++                        # Only an MSI SYSTEM or Administrators own (a user can plant one with our
++                        # UpgradeCode), checked by handle and held open, read-shared only, while it
++                        # is read, so it can't be swapped in between
++                        $held = [Pyrovision.SafeFs]::OpenAdminOwnedFile($entry, $msiName)
++                        if ($null -eq $held) { continue }
++                        try {
++                            if ((Get-MsiUpgradeCode (Join-Path (Join-Path $shared $name) $msiName)) -ieq $ourCode) { $ours = $true }
++                        } finally {
++                            $held.Dispose()
++                        }
+                     }
+                 } finally {
+                     $entry.Dispose()
+diff --git a/src_assets/windows/misc/migration/move-engine-state.ps1 b/src_assets/windows/misc/migration/move-engine-state.ps1
+index 1a8ee79..d63946c 100644
+--- a/src_assets/windows/misc/migration/move-engine-state.ps1
++++ b/src_assets/windows/misc/migration/move-engine-state.ps1
+@@ -17,7 +17,7 @@ again, so the folder moves whole:
+ - A link anywhere in <old>\config (junction, symbolic link, mount point, any reparse point, or a
+   file with more than one name) refuses the move in either mode, before anything changes; the
+   check before InstallInitialize refuses it too. An r24 in a custom folder may sit where users can
+-  write, so the folder is looked at again by handle (pyrovision-safe-fs.cs) once it is ours.
++  write, so the folder is looked at again by handle (pyrovision-safe-fs.dll) once it is ours.
+ - Same drive: one rename of <old>\config to <new>\config ([System.IO.Directory]::Move, never a
+   copy). Another drive (an r24 in a custom folder there; -Mode copy from the check, or the rename
+   says ERROR_NOT_SAME_DEVICE): <new>\config.incoming gets config\'s protected list and
+@@ -46,10 +46,13 @@ again, so the folder moves whole:
+   only that copy.
+ - A rename keeps the folder's own list, which an earlier version left inheriting from its parent:
+   the protected list of config\ and credentials\ is applied again after the move, and any other
+-  explicit entry is removed (credentials\: SYSTEM and Administrators only); Administrators then
+-  own config\ and everything in it (icacls /setowner /T /L), and every entry below config\ loses
+-  its explicit entries and inherits (icacls /reset /T /L). icacls always gets /L: a link is acted
+-  on itself, never its target.
++  explicit entry is removed (credentials\: SYSTEM and Administrators only), Administrators own
++  config\ and everything in it, and every other entry inherits. All of it through handles
++  (SafeFs.SecureConfig, no icacls): credentials\ is closed first, each entry is checked (no link,
++  one name) on the handle its owner and list are set on, and a folder's list is set before it is
++  listed, so nothing planted meanwhile is followed or changed.
++- pyrovision-safe-fs.dll (precompiled, installed beside this script) is loaded by its full path,
++  and only where it is needed: the rollback of a rename never loads it.
+ 
+ The way back to r24: stop the service, uninstall 0.2.0 keeping settings, rename
+ C:\Program Files\Pyrovision\config to C:\Program Files\Pyrovision\Engine\config, install r24.
+@@ -102,8 +105,12 @@ function Test-IsLink($Item) {
+     return (($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+ }
+ 
+-if (-not ('Pyrovision.SafeFs' -as [type])) {
+-    Add-Type -Path (Join-Path $PSScriptRoot 'pyrovision-safe-fs.cs')
++# Precompiled, loaded by its full path in this (Program Files) folder, only where needed: the
++# rollback of a rename never loads it
++function Use-SafeFs {
++    if (-not ('Pyrovision.SafeFs' -as [type])) {
++        [void][System.Reflection.Assembly]::LoadFile((Join-Path $PSScriptRoot 'pyrovision-safe-fs.dll'))
++    }
+ }
+ 
+ # The first link (junction, symbolic link, mount point, any reparse point, a file with more than
+@@ -111,6 +118,7 @@ if (-not ('Pyrovision.SafeFs' -as [type])) {
+ function Find-Link([string]$Path) {
+     $item = Get-Item -LiteralPath $Path -Force
+     if (Test-IsLink $item) { return $item.FullName }
++    Use-SafeFs
+     $found = [Pyrovision.SafeFs]::FindLink($Path)
+     if ($found) { return $found }
+     return ''
+@@ -121,6 +129,7 @@ function Find-Link([string]$Path) {
+ # Administrators don't own, refuses the removal (nothing deleted); each entry is looked at again
+ # through its own handle right before it goes.
+ function Remove-TreeWithoutLinks([string]$Path) {
++    Use-SafeFs
+     $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+     $parent = [Pyrovision.SafeFs]::OpenFolder((Split-Path -Parent $full))
+     if ($null -eq $parent) { return }
+@@ -137,6 +146,7 @@ function Remove-TreeWithoutLinks([string]$Path) {
+ # overwritten, and every copied file is read back and compared (SHA-256) with the bytes read from
+ # its source. A copied file takes the list of the folder it lands in.
+ function Copy-TreeWithoutLinks([string]$From, [string]$To) {
++    Use-SafeFs
+     return [Pyrovision.SafeFs]::CopyTree($From, $To)
+ }
+ 
+@@ -148,55 +158,24 @@ function Assert-SameTree([string]$To, [int]$Copied) {
+     }
+ }
+ 
+-# Removes every explicit entry of a folder's list whose SID isn't kept (Users, Authenticated
+-# Users, Everyone, INTERACTIVE, CREATOR OWNER, a user's own SID, a deny entry...).
+-function Remove-OtherAces([string]$Dir, [string[]]$Keep) {
+-    $icacls = Join-Path ([Environment]::SystemDirectory) 'icacls.exe'
+-    $acl = Get-Acl -LiteralPath $Dir
+-    foreach ($rule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+-        $sid = $rule.IdentityReference.Value
+-        if ($Keep -notcontains $sid) {
+-            & $icacls $Dir '/remove' "*$sid" '/L' '/Q' | Out-Null
+-            if ($LASTEXITCODE -ne 0) { throw "icacls couldn't remove $sid from $Dir (exit code $LASTEXITCODE)" }
+-        }
+-    }
+-}
+-
+-# The protected access list of config\ (consolidation plan section 5): explicit and not inherited.
+-# SYSTEM and Administrators: full control; Users: read (the app reads the engine's log and its key
+-# file, which the engine itself limits further). credentials\: SYSTEM and Administrators only,
+-# no other entry. SIDs, so it works in every language.
+-# Then Administrators own config\ and all of it, and every entry below config\ loses its explicit
+-# entries (an r24 in a custom folder may have left a user's own entries or ownership there). Every
+-# icacls call gets /L, so a link is acted on itself, never its target; the move refuses links
+-# before and after this.
++# The protected access list of config\ (consolidation plan section 5), SIDs so it works in every
++# language: SYSTEM and Administrators full control, Users read (the app reads the engine's log and
++# its key file, which the engine itself limits further); credentials\: SYSTEM and Administrators
++# only, set first; every other entry inherits; Administrators own all of it. By handle
++# (SafeFs.SecureConfig): the tree is looked at first and a link or a file with more than one name
++# refuses it before anything changes, then each entry is checked again on the handle its owner and
++# list are set on. No icacls: it would act on whatever a path names by then.
+ function Protect-ConfigFolder([string]$ConfigDir) {
+-    $icacls = Join-Path ([Environment]::SystemDirectory) 'icacls.exe'
+-    & $icacls $ConfigDir '/inheritance:r' '/grant:r' '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-32-545:(OI)(CI)(RX)' '/L' '/Q' | Out-Null
+-    if ($LASTEXITCODE -ne 0) { throw "icacls couldn't protect $ConfigDir (exit code $LASTEXITCODE)" }
+-    Remove-OtherAces $ConfigDir @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-32-545')
+-    & $icacls $ConfigDir '/setowner' '*S-1-5-32-544' '/T' '/L' '/Q' | Out-Null
+-    if ($LASTEXITCODE -ne 0) { throw "icacls couldn't make Administrators the owner of $ConfigDir and its contents (exit code $LASTEXITCODE)" }
+-    if (@(Get-ChildItem -LiteralPath $ConfigDir -Force).Count -gt 0) {
+-        & $icacls (Join-Path $ConfigDir '*') '/reset' '/T' '/L' '/Q' | Out-Null
+-        if ($LASTEXITCODE -ne 0) { throw "icacls couldn't reset the entries below $ConfigDir (exit code $LASTEXITCODE)" }
+-    }
+-    $credentials = Join-Path $ConfigDir 'credentials'
+-    if (Test-Path -LiteralPath $credentials -PathType Container) {
+-        & $icacls $credentials '/inheritance:r' '/grant:r' '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' '/L' '/Q' | Out-Null
+-        if ($LASTEXITCODE -ne 0) { throw "icacls couldn't close $credentials (exit code $LASTEXITCODE)" }
+-        Remove-OtherAces $credentials @('S-1-5-18', 'S-1-5-32-544')
+-    }
++    Use-SafeFs
++    [Pyrovision.SafeFs]::SecureConfig($ConfigDir)
+ }
+ 
+-# config\ once it is ours: no link at any depth (looked at by handle), then protected and owned,
+-# then looked at again (nobody else can write in it by then).
++# config\ once it is ours: no link at any depth, protected and owned (the same walk refuses a link
++# planted since the look before the move).
+ function Protect-MovedConfig([string]$ConfigDir) {
+     $link = Find-Link $ConfigDir
+     if ($link) { throw "$link is a link" }
+     Protect-ConfigFolder $ConfigDir
+-    $link = Find-Link $ConfigDir
+-    if ($link) { throw "$link is a link" }
+ }
+ 
+ # engine.conf from sunshine.conf, paths under the old folder pointed at the new one (raw,
+@@ -303,7 +282,7 @@ if ($Action -eq 'Commit') {
+         # The copy's source, once the copy is in use: only when the copy holds the identity the source held
+         if ($steps['copied'] -and (Test-Path -LiteralPath $source -PathType Container)) {
+             $stranger = $null
+-            try { $stranger = [Pyrovision.SafeFs]::FindStranger($source) } catch { $stranger = $_.Exception.Message }
++            try { Use-SafeFs; $stranger = [Pyrovision.SafeFs]::FindStranger($source) } catch { $stranger = $_.Exception.Message }
+             if ((Test-HasIdentity $source) -and -not (Test-HasIdentity $newConfig)) {
+                 Write-Failure "$newConfig has no identity while $source has: $source is kept"
+             } elseif ($stranger) {
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index c110fec..b0747b4 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -755,7 +755,7 @@ def one_install():
+     check(all(s in copy for s in steps) and [copy.index(s) for s in steps] == sorted(copy.index(s) for s in steps),
+           "the copy: config.incoming with config\\'s and credentials\\'s lists first, copied without links, every file "
+           "compared, copied=1 recorded, then renamed into place")
+-    safe = read("src_assets", "windows", "misc", "migration", "pyrovision-safe-fs.cs")
++    safe = read("packaging", "windows", "safe-fs", "PyrovisionSafeFs.cs")
+     copy_file = safe.split("static void CopyFile(")[1].split("\n    }\n")[0] if "static void CopyFile(" in safe else ""
+     check("$incoming = Join-Path $new 'config.incoming'" in move
+           and "sha.TransformBlock(buffer, 0, count, null, 0);" in copy_file and "written = sha.ComputeHash(check);" in copy_file
+@@ -784,7 +784,7 @@ def one_install_review():
+     patch = read("packaging", "windows", "wix", "patch_custom_actions.wxs")
+     template = read("packaging", "windows", "wix", "WIX.template.in")
+     move = read("src_assets", "windows", "misc", "migration", "move-engine-state.ps1")
+-    safe = read("src_assets", "windows", "misc", "migration", "pyrovision-safe-fs.cs")
++    safe = read("packaging", "windows", "safe-fs", "PyrovisionSafeFs.cs")
+     app = read("src_assets", "windows", "misc", "migration", "pyrovision-app.ps1")
+     cs = read("packaging", "windows", "bootstrapper", "VibeshineInstaller.cs")
+     check("config.move-transaction" in move and "Get-Content -LiteralPath $marker" not in move
+@@ -910,17 +910,27 @@ def one_install_review():
+     renamed = moving.split("if ($moveMode -eq 'rename') {\n        # Ours now")[1] if "if ($moveMode -eq 'rename') {\n        # Ours now" in moving else ""
+     check("Protect-MovedConfig $newConfig" in renamed, "after a rename the folder is looked at again, protected, and looked at once more")
+     mover = re.search(r"function Protect-MovedConfig\(.*?\n\}", move, re.S)
+-    check(mover is not None and [mover.group(0).index(x) for x in ("Find-Link $ConfigDir", "Protect-ConfigFolder $ConfigDir")] == sorted(
+-          mover.group(0).index(x) for x in ("Find-Link $ConfigDir", "Protect-ConfigFolder $ConfigDir"))
+-          and mover.group(0).count("Find-Link $ConfigDir") == 2, "links looked for before and after the protection")
++    check(mover is not None and mover.group(0).index("Find-Link $ConfigDir") < mover.group(0).index("Protect-ConfigFolder $ConfigDir"),
++          "links looked for before the protection (whose walk refuses any planted since)")
+     protect = re.search(r"function Protect-ConfigFolder\(.*?\n\}", move, re.S)
+     protect = protect.group(0) if protect else ""
+-    calls = re.findall(r"& \$icacls [^\n]*", move)
+-    check(len(calls) >= 5 and all("'/L'" in c for c in calls), f"every icacls call of the move passes /L: {calls}")
+-    check("& $icacls $ConfigDir '/setowner' '*S-1-5-32-544' '/T' '/L' '/Q'" in protect
+-          and "& $icacls (Join-Path $ConfigDir '*') '/reset' '/T' '/L' '/Q'" in protect
+-          and protect.index("'/inheritance:r'") < protect.index("'/setowner'") < protect.index("'/reset'") < protect.index("$credentials = Join-Path"),
+-          "config\\ protected, then Administrators own all of it, then the entries below inherit, then credentials\\ closed")
++    check("icacls" not in move.split("<#")[-1].split("#>")[-1].replace("No icacls", "") and "Get-Acl" not in move
++          and "[Pyrovision.SafeFs]::SecureConfig($ConfigDir)" in protect,
++          "the move sets owners and lists by handle (SafeFs.SecureConfig), never icacls on a path")
++    secure = re.search(r"public static void SecureConfig\(.*?\n    \}", safe, re.S)
++    secure = secure.group(0) if secure else ""
++    order = ["FindLinkOrStranger(config, full, false)", 'OpenIn(config, "credentials"', "SetList(credentials, admins, closed, true, true)",
++             "SecureChildren(credentials,", "SetList(config, admins, open, true, true)", 'SecureChildren(config, full, admins, open, "credentials")']
++    check(all(x in secure for x in order) and [secure.index(x) for x in order] == sorted(secure.index(x) for x in order),
++          "SecureConfig: the tree looked at first, credentials\\ closed (and its entries) before config\\ and the rest; "
++          "credentials\\ never gets config\\'s list")
++    children = re.search(r"static void SecureChildren\(.*?\n    \}", safe, re.S)
++    children = children.group(0) if children else ""
++    check(children.index("CheckEntry(handle, at)") < children.index("SetList(handle,") < children.index("SecureChildren(handle,")
++          if all(x in children for x in ("CheckEntry(handle, at)", "SetList(handle,", "SecureChildren(handle,")) else False,
++          "each entry checked (no link, one name) on its own handle, its list set before it is listed")
++    check("SetKernelObjectSecurity(handle, info, bytes)" in safe and "LinkCount(handle) > 1) throw" in safe,
++          "owner and list set through the checked handle; a hard link refuses")
+     # credentials\: SYSTEM and Administrators only, any other explicit entry removed
+     migrations = read("src_assets", "windows", "misc", "migration", "installer-migrations.ps1")
+     check("S-1-5-32-545:(R)" not in migrations
+@@ -928,11 +938,24 @@ def one_install_review():
+           and "Remove-OtherAclEntries -Path $credentialsDir -Keep @('S-1-5-18', 'S-1-5-32-544')" in migrations
+           and "Remove-OtherAclEntries -Path $configDir -Keep @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-32-545')" in migrations,
+           "the migrations leave only SYSTEM and Administrators on credentials\\ (no Users read)")
+-    check("Remove-OtherAces $credentials @('S-1-5-18', 'S-1-5-32-544')" in move
+-          and "Remove-OtherAces $ConfigDir @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-32-545')" in move
+-          and "$acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])" in move
+-          and "'/remove' \"*$sid\"" in move,
+-          "the move leaves only SYSTEM and Administrators on credentials\\: every other explicit entry removed")
++    check("var closed = new[] { new KeyValuePair<SecurityIdentifier, int>(system, FullControl), new KeyValuePair<SecurityIdentifier, int>(admins, FullControl) };" in safe
++          and "new KeyValuePair<SecurityIdentifier, int>(users, ReadAndExecute)" in safe,
++          "the move leaves only SYSTEM and Administrators on credentials\\, Users read on the rest")
++    # The helper is precompiled at build time and loaded by full path, never compiled on the PC
++    cmake = read("cmake", "packaging", "windows.cmake")
++    builder = read("packaging", "windows", "safe-fs", "build_safe_fs.ps1")
++    check('install(FILES "${PYROVISION_SAFE_FS_DLL}"' in cmake and "build_safe_fs.ps1" in cmake
++          and "add_dependencies(package_msi pyrovision_safe_fs)" in cmake and "/target:library" in builder,
++          "pyrovision-safe-fs.dll is built with the package and installed beside the scripts")
++    for script, name in ((move, "move-engine-state.ps1"), (read("src_assets", "windows", "misc", "migration", "factory-reset-appdata.ps1"), "factory-reset-appdata.ps1")):
++        check("Add-Type" not in script and "[System.Reflection.Assembly]::LoadFile((Join-Path $PSScriptRoot 'pyrovision-safe-fs.dll'))" in script,
++              f"{name} loads the precompiled DLL by full path, compiles nothing")
++    check(not list((ROOT / "src_assets" / "windows" / "misc" / "migration").glob("*.cs")), "no C# source among the installed scripts")
++    rename_back = rollback.split("} elseif (-not $oldThere -and $newThere) {")[1].split("} elseif")[0] if "} elseif (-not $oldThere -and $newThere) {" in rollback else ""
++    check(rename_back and "SafeFs" not in rename_back and "Remove-TreeWithoutLinks" not in rename_back and "Find-Link" not in rename_back
++          and "Use-SafeFs" not in move.split("function Move-FolderWithRetry")[1].split("\n}\n")[0]
++          and "Use-SafeFs" not in move.split("function Stop-OurProcesses")[1].split("\n}\n")[0],
++          "the rollback of a rename never loads the DLL")
+     # engine.conf: forward-slash paths too; the way back loses what changed since the upgrade
+     check("@($From.Replace('\\', '/'), $To.Replace('\\', '/'))" in move, "paths written with / are pointed at the new folder too")
+     check("r24 reads sunshine.conf, which is the file as it was at the upgrade: settings changed since the\nupgrade (they are in engine.conf) are lost on the way back." in move,
+@@ -1338,8 +1361,8 @@ def uninstall_leftovers():
+     check("function Remove-WithoutLinks" in app, "pyrovision-app.ps1 never follows a link")
+     # As SYSTEM: by handle (pyrovision-safe-fs.cs); in the system Temp folder only plain files
+     # SYSTEM or Administrators own; never a folder anyone else owns
+-    safe = read("src_assets", "windows", "misc", "migration", "pyrovision-safe-fs.cs")
+-    check("Add-Type -Path (Join-Path $PSScriptRoot 'pyrovision-safe-fs.cs')" in reset
++    safe = read("packaging", "windows", "safe-fs", "PyrovisionSafeFs.cs")
++    check("[System.Reflection.Assembly]::LoadFile((Join-Path $PSScriptRoot 'pyrovision-safe-fs.dll'))" in reset
+           and "Get-ChildItem" not in reset.split("# The UpgradeCode of an MSI package")[1]
+           and "[System.IO.Directory]::Delete" not in reset and "[System.IO.File]::Delete" not in reset
+           and "Remove-Item" not in reset, "factory-reset-appdata.ps1 deletes only through SafeFs handles")
+@@ -1350,11 +1373,21 @@ def uninstall_leftovers():
+     remove_in = remove_in.group(0) if remove_in else ""
+     check("if ((rules & PlainFilesOnly) != 0 && (link || isFolder)) return \"kept: not a plain file\";" in remove_in
+           and "if (isFolder && !ours) return" in remove_in and "if (!ours && (rules & (PlainFilesOnly | AdminOwnedOnly)) != 0) return" in remove_in
+-          and remove_in.index("PlainFilesOnly) != 0 && (link") < remove_in.index("DeleteByHandle"),
+-          "RemoveIn: plain files only where asked, never a folder SYSTEM or Administrators don't own")
+-    open_in = re.search(r"static SafeFileHandle OpenIn\(.*?\n    \}", safe, re.S)
++          and remove_in.index("PlainFilesOnly) != 0 && (link") < remove_in.index("DeleteByHandle")
++          and remove_in.index("if ((rules & PlainFilesOnly) != 0 && LinkCount(handle) > 1) return") < remove_in.index("DeleteByHandle"),
++          "RemoveIn: plain files with one name only where asked, never a folder SYSTEM or Administrators don't own")
++    delete = re.search(r"static void DeleteByHandle\(.*?\n    \}", safe, re.S)
++    delete = delete.group(0) if delete else ""
++    check("if (LinkCount(handle) > 1) throw" in delete and delete.index("LinkCount(handle) > 1") < delete.index("SetAttributes("),
++          "read-only is never cleared on a file with more than one name")
++    cache = reset.split("$ours = $false")[1].split("if ($ours)")[0] if "$ours = $false" in reset else ""
++    check(cache.index("[Pyrovision.SafeFs]::OpenAdminOwnedFile($entry, $msiName)") < cache.index("Get-MsiUpgradeCode")
++          and "$held.Dispose()" in cache if "Get-MsiUpgradeCode" in cache else False,
++          "a cached MSI is read only when SYSTEM or Administrators own it (by handle, held while it is read)")
++    open_in = re.search(r"static SafeFileHandle OpenIn\(SafeFileHandle folder, string name, uint access, uint share, uint options\).*?\n    \}", safe, re.S)
+     check(open_in is not None and "RootDirectory = folder.DangerousGetHandle()" in open_in.group(0)
+-          and "FILE_OPEN_REPARSE_POINT" in open_in.group(0) and "FILE_SHARE_READ | FILE_SHARE_WRITE," in open_in.group(0),
++          and "FILE_OPEN_REPARSE_POINT | options" in open_in.group(0)
++          and "return OpenIn(folder, name, access, FILE_SHARE_READ | FILE_SHARE_WRITE, 0);" in safe,
+           "each entry is opened relative to its folder's handle, never following a link, and can't be renamed meanwhile")
+     check("FileDispositionInfoEx" in safe and "SetFileInformationByHandle(handle, FileDispositionInfo," in safe
+           and "File.Delete" not in safe and "Directory.Delete" not in safe, "deleted through the handle that was checked")
+-- 
+2.56.0
+

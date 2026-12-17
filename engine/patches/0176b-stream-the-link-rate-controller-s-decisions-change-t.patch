@@ -1,0 +1,2360 @@
+From 287fbeb04982ed4de7a0a15aaeecd30a2ce1115d Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 04:48:59 +0000
+Subject: [PATCH 2/2] stream: the link-rate controller's decisions change the
+ bitrate (the rate actuator)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Pyrovision (N6, 0176, commit 2 of 2; design §4.3-§4.4, README row 0176). For a session N6 is
+wired into whose rate part applies (link_rate = adaptive, an encoder that opened rate-controlled
+and seamless, no takeover), actuate() applies the controller's rate under the session's
+fec_status_mutex, never above the rate before its first change: note_applied before it, note_back
+once back, the takeover checked in the same section. The encoder reports each runtime change it
+applies into the session's slot (publish_rate_change: live, or by rebuilding, with its frame), so
+a live change stamps the fence and one made by rebuilding is not live (observe, one restore
+pending). A pending restore (not live, or no longer applying with a change in force: refresh each
+tick) fires at the client's next keyframe request after 60 s without rate evidence, else at
+180 s. An empty uuid's /bitrate takes over every session it changes. The record marks applied per
+decision, restarts only a decision not applied with nothing in force, and only a cut opens an
+episode; 0152's external counts applied cuts while 0152 runs; hold probes only while the rate
+applies. /api/session gains applied_bitrate_kbps; link_rate's text is in the present tense. Our
+TV's sessions: every line on their path is gated on link_rate_wired or neutral by value (no
+slot) and pinned.
+
+---
+ docs/configuration.md                         |   3 -
+ src/confighttp_pyrovision.cpp                 |   1 +
+ src/pyrovision_link_rate_session.h            |  82 +-
+ src/pyrovision_link_rate_signals.h            | 311 +++++++-
+ src/pyrovision_rate_control.h                 |  40 +
+ src/rtsp.cpp                                  |   6 +-
+ src/stream.cpp                                |  73 +-
+ src/stream.h                                  |   3 +
+ src/video.cpp                                 |  19 +-
+ .../assets/web/public/assets/locale/en.json   |   2 +-
+ tests/CMakeLists.txt                          |   3 +
+ tests/unit/pyrovision_n6_lines.py             |  35 +-
+ tests/unit/test_pyrovision_latch_pace.cpp     |   5 +
+ .../test_pyrovision_link_rate_actuator.cpp    | 755 ++++++++++++++++++
+ ...est_pyrovision_link_rate_session_wiring.py | 120 ++-
+ .../test_pyrovision_link_rate_signals.cpp     |   5 +-
+ ...est_pyrovision_link_rate_signals_wiring.py | 112 ++-
+ tests/unit/test_pyrovision_link_rate_sim.cpp  |  40 +-
+ 18 files changed, 1479 insertions(+), 136 deletions(-)
+ create mode 100644 tests/unit/test_pyrovision_link_rate_actuator.cpp
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 6456f50..7bc8780 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -2836,9 +2836,6 @@ back to a physical output, the virtual-only promotion is not applied.
+     <tr>
+         <td>Description</td>
+         <td colspan="2">
+-            **Inactive until a later release:** this release reads the switch and records which streams it
+-            would apply to (the log says so at each stream's start), but it changes no bitrate yet; what
+-            follows describes it once it is active.
+             How the host adjusts the bitrate of a client that doesn't set its own. `adaptive`: H.264, HEVC
+             and AV1 video is lowered while the network loses frames that error correction can't repair, then
+             raised step by step back to the client's bitrate while the link stays clean; never above it. Only
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index a716c35..96f6cca 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -341,6 +341,7 @@ namespace confighttp {
+         {"height", info.height},
+         {"fps", info.fps},
+         {"encoder_bitrate_kbps", info.encoder_bitrate_kbps},
++        {"applied_bitrate_kbps", info.applied_bitrate_kbps},
+         {"codec", codec_api_name(info.video_format)},
+         {"hdr", info.hdr},
+         {"yuv444", info.yuv444},
+diff --git a/src/pyrovision_link_rate_session.h b/src/pyrovision_link_rate_session.h
+index a521622..46663e5 100644
+--- a/src/pyrovision_link_rate_session.h
++++ b/src/pyrovision_link_rate_session.h
+@@ -34,11 +34,17 @@
+  * - **Stopping without a takeover** (design §4.3, review B2's N1): when the controller stops acting
+  *   while a change of its own is in force (a re-opened encoder publishes a rate control that isn't
+  *   followed, or doesn't change this codec's rate live; session_t::refresh), the restore becomes
+- *   pending as after a change that wasn't live, and 0176 fires it at the next safe point.
++ *   pending as after a change that wasn't live, and the actuator fires it at the next safe point
++ *   (pyrovision_link_rate_signals.h: a keyframe the client asks for, or restore_by).
+  *
+- * 0173 is inert: it decides and records, nothing is fed to the controllers and no bitrate is
+- * changed (0174 feeds the signals, 0175 actuates the latch, 0176 the bitrate: until 0176 calls
+- * takeover_t::note_applied, take_over() never returns a restore).
++ * 0173 decides and records; 0174 feeds the signals, 0175 actuates the latch, and 0176 the bitrate
++ * (pyrovision_link_rate_signals.h's actuate(): takeover_t::note_applied before the controller's
++ * first change, note_back once it is back at the rate before it, note_not_live when the encoder
++ * rebuilt for one; fire_restore() when a pending restore fires).
++ * **Which sessions a takeover reaches** (takeover_reaches(), 0176, review B2's L-e): those
++ * /bitrate's set_bitrate_for_sessions changes, an empty uuid's every session included (its value
++ * then comes last on all of them, so N6 puts its own change back first and leaves them alone);
++ * capabilities with an empty uuid sets nothing and reaches none (0147's mark doesn't either).
+  */
+ #pragma once
+ 
+@@ -226,7 +232,7 @@ namespace pyrovision_link_rate_session {
+       return taken_;
+     }
+ 
+-    /// A change wasn't live: observe only, one restore pending (0176)
++    /// A change wasn't live: observe only, one restore pending (0176's actuator)
+     bool not_live() const {
+       return not_live_;
+     }
+@@ -248,18 +254,48 @@ namespace pyrovision_link_rate_session {
+       return before_kbps_.has_value();
+     }
+ 
++    /// 0176: the bitrate before the controller's first change, while one is in force
++    std::optional<int> before_kbps() const {
++      return before_kbps_;
++    }
++
++    /// 0176: the controller put the bitrate back at its value before its first change itself (back
++    /// at full): no change of its is in force any more (the next change notes the bitrate again)
++    void note_back() {
++      before_kbps_.reset();
++      not_acting_ = false;
++    }
++
++    /// 0176: the pending restore fires (pending_restore_kbps()): served once, like a takeover's; the
++    /// controller stays observe only (not live) or off (not acting)
++    std::optional<int> fire_restore() {
++      const auto restore = pending_restore_kbps();
++      if (restore) {
++        before_kbps_.reset();
++      }
++      return restore;
++    }
++
+     /// The controller stopped acting while a change of its own is in force, without a takeover: a
+     /// re-opened encoder published a rate control that isn't followed, or doesn't change this
+     /// codec's rate live (design §4.3, review B2's N1, coordinator 2026-11-11). The restore is then
+-    /// pending exactly as after a change that wasn't live (0176 fires it at the next safe point)
++    /// pending exactly as after a change that wasn't live (0176's actuator fires it at the next safe point)
+     void note_not_acting() {
+       if (before_kbps_ && !taken_) {
+         not_acting_ = true;
+       }
+     }
+ 
++    /// 0176 (review E1's M1): the rate part applies again (a re-opened encoder follows the rate live
++    /// again, the change still in force, not taken over): the controller acts again and puts its
++    /// change back itself (note_back), so a restore pending because it had stopped acting is no
++    /// longer pending (one that wasn't live stays: not_live keeps the rate part observing)
++    void note_acting() {
++      not_acting_ = false;
++    }
++
+     /// The restore pending after a change that wasn't live, or after the controller stopped acting
+-    /// with a change in force (0176 fires it), or nullopt
++    /// with a change in force (0176's actuator fires it), or nullopt
+     std::optional<int> pending_restore_kbps() const {
+       return (not_live_ || not_acting_) && !taken_ ? before_kbps_ : std::nullopt;
+     }
+@@ -301,6 +337,19 @@ namespace pyrovision_link_rate_session {
+     std::optional<int> before_kbps_;
+   };
+ 
++  /**
++   * 0176 (README row 0176, review B2's L-e): a takeover by the client @p client_uuid reaches the
++   * session of @p device_uuid: the sessions set_bitrate_for_sessions changes (an empty uuid is every
++   * session) for /bitrate; for capabilities, which sets no rate, only the client's own (an empty
++   * uuid reaches none, as 0147's mark)
++   */
++  inline bool takeover_reaches(const std::string_view client_uuid, const std::string_view device_uuid, const takeover_e kind) {
++    if (client_uuid.empty()) {
++      return kind == takeover_e::bitrate;
++    }
++    return device_uuid == client_uuid;
++  }
++
+   // --- Eligibility ---
+ 
+   /// What the rate controller does for a session
+@@ -322,6 +371,19 @@ namespace pyrovision_link_rate_session {
+     return "none";
+   }
+ 
++  /// What the rate part does for a session, for the stream's first log line (0176, review B8)
++  inline std::string_view rate_effect(const rate_e rate) {
++    switch (rate) {
++      case rate_e::apply:
++        return "the bitrate is lowered while the network loses what error correction can't repair, then raised back, never above the client's";
++      case rate_e::observe:
++        return "decisions are logged and shown in the stats, the bitrate isn't changed";
++      case rate_e::none:
++        break;
++    }
++    return "the bitrate isn't adjusted";
++  }
++
+   struct eligibility_t {
+     rate_e rate = rate_e::none;
+     /// Why (the first rule that decided): "pyrovision_client", "pyrowave", "disabled",
+@@ -396,13 +458,17 @@ namespace pyrovision_link_rate_session {
+     /**
+      * What the encoder publishes now, checked against a change in force (0176 calls this on every
+      * tick and after every republish, under the same lock): when the controller no longer applies
+-     * while one of its changes is in force, the restore becomes pending (takeover_t::note_not_acting)
++     * while one of its changes is in force, the restore becomes pending (takeover_t::note_not_acting);
++     * when it applies again, that restore is no longer pending (note_acting, review E1's M1)
+      * @return the eligibility now
+      */
+     eligibility_t refresh(const rate_control_e rate_control, const std::optional<bool> opened_seamless = std::nullopt) {
+       const auto now = eligibility(rate_control, opened_seamless);
+       if (now.rate != rate_e::apply && takeover.change_in_force()) {
+         takeover.note_not_acting();
++      } else if (now.rate == rate_e::apply) {
++        // Acting again (review E1's M1): the kept controller returns to the rate before its change
++        takeover.note_acting();
+       }
+       return now;
+     }
+diff --git a/src/pyrovision_link_rate_signals.h b/src/pyrovision_link_rate_signals.h
+index 8400c8d..f8aa7ee 100644
+--- a/src/pyrovision_link_rate_signals.h
++++ b/src/pyrovision_link_rate_signals.h
+@@ -40,19 +40,32 @@
+  * told whether the pace really changed (pace_changed()), so a latch that paces gets the own fence and
+  * the latch watch. 0152's `restored` gives the controller a time-only fence (on_pacer_restored);
+  * 0152 hears N6's applied cuts (external()) and its unconfirmed steps (hold_probes()).
+- * **No rate is applied before 0176** (on_applied is never armed, external() stays 0).
+- * Every rate decision goes through the **observe record**: the first decision of a loss episode is
+- * recorded (and logged), the controller then starts again at the client's rate (its next decision
+- * is about the link, not about a cut that never happened: review 1's M-9), and the record re-arms
+- * after observe_rearm without rate evidence (§5: E1-E4 counted or held; review C1's M2).
+- * `link_rate = observe` does this for good; with
+- * `adaptive` it is what happens until 0176 applies. Observe never touches the latch.
++ * **The rate is applied (0176, design §4.3, README row 0176)** by actuate(), on N6's tick, under the
++ * session's fec_status_mutex: while the rate part applies (`adaptive`, a seamless rate-controlled
++ * encoder, no takeover), the bitrate the controller wants, never above the rate in effect before
++ * its first change (the client's), is set (`takeover_t::note_applied` first; back at that rate,
++ * `note_back`); the encoder's report of each change (pyrovision_rate_control.h's encoder_slot_t)
++ * stamps the frame it applies from (on_applied) or, when it rebuilt the encoder for it, makes the
++ * change not live (`note_not_live`: observe from then on, one restore pending). A restore pending
++ * (a change not live, or the rate part no longer applying with a change in force:
++ * `session_t::refresh` each tick) fires at the next keyframe the client asks for once
++ * restore_quiet has passed without rate evidence, else at restore_by.
++ * Every rate decision goes through the **record**: the first decision of a loss episode is
++ * recorded (and logged). A decision that isn't applied (observe) starts the controller again at
++ * the client's rate (its next decision is about the link, not about a cut that never happened:
++ * review 1's M-9), unless a change of its own is in force or a restore is pending (README row
++ * 0176: the controller then keeps what it knows). **The re-arm rule** (README row 0176): the
++ * record re-arms after observe_rearm without rate evidence (§5: E1-E4 counted or held, each
++ * decision stamping it too; review C1's M2, C3's L-5), on the controller's own evidence clock,
++ * which an applied decision keeps running; only a cut (a step down, a failed probe, the floor)
++ * opens an episode, so an applied episode's probes and its return to the client's rate are counted
++ * (snapshot) but never recorded as a first decision. Observe never touches the latch.
+  *
+  * **Off sessions.** Nothing here runs for a Pyrovision client's session or PyroWave (stream.cpp
+  * never makes one: wired()). Otherwise the record and the tick return early while neither part
+  * is on (`link_rate = off` or a takeover or an encoder that isn't followed, and the latch off),
+- * except while a restore is pending (pyrovision_link_rate_session.h; nothing arms one before
+- * 0176). The latch object is fed whenever the record runs, off or on: its windows classify the
++ * except while a restore is pending (pyrovision_link_rate_session.h; the actuator arms one, 0176).
++ * The latch object is fed whenever the record runs, off or on: its windows classify the
+  * reports and requests for the controller (network_loss, requested().network) either way.
+  *
+  * Pure: no clock, lock or I/O; the caller passes every instant. Templated on the controller, the
+@@ -88,10 +101,13 @@ namespace pyrovision_link_rate_signals {
+ 
+   /// 0175 paces the latch (pace(), pace_changed(): on_latch's and on_unlatch's was_fast / now_fast)
+   inline constexpr bool latch_paces = true;
+-  /// 0176 applies the bitrate: until then every decision is observed only
+-  inline constexpr bool rate_applies = false;
+   /// The observe record re-arms after this long without rate evidence (§5)
+   inline constexpr duration observe_rearm = 10s;
++  /// 0176 (design §4.3): a restore pending fires at the next keyframe the client asks for once this
++  /// long has passed without rate evidence...
++  inline constexpr duration restore_quiet = 60s;
++  /// ... and at the latest this long after it became pending (the rebuild makes one keyframe)
++  inline constexpr duration restore_by = 180s;
+   /// ENet's own ping interval (ENET_PEER_PING_INTERVAL), for a session neither 0152 nor N6 pings
+   inline constexpr std::uint32_t enet_ping_ms = 500;
+ 
+@@ -231,7 +247,16 @@ namespace pyrovision_link_rate_signals {
+     time_point now;
+     lrs::eligibility_t parts;  ///< eligibility() now (the opened encoder, the takeover)
+     lr::rate_control_e rate_control = lr::rate_control_e::unknown;
+-    bool restore_pending = false;  ///< a restore is pending (never before 0176)
++    bool restore_pending = false;  ///< a restore is pending (takeover_t::pending_restore_kbps)
++    /// 0176: the actuator sets what the controller wants after this tick (the rate part applies and
++    /// the client hasn't taken its bitrate over)
++    bool may_apply = false;
++    /// 0176: the bitrate before the controller's first change while one is in force
++    /// (takeover_t::before_kbps): what N6 puts back, and what it never goes above
++    std::optional<std::uint32_t> before_kbps;
++    /// 0176 (review E1's L3): the restore pending is a change's that wasn't live (else the rate part
++    /// stopped applying with a change in force)
++    bool restore_not_live = false;
+     duration rtt = duration::zero();  ///< ENet's smoothed round trip, zero before one
+     std::optional<duration> ack_age;  ///< since ENet's last acknowledgement
+     int fec = 20;
+@@ -245,13 +270,20 @@ namespace pyrovision_link_rate_signals {
+   struct decision_t {
+     lr::change_t change;
+     time_point at;
+-    bool applied = false;  ///< never before 0176
++    bool applied = false;  ///< the actuator set it (0176: per decision)
+   };
+ 
+-  /// Something to log (outside the lock): a latch change, or a recorded decision
++  /// A restore N6 fired (0176): the bitrate put back, and why
++  struct restore_t {
++    std::uint32_t kbps = 0;
++    bool keyframe = false;  ///< at a keyframe the client asked for (else restore_by passed)
++  };
++
++  /// Something to log (outside the lock): a latch change, a recorded decision, or a restore
+   struct note_t {
+     std::optional<bl::change_t> latch;
+     std::optional<decision_t> decision;
++    std::optional<restore_t> restore;
+   };
+ 
+   struct snapshot_t {
+@@ -267,6 +299,9 @@ namespace pyrovision_link_rate_signals {
+     std::uint64_t decisions = 0;  ///< recorded (first of an episode)
+     std::uint64_t cuts = 0;  ///< every decision that would cut (a step down or the floor)
+     std::optional<decision_t> last;
++    bool restore_pending = false;  ///< 0176: a restore is pending (the 5 s line says so)
++    bool restore_not_live = false;  ///< ... after a change that wasn't live (else the encoder stopped following live)
++    std::uint32_t kbps = 0;  ///< 0176: the bitrate in effect at the last tick
+   };
+ 
+   template<class Controller = lr::controller_t, class Latch = bl::latch_t, class Guard = bl::guard_t>
+@@ -330,14 +365,63 @@ namespace pyrovision_link_rate_signals {
+     }
+ 
+     /// The controller's applied cuts so far, for 0152's sample_t::external (§5: 0152 discards the
+-    /// window an N6 cut fell in). Nothing is applied before 0176: 0
++    /// window an N6 cut fell in): each step down or failed probe the actuator applied (0176, per
++    /// decision) while 0152 ran (a cut made while 0152 is stopped, lifted or not started, is no
++    /// window of its: resume() and start() fence on their own; review D1's L5)
+     std::uint64_t external() const {
+       return external_;
+     }
+ 
+-    /// The controller has a step out (an unconfirmed probe), for 0152's sample_t::hold_probes
++    /// The controller has a step out (an unconfirmed probe) that the actuator applied, for 0152's
++    /// sample_t::hold_probes (0176: only while the rate applies; review D1's L5)
+     bool hold_probes(const time_point now) const {
+-      return controller_on_ && controller_.probe_unconfirmed(now);
++      return controller_on_ && applies_ && controller_.probe_unconfirmed(now);
++    }
++
++    /// 0176: the bitrate the actuator sets after this tick, once (actuate())
++    std::optional<std::uint32_t> take_apply() {
++      return std::exchange(apply_, std::nullopt);
++    }
++
++    /// 0176: the bitrate the actuator set last (an encoder report of it is N6's change)
++    std::optional<std::uint32_t> applied_kbps() const {
++      return applied_kbps_;
++    }
++
++    /// 0176: the actuator set @p kbps (actuate(), after take_apply())
++    void applied(const std::uint32_t kbps) {
++      applied_kbps_ = kbps;
++    }
++
++    /// 0176: the encoder applied the controller's last change live from @p frame (its fence's frame)
++    void encoder_applied(const std::uint32_t frame) {
++      if (controller_on_) {
++        controller_.on_applied(frame);
++      }
++    }
++
++    /// 0176: the encoder's change report seen last (encoder_slot_t::change), and a new one
++    bool encoder_report_new(const std::uint64_t packed) {
++      return std::exchange(report_seen_, packed) != packed;
++    }
++
++    /// 0176 (design §4.3): a pending restore is due: at a keyframe the client asks for (@p keyframe)
++    /// once restore_quiet has passed without rate evidence, or restore_by after it became pending
++    bool restore_due(const time_point now, const bool keyframe) const {
++      if (!restore_since_) {
++        return false;
++      }
++      if (now - *restore_since_ >= restore_by) {
++        return true;
++      }
++      return keyframe && (!last_evidence_ || now - *last_evidence_ >= restore_quiet);
++    }
++
++    /// 0176: a restore fired (logged at the next tick's notes)
++    void restored(const restore_t &r) {
++      restore_since_.reset();
++      restore_pending_ = false;
++      note(note_t {std::nullopt, std::nullopt, r});
+     }
+ 
+     /// A frame left (or was refused part way): the latch, the guard, a keyframe for the watch,
+@@ -439,6 +523,17 @@ namespace pyrovision_link_rate_signals {
+       rate_ = t.parts.rate;
+       rate_reason_ = t.parts.rate_reason;
+       restore_pending_ = t.restore_pending;
++      restore_not_live_ = t.restore_not_live;
++      // 0176: when the restore became pending (restore_by counts from it)
++      if (!t.restore_pending) {
++        restore_since_.reset();
++      } else if (!restore_since_) {
++        restore_since_ = t.now;
++      }
++      applies_ = t.may_apply && rate_ == lrs::rate_e::apply;
++      change_in_force_ = t.before_kbps.has_value();
++      pacer_running_ = t.pacer.running;
++      apply_.reset();
+       period_ = t.period;
+       fec_ = t.fec;
+       kbps_ = t.current_kbps;
+@@ -484,7 +579,22 @@ namespace pyrovision_link_rate_signals {
+       tick.busy = busy_.update(t.now, frames_, payload_, t.period, t.current_kbps);
+       tick.defer = t.pacer.running && (t.pacer.probe_pending || t.pacer.cut_under_test);
+       tick.pacer_at_floor = t.pacer.running && t.pacer.at_floor;
+-      controller_.tick(tick);
++      const auto wanted = controller_.tick(tick);
++      // 0176: what the actuator sets: the controller's rate while it is limited or at its floor,
++      // the rate before its first change once it is back at full (nothing while none is in force);
++      // never above the rate before its first change (the client's)
++      if (applies_) {
++        const std::uint32_t client = t.before_kbps.value_or(t.current_kbps);
++        std::optional<std::uint32_t> want;
++        if (wanted) {
++          want = std::min(*wanted, client);
++        } else if (t.before_kbps) {
++          want = *t.before_kbps;
++        }
++        if (want && *want != t.current_kbps) {
++          apply_ = want;
++        }
++      }
+       note_evidence();
+       if (const auto change = controller_.take_change()) {
+         decided(*change, t.now);
+@@ -501,6 +611,9 @@ namespace pyrovision_link_rate_signals {
+ 
+     snapshot_t snapshot() const {
+       snapshot_t s;
++      s.restore_pending = restore_pending_;
++      s.restore_not_live = restore_not_live_;
++      s.kbps = kbps_;
+       s.on = on();
+       s.rate = rate_;
+       s.rate_reason = rate_reason_;
+@@ -545,7 +658,7 @@ namespace pyrovision_link_rate_signals {
+       } else if (controller_on_) {
+         controller_.on_latch(now, changed, change.from != change.to);
+       }
+-      note(note_t {change, std::nullopt});
++      note(note_t {change, std::nullopt, std::nullopt});
+     }
+ 
+     /// The controller's evidence clock (it restarts with each decision; the record keeps the latest)
+@@ -559,23 +672,34 @@ namespace pyrovision_link_rate_signals {
+       if (change.kind == lr::change_e::step_down || change.kind == lr::change_e::floor) {
+         ++cuts_;
+       }
+-      // The decision is evidence itself: a deferred decision (up to max_defer after its last stamp)
+-      // or one with no stamp keeps the episode open from when it is made (review C3's L-5; tick()
+-      // read the controller's clock just before this, so the controller replaced below lost none)
+-      last_evidence_ = std::max(last_evidence_.value_or(now), now);
+-      // An applied cut is 0152's `external` (§5; nothing is applied before 0176)
+-      if (rate_applies && (change.kind == lr::change_e::step_down || change.kind == lr::change_e::probe_failed)) {
++      // 0176 (README row 0176): applied per decision: the actuator sets this tick's rate (apply_)
++      const bool applied = apply_.has_value();
++      const bool cut = change.kind == lr::change_e::step_down || change.kind == lr::change_e::probe_failed;
++      // A cut is evidence itself: a deferred decision (up to max_defer after its last stamp), a
++      // queue cut (which stamps none) or one with no stamp keeps the episode open from when it is
++      // made (review C3's L-5; tick() read the controller's clock just before this, so a controller
++      // replaced below lost none). A probe or the return to full is no evidence (0176: an applied or
++      // kept controller makes them)
++      if (cut || change.kind == lr::change_e::floor) {
++        last_evidence_ = std::max(last_evidence_.value_or(now), now);
++      }
++      // An applied cut is 0152's `external` (§5), counted while 0152 runs (review D1's L5)
++      if (applied && cut && pacer_running_) {
+         ++external_;
+       }
+-      if (armed_) {
++      // Only a cut opens an episode (the re-arm rule, README row 0176)
++      if (armed_ && (cut || change.kind == lr::change_e::floor)) {
+         armed_ = false;
+         ++decisions_;
+-        last_ = decision_t {change, now, rate_applies};
+-        note(note_t {std::nullopt, last_});
++        last_ = decision_t {change, now, applied};
++        note(note_t {std::nullopt, last_, std::nullopt});
++      }
++      // Not applied (observe): the controller starts again at the client's rate, so its next
++      // decision is about the link, not about a cut that never happened; never while a change of its
++      // own is in force or a restore is pending (README row 0176)
++      if (!applied && !change_in_force_ && !restore_pending_) {
++        controller_ = Controller(true, stream_, fec_, period_);
+       }
+-      // Never applied (observe; nothing before 0176): the controller starts again at the client's
+-      // rate, so its next decision is about the link, not about a cut that never happened
+-      controller_ = Controller(true, stream_, fec_, period_);
+     }
+ 
+     lr::stream_t stream_;
+@@ -605,17 +729,118 @@ namespace pyrovision_link_rate_signals {
+     std::optional<decision_t> last_;
+     std::vector<note_t> notes_;
+     std::uint64_t restores_seen_ = 0;  ///< 0152's `restored` count at the last tick (0175)
+-    std::uint64_t external_ = 0;  ///< applied cuts (0175's count, 0176's cuts)
++    std::uint64_t external_ = 0;  ///< applied cuts while 0152 ran (0175's count, 0176's cuts)
+     bool lifted_paces_drain_ = true;  ///< D-4 (0175's default)
+     std::optional<time_point> drain_until_;  ///< D-4: the last lifted large frame drains until
++    // 0176: the actuator
++    bool applies_ = false;  ///< the rate part applies and the client hasn't taken over (last tick)
++    bool change_in_force_ = false;  ///< a change of the controller's is in force (last tick)
++    bool pacer_running_ = false;  ///< 0152 ran at the last tick (what N6 read of it)
++    std::optional<std::uint32_t> apply_;  ///< what the actuator sets after this tick
++    std::optional<std::uint32_t> applied_kbps_;  ///< what it set last
++    std::uint64_t report_seen_ = 0;  ///< the encoder's change report seen last
++    std::optional<time_point> restore_since_;  ///< a restore pending since
++    bool restore_not_live_ = false;  ///< the restore pending is a change's that wasn't live
+   };
+ 
++  // --- The actuator (0176, design §4.3-§4.4, README row 0176) ---
++
++  /// What N6's tick hands the actuator (stream.cpp, under the session's fec_status_mutex)
++  struct actuate_in_t {
++    tick_in_t tick;  ///< everything but parts, restore_pending, may_apply and before_kbps
++    std::optional<bool> opened_seamless;  ///< the opened encoder's (encoder_slot_t), one read with tick.rate_control
++    std::uint64_t encoder_report = 0;  ///< encoder_slot_t::change, one read
++  };
++
++  /// What the caller sets (bitrate_events and pyro_bitrate_kbps; never monitor.bitrate)
++  struct actuation_t {
++    std::optional<std::uint32_t> kbps;
++    bool restore = false;  ///< kbps is a restore (the controller no longer acts on the bitrate)
++  };
++
++  /**
++   * N6's tick with the actuator, in order: the encoder's report of the last change (N6's, by its
++   * kbps: live, its frame stamps the fence; not live, observe from now on and one restore pending:
++   * takeover_t::note_not_live), the rate part now (session_t::refresh: stopping with a change in
++   * force makes the restore pending), the tick, then a restore that is due (restore_by: the
++   * keyframe-request path is restore_at_keyframe()), else the rate the controller wants
++   * (takeover_t::note_applied before the first change, note_back once back at the rate before it).
++   * Nothing is set once the client has taken its bitrate over (takeover_t::taken(), checked here,
++   * in the caller's lock section, and again by the caller as it raises it)
++   */
++  template<class Signals>
++  actuation_t actuate(lrs::session_t &n6, Signals &signals, actuate_in_t in) {
++    actuation_t out;
++    auto &takeover = n6.takeover;
++    // The encoder's report of a change it handled: N6's when it is the rate N6 set last
++    if (signals.encoder_report_new(in.encoder_report)) {
++      if (const auto report = lr::encoder_slot_t::change_of(in.encoder_report);
++          report && signals.applied_kbps() && report->kbps == *signals.applied_kbps() && !takeover.taken()) {
++        if (report->live) {
++          signals.encoder_applied(report->frame);
++        } else {
++          takeover.note_not_live();
++        }
++      }
++    }
++    auto &t = in.tick;
++    t.parts = n6.refresh(t.rate_control, in.opened_seamless);
++    t.restore_pending = takeover.pending_restore_kbps().has_value();
++    t.may_apply = t.parts.rate == lrs::rate_e::apply && !takeover.taken();
++    if (const auto before = takeover.before_kbps()) {
++      t.before_kbps = std::uint32_t(std::max(*before, 0));
++    }
++    t.restore_not_live = takeover.not_live();
++    // A restore that is due is decided before the tick (review E1's M1): that tick applies nothing,
++    // so no decision of it is recorded applied, nor counted as a cut for 0152
++    if (const auto restore = takeover.pending_restore_kbps(); restore && signals.restore_due(t.now, false)) {
++      takeover.fire_restore();
++      t.restore_pending = false;
++      t.may_apply = false;
++      t.before_kbps.reset();
++      signals.tick(t);
++      signals.take_apply();
++      signals.restored(restore_t {std::uint32_t(std::max(*restore, 0)), false});
++      out.kbps = std::uint32_t(std::max(*restore, 0));
++      out.restore = true;
++      return out;
++    }
++    signals.tick(t);
++    const auto want = signals.take_apply();
++    if (want && t.may_apply && !takeover.taken()) {
++      takeover.note_applied(int(t.current_kbps));
++      if (const auto before = takeover.before_kbps(); before && int(*want) == *before) {
++        takeover.note_back();
++      }
++      signals.applied(*want);
++      out.kbps = want;
++    }
++    return out;
++  }
++
++  /**
++   * 0176 (design §4.3): the client asked for a keyframe (stream.cpp's request handler, under the
++   * session's fec_status_mutex, after signals_t::requested): a pending restore that is due fires now,
++   * so the rebuild it makes on an encoder that isn't live is the keyframe asked for
++   */
++  template<class Signals>
++  std::optional<std::uint32_t> restore_at_keyframe(lrs::session_t &n6, Signals &signals, const time_point now) {
++    const auto restore = n6.takeover.pending_restore_kbps();
++    if (!restore || !signals.restore_due(now, true)) {
++      return std::nullopt;
++    }
++    n6.takeover.fire_restore();
++    signals.restored(restore_t {std::uint32_t(std::max(*restore, 0)), true});
++    return std::uint32_t(std::max(*restore, 0));
++  }
++
+   // --- What it shows ---
+ 
+   /// The 5 s line's part (empty while the record doesn't run): the rate part, the controller's
+   /// state and target, the latch, and the last recorded decision
+   inline std::string line(const snapshot_t &s, const time_point now) {
+-    if (!s.on) {
++    // (0176: a restore pending is shown even while no part is on, e.g. after constant QP)
++    if (!s.on && !s.restore_pending) {
+       return {};
+     }
+     char buffer[384];
+@@ -629,6 +854,11 @@ namespace pyrovision_link_rate_signals {
+     }
+     out += ", latch ";
+     out += s.latch_on ? std::string(bl::state_name(s.latch)) : std::string("off");
++    if (s.restore_pending) {
++      std::snprintf(buffer, sizeof(buffer), "; rate held at %u kbps %s; restore pending", s.kbps,
++                    s.restore_not_live ? "after a change the encoder made by rebuilding" : "since the encoder that opened no longer takes rate changes live");
++      out += buffer;
++    }
+     if (s.last) {
+       const auto &d = *s.last;
+       std::snprintf(buffer, sizeof(buffer), "; last decision %s %u -> %u kbps (%.*s) %.0f s ago, %s",
+@@ -642,6 +872,11 @@ namespace pyrovision_link_rate_signals {
+   /// The log line of a note (without the client's address)
+   inline std::string note_text(const note_t &n) {
+     char buffer[384];
++    if (n.restore) {
++      std::snprintf(buffer, sizeof(buffer), "the bitrate put back at %u kbps (%s), once; it is no longer adjusted for this stream", n.restore->kbps,
++                    n.restore->keyframe ? "with the keyframe the client asked for" : "a keyframe follows");
++      return buffer;
++    }
+     if (n.latch) {
+       const auto &c = *n.latch;
+       static constexpr const char *paced[] = {"nothing paced", "keyframes and other large frames paced", "every frame paced"};
+@@ -654,11 +889,13 @@ namespace pyrovision_link_rate_signals {
+       const auto &d = *n.decision;
+       const auto &e = d.change.evidence;
+       std::snprintf(buffer, sizeof(buffer),
+-                    "would %s %u -> %u kbps (%.*s: %zu frames lost, %zu refused, %zu keyframe requests, loss %.1f %% in %u windows; "
++                    "%s%s %u -> %u kbps (%.*s: %zu frames lost, %zu refused, %zu keyframe requests, loss %.1f %% in %u windows; "
+                     "delivered %u kbps); %s",
+-                    std::string(lr::change_name(d.change.kind)).c_str(), d.change.from_kbps, d.change.to_kbps, int(d.change.reason.size()),
+-                    d.change.reason.data(), e.unrecoverable_frames, e.send_losses, e.keyframe_requests, e.loss_share * 100, unsigned(e.loss_windows),
+-                    d.change.delivered_kbps, d.applied ? "applied" : "not applied, the first decision of this episode");
++                    d.applied ? "" : "would ", std::string(lr::change_name(d.change.kind)).c_str(), d.change.from_kbps, d.change.to_kbps,
++                    int(d.change.reason.size()), d.change.reason.data(), e.unrecoverable_frames, e.send_losses, e.keyframe_requests,
++                    e.loss_share * 100, unsigned(e.loss_windows), d.change.delivered_kbps,
++                    d.applied ? "applied, the first change of this episode (the steps that follow are in the stats)" :
++                                "not applied, the first decision of this episode");
+       return buffer;
+     }
+     return {};
+diff --git a/src/pyrovision_rate_control.h b/src/pyrovision_rate_control.h
+index fea41af..2ed8373 100644
+--- a/src/pyrovision_rate_control.h
++++ b/src/pyrovision_rate_control.h
+@@ -25,7 +25,10 @@
+  */
+ #pragma once
+ 
++#include <algorithm>
+ #include <atomic>
++#include <cstdint>
++#include <optional>
+ #include <string_view>
+ 
+ namespace pyrovision_link_rate {
+@@ -81,6 +84,43 @@ namespace pyrovision_link_rate {
+     static constexpr bool seamless_of(const int packed) {
+       return ((packed >> 8) & 1) != 0;
+     }
++
++    /**
++     * Pyrovision (N6, 0176): the encoder's last runtime bitrate change, written as it applies one
++     * (video.cpp's publish_rate_change) and read by N6's tick, in one atomic so the session never
++     * pairs one change's rate with another's frame or way: 0 before any, else pack_change(). Not
++     * put back when an encoder closes: like the pair above, it is the last one's
++     */
++    std::atomic<std::uint64_t> change {0};
++
++    /// A change as the encoder applied it
++    struct change_t {
++      std::uint32_t frame = 0;  ///< the first frame at the new rate (the frame number's low 32 bits)
++      std::uint32_t kbps = 0;  ///< as asked (at most max_change_kbps)
++      bool live = false;  ///< without a new encoder (set_bitrate), else by rebuilding it
++    };
++
++    static constexpr std::uint32_t max_change_kbps = (1u << 20) - 1;
++
++    /// @p sequence tells two changes alike apart (its low 11 bits; never 0 together with the rest)
++    static constexpr std::uint64_t pack_change(const std::uint32_t kbps, const bool live, const std::uint32_t frame, const std::uint32_t sequence) {
++      return std::uint64_t(frame) | std::uint64_t(std::min(kbps, max_change_kbps)) << 32 | std::uint64_t(live ? 1 : 0) << 52 |
++             std::uint64_t((sequence & 0x7ff) | 1) << 53;
++    }
++
++    static constexpr std::optional<change_t> change_of(const std::uint64_t packed) {
++      if (packed == 0) {
++        return std::nullopt;
++      }
++      return change_t {std::uint32_t(packed & 0xffffffffu), std::uint32_t((packed >> 32) & max_change_kbps), ((packed >> 52) & 1) != 0};
++    }
++
++    /// The encoder applied @p kbps from frame @p frame, live or by rebuilding (one writer: the
++    /// session's encode thread)
++    void changed(const int kbps, const bool live, const std::int64_t frame) {
++      const auto sequence = std::uint32_t(change.load(std::memory_order_relaxed) >> 53) + 2;
++      change.store(pack_change(std::uint32_t(std::max(kbps, 0)), live, std::uint32_t(frame), sequence), std::memory_order_release);
++    }
+   };
+ 
+   /// The rate-control branch FFmpeg VA-API's init_codec_options takes (platform/linux/vaapi.cpp)
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index 2e5b91e..3d5ba53 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -2769,8 +2769,10 @@ namespace rtsp_stream {
+         const auto parts = pyrovision_link_rate_session::eligibility(link_rate, pyrovision_link_rate::rate_control_e::bitrate, {});
+         BOOST_LOG(info) << "Link rate: link_rate = "sv << pyrovision_link_rate_session::mode_name(link_rate.link_rate)
+                         << ", bitrate "sv << pyrovision_link_rate_session::rate_name(parts.rate) << " ("sv << parts.rate_reason
+-                        << ", if the encoder follows its bitrate); pace latch "sv << (parts.latch ? "on"sv : "off"sv) << " ("sv
+-                        << parts.latch_reason << "); observed only, nothing is applied or paced yet"sv;
++                        << ", if the encoder follows its bitrate): "sv << pyrovision_link_rate_session::rate_effect(parts.rate)
++                        << "; pace latch "sv << (parts.latch ? "on"sv : "off"sv) << " ("sv << parts.latch_reason << ")"sv
++                        << (parts.latch ? ": a burst loss paces the stream, wifi_pacing = "sv : ""sv)
++                        << (parts.latch ? pyrovision_wifi_pacing::mode_name(link_rate.wifi_pacing) : ""sv);
+       }
+     }
+ 
+diff --git a/src/stream.cpp b/src/stream.cpp
+index b0f3c63..01b3ab6 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -1111,6 +1111,8 @@ namespace stream {
+   struct link_rate_encoder_t {
+     pyrovision_link_rate::rate_control_e rate_control = pyrovision_link_rate::rate_control_e::unknown;
+     std::optional<bool> seamless;
++    /// Pyrovision (N6, 0176): its report of the last runtime bitrate change (encoder_slot_t::change)
++    std::uint64_t report = 0;
+   };
+ 
+   static link_rate_encoder_t link_rate_encoder(const session_t &session) {
+@@ -1121,6 +1123,7 @@ namespace stream {
+         result.rate_control = pyrovision_link_rate::encoder_slot_t::rate_control_of(packed);
+         result.seamless = pyrovision_link_rate::encoder_slot_t::seamless_of(packed);
+       }
++      result.report = slot->change.load(std::memory_order_acquire);
+     }
+     return result;
+   }
+@@ -1189,6 +1192,27 @@ namespace stream {
+     return data + parity;
+   }
+ 
++  /// Pyrovision (N6, 0176): the bitrate N6 sets, its actuator's or a restore that fired: the encoder's
++  /// rate and pyro_bitrate_kbps, never monitor.bitrate (admission's, design §2). Called under the
++  /// session's fec_status_mutex, after the takeover check, so a client's /bitrate comes last
++  static void link_rate_set_bitrate(session_t &session, const int kbps) {
++    session.pyro_bitrate_kbps.store(kbps, std::memory_order_relaxed);
++    session.video.bitrate_events->raise(kbps);
++  }
++
++  /// Pyrovision (N6, 0176, design §4.3): the client asked for a keyframe (under the FEC reports'
++  /// lock, after N6 heard the request): a pending restore that is due fires now, so the rebuild it
++  /// makes on an encoder that isn't live is that keyframe; logged with N6's next notes
++  static void link_rate_restore_at_keyframe(session_t &session, const std::chrono::steady_clock::time_point now) {
++    if (!session.link_rate_wired) {
++      return;
++    }
++    const auto kbps = pyrovision_link_rate_signals::restore_at_keyframe(session.link_rate, session.link_rate_signals, now);
++    if (kbps && !session.link_rate.takeover.taken()) {
++      link_rate_set_bitrate(session, int(*kbps));
++    }
++  }
++
+   /**
+    * Pyrovision (N6, 0176, README row 0176's (a)): an N6 session's tick, at the frame's pop and
+    * before 0152's tick for the same frame (link_rate_pace, wifi_pace), with 0152's state after its
+@@ -1212,20 +1236,31 @@ namespace stream {
+     if (session.stream_fps > 0) {
+       tick.period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / session.stream_fps));
+     }
+-    tick.current_kbps = std::uint32_t(std::max(session.pyro_bitrate_kbps.load(std::memory_order_relaxed), 0));
+     tick.pacer = pacer;
+     tick.outside_fence = outside_fence;
+     std::vector<pyrovision_link_rate_signals::note_t> notes;
+     std::uint64_t cuts = 0;
+     {
+       std::lock_guard lg {session.fec_status_mutex};
++      // Pyrovision (N6, 0176, README row 0176): the actuator (pyrovision_link_rate_signals.h's
++      // actuate()): the encoder that opened (its rate control and seamless, one read of the pair)
++      // and its report of the last change (one read), the rate part now (session_t::refresh), the
++      // tick, then the bitrate N6 sets or a restore that is due, checked against the client's
++      // takeover and set in this one lock section (never monitor.bitrate, admission's)
+       const auto encoder = link_rate_encoder(session);
+-      tick.parts = session.link_rate.eligibility(encoder.rate_control, encoder.seamless);
+       tick.rate_control = encoder.rate_control;
+-      tick.restore_pending = session.link_rate.takeover.pending_restore_kbps().has_value();
+       tick.fec = session.fec_adaptive.percent();
++      // The rate in effect, read under the lock its other writers hold (review E1's L2)
++      tick.current_kbps = std::uint32_t(std::max(session.pyro_bitrate_kbps.load(std::memory_order_relaxed), 0));
+       auto &signals = session.link_rate_signals;
+-      signals.tick(tick);
++      pyrovision_link_rate_signals::actuate_in_t in;
++      in.tick = tick;
++      in.opened_seamless = encoder.seamless;
++      in.encoder_report = encoder.report;
++      const auto act = pyrovision_link_rate_signals::actuate(session.link_rate, signals, in);
++      if (act.kbps && !session.link_rate.takeover.taken()) {
++        link_rate_set_bitrate(session, int(*act.kbps));
++      }
+       cuts = signals.external();
+       notes = signals.take_notes();
+     }
+@@ -1266,9 +1301,9 @@ namespace stream {
+   }
+ 
+   int link_rate_client_takeover(const std::string &client_uuid, const pyrovision_link_rate_session::takeover_e kind) {
+-    // As 0147's mark: an empty uuid matches nothing (set_bitrate_for_sessions would take it as
+-    // every session)
+-    if (client_uuid.empty()) {
++    // 0176 (README row 0176, review B2's L-e): an empty uuid's /bitrate reaches every session, as
++    // set_bitrate_for_sessions takes it; capabilities with an empty uuid reaches none (as 0147's mark)
++    if (client_uuid.empty() && kind != pyrovision_link_rate_session::takeover_e::bitrate) {
+       return 0;
+     }
+     auto ref = broadcast.ref_if_running();
+@@ -1278,13 +1313,15 @@ namespace stream {
+     int transitions = 0;
+     auto lg = ref->control_server._sessions.lock();
+     for (auto *session : *ref->control_server._sessions) {
+-      // The sessions set_bitrate_for_sessions changes for this client
+-      if (!session || !session->video.bitrate_events || session->device_uuid != client_uuid) {
++      // The sessions set_bitrate_for_sessions changes for this client (an empty uuid's: every one)
++      if (!session || !session->video.bitrate_events ||
++          !pyrovision_link_rate_session::takeover_reaches(client_uuid, session->device_uuid, kind)) {
+         continue;
+       }
+-      // Pyrovision clients: nothing at all (N6 never touches our TV's sessions): skipped under the
+-      // sessions' lock only, before the FEC reports' lock or any N6 state
+-      if (session->config.pyrovision_link_rate.pyrovision_client) {
++      // Pyrovision clients and PyroWave: nothing at all (N6 never touches our TV's sessions; 0176,
++      // review E1's L4: an empty uuid's /bitrate reaches them too): skipped under the sessions' lock
++      // only, before the FEC reports' lock or any N6 state
++      if (session->config.pyrovision_link_rate.pyrovision_client || session->config.pyrovision_link_rate.pyrowave) {
+         continue;
+       }
+       pyrovision_link_rate_session::takeover_result_t result;
+@@ -1295,15 +1332,14 @@ namespace stream {
+         result = session->link_rate.takeover.take_over(kind, before.rate == pyrovision_link_rate_session::rate_e::apply);
+         // Only the controller's own change is put back: the encoder's rate and pyro_bitrate_kbps,
+         // never monitor.bitrate (admission's, design §2), inside this section, before a successful
+-        // /bitrate's own value (set_bitrate_for_sessions, after this returns). Never in 0173:
+-        // nothing applies a rate before 0176 (takeover_t::note_applied)
++        // /bitrate's own value (set_bitrate_for_sessions, after this returns)
+         if (result.restore_kbps) {
+           session->pyro_bitrate_kbps.store(*result.restore_kbps, std::memory_order_relaxed);
+           session->video.bitrate_events->raise(*result.restore_kbps);
+         }
+       }
+       transitions += result.transition;
+-      // Only when something changed (never in 0173)
++      // Only when something changed
+       if (result.restore_kbps) {
+         BOOST_LOG(info) << "Link rate: the client sets its own bitrate; the host's own change is undone (back at "sv
+                         << *result.restore_kbps << " kbps) and it leaves the bitrate alone for the rest of this stream"sv;
+@@ -1342,6 +1378,9 @@ namespace stream {
+       info.height = session->config.monitor.height;
+       info.fps = session->stream_fps;
+       info.encoder_bitrate_kbps = session->config.monitor.bitrate;
++      // Pyrovision (N6, 0176): the bitrate in effect (N6's, a /bitrate's, or the ask): every session's,
++      // reporting only
++      info.applied_bitrate_kbps = session->pyro_bitrate_kbps.load(std::memory_order_relaxed);
+       info.requested_bitrate_kbps = session->config.monitor.client_requested_bitrate
+                                       ? session->config.monitor.client_requested_bitrate
+                                       : session->config.monitor.bitrate;
+@@ -2195,9 +2234,11 @@ namespace stream {
+         // loss around it: a decoder's own request (or one after the paced sender skipped frames)
+         // is no reason for more parity
+         session->fec_adaptive.keyframe_requested(now);
+-        // Pyrovision (N6, 0174): the latch, then the link-rate controller (a network request, E4)
++        // Pyrovision (N6, 0174): the latch, then the link-rate controller (a network request, E4);
++        // 0176: a pending restore that is due fires with the keyframe asked for
+         if (session->link_rate_wired) {
+           session->link_rate_signals.requested(now);
++          link_rate_restore_at_keyframe(*session, now);
+         }
+       }
+       if (cap_back_on) {
+diff --git a/src/stream.h b/src/stream.h
+index f45a5c9..d412ee1 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -175,6 +175,9 @@ namespace stream {
+     int height;
+     int fps;
+     int encoder_bitrate_kbps;
++    /// Pyrovision (N6, 0176): the bitrate the encoder is asked for now: the link-rate controller's
++    /// while it has lowered it, else encoder_bitrate_kbps (the ask, or a /bitrate's)
++    int applied_bitrate_kbps = 0;
+     int requested_bitrate_kbps;  // Original client-requested wire bitrate (== encoder_bitrate_kbps for clients that don't send maximumBitrateKbps)
+     int video_format;  // 0=H.264, 1=HEVC, 2=AV1
+     int dynamic_range;  // Encoder bit depth: 0=8-bit, 1=10-bit
+diff --git a/src/video.cpp b/src/video.cpp
+index da2da17..1031149 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -4430,10 +4430,23 @@ namespace video {
+     if (config.pyrovision_rate_control->packed.exchange(packed, std::memory_order_acq_rel) != packed) {
+       BOOST_LOG(info) << "Link rate: the "sv << encoder_name << " encoder's rate control: "sv << pyrovision_link_rate::rate_control_name(mode)
+                       << (pyrovision_link_rate::rate_controlled(mode) ? ""sv : " (the bitrate is never adjusted for it)"sv)
+-                      << ", rate changes "sv << (seamless ? "live"sv : "by rebuilding"sv) << " (observed only, nothing is applied yet)"sv;
++                      << ", rate changes "sv << (seamless ? "live"sv : "by rebuilding"sv);
+     }
+   }
+ 
++  /**
++   * Pyrovision (N6, 0176, pyrovision_rate_control.h): the session's encoder applied a runtime
++   * bitrate from frame @p frame_nr on, @p live (without a new encoder) or by rebuilding, for the
++   * stream session's link-rate controller (whose change it was is the session's to tell); nothing
++   * for Pyrovision clients, PyroWave and the encoder probes (no pyrovision_rate_control)
++   */
++  static void publish_rate_change(const config_t &config, const int bitrate_kbps, const bool live, const std::int64_t frame_nr) {
++    if (!config.pyrovision_rate_control) {
++      return;
++    }
++    config.pyrovision_rate_control->changed(bitrate_kbps, live, frame_nr);
++  }
++
+   std::unique_ptr<avcodec_encode_session_t> make_avcodec_encode_session(
+     platf::display_t *disp,
+     const encoder_t &encoder,
+@@ -5924,8 +5937,10 @@ namespace video {
+         config.client_requested_bitrate = *latest_bitrate;
+         if (session->set_bitrate(*latest_bitrate)) {
+           BOOST_LOG(info) << "Applied runtime bitrate "sv << *latest_bitrate << " kbps (live)"sv;
++          publish_rate_change(config, *latest_bitrate, true, frame_nr);  // Pyrovision (N6, 0176)
+         } else if (frame_nr > 1) {
+           BOOST_LOG(info) << "Rebuilding encoder to apply runtime bitrate "sv << *latest_bitrate << " kbps"sv;
++          publish_rate_change(config, *latest_bitrate, false, frame_nr);  // Pyrovision (N6, 0176)
+           break;
+         }
+       }
+@@ -6579,9 +6594,11 @@ namespace video {
+               ctx->config.client_requested_bitrate = *latest_bitrate;
+               if (pos->session->set_bitrate(*latest_bitrate)) {
+                 BOOST_LOG(info) << "Applied runtime bitrate "sv << *latest_bitrate << " kbps (live, sync)"sv;
++                publish_rate_change(ctx->config, *latest_bitrate, true, ctx->frame_nr);  // Pyrovision (N6, 0176)
+               } else {
+                 // avcodec encoder: rebuild synced sessions from their (now-updated) ctx config.
+                 BOOST_LOG(info) << "Rebuilding encoder to apply runtime bitrate "sv << *latest_bitrate << " kbps (sync)"sv;
++                publish_rate_change(ctx->config, *latest_bitrate, false, ctx->frame_nr);  // Pyrovision (N6, 0176)
+                 ec = platf::capture_e::reinit;
+                 return false;
+               }
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index 2bc5c63..c64c42b 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -835,7 +835,7 @@
+     "wifi_pacing": "Wi-Fi Pacing",
+     "wifi_pacing_desc": "Adaptive (default): a client on Wi-Fi gets each H.264, HEVC or AV1 frame spread at a pace that starts at its own estimate of its link (or twice the video's rate), slows down at once on loss and speeds up slowly while the link stays clean; keyframes go no faster than that start. The radio's rate and a link the client announces bound it, but it never goes under 1.25 times the video's rate. Fixed: twice the video's rate from the first frame, at most the pace for a link the client announces (never under 1.25 times the video), for comparisons. A client that announces nothing and loses a keyframe or several frames in a burst is paced the same way: every frame until ten seconds stay clean, then keyframes and other large frames for the rest of the stream; if it loses video again after that, every frame for the rest of the stream. Off: as before, each frame leaves in one burst unless the client announces a link. A client that announces a wired link keeps its fixed pace, and PyroWave is not affected. Off also turns this off.",
+     "link_rate": "Link Rate",
+-    "link_rate_desc": "Not active in this release yet: the host reads the choice and records which streams it would apply to, but it doesn't change any bitrate. Once active: Adaptive (default): for a client that doesn't set its own bitrate, H.264, HEVC and AV1 video would be lowered while the network loses frames that error correction can't repair, then raised step by step back to the client's bitrate while the link stays clean; never above it. Only encoders that change rate without a keyframe would be adjusted; if one ever couldn't, the host would stop adjusting that stream and put the client's bitrate back once, with a keyframe. A client that sets its own bitrate keeps it. Observe: the first decision of each episode would be logged and shown in the stats, the bitrate unchanged. Off: the host never changes the bitrate. Pyrovision TV (a stream that announces a Pyrovision attribute: version 0.2.2 always, older versions sometimes) and PyroWave are not affected.",
++    "link_rate_desc": "Adaptive (default): for a client that doesn't set its own bitrate, H.264, HEVC and AV1 video is lowered while the network loses frames that error correction can't repair, then raised step by step back to the client's bitrate while the link stays clean; never above it. Only encoders that change rate without a keyframe are adjusted; if one ever can't, the host stops adjusting that stream and puts the client's bitrate back once, with a keyframe. A client that sets its own bitrate keeps it. Observe: the first decision of each episode is logged and shown in the stats; the bitrate isn't changed. Off: the host never changes the bitrate. Pyrovision TV and PyroWave are not affected.",
+     "wlr_capture_mode": "wlr Capture Mode",
+     "wlr_capture_mode_desc": "Auto (default): on an output that refreshes at least 1.5 times as fast as the stream, wlr capture takes each frame when the compositor has a new one, which avoids repeated and missed frames; on a still picture the encoder repeats the last frame at the minimum FPS target. Paced: always ask for a frame on the engine's own clock at the stream's rate, as before. Linux only.",
+     "rtx_hdr_title": "RTX HDR (AI SDR → HDR)",
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index ac5df23..88a5373 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -979,6 +979,9 @@ sunshine_register_component(NAME test_component_pyrovision_link_rate_signals TES
+ # restored fence, the keyframe cap field)
+ sunshine_register_component(NAME test_component_pyrovision_latch_pace TEST_SOURCE unit/test_pyrovision_latch_pace.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_avcodec_rate.cpp")
++# Pyrovision (N6, 0176): the rate actuator (the takeover race, a change not live, the restores, the
++# empty uuid's /bitrate, never above the client's rate, the encoder slot, the record, external)
++sunshine_register_component(NAME test_component_pyrovision_link_rate_actuator TEST_SOURCE unit/test_pyrovision_link_rate_actuator.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_wlr_capture TEST_SOURCE unit/test_pyrovision_wlr_capture.cpp)
+diff --git a/tests/unit/pyrovision_n6_lines.py b/tests/unit/pyrovision_n6_lines.py
+index 987603e..913dac8 100644
+--- a/tests/unit/pyrovision_n6_lines.py
++++ b/tests/unit/pyrovision_n6_lines.py
+@@ -670,11 +670,42 @@ STREAM_0176 = {'videoSendThread': ["      /// Pyrovision (N6, 0176), an N6 sessi
+                      '            pyro_sender.wifi_next_tick = packet_pop_timestamp;\n'
+                      '          }\n'
+                      '        }\n'
+-                     '\n']}
++                     '\n'],
++ 'controlBroadcastThread': ['          link_rate_restore_at_keyframe(*session, now);\n'],
++ 'get_all_session_info': ["      // Pyrovision (N6, 0176): the bitrate in effect (N6's, a /bitrate's, or the ask): "
++                          "every session's,\n"
++                          '      // reporting only\n'
++                          '      info.applied_bitrate_kbps = '
++                          'session->pyro_bitrate_kbps.load(std::memory_order_relaxed);\n']}
+ STREAM_0176_REPLACED = {'videoSendThread': [("    // wire (N6's tick came at the pop, 0176)\n", "    // wire, then N6's tick\n"),
+                      ('      link_rate_frame(session, record);\n',
+                       '      link_rate_frame(session, record, sender.n6_pacer, std::exchange(sender.n6_fence, false), '
+                       'now);\n'),
+                      ("          // comes while the rest still leaves finds it: review C1's M1); N6's tick came at the "
+                       'pop\n',
+-                      "          // comes while the rest still leaves finds it: review C1's M1), then N6's tick\n")]}
++                      "          // comes while the rest still leaves finds it: review C1's M1), then N6's tick\n")],
++ 'controlBroadcastThread': [('        // Pyrovision (N6, 0174): the latch, then the link-rate controller (a network '
++                             'request, E4);\n'
++                             '        // 0176: a pending restore that is due fires with the keyframe asked for\n',
++                             '        // Pyrovision (N6, 0174): the latch, then the link-rate controller (a network '
++                             'request, E4)\n')]}
++VIDEO_0176 = {'encode_run': ['          publish_rate_change(config, *latest_bitrate, true, frame_nr);  // Pyrovision (N6, 0176)\n',
++                '          publish_rate_change(config, *latest_bitrate, false, frame_nr);  // Pyrovision (N6, 0176)\n'],
++ 'encode_run_sync': ['                publish_rate_change(ctx->config, *latest_bitrate, true, ctx->frame_nr);  // '
++                     'Pyrovision (N6, 0176)\n',
++                     '                publish_rate_change(ctx->config, *latest_bitrate, false, ctx->frame_nr);  // '
++                     'Pyrovision (N6, 0176)\n']}
++VIDEO_0176_REPLACED = {}
++RTSP_0176 = {}
++RTSP_0176_REPLACED = {'cmd_announce_n6': [('                        << ", if the encoder follows its bitrate): "sv << '
++                      'pyrovision_link_rate_session::rate_effect(parts.rate)\n'
++                      '                        << "; pace latch "sv << (parts.latch ? "on"sv : "off"sv) << " ("sv << '
++                      'parts.latch_reason << ")"sv\n'
++                      '                        << (parts.latch ? ": a burst loss paces the stream, wifi_pacing = "sv : '
++                      '""sv)\n'
++                      '                        << (parts.latch ? '
++                      'pyrovision_wifi_pacing::mode_name(link_rate.wifi_pacing) : ""sv);\n',
++                      '                        << ", if the encoder follows its bitrate); pace latch "sv << '
++                      '(parts.latch ? "on"sv : "off"sv) << " ("sv\n'
++                      '                        << parts.latch_reason << "); observed only, nothing is applied or paced '
++                      'yet"sv;\n')]}
+diff --git a/tests/unit/test_pyrovision_latch_pace.cpp b/tests/unit/test_pyrovision_latch_pace.cpp
+index 66b0cee..c53d1ad 100644
+--- a/tests/unit/test_pyrovision_latch_pace.cpp
++++ b/tests/unit/test_pyrovision_latch_pace.cpp
+@@ -671,6 +671,11 @@ namespace {
+     s.tick(fake_tick(t0));
+     EXPECT_FALSE(s.hold_probes(t0));
+     s.controller().step_out = true;
++    // 0176 (review D1's L5): only while the rate applies (the actuator's tick); observed, never
++    EXPECT_FALSE(s.hold_probes(t0)) << "the tick alone applies nothing";
++    auto applying = fake_tick(t0);
++    applying.may_apply = true;
++    s.tick(applying);
+     EXPECT_TRUE(s.hold_probes(t0));
+     EXPECT_EQ(s.external(), 0u);
+     // The real controller and real loss, observed: decisions, but no cut applied, so 0152 hears none
+diff --git a/tests/unit/test_pyrovision_link_rate_actuator.cpp b/tests/unit/test_pyrovision_link_rate_actuator.cpp
+new file mode 100644
+index 0000000..6d9cb8d
+--- /dev/null
++++ b/tests/unit/test_pyrovision_link_rate_actuator.cpp
+@@ -0,0 +1,755 @@
++/**
++ * @file tests/unit/test_pyrovision_link_rate_actuator.cpp
++ * @brief Pyrovision (N6, 0176): the rate actuator (pyrovision_link_rate_signals.h's actuate() and
++ *        restore_at_keyframe()), the takeover's 0176 parts (pyrovision_link_rate_session.h) and the
++ *        encoder's change report (pyrovision_rate_control.h's encoder_slot_t), against README row
++ *        0176's requirements: the takeover race, a change that wasn't live, the restore on stopping
++ *        and on a republish, the empty uuid's /bitrate, never above the client's rate, the encoder
++ *        slot's pair and report, the record per decision and its re-arm rule, 0152's external and
++ *        hold probes, and resume after cuts made while 0152 was stopped.
++ */
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <optional>
++#include <random>
++#include <string>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++#include "src/pyrovision_link_pacing.h"
++#define private public
++#include "src/pyrovision_wifi_pacing.h"
++#undef private
++#include "src/pyrovision_burst_latch.h"
++#include "src/pyrovision_link_rate.h"
++#include "src/pyrovision_link_rate_session.h"
++#include "src/pyrovision_link_rate_signals.h"
++#include "src/pyrovision_rate_control.h"
++
++namespace pyrovision_link_rate {
++  /// This binary's reach into the controller (0170's friend): the own fence's frame
++  struct test_access {
++    static std::optional<std::uint32_t> fence_frame(const controller_t &c) {
++      return c.fence_ ? c.fence_->frame : std::nullopt;
++    }
++
++    static bool fenced(const controller_t &c) {
++      return c.fence_.has_value();
++    }
++  };
++}  // namespace pyrovision_link_rate
++
++namespace {
++  namespace lr = pyrovision_link_rate;
++  namespace bl = pyrovision_burst_latch;
++  namespace lrs = pyrovision_link_rate_session;
++  namespace sig = pyrovision_link_rate_signals;
++  namespace wp = pyrovision_wifi_pacing;
++  using namespace std::chrono_literals;
++  using time_point = lr::time_point;
++
++  const time_point t0 = time_point {} + 1h;
++  constexpr auto period = std::chrono::microseconds(16667);
++  constexpr std::uint32_t ask = 20000;
++
++  lr::stream_t stream_of(const std::uint32_t kbps = ask) {
++    lr::stream_t s;
++    s.bitrate_kbps = kbps;
++    s.fec_reports = true;
++    s.packets.min_parity = 2;
++    return s;
++  }
++
++  /// A session N6 acts on, driven through actuate() as stream.cpp's link_rate_tick does: each frame
++  /// N6's tick (the actuator), the bitrate it sets taken by the encoder (live: from the frame after
++  /// next, reported in encoder_slot_t; not live: by rebuilding), then the frame's record and, when
++  /// lossy, a report of a lost frame every tenth frame
++  /// The encoder's slot, copyable for the tests that copy a drive (its atomics' values)
++  struct slot_box_t: lr::encoder_slot_t {
++    slot_box_t() = default;
++
++    slot_box_t(const slot_box_t &o) {
++      packed.store(o.packed.load());
++      change.store(o.change.load());
++    }
++
++    slot_box_t &operator=(const slot_box_t &o) {
++      packed.store(o.packed.load());
++      change.store(o.change.load());
++      return *this;
++    }
++  };
++
++  struct drive_t {
++    lrs::session_t n6;
++    sig::signals_t<> s;
++    slot_box_t slot;
++    time_point now = t0;
++    std::uint32_t frame = 0;
++    std::uint32_t kbps = ask;  ///< pyro_bitrate_kbps
++    std::vector<std::uint32_t> sets;  ///< every bitrate N6 set (the actuator's and its restores)
++    std::vector<bool> restores;  ///< ... and whether it was a restore
++    bool live = true;  ///< the encoder changes rate live
++    lr::rate_control_e rc = lr::rate_control_e::bitrate;
++    bool seamless = true;
++    sig::pacer_t pacer;
++    std::optional<std::uint32_t> encoder_pending;
++    std::uint32_t rtt_ms = 4;
++    std::uint32_t link_kbps = 0;  ///< > 0: a queue grows while the bitrate is above this
++    double queue_ms = 0;
++
++    explicit drive_t(const lrs::mode_e mode = lrs::mode_e::adaptive) {
++      n6.announce.link_rate = mode;
++      n6.announce.seamless = true;
++      n6.announce.paced = true;  // no latch: the rate part alone
++      s.start(stream_of(), false);
++      publish();
++    }
++
++    void publish() {
++      slot.packed.store(lr::encoder_slot_t::pack(rc, seamless));
++    }
++
++    sig::actuation_t tick() {
++      sig::actuate_in_t in;
++      auto &t = in.tick;
++      t.now = now;
++      t.rtt = std::chrono::milliseconds(rtt_ms + std::uint32_t(queue_ms));
++      t.ack_age = 20ms;
++      t.fec = 20;
++      t.period = period;
++      t.current_kbps = kbps;
++      t.pacer = pacer;
++      const int packed = slot.packed.load();
++      t.rate_control = lr::encoder_slot_t::rate_control_of(packed);
++      in.opened_seamless = lr::encoder_slot_t::seamless_of(packed);
++      in.encoder_report = slot.change.load();
++      const auto act = sig::actuate(n6, s, in);
++      if (act.kbps && !n6.takeover.taken()) {
++        set(*act.kbps, act.restore);
++      }
++      return act;
++    }
++
++    void set(const std::uint32_t k, const bool restore) {
++      kbps = k;
++      sets.push_back(k);
++      restores.push_back(restore);
++      encoder_pending = k;
++    }
++
++    void step(const bool lossy) {
++      now += period;
++      tick();
++      if (encoder_pending) {
++        slot.changed(int(*encoder_pending), live, std::int64_t(frame + 2));
++        encoder_pending.reset();
++      }
++      if (link_kbps) {
++        queue_ms = std::clamp(queue_ms + (double(kbps) / double(link_kbps) - 1.) * 16.7, 0., 300.);
++      }
++      sig::frame_t f;
++      f.frame = ++frame;
++      f.packets = 50;
++      f.wire_bytes = 50 * 1100;
++      f.payload_bytes = std::uint64_t(kbps) * 1000 / 8 / 60;
++      f.at = now;
++      s.sent(f);
++      if (lossy && frame % 10 == 0 && frame > 3) {
++        const auto lost = frame - 2;
++        s.report(lr::report_t {lost, 40, 8, 20, 2}, lost, true, now);
++      }
++    }
++
++    void run(const double seconds, const bool lossy = false) {
++      const auto end = now + std::chrono::duration_cast<lr::duration>(std::chrono::duration<double>(seconds));
++      while (now < end) {
++        step(lossy);
++      }
++    }
++
++    /// Lossy until N6 sets a rate (at most @p seconds)
++    bool until_set(const double seconds = 6) {
++      const auto n = sets.size();
++      const auto end = now + std::chrono::duration_cast<lr::duration>(std::chrono::duration<double>(seconds));
++      while (now < end && sets.size() == n) {
++        step(true);
++      }
++      return sets.size() > n;
++    }
++  };
++
++  // --- R2, R11, R10: an applied cut ---
++
++  TEST(PyrovisionLinkRateActuator, AnAppliedCutNotesTheRateBeforeItAndIsRecordedApplied) {
++    drive_t d;
++    d.run(5);
++    EXPECT_TRUE(d.sets.empty()) << "nothing to do on a clean link";
++    ASSERT_TRUE(d.until_set());
++    EXPECT_LT(d.sets[0], ask);
++    EXPECT_FALSE(d.restores[0]);
++    EXPECT_EQ(d.n6.takeover.before_kbps(), std::optional<int>(int(ask))) << "note_applied before the first change";
++    EXPECT_TRUE(d.n6.takeover.change_in_force());
++    const auto snap = d.s.snapshot();
++    ASSERT_TRUE(snap.last);
++    EXPECT_TRUE(snap.last->applied) << "applied per decision";
++    EXPECT_EQ(snap.last->change.kind, lr::change_e::step_down);
++    EXPECT_EQ(snap.controller_snapshot.state, lr::state_e::limited) << "an applied decision keeps the controller";
++    EXPECT_EQ(d.s.applied_kbps(), std::optional<std::uint32_t>(d.sets[0]));
++    const auto notes = d.s.take_notes();
++    ASSERT_EQ(notes.size(), 1u);
++    EXPECT_NE(sig::note_text(notes[0]).find("applied"), std::string::npos);
++    EXPECT_EQ(sig::note_text(notes[0]).find("would"), std::string::npos);
++  }
++
++  TEST(PyrovisionLinkRateActuator, ItClimbsBackToTheClientsRateAndNoChangeIsThenInForce) {
++    drive_t d;
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    d.run(90);
++    ASSERT_FALSE(d.sets.empty());
++    EXPECT_EQ(d.kbps, ask) << "back at the client's rate";
++    EXPECT_EQ(d.sets.back(), ask);
++    for (const auto k : d.sets) {
++      EXPECT_LE(k, ask);
++    }
++    EXPECT_FALSE(d.n6.takeover.change_in_force()) << "note_back: nothing to put back";
++    const auto n = d.sets.size();
++    d.run(10);
++    EXPECT_EQ(d.sets.size(), n);
++    EXPECT_EQ(d.s.snapshot().controller_snapshot.state, lr::state_e::full);
++  }
++
++  TEST(PyrovisionLinkRateActuator, NeverAboveTheClientsRateNorBelowTheFloorOverRandomLoss) {
++    for (std::uint32_t seed = 1; seed <= 24; ++seed) {
++      drive_t d;
++      std::mt19937 rng(seed);
++      std::bernoulli_distribution lossy(0.3);
++      for (int i = 0; i < 40; ++i) {
++        d.run(std::uniform_real_distribution<double>(0.5, 4)(rng), lossy(rng));
++      }
++      for (const auto k : d.sets) {
++        EXPECT_LE(k, ask) << "seed " << seed;
++        EXPECT_GE(k, lr::lowest_kbps) << "seed " << seed;
++      }
++    }
++  }
++
++  // --- R1: the takeover race ---
++
++  TEST(PyrovisionLinkRateActuator, AfterATakeoverNothingIsSetAndOnlyTheRestoreComesBack) {
++    drive_t d;
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    const auto r = d.n6.takeover.take_over(lrs::takeover_e::bitrate, true);
++    EXPECT_TRUE(r.transition);
++    EXPECT_EQ(r.restore_kbps, std::optional<int>(int(ask))) << "N6's change put back before the client's value";
++    d.kbps = ask;
++    const auto n = d.sets.size();
++    d.run(20, true);  // loss the controller would cut on
++    EXPECT_EQ(d.sets.size(), n) << "a takeover stops the actuator";
++    EXPECT_EQ(d.s.snapshot().rate, lrs::rate_e::none);
++    // ... and the second call is no transition, no restore
++    const auto again = d.n6.takeover.take_over(lrs::takeover_e::capabilities, false);
++    EXPECT_FALSE(again.transition);
++    EXPECT_FALSE(again.restore_kbps);
++  }
++
++  TEST(PyrovisionLinkRateActuator, ATakeoverInTheTicksSectionWinsOverADecisionDueThen) {
++    // The controller is about to cut (lossy, its evidence held); the takeover lands first (in
++    // stream.cpp both run under the session's fec_status_mutex): the tick that would have cut sets
++    // nothing
++    drive_t d;
++    d.run(5);
++    // Find the frame N6 cuts at, on a copy, then take over just before it
++    std::size_t at = 0;
++    {
++      drive_t probe = d;
++      while (probe.sets.empty() && at < 600) {
++        probe.step(true);
++        ++at;
++      }
++      ASSERT_FALSE(probe.sets.empty());
++    }
++    for (std::size_t i = 0; i + 1 < at; ++i) {
++      d.step(true);
++    }
++    ASSERT_TRUE(d.sets.empty());
++    d.n6.takeover.take_over(lrs::takeover_e::capabilities, true);
++    d.step(true);
++    d.run(5, true);
++    EXPECT_TRUE(d.sets.empty());
++  }
++
++  // --- R2, R7: a change that wasn't live ---
++
++  TEST(PyrovisionLinkRateActuator, AChangeTheEncoderMadeByRebuildingGoesObserveWithOneRestore) {
++    drive_t d;
++    d.live = false;
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    const auto cut = d.sets.back();
++    d.step(false);  // the encoder's report reaches N6's next tick
++    d.step(false);
++    EXPECT_TRUE(d.n6.takeover.not_live()) << "note_not_live";
++    EXPECT_EQ(d.n6.takeover.pending_restore_kbps(), std::optional<int>(int(ask)));
++    EXPECT_EQ(d.s.snapshot().rate, lrs::rate_e::observe);
++    EXPECT_EQ(d.s.snapshot().rate_reason, "encoder");
++    EXPECT_NE(sig::line(d.s.snapshot(), d.now).find("rate held at " + std::to_string(cut) + " kbps"), std::string::npos);
++    const auto n = d.sets.size();
++    d.run(20, true);  // observe: decisions, nothing set
++    EXPECT_EQ(d.sets.size(), n);
++    EXPECT_FALSE(d.s.snapshot().armed);
++    // A keyframe the client asks for while the loss is recent: not yet (restore_quiet)
++    d.s.requested(d.now);
++    EXPECT_FALSE(sig::restore_at_keyframe(d.n6, d.s, d.now));
++    // 60 s without rate evidence, then a keyframe request: the restore, once
++    d.run(61);
++    d.s.requested(d.now);
++    EXPECT_EQ(sig::restore_at_keyframe(d.n6, d.s, d.now), std::optional<std::uint32_t>(ask));
++    EXPECT_FALSE(d.n6.takeover.pending_restore_kbps());
++    EXPECT_FALSE(d.n6.takeover.change_in_force());
++    d.s.requested(d.now + 1s);
++    EXPECT_FALSE(sig::restore_at_keyframe(d.n6, d.s, d.now + 1s));
++    const auto notes = d.s.take_notes();
++    ASSERT_FALSE(notes.empty());
++    EXPECT_TRUE(notes.back().restore);
++    d.kbps = ask;
++    d.run(200, true);
++    EXPECT_EQ(d.sets.size(), n) << "afterwards the bitrate behaves as release 35";
++    // A takeover after it puts back nothing
++    EXPECT_FALSE(d.n6.takeover.take_over(lrs::takeover_e::bitrate, false).restore_kbps);
++  }
++
++  TEST(PyrovisionLinkRateActuator, ARestorePendingFiresByItselfAfterRestoreBy) {
++    drive_t d;
++    d.live = false;
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    d.run(1);
++    ASSERT_TRUE(d.n6.takeover.pending_restore_kbps());
++    const auto since = d.now;
++    d.run(170, true);  // loss all along, no keyframe asked: not yet
++    EXPECT_EQ(std::count(d.restores.begin(), d.restores.end(), true), 0);
++    d.run(12, true);
++    ASSERT_EQ(std::count(d.restores.begin(), d.restores.end(), true), 1);
++    EXPECT_EQ(d.sets.back(), ask);
++    EXPECT_GE(d.now - since, sig::restore_by);
++    d.run(60, true);
++    EXPECT_EQ(std::count(d.restores.begin(), d.restores.end(), true), 1) << "once";
++  }
++
++  TEST(PyrovisionLinkRateActuator, ALiveChangeStampsTheFenceAtTheFrameTheEncoderNamed) {
++    drive_t d;
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    // The encoder names the frame after the one sent with the change (its next picture)
++    const auto named = d.frame + 1;
++    d.step(false);
++    d.step(false);
++    EXPECT_FALSE(d.n6.takeover.not_live());
++    ASSERT_TRUE(lr::test_access::fenced(d.s.controller()));
++    EXPECT_EQ(lr::test_access::fence_frame(d.s.controller()), std::optional<std::uint32_t>(named));
++  }
++
++  TEST(PyrovisionLinkRateActuator, AReportOfAnotherRateIsNotN6s) {
++    drive_t d;
++    d.live = false;
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    d.encoder_pending.reset();
++    d.slot.changed(int(ask) + 1, false, d.frame + 2);  // e.g. a restore or a /bitrate's value
++    d.step(false);
++    d.step(false);
++    EXPECT_FALSE(d.n6.takeover.not_live());
++    EXPECT_FALSE(d.n6.takeover.pending_restore_kbps());
++  }
++
++  // --- R7: stopping with a change in force (session_t::refresh, every tick and republish) ---
++
++  TEST(PyrovisionLinkRateActuator, ARepublishedEncoderThatIsntFollowedMakesTheRestorePending) {
++    for (const bool constant_qp : {true, false}) {
++      drive_t d;
++      d.run(5);
++      ASSERT_TRUE(d.until_set());
++      // A re-opened encoder publishes constant QP, or a rate it changes only by rebuilding
++      if (constant_qp) {
++        d.rc = lr::rate_control_e::constant_qp;
++      } else {
++        d.seamless = false;
++      }
++      d.publish();
++      d.step(false);
++      EXPECT_EQ(d.n6.takeover.pending_restore_kbps(), std::optional<int>(int(ask))) << constant_qp;
++      EXPECT_NE(d.s.snapshot().rate, lrs::rate_e::apply);
++      d.run(5, true);
++      EXPECT_EQ(std::count(d.restores.begin(), d.restores.end(), true), 0) << "not before a keyframe or restore_by";
++      d.run(61);
++      d.s.requested(d.now);
++      EXPECT_EQ(sig::restore_at_keyframe(d.n6, d.s, d.now), std::optional<std::uint32_t>(ask)) << constant_qp;
++    }
++  }
++
++  TEST(PyrovisionLinkRateActuator, AControllerStartedAgainWithAChangeInForcePutsTheRateBackAtOnce) {
++    // The encoder re-opens and publishes a mode not known for a moment (the rate part none: the
++    // controller dropped, the restore pending), then bitrate again: a new controller at full with
++    // N6's change still in force sets the rate before it at once (no wait for the restore)
++    drive_t d;
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    ASSERT_LT(d.kbps, ask);
++    d.rc = lr::rate_control_e::unknown;
++    d.publish();
++    d.step(false);
++    ASSERT_TRUE(d.n6.takeover.pending_restore_kbps());
++    d.rc = lr::rate_control_e::bitrate;
++    d.publish();
++    d.step(false);
++    EXPECT_EQ(d.kbps, ask) << "back at the client's rate";
++    EXPECT_FALSE(d.restores.back()) << "by the actuator";
++    EXPECT_FALSE(d.n6.takeover.change_in_force());
++    EXPECT_FALSE(d.n6.takeover.pending_restore_kbps()) << "nothing left to restore";
++  }
++
++  TEST(PyrovisionLinkRateActuator, ATakeoverWhileARestoreIsPendingFiresIt) {
++    drive_t d;
++    d.live = false;
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    d.run(1);
++    ASSERT_TRUE(d.n6.takeover.pending_restore_kbps());
++    const auto r = d.n6.takeover.take_over(lrs::takeover_e::capabilities, false);
++    EXPECT_EQ(r.restore_kbps, std::optional<int>(int(ask)));
++    d.run(200, true);
++    EXPECT_EQ(std::count(d.restores.begin(), d.restores.end(), true), 0) << "served by the takeover";
++    d.s.requested(d.now);
++    EXPECT_FALSE(sig::restore_at_keyframe(d.n6, d.s, d.now));
++  }
++
++  // --- R8: the empty uuid's /bitrate ---
++
++  TEST(PyrovisionLinkRateActuator, ATakeoverReachesTheSessionsBitrateChanges) {
++    using lrs::takeover_e;
++    // set_bitrate_for_sessions: client_uuid.empty() || device_uuid == client_uuid
++    for (const std::string device : {"", "A", "B"}) {
++      for (const std::string client : {"", "A"}) {
++        const bool bitrate_changes = client.empty() || device == client;
++        EXPECT_EQ(lrs::takeover_reaches(client, device, takeover_e::bitrate), bitrate_changes) << client << "/" << device;
++        // capabilities sets no rate: only the client's own sessions, an empty uuid none
++        EXPECT_EQ(lrs::takeover_reaches(client, device, takeover_e::capabilities), !client.empty() && device == client) << client << "/" << device;
++      }
++    }
++  }
++
++  TEST(PyrovisionLinkRateActuator, AnEmptyUuidsBitratePutsN6sChangeBackFirstOnEverySession) {
++    // Two sessions of two clients, both cut by N6; a /bitrate with an empty uuid reaches both
++    // (takeover_reaches): each gets N6's restore, then the value, and N6 leaves both alone
++    std::array<drive_t, 2> d;
++    for (auto &x : d) {
++      x.run(5);
++      ASSERT_TRUE(x.until_set());
++    }
++    for (auto &x : d) {
++      ASSERT_TRUE(lrs::takeover_reaches("", "any", lrs::takeover_e::bitrate));
++      const auto r = x.n6.takeover.take_over(lrs::takeover_e::bitrate, true);
++      EXPECT_EQ(r.restore_kbps, std::optional<int>(int(ask)));
++      x.kbps = 30000;  // the value, last (above N6's ceiling: the client's own)
++      const auto n = x.sets.size();
++      x.run(30, true);
++      EXPECT_EQ(x.sets.size(), n);
++      EXPECT_EQ(x.kbps, 30000u);
++    }
++  }
++
++  // --- R4, R9: the encoder slot ---
++
++  TEST(PyrovisionLinkRateActuator, TheEncoderSlotKeepsEachChangeAsOneValue) {
++    using slot_t = lr::encoder_slot_t;
++    EXPECT_FALSE(slot_t::change_of(0));
++    slot_t slot;
++    EXPECT_EQ(slot.change.load(), 0u) << "none before the encoder changed a rate";
++    slot.changed(12345, true, 0x1'0000'0005ll);
++    auto c = slot_t::change_of(slot.change.load());
++    ASSERT_TRUE(c);
++    EXPECT_EQ(c->kbps, 12345u);
++    EXPECT_TRUE(c->live);
++    EXPECT_EQ(c->frame, 5u) << "the frame number's low 32 bits";
++    const auto first = slot.change.load();
++    slot.changed(12345, true, 0x1'0000'0005ll);
++    EXPECT_NE(slot.change.load(), first) << "the same change twice is two reports";
++    slot.changed(800000, false, 7);
++    c = slot_t::change_of(slot.change.load());
++    EXPECT_EQ(c->kbps, slot_t::max_change_kbps < 800000u ? slot_t::max_change_kbps : 800000u);
++    EXPECT_FALSE(c->live);
++    for (int i = 0; i < 5000; ++i) {
++      slot.changed(i, i % 2, i);
++      ASSERT_NE(slot.change.load(), 0u);
++      ASSERT_EQ(slot_t::change_of(slot.change.load())->kbps, std::uint32_t(i));
++    }
++    // The pair it opened with is apart, and not touched by a change
++    slot.packed.store(slot_t::pack(lr::rate_control_e::bitrate, true));
++    slot.changed(1, false, 1);
++    EXPECT_EQ(slot_t::rate_control_of(slot.packed.load()), lr::rate_control_e::bitrate);
++    EXPECT_TRUE(slot_t::seamless_of(slot.packed.load()));
++  }
++
++  TEST(PyrovisionLinkRateActuator, ItReadsSeamlessAndTheRateControlAsTheEncoderPublishedThem) {
++    // The opened encoder's pair decides (not the ANNOUNCE's guess): the ANNOUNCE said seamless, the
++    // encoder that opened says not: observe, nothing set
++    drive_t d;
++    d.seamless = false;
++    d.publish();
++    d.run(5);
++    d.run(6, true);
++    EXPECT_TRUE(d.sets.empty());
++    EXPECT_EQ(d.s.snapshot().rate, lrs::rate_e::observe);
++    // ... and the other way round
++    drive_t e;
++    e.n6.announce.seamless = false;
++    e.run(5);
++    ASSERT_TRUE(e.until_set());
++  }
++
++  // --- R10, R14, R13: the record ---
++
++  TEST(PyrovisionLinkRateActuator, ObserveRestartsTheControllerOnlyWithNoChangeInForceAndNoRestorePending) {
++    drive_t o(lrs::mode_e::observe);
++    o.run(5);
++    o.run(6, true);
++    EXPECT_TRUE(o.sets.empty());
++    EXPECT_GE(o.s.snapshot().decisions, 1u);
++    EXPECT_FALSE(o.s.snapshot().last->applied);
++    EXPECT_EQ(o.s.snapshot().controller_snapshot.state, lr::state_e::full) << "observe: started again at the client's rate";
++    // With a change in force (not live) and its restore pending, observe keeps the controller
++    drive_t d;
++    d.live = false;
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    d.run(1);
++    ASSERT_TRUE(d.n6.takeover.not_live());
++    const auto cuts = d.s.snapshot().cuts;
++    d.run(10, true);
++    EXPECT_GT(d.s.snapshot().cuts, cuts) << "it still decides";
++    EXPECT_NE(d.s.snapshot().controller_snapshot.state, lr::state_e::full) << "and keeps what it knows";
++  }
++
++  TEST(PyrovisionLinkRateActuator, OnlyACutOpensAnEpisodeAndTheClockKeepsRunningAcrossAppliedDecisions) {
++    drive_t d;
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    EXPECT_EQ(d.s.snapshot().decisions, 1u);
++    d.s.take_notes();
++    // Clean: the controller probes back up; none of its steps is recorded
++    d.run(9);
++    EXPECT_FALSE(d.s.snapshot().armed);
++    EXPECT_GT(d.sets.size(), 1u) << "probes applied";
++    d.run(30);
++    EXPECT_TRUE(d.s.snapshot().armed) << "10 s without rate evidence re-arms it";
++    EXPECT_EQ(d.s.snapshot().decisions, 1u) << "probes and the return to full open no episode";
++    EXPECT_TRUE(d.s.take_notes().empty());
++    ASSERT_TRUE(d.until_set());
++    EXPECT_EQ(d.s.snapshot().decisions, 2u);
++    EXPECT_TRUE(d.s.snapshot().last->applied);
++  }
++
++  TEST(PyrovisionLinkRateActuator, AQueueCutKeepsTheEpisodeOpenFromWhenItIsMade) {
++    // Review C3's L-5 for a queue cut (0170's queue step down stamps no evidence): a link of 16
++    // Mbit/s for a 20 Mbps ask; the loss cuts, the probes climb into the link's queue and a queue
++    // cut follows. The record's episode is kept open from that decision, not from the loss
++    drive_t d;
++    d.link_kbps = 16000;
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    std::optional<time_point> queue_cut;
++    for (int i = 0; i < 60 * 60 && !queue_cut; ++i) {
++      d.step(false);
++      if (d.s.controller().snapshot().reason == "queue") {
++        queue_cut = d.now;
++      }
++    }
++    ASSERT_TRUE(queue_cut) << "a queue cut";
++    const auto stamped = d.s.controller().last_evidence();
++    ASSERT_TRUE(stamped);
++    EXPECT_LT(*stamped, *queue_cut) << "the queue cut stamps no evidence of its own";
++    d.link_kbps = 0;
++    d.queue_ms = 0;
++    // Clean until 9.5 s after the queue cut: still one episode, the decision holds it open
++    while (d.now < *queue_cut + 9500ms) {
++      d.step(false);
++    }
++    EXPECT_FALSE(d.s.snapshot().armed);
++    while (d.now < *queue_cut + 10500ms) {
++      d.step(false);
++    }
++    EXPECT_TRUE(d.s.snapshot().armed);
++  }
++
++  // --- R15, R20: 0152's external and hold probes ---
++
++  TEST(PyrovisionLinkRateActuator, ExternalCountsAppliedCutsWhile0152RunsOnly) {
++    drive_t running;
++    running.pacer.running = true;
++    running.run(5);
++    ASSERT_TRUE(running.until_set());
++    EXPECT_EQ(running.s.external(), 1u);
++    running.run(20);  // probes: not cuts
++    EXPECT_EQ(running.s.external(), 1u);
++    drive_t stopped;  // lifted, or before the first latch: 0152 not running
++    stopped.run(5);
++    ASSERT_TRUE(stopped.until_set());
++    EXPECT_EQ(stopped.s.external(), 0u);
++    drive_t observed(lrs::mode_e::observe);
++    observed.pacer.running = true;
++    observed.run(5);
++    observed.run(6, true);
++    EXPECT_GE(observed.s.snapshot().cuts, 1u);
++    EXPECT_EQ(observed.s.external(), 0u) << "decisions not applied are no cut";
++  }
++
++  TEST(PyrovisionLinkRateActuator, HoldProbesOnlyWhileTheRateApplies) {
++    drive_t d;
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    bool held = false;
++    for (int i = 0; i < 60 * 20; ++i) {
++      d.step(false);
++      held = held || d.s.hold_probes(d.now);
++    }
++    EXPECT_TRUE(held) << "a probe it applied holds 0152's";
++    // Not live: observe keeps the controller (a change in force), which may probe; never held
++    drive_t o;
++    o.live = false;
++    o.run(5);
++    ASSERT_TRUE(o.until_set());
++    for (int i = 0; i < 60 * 30; ++i) {
++      o.step(false);
++      ASSERT_FALSE(o.s.hold_probes(o.now)) << i;
++    }
++  }
++
++  TEST(PyrovisionLinkRateActuator, CutsMadeWhile0152WasStoppedDontFenceItsResumeTwice) {
++    // Review D1's L5: 0152 runs, is stopped (the lift), N6 cuts meanwhile, 0152 resumes: its first
++    // tick sees no external change (only resume's own fence)
++    drive_t d;
++    d.pacer.running = true;
++    d.run(5);
++    wp::controller_t pacer;
++    pacer.start(d.now, 0, 1'000'000, 0, 0, false, 30000, false);
++    wp::sample_t sample;
++    sample.now = d.now;
++    sample.demand_kbps = 30000;
++    sample.external = d.s.external();
++    pacer.tick(sample);
++    d.pacer.running = false;  // lifted
++    ASSERT_TRUE(d.until_set());
++    EXPECT_EQ(d.s.external(), 0u);
++    d.run(1);
++    pacer.resume(d.now);
++    const auto fence = pacer.fence_until_;
++    sample.now = d.now + 1ms;
++    sample.external = d.s.external();
++    auto counted = pacer;  // the contrast: had the cut been counted, the tick would fence again
++    pacer.tick(sample);
++    EXPECT_EQ(pacer.fence_until_, fence) << "no second fence";
++    auto with_cut = sample;
++    with_cut.external = 1;
++    counted.tick(with_cut);
++    EXPECT_GT(counted.fence_until_, fence);
++    // start() zeroes its count: nothing was counted before 0152 first ran either
++    wp::controller_t fresh;
++    fresh.start(d.now, 0, 1'000'000, 0, 0, false, 30000, false);
++    sample.external = d.s.external();
++    fresh.tick(sample);
++    EXPECT_EQ(fresh.external_, 0u);
++  }
++
++  // --- Review E1 ---
++
++  // E1-M1: a re-opened encoder that isn't seamless (observe: the controller kept, a restore pending),
++  // then seamless again with the same rate control (apply again, the same limited controller): the
++  // restore is no longer pending (N6 acts again and puts its change back itself), so no restore
++  // fires and is undone at once
++  TEST(PyrovisionLinkRateActuator, E1_StickyNotActingAfterTheRateAppliesAgain) {
++    drive_t d;
++    d.link_kbps = 12000;  // a link the controller stays limited on
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    d.run(20, true);
++    ASSERT_LT(d.kbps, ask);
++    d.seamless = false;
++    d.publish();
++    d.step(false);
++    ASSERT_EQ(d.n6.takeover.pending_restore_kbps(), std::optional<int>(int(ask)));
++    d.seamless = true;
++    d.publish();
++    d.step(false);
++    EXPECT_FALSE(d.n6.takeover.pending_restore_kbps()) << "applying again: nothing pending";
++    EXPECT_EQ(d.s.snapshot().rate, lrs::rate_e::apply);
++    // 400 s on the limited link, loss now and then
++    int restores = 0;
++    for (int i = 0; i < 400; ++i) {
++      const auto n = d.sets.size();
++      d.run(1, i % 7 == 0);
++      for (std::size_t k = n; k < d.sets.size(); ++k) {
++        restores += d.restores[k] ? 1 : 0;
++      }
++    }
++    EXPECT_LE(restores, 1) << "a restore keeps firing while N6 applies again";
++    EXPECT_EQ(restores, 0);
++    EXPECT_FALSE(d.n6.takeover.pending_restore_kbps());
++  }
++
++  // E1-M1's bookkeeping: every cut 0152 hears is one the actuator set (a step down it applied),
++  // through a restore pending, firing, and N6 acting again
++  TEST(PyrovisionLinkRateActuator, NoPhantomCutReaches0152) {
++    drive_t d;
++    d.pacer.running = true;
++    d.link_kbps = 12000;
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    d.run(20, true);
++    // Stops acting (constant QP), the restore fires by restore_by, then it acts again
++    d.rc = lr::rate_control_e::constant_qp;
++    d.publish();
++    d.run(185, true);
++    ASSERT_EQ(std::count(d.restores.begin(), d.restores.end(), true), 1);
++    d.rc = lr::rate_control_e::bitrate;
++    d.publish();
++    for (int i = 0; i < 200; ++i) {
++      d.run(1, i % 5 == 0);
++    }
++    std::uint64_t applied_cuts = 0;
++    for (std::size_t k = 1; k < d.sets.size(); ++k) {
++      applied_cuts += !d.restores[k] && d.sets[k] < d.sets[k - 1] ? 1 : 0;
++    }
++    applied_cuts += d.sets.empty() || d.restores[0] ? 0 : 1;  // the first cut, from the client's rate
++    EXPECT_GE(applied_cuts, 2u);
++    EXPECT_LE(d.s.external(), applied_cuts) << "no cut counted that the actuator didn't set";
++    EXPECT_EQ(std::count(d.restores.begin(), d.restores.end(), true), 1) << "once";
++  }
++
++  // E1-L3: the 5 s line says why a restore is pending
++  TEST(PyrovisionLinkRateActuator, TheLineSaysWhyTheRestoreIsPending) {
++    drive_t d;
++    d.run(5);
++    ASSERT_TRUE(d.until_set());
++    d.rc = lr::rate_control_e::constant_qp;
++    d.publish();
++    d.step(false);
++    const auto line = sig::line(d.s.snapshot(), d.now);
++    EXPECT_NE(line.find("no longer takes rate changes live; restore pending"), std::string::npos) << line;
++    EXPECT_EQ(line.find("rebuilding"), std::string::npos) << line;
++  }
++
++  // Review B8: the stream's first line says what the rate part does for each value
++  TEST(PyrovisionLinkRateActuator, TheFirstLineSaysWhatTheRatePartDoes) {
++    EXPECT_NE(lrs::rate_effect(lrs::rate_e::apply).find("lowered"), std::string_view::npos);
++    EXPECT_NE(lrs::rate_effect(lrs::rate_e::observe).find("isn't changed"), std::string_view::npos);
++    EXPECT_EQ(lrs::rate_effect(lrs::rate_e::none), "the bitrate isn't adjusted");
++  }
++}  // namespace
+diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+index 8ca2442..d6ad449 100644
+--- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+@@ -68,6 +68,8 @@ STREAM_0175_REPLACED = N6_LINES["STREAM_0175_REPLACED"]  # 0175's one changed re
+ VIDEO_0175 = N6_LINES["VIDEO_0175"]  # 0175's lines in make_avcodec_encode_session (the latch's keyframe cap)
+ STREAM_0176 = N6_LINES["STREAM_0176"]  # 0176's inserted chunks
+ STREAM_0176_REPLACED = N6_LINES["STREAM_0176_REPLACED"]  # 0176's changed chunks, each with release 41's text
++VIDEO_0176 = N6_LINES["VIDEO_0176"]  # 0176's lines in the encoders' loops (the change report)
++RTSP_0176_REPLACED = N6_LINES["RTSP_0176_REPLACED"]  # 0176's one changed line in the ANNOUNCE's N6 block (its log line)
+ RELEASE_38_0153 = N6_LINES["RELEASE_38_0153"]
+ 
+ ROOT = pathlib.Path(__file__).resolve().parents[2]
+@@ -117,6 +119,14 @@ def without(text, snippets, where):
+     return text
+ 
+ 
++def put_back(text, pairs, where):
++    """text with each of an N6 patch's replaced lines put back (each new form there exactly once)"""
++    for new, old in pairs:
++        check(text.count(new) == 1, f"{where}: the replaced lines are there once ({text.count(new)}): {new.strip().splitlines()[-1][:80]}")
++        text = text.replace(new, old, 1)
++    return text
++
++
+ def pinned(text, digest, where):
+     actual = hashlib.sha256(text.encode("utf-8")).hexdigest()
+     check(text != "" and actual == digest, f"{where}: differs from its pin (release 36; alloc re-pinned for 0153) (sha256 {actual}, pinned {digest})")
+@@ -172,7 +182,18 @@ n6_record = body(announce, "\n    // Pyrovision (N6, pyrovision_link_rate_sessio
+ # line that keeps N6 off our TV's PyroWave sessions, which carry no pyrovision key
+ check("      link_rate.pyrowave = pyrowave_session;\n" in n6_record,
+       "rtsp.cpp: N6's record marks PyroWave (link_rate.pyrowave = pyrowave_session;), or our TV's PyroWave sessions would be wired")
+-pinned(n6_record, "f733e72b45bce8785dba62e1480c9f07257839564c7648fcaa146cf509d2ca9e", "rtsp.cpp cmd_announce's N6 record block (0173's, whole)")
++# 0176 changed its log line only (it said nothing was applied): put back, the block is 0173's whole
++# (review B8: the line says what each part does per switch value; it is inside the block's
++# `if (!link_rate.pyrovision_client && !link_rate.pyrowave)`, so our TV's sessions never print it)
++check(list(RTSP_0176_REPLACED) == ["cmd_announce_n6"] and len(RTSP_0176_REPLACED["cmd_announce_n6"]) == 1 and
++      all("BOOST_LOG" not in new and new.count(";\n") == 1 and new.endswith(";\n") and
++          all(line.strip().startswith("<<") for line in new.splitlines()) and "=" not in new.replace(" = \"sv", "").replace("wifi_pacing = ", "")
++          for new, _ in RTSP_0176_REPLACED["cmd_announce_n6"]),
++      "rtsp.cpp: 0176 changes only continuation lines of the ANNOUNCE's N6 log line, nothing else of the record block")
++check(n6_record.find("if (!link_rate.pyrovision_client && !link_rate.pyrowave) {") < n6_record.find("BOOST_LOG(info) << \"Link rate: link_rate = \"sv") and
++      n6_record.count("BOOST_LOG(") == 1, "rtsp.cpp: the ANNOUNCE's N6 log line is printed only for a session that is neither ours nor PyroWave")
++pinned(put_back(n6_record, RTSP_0176_REPLACED["cmd_announce_n6"], "rtsp.cpp cmd_announce's N6 record block (0176)"),
++       "f733e72b45bce8785dba62e1480c9f07257839564c7648fcaa146cf509d2ca9e", "rtsp.cpp cmd_announce's N6 record block (0173's, whole)")
+ key_at = announce.find("pyrovision_link_rate_session::announces_pyrovision(lines)")
+ check(key_at >= 0, "rtsp.cpp: the ANNOUNCE reads the keys")
+ for later in ("attribute(pyrovision_link_pacing::ANNOUNCE_ATTRIBUTE)", "attribute(pyrovision_wifi_pacing::ROUTE_ATTRIBUTE)",
+@@ -223,21 +244,37 @@ for new, old in RELEASE_38_0153["alloc"]:
+     alloc_whole = alloc_whole.replace(new, old, 1)
+ pinned(alloc_whole, "58abe34a6de5a07a74f7f8338b4849abeb2c1a701a7228723ac982c91ea66a1d", "stream.cpp alloc, whole, without 0153's block (release 36)")
+ encoder_read = body(stream, "static link_rate_encoder_t link_rate_encoder(const session_t &session) {", "\n  }\n")
+-check(encoder_read.count("slot->packed.load(std::memory_order_acquire)") == 1 and encoder_read.count(".load(") == 1,
+-      "stream.cpp: the opened encoder's rate control and seamless are read in one load, as one pair (review B2's L-c)")
++check(encoder_read.count("slot->packed.load(std::memory_order_acquire)") == 1 and encoder_read.count(".load(") == 2 and
++      encoder_read.count("slot->change.load(std::memory_order_acquire)") == 1,
++      "stream.cpp: the opened encoder's rate control and seamless are read in one load, as one pair (review B2's L-c); its last change "
++      "report in one more (0176)")
+ check(stream.count("pyrovision_rate_control = std::make_shared") == 1, "stream.cpp: one place makes the encoder's rate-control slot")
++# 0176 (README row 0176): the slot is the last encoder that opened, not the one open now: nothing puts
++# it back to not_opened (an encoder that closes leaves it), the pair is written only by
++# publish_rate_control's exchange and the change report only by encoder_slot_t::changed
++slot_writes = {path: len(re.findall(r"\bpacked\.(?:store|exchange)\(|\bchange\.store\(|(?<![!=<>])=\s*[\w:]*not_opened\b", t))
++               for path, t in ((p.relative_to(ROOT).as_posix(), p.read_text(encoding="utf-8", errors="replace"))
++                               for p in (ROOT / "src").rglob("*") if p.is_file())}
++check({k: v for k, v in slot_writes.items() if v} == {"src/video.cpp": 1, "src/pyrovision_rate_control.h": 1},
++      f"the encoder slot is written only as an encoder opens (the pair) and applies a change (the report); never reset "
++      f"({ {k: v for k, v in slot_writes.items() if v} })")
+ fields = body(stream, "    pyrovision_adaptive_fec::controller_t fec_adaptive;", "bool fec_status_rejection_logged")
+ check("pyrovision_link_rate_session::session_t link_rate;" in fields, "stream.cpp: N6's record sits with the FEC reports, under their lock")
+ 
+ takeover = body(stream, "int link_rate_client_takeover(const std::string &client_uuid, const pyrovision_link_rate_session::takeover_e kind) {",
+                 "std::vector<session_info_t> get_all_session_info()")
+-skip_at = takeover.find("if (session->config.pyrovision_link_rate.pyrovision_client) {\n        continue;\n      }")
++skip_at = takeover.find("if (session->config.pyrovision_link_rate.pyrovision_client || session->config.pyrovision_link_rate.pyrowave) {\n        continue;\n      }")
+ check(0 <= skip_at < takeover.find("fec_status_mutex") and skip_at < takeover.find("link_rate_encoder(") and skip_at < takeover.find("->link_rate."),
+-      "stream.cpp: the takeover skips a Pyrovision client's session under the sessions' lock only, before the FEC reports' lock and any N6 state")
+-check(0 <= takeover.find("if (client_uuid.empty()) {\n      return 0;\n    }") < takeover.find("_sessions.lock()"),
+-      "stream.cpp: an empty uuid matches nothing (as 0147's mark), before the sessions' lock")
+-check("session->device_uuid != client_uuid" in takeover and "session->video.bitrate_events" in takeover,
+-      "stream.cpp: the takeover selects the sessions set_bitrate_for_sessions changes for this client")
++      "stream.cpp: the takeover skips a Pyrovision client's and a PyroWave session (review E1's L4) under the sessions' lock only, before the FEC reports' lock and any N6 state")
++# 0176 (README row 0176, review B2's L-e): an empty uuid's /bitrate reaches every session, as
++# set_bitrate_for_sessions takes it; capabilities with an empty uuid reaches none (as 0147's mark)
++check(0 <= takeover.find("if (client_uuid.empty() && kind != pyrovision_link_rate_session::takeover_e::bitrate) {\n      return 0;\n    }") <
++      takeover.find("_sessions.lock()"), "stream.cpp: capabilities with an empty uuid reaches nothing, before the sessions' lock")
++check("if (!session || !session->video.bitrate_events ||\n          !pyrovision_link_rate_session::takeover_reaches(client_uuid, session->device_uuid, kind)) {" in takeover,
++      "stream.cpp: the takeover selects the sessions set_bitrate_for_sessions changes (takeover_reaches; an empty uuid's every one)")
++check("return session && session->video.bitrate_events && (client_uuid.empty() || session->device_uuid == client_uuid);" in stream and
++      "if (client_uuid.empty()) {\n      return kind == takeover_e::bitrate;\n    }\n    return device_uuid == client_uuid;" in read("src/pyrovision_link_rate_session.h"),
++      "takeover_reaches is set_bitrate_for_sessions' own predicate for /bitrate")
+ # The call's kind is passed for 0176's log line only: take_over restores alike for both (review B2's L-g)
+ check("session->link_rate.eligibility(encoder.rate_control, encoder.seamless)" in takeover,
+       "stream.cpp: the takeover judges acting with the opened encoder's rate control and seamless (review B1's L7, B2's L-a)")
+@@ -254,31 +291,32 @@ check(locked.startswith("{\n        std::lock_guard fec_lg {session->fec_status_
+ restore = body(takeover, "if (result.restore_kbps) {", "\n        }\n")
+ check("session->video.bitrate_events->raise(*result.restore_kbps);" in restore and
+       "session->pyro_bitrate_kbps.store(*result.restore_kbps" in restore, "stream.cpp: the restore puts the recorded value back")
+-check(stream.count("bitrate_events->raise(") == 2, "stream.cpp: the bitrate is raised only by /bitrate and the takeover's restore")
+-check(stream.count("pyro_bitrate_kbps.store(") == 3, "stream.cpp: pyro_bitrate_kbps written only at alloc, by /bitrate and by the restore")
+-noted = [str(p.relative_to(ROOT)) for p in (ROOT / "src").rglob("*") if p.is_file() and p.suffix in (".h", ".cpp") and
+-         p.name != "pyrovision_link_rate_session.h" and "note_applied(" in p.read_text(encoding="utf-8", errors="replace")]
+-check(not noted, f"0173 is inert: nothing arms the restore (note_applied in {noted})")
+-check("note_not_live(" not in stream, "0173 is inert: nothing marks a change not live")
++# 0176: the bitrate is raised by /bitrate, the takeover's restore and N6's own setter (its actuator and
++# its restores, link_rate_set_bitrate); never monitor.bitrate
++check(stream.count("bitrate_events->raise(") == 3, "stream.cpp: the bitrate is raised only by /bitrate, the takeover's restore and N6's setter")
++check(stream.count("pyro_bitrate_kbps.store(") == 4, "stream.cpp: pyro_bitrate_kbps written only at alloc, by /bitrate, the restore and N6's setter")
++setter = body(stream, "static void link_rate_set_bitrate(session_t &session, const int kbps) {", "\n  }\n")
++check(setter.strip().endswith("session.pyro_bitrate_kbps.store(kbps, std::memory_order_relaxed);\n    session.video.bitrate_events->raise(kbps);") and
++      setter.count(";") == 2, "stream.cpp: N6's setter writes the encoder's rate and pyro_bitrate_kbps, nothing else")
++check(stream.count("link_rate_set_bitrate(") == 3, "stream.cpp: N6's setter called by its tick and its keyframe restore only")
++noted = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "src").rglob("*") if p.is_file() and p.suffix in (".h", ".cpp") and
++               p.name != "pyrovision_link_rate_session.h" and "note_applied(" in p.read_text(encoding="utf-8", errors="replace"))
++check(noted == ["src/pyrovision_link_rate_signals.h"], f"0176: only the actuator arms the restore (note_applied in {noted})")
++check("note_not_live(" not in stream, "0176: only the actuator marks a change not live (from the encoder's report)")
+ 
+ pinned(body(stream, "  int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps) {", "  static const char *state_name("),
+        "8df1f23db363ae520219ee9844e9b89cef99e08640c333997aaac3dcb5a08a99", "stream.cpp set_bitrate_for_sessions")
+ pinned(body(stream, "  int fec_client_adapts_bitrate(const std::string &client_uuid) {", "    return widened;\n  }\n"),
+        "d1576ea4258f92d87a405306873bad84b6966136a8dd1f558eb6215c0f0a5346", "stream.cpp fec_client_adapts_bitrate (0147's mark)")
+ # Re-pinned by 0174 (its inserted lines taken out: pyrovision_n6_lines.py), the digests release 36's
+-pinned(without(body(stream, "  void controlBroadcastThread(control_server_t *server) {", "  void recvThread(broadcast_ctx_t &ctx) {"),
+-               STREAM_0174["controlBroadcastThread"], "stream.cpp controlBroadcastThread"),
++control_text = body(stream, "  void controlBroadcastThread(control_server_t *server) {", "  void recvThread(broadcast_ctx_t &ctx) {")
++# 0176 first (its changed chunks put back, its inserted ones out: release 41's text)
++control_text = without(put_back(control_text, STREAM_0176_REPLACED.get("controlBroadcastThread", []), "stream.cpp controlBroadcastThread (0176)"),
++                       STREAM_0176.get("controlBroadcastThread", []), "stream.cpp controlBroadcastThread (0176)")
++pinned(without(control_text, STREAM_0174["controlBroadcastThread"], "stream.cpp controlBroadcastThread"),
+        "00d6bdf31fe6eb66fb59c5d9c6c32faaf6bc93dbb04603a74d403b17b0b54a29", "stream.cpp controlBroadcastThread (the reports, the requests, the round trip)")
+ 
+ 
+-def put_back(text, pairs, where):
+-    """text with each of an N6 patch's replaced lines put back (each new form there exactly once)"""
+-    for new, old in pairs:
+-        check(text.count(new) == 1, f"{where}: the replaced lines are there once ({text.count(new)}): {new.strip().splitlines()[-1][:80]}")
+-        text = text.replace(new, old, 1)
+-    return text
+-
+-
+ # Re-pinned by 0175 too (its replaced line put back, its inserted lines taken out, then 0174's): the
+ # digest is still release 36's
+ video_send = body(stream, "  void videoSendThread(udp::socket &sock, safe::mail_raw_t::queue_t<video::packet_t> packets) {", "  void audioBroadcastThread(")
+@@ -336,6 +374,26 @@ publish = body(video, "static void publish_rate_control(", "\n  }\n")
+ check(0 <= publish.find("if (!config.pyrovision_rate_control) {\n      return;\n    }") < publish.find("BOOST_LOG("),
+       "video.cpp: the encoder publishes (and logs) only where the session made a place (none for our clients, PyroWave, probes)")
+ check(video.count("publish_rate_control(") == 3, "video.cpp: published by the avcodec and native NVENC open paths")
++# 0176: the encoder reports each runtime bitrate change it applies (live, or by rebuilding) into the
++# same slot, only where the session made one: the helper pinned whole, its four calls the only 0176
++# lines in the two encode loops, which are release 41's text without them (our TV's sessions have no
++# slot, so each call returns at once: neutral by value)
++change_helper = body(video, "  static void publish_rate_change(", "\n  }\n")
++check(hashlib.sha256(change_helper.encode("utf-8")).hexdigest() == "f7e70a7775f603d539f46b957dd167bfcbee6af4c1725f9d4a3b2468d35f9a3e" and
++      change_helper.find("if (!config.pyrovision_rate_control) {\n      return;\n    }") < change_helper.find("->changed("),
++      "video.cpp: publish_rate_change returns where the session made no slot (our clients, PyroWave, probes), pinned whole")
++check(video.count("publish_rate_change(") == 5 and sum(len(v) for v in VIDEO_0176.values()) == 4,
++      "video.cpp: the change report's four calls (live and rebuilt, in both encode loops)")
++for region, start, end, digest in (
++        ("encode_run", "  encode_run_result_e encode_run(", "  input::touch_port_t make_port(",
++         "d816f9b369d7feed8103457aa8da6e0e91d6e5ecd494f36dec41a3bfb2fecef8"),
++        ("encode_run_sync", "  encode_e encode_run_sync(", "  sunshine_colorspace_t pyrowave_session_colorspace(",
++         "fe0b05745a28177687a12f64c0d026515c502ac4fc3ce52e9a57039224290753")):
++    text = body(video, start, end)
++    calls = [line for line in text.splitlines() if "publish_rate_change(" in line]
++    check(len(calls) == 2 and all(c.strip().startswith("publish_rate_change(") and c.rstrip().endswith("// Pyrovision (N6, 0176)") for c in calls),
++          f"video.cpp {region}: the change report's two calls, each a whole statement")
++    pinned(without(text, VIDEO_0176[region], f"video.cpp {region} (0176)"), digest, f"video.cpp {region} (release 41's, without 0176's lines)")
+ check("const int packed = pyrovision_link_rate::encoder_slot_t::pack(mode, seamless);" in publish and
+       publish.count("config.pyrovision_rate_control->packed.exchange(packed, std::memory_order_acq_rel)") == 1 and
+       publish.count(".exchange(") == 1 and
+@@ -396,9 +454,15 @@ check("adaptive" in section and "link_rate = off" in section and "adaptive, obse
+       "docs/configuration.md: link_rate documented, default adaptive, the three choices, never above the client's rate")
+ locale = read("src_assets/common/assets/web/public/assets/locale/en.json")
+ check('"link_rate":' in locale and '"link_rate_desc":' in locale, "en.json: link_rate named and described")
+-# Until 0176 makes the switch act (0176 removes both notes and this check)
+-check("**Inactive until a later release:**" in section, "docs/configuration.md: link_rate marked inactive until a later release")
+-check('"link_rate_desc": "Not active in this release yet:' in locale, "en.json: link_rate_desc says it isn't active in this release yet")
++# 0176 makes the switch act: the "inactive until a later release" notes are gone, the text in the
++# present tense, link_rate_desc the design's (§2)
++check("Inactive until" not in section and "inactive" not in section.lower() and "is lowered" in section,
++      "docs/configuration.md: link_rate no longer marked inactive, in the present tense")
++desc = body(locale, '"link_rate_desc": "', '",\n')[len('"link_rate_desc": "'):]
++check(desc.startswith("Adaptive (default): for a client that doesn't set its own bitrate, H.264, HEVC and AV1 video is lowered") and
++      "Not active" not in desc and "would" not in desc and "Once active" not in desc and
++      desc.endswith("Off: the host never changes the bitrate. Pyrovision TV and PyroWave are not affected."),
++      "en.json: link_rate_desc is the design's, in the present tense")
+ 
+ for failure in failures:
+     print("FAIL:", failure)
+diff --git a/tests/unit/test_pyrovision_link_rate_signals.cpp b/tests/unit/test_pyrovision_link_rate_signals.cpp
+index 8003359..6456600 100644
+--- a/tests/unit/test_pyrovision_link_rate_signals.cpp
++++ b/tests/unit/test_pyrovision_link_rate_signals.cpp
+@@ -618,7 +618,6 @@ namespace {
+ 
+   TEST(PyrovisionLinkRateSignals, TheLatchPacesFrom0175NoRateIsApplied) {
+     static_assert(sig::latch_paces, "0175 paces the latch");
+-    static_assert(!sig::rate_applies, "0176 applies the bitrate");
+     // A lift tells the controller the pace changed (0175): an own fence
+     fake_t s;
+     s.start(stream_of(), true);
+@@ -782,7 +781,9 @@ namespace {
+     EXPECT_FALSE(d.s.snapshot().last->applied);
+   }
+ 
+-  TEST(PyrovisionLinkRateSignals, AdaptiveIsObservedUntil0176) {
++  TEST(PyrovisionLinkRateSignals, AdaptiveIsObservedWithoutTheActuator) {
++    // 0176: the tick alone applies nothing (tick_in_t::may_apply false: no actuate(), or the client
++    // took its bitrate over); the actuator's own tests are test_pyrovision_link_rate_actuator.cpp
+     real_drive_t d(lrs::rate_e::apply);
+     d.run(5, false);
+     d.run(4, true);
+diff --git a/tests/unit/test_pyrovision_link_rate_signals_wiring.py b/tests/unit/test_pyrovision_link_rate_signals_wiring.py
+index 94dc934..ed88895 100644
+--- a/tests/unit/test_pyrovision_link_rate_signals_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_signals_wiring.py
+@@ -77,6 +77,10 @@ HEADERS_0175 = N6_LINES["HEADERS_0175"]
+ HEADERS_0175_REPLACED = N6_LINES["HEADERS_0175_REPLACED"]
+ STREAM_0176 = N6_LINES["STREAM_0176"]
+ STREAM_0176_REPLACED = N6_LINES["STREAM_0176_REPLACED"]
++VIDEO_0176 = N6_LINES["VIDEO_0176"]
++VIDEO_0176_REPLACED = N6_LINES["VIDEO_0176_REPLACED"]
++RTSP_0176 = N6_LINES["RTSP_0176"]
++RTSP_0176_REPLACED = N6_LINES["RTSP_0176_REPLACED"]
+ 
+ ROOT = pathlib.Path(__file__).resolve().parents[2]
+ failures = []
+@@ -111,6 +115,11 @@ def pinned(text, digest, where):
+     check(text != "" and actual == digest, f"{where}: differs from release 36 (sha256 {actual}, pinned {digest})")
+ 
+ 
++def code_of(text):
++    """C++ text without its comments (a check on what the code does, not on what it says)"""
++    return re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", text, flags=re.S))
++
++
+ def in_order(text, parts, where):
+     at = [text.find(p) for p in parts]
+     check(all(i >= 0 for i in at) and at == sorted(at), f"{where}: in this order {parts} ({at})")
+@@ -122,7 +131,7 @@ def in_order(text, parts, where):
+ # Re-pin it deliberately when 0175 or 0176 add their lines (and say so in their README rows).
+ # 0175 re-pinned it (0174's data as it was, 0175's beside it; README row 0175), and 0176 (0174's and
+ # 0175's data as they were, 0176's after them; README row 0176)
+-N6_LINES_DIGEST = "79f5896b77896342def80fd08007ceef33d234e00b40da0c3017bc5f7815890b"
++N6_LINES_DIGEST = "0259a2cd9f17a5262ab971acde755033952977ae4295deac3c1d855c03682330"
+ 
+ 
+ def lines_digest(stream_0174, headers_0174, headers_replaced, release_38, *later):
+@@ -132,7 +141,7 @@ def lines_digest(stream_0174, headers_0174, headers_replaced, release_38, *later
+ 
+ LATER = (STREAM_0175, STREAM_0175_REPLACED, VIDEO_0175, HEADERS_0175, HEADERS_0175_REPLACED)
+ # 0176's (README row 0176): appended to 0175's in the digest, so 0174's and 0175's data are pinned as they were
+-LATER_0176 = (STREAM_0176, STREAM_0176_REPLACED)
++LATER_0176 = (STREAM_0176, STREAM_0176_REPLACED, VIDEO_0176, VIDEO_0176_REPLACED, RTSP_0176, RTSP_0176_REPLACED)
+ actual_digest = lines_digest(STREAM_0174, HEADERS_0174, HEADERS_0174_REPLACED, RELEASE_38_0153, *LATER, *LATER_0176)
+ check(actual_digest == N6_LINES_DIGEST, f"pyrovision_n6_lines.py: its data differs from what this check pinned (sha256 {actual_digest}); "
+                                         "a change to 0174's pinned lines must re-pin it here")
+@@ -147,8 +156,9 @@ check({k: len(v) for k, v in STREAM_0175.items()} == {"videoSendThread": 5} and
+       {k: len(v) for k, v in HEADERS_0175.items()} == {"src/pyrovision_wifi_pacing.h": 6, "src/pyrovision_link_rate.h": 2} and
+       {k: len(v) for k, v in HEADERS_0175_REPLACED.items()} == {"src/pyrovision_link_rate.h": 2},
+       "pyrovision_n6_lines.py: 0175's snippets per function and header")
+-check({k: len(v) for k, v in STREAM_0176.items()} == {"videoSendThread": 2} and
+-      {k: len(v) for k, v in STREAM_0176_REPLACED.items()} == {"videoSendThread": 3},
++check({k: len(v) for k, v in STREAM_0176.items()} == {"videoSendThread": 2, "controlBroadcastThread": 1, "get_all_session_info": 1} and
++      {k: len(v) for k, v in STREAM_0176_REPLACED.items()} == {"videoSendThread": 3, "controlBroadcastThread": 1} and
++      {k: len(v) for k, v in VIDEO_0176.items()} == {"encode_run": 2, "encode_run_sync": 2} and VIDEO_0176_REPLACED == {},
+       "pyrovision_n6_lines.py: 0176's chunks per function")
+ 
+ stream = read("src/stream.cpp")
+@@ -182,7 +192,7 @@ FLAG_SITES = {"bool link_rate_wired = false;", "session.link_rate_wired = pyrovi
+ 
+ def source_texts():
+     """Every file under src/, whatever its suffix (review C4's M-B: a .inc helper went unread)"""
+-    return {str(p.relative_to(ROOT)): p.read_text(encoding="utf-8", errors="replace") for p in sorted((ROOT / "src").rglob("*"))
++    return {p.relative_to(ROOT).as_posix(): p.read_text(encoding="utf-8", errors="replace") for p in sorted((ROOT / "src").rglob("*"))
+             if p.is_file()}
+ 
+ 
+@@ -213,8 +223,8 @@ def flag_problems(texts):
+     if sorted(s for _, s in sites) != sorted(FLAG_SITES) or any(path != "src/stream.cpp" for path, _ in sites):
+         out.append(f"link_rate_wired is written other than once, at alloc's start (and its declaration): {sites}")
+     users = {path: t.count("link_rate_wired") for path, t in texts.items() if "link_rate_wired" in t}
+-    if users != {"src/stream.cpp": 26}:
+-        out.append(f"link_rate_wired appears outside stream.cpp's 26 known places (0174's 20, 0175's 4, 0176's 2): {users}")
++    if users != {"src/stream.cpp": 27}:
++        out.append(f"link_rate_wired appears outside stream.cpp's 27 known places (0174's 20, 0175's 4, 0176's 3): {users}")
+     announce = [path for path, t in texts.items() for _ in ANNOUNCE_WRITE.finditer(t)]
+     if announce != ["src/stream.cpp"] or "      session->link_rate.announce = config.pyrovision_link_rate;\n" not in st:
+         out.append(f"the session's N6 record (link_rate.announce) is written other than once, at alloc: {announce}")
+@@ -229,6 +239,9 @@ def flag_problems(texts):
+     record = body(rt, RTSP_N6_START, RTSP_N6_END)
+     if PYROWAVE_LINE not in record:
+         out.append("rtsp.cpp's N6 record doesn't mark PyroWave (link_rate.pyrowave = pyrowave_session;): our TV's PyroWave sessions would be wired")
++    # 0176's one changed line (the log line's end) put back: 0173's block
++    for new, old in RTSP_0176_REPLACED.get("cmd_announce_n6", []):
++        record = record.replace(new, old, 1) if record.count(new) == 1 else record
+     if sha(record) != RTSP_N6_SHA:
+         out.append("rtsp.cpp's N6 record block differs from its pin")
+     uses = {path: len(re.findall(r"\bpyrovision_client\b", t)) for path, t in texts.items() if re.search(r"\bpyrovision_client\b", t)}
+@@ -298,6 +311,7 @@ helpers = {
+     "link_rate_report": body(stream, "static void link_rate_report(session_t &session,", "\n  }\n"),
+     "link_rate_frame": body(stream, "static void link_rate_frame(session_t &session,", "\n  }\n"),
+     "link_rate_tick": body(stream, "static std::uint64_t link_rate_tick(session_t &session,", "\n  }\n"),
++    "link_rate_restore_at_keyframe": body(stream, "static void link_rate_restore_at_keyframe(session_t &session,", "\n  }\n"),
+     "link_rate_refused": body(stream, "static void link_rate_refused(session_t &session,", "\n  }\n"),
+ }
+ for name, text in helpers.items():
+@@ -353,10 +367,12 @@ def ungated(text):
+     (each called only gated; the helpers gate again), the struct fields, the CONNECT store and the
+     stats' load (one relaxed store and load, every session's, reporting only)."""
+     lines = text.split("\n")
+-    skip_blocks = ("static void link_rate_signals_start(", "static void link_rate_report(", "static void link_rate_frame(", "static std::uint64_t link_rate_tick(",
++    skip_blocks = ("static void link_rate_signals_start(", "static void link_rate_report(", "static void link_rate_frame(", "static std::uint64_t link_rate_tick(", "static void link_rate_restore_at_keyframe(",
++                   "static void link_rate_set_bitrate(",
+                    "static void link_rate_refused(", "static void link_rate_log(", "static std::size_t link_rate_block_packets(",
+                    "const auto link_rate_sent = [](", "const auto link_rate_pace = [](")
+-    n6 = re.compile(r"\bn6_|(?<![\w:])link_rate_signals\b(?!_start)|link_rate_report\(|link_rate_sent\(|link_rate_refused\(|link_rate_frame\(|link_rate_tick\(|link_rate_block_packets\("
++    n6 = re.compile(r"\bn6_|(?<![\w:])link_rate_signals\b(?!_start)|link_rate_report\(|link_rate_sent\(|link_rate_refused\(|link_rate_frame\(|link_rate_tick\(|link_rate_restore_at_keyframe\(|link_rate_set_bitrate\("
++                    r"|link_rate_block_packets\("
+                     r"|pacer_view\(|outside_fence\(|tests_kept\(|large_frames\.sent\(packet|link_rate_log\(|link_rate_pace\(|restored\(change\)")
+     allowed = ("pyro_control_ping_ms.store(", "pyro_control_ping_ms.load(", "link_rate_signals_start(*session);")
+     out = []
+@@ -421,6 +437,7 @@ ASKED = "      if (session->link_rate_wired) {\n        pyro_sender.n6_sender_as
+ IDR = "        if (session->link_rate_wired) {\n          session->link_rate_signals.requested(now);"
+ RFI = "        if (session->link_rate_wired) {\n          session->link_rate_signals.requested(now, std::make_pair("
+ N6_TICK = "        if (session->link_rate_wired && !decoder_nudge) {\n          const auto n6_cuts = link_rate_tick("
++IDR_RESTORE = "          session->link_rate_signals.requested(now);\n          link_rate_restore_at_keyframe(*session, now);\n        }\n"
+ BYPASSES = {
+     "P1 n6_kept ungated": ("const std::uint64_t n6_kept = session.link_rate_wired ? session.wifi_pacing.tests_kept() : 0;",
+                            "const std::uint64_t n6_kept = session.wifi_pacing.tests_kept();"),
+@@ -458,6 +475,8 @@ BYPASSES = {
+     "R2 N6's tick negated": (N6_TICK, N6_TICK.replace("(session->link_rate_wired", "(!session->link_rate_wired")),
+     "R3 N6's tick tautology": (N6_TICK, N6_TICK.replace("(session->link_rate_wired && ", "((session->link_rate_wired || true) && ")),
+     "R4 N6's tick in an else": (N6_TICK, N6_TICK.replace("{\n", "{\n        } else {\n", 1)),
++    "R5 the keyframe restore outside the IDR gate": (IDR_RESTORE, "          session->link_rate_signals.requested(now);\n        }\n        link_rate_restore_at_keyframe(*session, now);\n"),
++    "R6 the keyframe restore in an else": (IDR_RESTORE, IDR_RESTORE + "        else {\n          link_rate_restore_at_keyframe(*session, now);\n        }\n"),
+     "Q7 0042's N6 operand without its ternary": (N6_PACED, N6_PACED.replace("session->link_rate_wired ? pyro_sender.n6_latch != pyrovision_burst_latch::state_e::none : false",
+                                                                           "pyro_sender.n6_latch != pyrovision_burst_latch::state_e::none")),
+ }
+@@ -547,25 +566,52 @@ check("if (session->config.monitor.pyrovision_wifi_pacing) {" in rtt and
+       "stream.cpp: the round trip is published for 0152's sessions as release 36, and for N6's in a second gated if")
+ check(stream.count("pyro_control_ping_ms.store(") == 1, "stream.cpp: control_ping_ms is set once, at CONNECT")
+ 
+-# --- Nothing acts ---
++# --- The actuator (0176, README row 0176) ---
+ 
+-check(stream.count("bitrate_events->raise(") == 2, "stream.cpp: the bitrate is raised only by /bitrate and the takeover's restore")
+-check(stream.count("pyro_bitrate_kbps.store(") == 3, "stream.cpp: pyro_bitrate_kbps written only at alloc, by /bitrate and by the restore")
++# The bitrate is raised and pyro_bitrate_kbps written by /bitrate, the takeover's restore, and N6's
++# setter (link_rate_set_bitrate: the actuator's and its restore's), never monitor.bitrate
++check(stream.count("bitrate_events->raise(") == 3, "stream.cpp: the bitrate is raised only by /bitrate, the takeover's restore and N6's setter")
++check(stream.count("pyro_bitrate_kbps.store(") == 4, "stream.cpp: pyro_bitrate_kbps written only at alloc, by /bitrate, the takeover's restore and N6's setter")
+ src_files = [p for p in (ROOT / "src").rglob("*") if p.is_file() and p.suffix in (".h", ".cpp")]
+-for needle, allowed in (("note_applied(", {"pyrovision_link_rate_session.h"}), ("note_not_live(", {"pyrovision_link_rate_session.h"}),
+-                        ("on_applied(", {"pyrovision_link_rate.h"})):
++for needle, allowed in (("note_applied(", {"pyrovision_link_rate_session.h", "pyrovision_link_rate_signals.h"}),
++                        ("note_not_live(", {"pyrovision_link_rate_session.h", "pyrovision_link_rate_signals.h"}),
++                        ("note_back(", {"pyrovision_link_rate_session.h", "pyrovision_link_rate_signals.h"}),
++                        ("fire_restore(", {"pyrovision_link_rate_session.h", "pyrovision_link_rate_signals.h"}),
++                        ("on_applied(", {"pyrovision_link_rate.h", "pyrovision_link_rate_signals.h"})):
+     found = [p.name for p in src_files if p.name not in allowed and needle in p.read_text(encoding="utf-8", errors="replace")]
+-    check(not found, f"0174 actuates nothing: no {needle} outside {sorted(allowed)} ({found})")
+-check("inline constexpr bool latch_paces = true;" in signals and "inline constexpr bool rate_applies = false;" in signals,
+-      "pyrovision_link_rate_signals.h: the latch paces (0175) and no rate is applied (0176)")
+-check(signals.count("++external_;") == 1 and
+-      "if (rate_applies && (change.kind == lr::change_e::step_down || change.kind == lr::change_e::probe_failed)) {\n        ++external_;" in signals,
+-      "pyrovision_link_rate_signals.h: 0152 hears only applied cuts (none before 0176)")
+-check(not re.search(r"bitrate|pace_kbps|wifi_pacing\.(start|tick)|monitor\.", body(signals, "template<class Controller", "// --- What it shows ---")),
+-      "pyrovision_link_rate_signals.h: signals_t writes no bitrate and moves no pace")
++    check(not found, f"0176: {needle} only in the actuator ({found})")
++check("inline constexpr bool latch_paces = true;" in signals and "rate_applies" not in signals,
++      "pyrovision_link_rate_signals.h: the latch paces (0175); a rate is applied per decision, not by a constant (0176)")
++check(signals.count("++external_;") == 1 and "if (applied && cut && pacer_running_) {\n        ++external_;" in signals and
++      "const bool applied = apply_.has_value();" in signals,
++      "pyrovision_link_rate_signals.h: 0152 hears each cut the actuator applied while 0152 ran (review D1's L5)")
++check("return controller_on_ && applies_ && controller_.probe_unconfirmed(now);" in signals,
++      "pyrovision_link_rate_signals.h: hold probes only while the rate applies (review D1's L5)")
++check("if (!applied && !change_in_force_ && !restore_pending_) {\n        controller_ = Controller(true, stream_, fec_, period_);" in signals,
++      "pyrovision_link_rate_signals.h: the record restarts the controller only for a decision not applied, never with a change in force or a restore pending")
++check(not re.search(r"bitrate_events|pyro_bitrate|pace_kbps|wifi_pacing\.(start|tick)|monitor\.", code_of(body(signals, "template<class Controller", "// --- What it shows ---"))),
++      "pyrovision_link_rate_signals.h: signals_t and the actuator write no bitrate and move no pace (the caller sets what they say)")
++actuate = body(signals, "actuation_t actuate(lrs::session_t &n6, Signals &signals, actuate_in_t in) {", "\n  }\n")
++in_order(actuate, ["signals.encoder_report_new(in.encoder_report)", "takeover.note_not_live();", "t.parts = n6.refresh(t.rate_control, in.opened_seamless);",
++                   "t.may_apply = t.parts.rate == lrs::rate_e::apply && !takeover.taken();", "takeover.fire_restore();", "t.may_apply = false;",
++                   "signals.tick(t);\n      signals.take_apply();", "signals.tick(t);\n    const auto want = signals.take_apply();", "if (want && t.may_apply && !takeover.taken()) {", "takeover.note_applied(int(t.current_kbps));",
++                   "takeover.note_back();", "signals.applied(*want);"],
++         "pyrovision_link_rate_signals.h actuate: the encoder's report, refresh, a restore due decided before the tick (that tick applies nothing: "
++         "review E1's M1), else the tick and the rate (note_applied first, the takeover checked)")
+ frame_helper = helpers["link_rate_frame"]
+-check(not re.search(r"bitrate_events|pyro_bitrate_kbps\.store|pyro_pace_kbps|wifi_pacing", frame_helper + helpers["link_rate_tick"]),
+-      "stream.cpp link_rate_tick, link_rate_frame: read the bitrate, change neither it nor the pace")
++check(not re.search(r"bitrate_events|pyro_bitrate_kbps\.store|pyro_pace_kbps|wifi_pacing", frame_helper),
++      "stream.cpp link_rate_frame: reads the bitrate, changes neither it nor the pace")
++tick_text = helpers["link_rate_tick"]
++check(not re.search(r"bitrate_events|pyro_bitrate_kbps\.store|pyro_pace_kbps|wifi_pacing|monitor\.", code_of(tick_text)) and
++      tick_text.count("link_rate_set_bitrate(") == 1,
++      "stream.cpp link_rate_tick: sets the bitrate only through N6's setter, moves no pace, writes no config")
++restore_text = helpers["link_rate_restore_at_keyframe"]
++check(not re.search(r"bitrate_events|pyro_bitrate_kbps\.store|monitor\.", code_of(restore_text)) and restore_text.count("link_rate_set_bitrate(") == 1 and
++      "if (kbps && !session.link_rate.takeover.taken()) {\n      link_rate_set_bitrate(session, int(*kbps));" in restore_text,
++      "stream.cpp link_rate_restore_at_keyframe: a due restore through N6's setter, the takeover checked")
++idr = body(control, "server->map(packetTypes[IDX_REQUEST_IDR_FRAME]", "server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES]")
++check(IDR_RESTORE.rstrip("\n") in body(idr, "std::lock_guard lg {session->fec_status_mutex};", "\n      }\n") and stream.count("link_rate_restore_at_keyframe(") == 2,
++      "stream.cpp: the keyframe restore under the FEC reports' lock, in the IDR request's gated block, after N6 heard the request")
+ sender = body(stream, "  void videoSendThread(udp::socket &sock, safe::mail_raw_t::queue_t<video::packet_t> packets) {", "  void audioBroadcastThread(")
+ wifi_pace = body(sender, "const auto wifi_pace = [](session_t &session, pyro_sender_t &sender,", "\n    };\n")
+ n6_in_pace = "".join(s for s in STREAM_0174["videoSendThread"] + STREAM_0175["videoSendThread"] if s in wifi_pace)
+@@ -638,8 +684,12 @@ tick_helper = helpers["link_rate_tick"]
+ locked_tick = body(tick_helper, "std::lock_guard lg {session.fec_status_mutex};", "\n    }\n")
+ check(locked_tick != "" and "BOOST_LOG" not in tick_helper and tick_helper.find("link_rate_log(session, notes);") > tick_helper.find(locked_tick),
+       "stream.cpp link_rate_tick: N6's tick under the FEC reports' lock, the log after it")
+-in_order(locked_tick, ["signals.tick(tick);", "cuts = signals.external();", "signals.take_notes();"],
+-         "stream.cpp link_rate_tick: the tick (0152's fence, the rate part), then the applied cuts for 0152")
++in_order(locked_tick, ["const auto encoder = link_rate_encoder(session);", "in.opened_seamless = encoder.seamless;", "in.encoder_report = encoder.report;",
++                       "const auto act = pyrovision_link_rate_signals::actuate(session.link_rate, signals, in);",
++                       "if (act.kbps && !session.link_rate.takeover.taken()) {\n        link_rate_set_bitrate(session, int(*act.kbps));",
++                       "cuts = signals.external();", "signals.take_notes();"],
++         "stream.cpp link_rate_tick: the opened encoder's pair and report, the actuator (the tick in it), the takeover checked and the bitrate set "
++         "in the same FEC-lock section (README row 0176), then the applied cuts for 0152")
+ # README row 0176's (a): N6's tick at the pop, after 0042's and the refusal skips, before both places
+ # 0152 ticks for a frame (wifi_pace for a session 0152 paces, link_rate_pace for a latched one); its
+ # record at the first block. (b): when N6's applied cuts moved, 0152 ticks in this frame
+@@ -656,7 +706,8 @@ refused_helper = helpers["link_rate_refused"]
+ check("session.link_rate_signals.refused(frame, now);" in body(refused_helper, "std::lock_guard lg {session.fec_status_mutex};", "\n    }\n") and
+       "BOOST_LOG" not in refused_helper, "stream.cpp link_rate_refused: under the FEC reports' lock, logged after it")
+ check("wifi_pacing_mutex" not in "".join(helpers.values()) + start, "stream.cpp: N6's helpers never take the pace's lock")
+-check("link_rate_encoder(session);" in tick_helper and tick_helper.count(".load(") == 3 and "packed" not in tick_helper and "link_rate_encoder(" not in frame_helper,
++check("link_rate_encoder(session);" in tick_helper and tick_helper.count(".load(") == 3 and "packed" not in tick_helper and "link_rate_encoder(" not in frame_helper and
++      "slot" not in tick_helper,
+       "stream.cpp link_rate_tick: the opened encoder through link_rate_encoder (its one load of the pair); the round trip and the bitrate")
+ 
+ # --- TV neutrality: the re-pinning rule ---
+@@ -680,7 +731,7 @@ for region, start, end, r38, r36 in (
+          "01968f0013e3c0ac6d22ffe1be80ff75a25d3704efe560395e0bea4edfc34aae", "b892d8a00e8a97a41c5822e7bd7dc6060600faab0c177dacebc5ddc5b99db05a"),
+         ("stream_timing_identity", "  static pyrovision_stream_timings::stream_t stream_timing_identity(session_t &session) {", "    return stream;\n  }\n",
+          "176f6990d68eb2bbed14a7191154bbdf0ab7e32bc372045e425762dca66f2f3d", "282a626194be923b9b8fd4355dbad5141f839ae8ff943a72af393bc0de9098ea")):
+-    text = without(body(stream, start, end), STREAM_0174[region], f"stream.cpp {region}")
++    text = without(without(body(stream, start, end), STREAM_0176.get(region, []), f"stream.cpp {region} (0176)"), STREAM_0174[region], f"stream.cpp {region}")
+     pinned(text, r38, f"stream.cpp {region} (release 38)")
+     pinned(before_0153(text, region), r36, f"stream.cpp {region} without 0153's line")
+ HEADERS = {
+@@ -834,10 +885,13 @@ for key in ("state", "reason", "latch", "ceiling_kbps", "kbps", "delivered_kbps"
+             "decisions", "last_decision", "applied"):
+     check(f'{{"{key}", ' in link_json or f'"{key}"' in link_json, f"confighttp_pyrovision.cpp: link_rate has {key}")
+ check("if (!info.link_rate) {\n        return nullptr;\n      }" in link_json, "confighttp_pyrovision.cpp: link_rate is null where N6 isn't wired")
++check('{"applied_bitrate_kbps", info.applied_bitrate_kbps},' in confighttp and
++      "info.applied_bitrate_kbps = session->pyro_bitrate_kbps.load(std::memory_order_relaxed);" in stream,
++      "/api/session: applied_bitrate_kbps, the bitrate in effect, for every session (reporting only; encoder_bitrate_kbps stays the ask)")
+ 
+ cmake = read("tests/CMakeLists.txt")
+ check("test_component_pyrovision_link_rate_signals" in cmake and "regression_link_rate_signals_wiring" in cmake and
+-      "test_component_pyrovision_latch_pace" in cmake,
++      "test_component_pyrovision_latch_pace" in cmake and "test_component_pyrovision_link_rate_actuator" in cmake,
+       "tests/CMakeLists.txt: the unit tests (0174's, 0175's) and this check are registered")
+ 
+ for failure in failures:
+diff --git a/tests/unit/test_pyrovision_link_rate_sim.cpp b/tests/unit/test_pyrovision_link_rate_sim.cpp
+index 4743355..3694d64 100644
+--- a/tests/unit/test_pyrovision_link_rate_sim.cpp
++++ b/tests/unit/test_pyrovision_link_rate_sim.cpp
+@@ -255,6 +255,10 @@ namespace {
+     /// README row 0176's (b): an applied N6 cut reaches 0152 in the frame N6 made it (0176: the sender
+     /// ticks 0152 at once); true is 0175's delivery, at 0152's next tick (up to tick_every later)
+     bool external_next_tick = false;
++    /// README row 0176's open item (the coordinator's decision on review C2's L-2): a 0152 test that
++    /// kept its cut fences N6 even in a tick that cut again (true, the rule); false is the variant
++    /// where such a tick doesn't fence, for the numbers
++    bool kept_test_fences_with_a_cut = true;
+     double startup_s = 2;
+   };
+ 
+@@ -819,8 +823,11 @@ namespace {
+         if (cut) {
+           s.apply_pending = true;
+           // 0175: 0152 discards the window an N6 cut fell in, fences and drops a pending experiment
+-          // (sample_t::external); 0176: in this frame (below)
+-          s.sample.external += 1;
++          // (sample_t::external); 0176: in this frame (below), and only while 0152 runs (review D1's
++          // L5: a cut made while it is stopped is no window of its; resume and start fence anyway)
++          if (s.pacer_running) {
++            s.sample.external += 1;
++          }
+         } else if (c->kind == lr::change_e::probe) {
+           s.apply_pending = false;
+         }
+@@ -851,6 +858,10 @@ namespace {
+         }
+         // 0174's rule, as stream.cpp: probe_failed, send_queue and a cut test that kept its cut
+         fence = sig::outside_fence(change, kept, s.pacer.tests_kept());
++        if (!s.cfg.kept_test_fences_with_a_cut && fence && change &&
++            (change->reason == wp::reason_e::loss || change->reason == wp::reason_e::heavy_loss || change->reason == wp::reason_e::rtt)) {
++          fence = false;  // the variant (measurement only)
++        }
+         if (change) {
+           switch (change->reason) {
+             case wp::reason_e::loss:
+@@ -1566,11 +1577,11 @@ TEST(PyrovisionLinkRateSim, A0152CutThatDidntHelpIsRestoredAndTheEvidenceN6HeldC
+   std::printf("  time-only fences that moved N6's fence: %llu of %llu\n", (unsigned long long) s.restored_fence_moved, (unsigned long long) s.restored_fences);
+   EXPECT_GT(s.deferred_after_restored, 0u) << "N6's deferred evidence counted after a restore";
+   // 0176: with N6 ticking first within a frame (README row 0176's (a)), 0152's fences reach N6 a
+-  // frame later and the trajectories move; one episode in each matrix (of 14 and of 26) then holds
+-  // loss-share evidence that fades as 0152's next cut takes the pace to its floor (the share's
+-  // windows come back clean: no fence, no wait, nothing to count), which release 41's runs had
+-  // elsewhere in the matrix and not here. Such an episode is rare, not none
+-  EXPECT_LE(s.deferred_expired * 10, s.deferred_episodes);
++  // frame later: one episode in each matrix (of 14 and of 26) then holds loss-share evidence that
++  // fades as 0152's next cut takes the pace to its floor (the share's windows come back clean: no
++  // fence, no wait, nothing to count). Release 41's order gives none here (review E1's L5: 0 of 11
++  // and 0 of 19). Pinned at what (a) gives, so a further expiry shows
++  EXPECT_EQ(s.deferred_expired, 1u);
+ }
+ 
+ TEST(PyrovisionLinkRateSim, OnTheWifiModelALimitedStreamReturnsToItsCeiling) {
+@@ -2087,4 +2098,19 @@ TEST(PyrovisionLinkRateSim, Row0176MeasuresTheDeliveryD5AndD4) {
+   session_cfg_t d4_off = d4_on;
+   d4_off.lifted_paces_drain = false;
+   paired_0176("D-4, a link 8 % too slow with scene cuts (256 KiB)", hop(wire * 0.92, 256 * kib), {"D-4 on (the default)", d4_on}, {"D-4 off", d4_off}, true);
++  // The kept-0152-test fence (the coordinator's decision on review C2's L-2) once decisions apply:
++  // the rule against the variant where a test kept in a tick that cut again doesn't fence, on the
++  // arms where 0152 and N6 both cut: D-5's too slow, the scene cuts, and 100 -> 20 Mbit/s latched
++  session_cfg_t no_kept = at_once;
++  no_kept.kept_test_fences_with_a_cut = false;
++  paired_0176("kept-test fence, D-5's too-slow arm", hop(30, 512 * kib), {"a kept test fences (the rule)", at_once}, {"not with a new cut (variant)", no_kept},
++              false);
++  session_cfg_t sc_no_kept = d4_on;
++  sc_no_kept.kept_test_fences_with_a_cut = false;
++  paired_0176("kept-test fence, a link 8 % too slow with scene cuts", hop(wire * 0.92, 256 * kib), {"a kept test fences (the rule)", d4_on},
++              {"not with a new cut (variant)", sc_no_kept}, true);
++  auto drop = hop(100, 256 * kib, 4);
++  drop.steps = {{30, 20}};
++  paired_0176("kept-test fence, 100 -> 20 Mbit/s at 30 s, latched", drop, {"a kept test fences (the rule)", at_once}, {"not with a new cut (variant)", no_kept},
++              false);
+ }
+-- 
+2.56.0
+

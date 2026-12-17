@@ -1,0 +1,127 @@
+From 5cba9b78da3879447a7747e039217a92b9f01408 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 01:02:54 +0000
+Subject: [PATCH] pyrowave: the Linux encoder refuses a frame whose block index
+ would wrap
+
+PyroWave's rate control keeps a 32x32 block's index in 16 bits
+(RDOperation's block_offset; analyze_rate_control.comp packs
+block_index | saving << 16), so a frame with more than 65536 blocks wraps
+it and corrupts the rate control. That is 8K at 4:4:4 (98085 blocks);
+8K at 4:2:0 has 49125, 4K at 4:4:4 24669. Nothing on the host side
+checked it.
+
+pyrowave::policy::total_block_count (header only: the pyrowave-linux
+library and its GPU test link without the engine's sources) counts the
+blocks as WaveletBuffers::init_block_meta does, and the Linux core's init
+refuses a frame above max_block_count with an error that names the size
+and the count, before any Vulkan work. The Windows core
+(pyrowave_d3d11_core.cpp) is not changed here.
+
+Covered by PyroWavePolicy.TotalBlockCountMatchesTheWaveletLayout.
+---
+ src/platform/linux/pyrowave_core.cpp |  9 ++++++++
+ src/pyrowave_policy.h                | 31 ++++++++++++++++++++++++++++
+ tests/unit/test_pyrowave_policy.cpp  | 17 +++++++++++++++
+ 3 files changed, 57 insertions(+)
+
+diff --git a/src/platform/linux/pyrowave_core.cpp b/src/platform/linux/pyrowave_core.cpp
+index 77960ca..7035dd7 100644
+--- a/src/platform/linux/pyrowave_core.cpp
++++ b/src/platform/linux/pyrowave_core.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "pyrowave_egl_blit.h"
+ #include "pyrovision_dmabuf_modifiers.h"
++#include "../../pyrowave_policy.h"
+ 
+ #include "command_buffer.hpp"
+ #include "context.hpp"
+@@ -216,6 +217,14 @@ namespace pyrowave::linux_gpu {
+         error = "invalid output dimensions";
+         return false;
+       }
++      // Pyrovision (0252): the encoder keeps a block's index in 16 bits; a frame with more blocks
++      // (8K at 4:4:4) would wrap it, so it is refused before any GPU work
++      if (const auto blocks = policy::total_block_count(c.width, c.height, c.yuv444); blocks > policy::max_block_count) {
++        error = "frame too large for PyroWave (" + std::to_string(c.width) + "x" + std::to_string(c.height) +
++                (c.yuv444 ? " 4:4:4" : " 4:2:0") + ": " + std::to_string(blocks) + " blocks, at most " +
++                std::to_string(policy::max_block_count) + ")";
++        return false;
++      }
+       std::lock_guard lock(loader_mutex);
+       if (!Vulkan::Context::init_loader(nullptr)) {
+         error = "Vulkan loader unavailable";
+diff --git a/src/pyrowave_policy.h b/src/pyrowave_policy.h
+index 4ad5fdd..1ff9c0c 100644
+--- a/src/pyrowave_policy.h
++++ b/src/pyrowave_policy.h
+@@ -78,6 +78,37 @@ namespace pyrowave::policy {
+    */
+   std::uint32_t coarse_block_count(std::uint32_t width, std::uint32_t height);
+ 
++  /// Pyrovision (0252): the most 32x32 blocks a PyroWave frame may have. The encoder's rate control
++  /// keeps a block's index in 16 bits (RDOperation's block_offset, analyze_rate_control.comp), so
++  /// a larger frame (8K at 4:4:4) would wrap it and corrupt the rate control.
++  inline constexpr std::uint32_t max_block_count = 65536;
++
++  /**
++   * @brief Pyrovision (0252): the 32x32 blocks PyroWave's encoder makes for a frame size, as
++   * WaveletBuffers::init_block_meta counts them.
++   *
++   * Each dimension is padded to 32 pixels (at least 128); level L of the five wavelet levels is
++   * half that, shifted right by L, cut in 32x32 blocks. The coarsest level has four bands, the
++   * others three, each for three components, but 4:2:0 has no chroma at the finest level.
++   * Inline (header only) because the Linux encoder library calls it without the engine's sources.
++   */
++  constexpr std::uint64_t total_block_count(std::uint32_t width, std::uint32_t height, bool chroma444) {
++    const auto half_padded = [](std::uint32_t extent) {
++      const std::uint64_t aligned = (std::uint64_t(extent) + 31) / 32 * 32;
++      return (aligned < 128 ? 128 : aligned) / 2;
++    };
++    const auto half_width = half_padded(width);
++    const auto half_height = half_padded(height);
++    std::uint64_t count = 0;
++    for (int level = 0; level < 5; ++level) {
++      const auto level_width = half_width >> level ? half_width >> level : 1;
++      const auto level_height = half_height >> level ? half_height >> level : 1;
++      const auto blocks = ((level_width + 31) / 32) * ((level_height + 31) / 32);
++      count += blocks * (level == 4 ? 4 : 3) * (level == 0 && !chroma444 ? 1 : 3);
++    }
++    return count;
++  }
++
+   /**
+    * @brief Append a record-framed frame to `out`.
+    *
+diff --git a/tests/unit/test_pyrowave_policy.cpp b/tests/unit/test_pyrowave_policy.cpp
+index 0b83f89..69568ce 100644
+--- a/tests/unit/test_pyrowave_policy.cpp
++++ b/tests/unit/test_pyrowave_policy.cpp
+@@ -188,6 +188,23 @@ TEST(PyroWavePolicy, CoarseBlockCountMatchesTheWaveletLayout) {
+   EXPECT_EQ(coarse_block_count(64, 64), 12u);
+ }
+ 
++// Pyrovision (0252): the encoder's whole block count, and the frames whose block index would wrap
++TEST(PyroWavePolicy, TotalBlockCountMatchesTheWaveletLayout) {
++  // 1920x1080 4:2:0: padded 1920x1088, levels 960x544 (luma only) to 60x34 (four bands)
++  EXPECT_EQ(total_block_count(1920, 1080, false), 30u * 17u * 3u + 15u * 9u * 9u + 8u * 5u * 9u + 4u * 3u * 9u + 2u * 2u * 12u);
++  // The coarsest level is coarse_block_count's
++  EXPECT_EQ(total_block_count(64, 64, true), 2u * 2u * 9u + 9u + 9u + 9u + coarse_block_count(64, 64));
++  EXPECT_EQ(total_block_count(7680, 4320, false), 49125u);
++  EXPECT_EQ(total_block_count(7680, 4320, true), 98085u);
++  EXPECT_LE(total_block_count(3840, 2160, true), max_block_count);
++  EXPECT_LE(total_block_count(5120, 2880, true), max_block_count);
++  EXPECT_LE(total_block_count(7680, 4320, false), max_block_count);
++  EXPECT_GT(total_block_count(7680, 4320, true), max_block_count);
++  EXPECT_GT(total_block_count(16384, 16384, false), max_block_count);
++  // No overflow at the largest extents
++  EXPECT_GT(total_block_count(0xffffffffu, 0xffffffffu, true), max_block_count);
++}
++
+ TEST(PyroWavePolicy, RecordFrameSendsTheCoarsestLevelFirst) {
+   // 1080p has 48 coarsest-level blocks. Large coarse records leave gaps that the
+   // small finer records would fill first-fit; they must wait for the coarse ones.
+-- 
+2.56.0
+

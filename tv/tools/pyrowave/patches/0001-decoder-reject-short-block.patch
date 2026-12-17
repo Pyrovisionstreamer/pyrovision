@@ -1,0 +1,33 @@
+Decoder: reject a block shorter than its own header.
+
+Decoder::Impl::push_packet() takes header->payload_words from the network. A duplicate
+block_index with payload_words == 0 returns early from decode_packet(), the parse cursor
+never advances, and the decoder loops forever on hostile or corrupted input. A block is at
+least its header, so anything shorter is refused like the other malformed-packet cases.
+
+Origin: taken from the engine's vendored PyroWave patch
+third-party/pyrowave/patches/0003-decoder-reject-short-block.patch in Vibepollo
+(https://github.com/Nonary/Vibepollo, GPL-3.0), which credits Punktfunk's patch 0008: the
+same check and log line, with a shorter comment. Upstream PyroWave has no such check as of
+a32b05e.
+Licence: this patch is GPL-3.0 (from Vibepollo). The files it patches are upstream
+PyroWave's (MIT). The library built with it is distributed under GPL-3.0 as part of the TV
+app (GPL-3.0), with the MIT notices of PyroWave, Granite and volk kept.
+
+diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
+--- a/pyrowave_decoder.cpp
++++ b/pyrowave_decoder.cpp
+@@ -214,6 +214,13 @@ bool Decoder::Impl::push_packet(const void *data_, size_t size)
+ 
+ 		size_t packet_size = header->payload_words * sizeof(uint32_t);
+ 
++		// A block is at least its own header; a shorter one never advances the cursor.
++		if (header->payload_words < sizeof(*header) / sizeof(uint32_t))
++		{
++			LOGE("payload_words (%u) is smaller than the block header.\n", unsigned(header->payload_words));
++			return false;
++		}
++
+ 		if (packet_size > size)
+ 		{
+ 			LOGE("Packet header states %zu bytes, but only %zu bytes left to parse.\n", packet_size, size);

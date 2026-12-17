@@ -1,0 +1,1975 @@
+From 7968b862166f524fffcf78c381b7d9bf5217f00a Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 04 Nov 2026 15:35:56 +0000
+Subject: [PATCH 54/55] windows: per_client follow-ups: monitor on, the
+ requested refresh, NVENC stalls, no-audio warning
+
+VM reports 2026-11-03-0003C (run 2, 2560x1440 at 165 through the MSI) and
+-0009 (the root causes).
+
+- virtual_display_layout defaults to extended_primary on Windows (owner
+  decisions 2026-11-03 and -04): the monitor stays on and its HDMI audio stays
+  the capture endpoint; the stream shows the desktop with the taskbar, and
+  programs and games open there. Linux keeps exclusive; an explicit value wins.
+- The default dd_configuration_option = verify_only applies no placement at the
+  global level, so on Windows this layout lifts a verify_only nothing set,
+  through the existing virtual-only preparation override: a physical output or
+  a fallback to one stays on verify_only, and the option set in the config, an
+  application or a client wins.
+- At quit the helper's REVERT restores the session snapshot. A killed engine
+  can't send it, and with dd_config_revert_on_disconnect off the helper doesn't
+  restore and drops its restore task. A file written right before a virtual
+  display's first APPLY, removed once a REVERT went out or a cleanup chose not
+  to restore, makes the next start, before anything can start a stream, send it
+  if the desktop still looks like a stream's. That REVERT uses the stream's
+  snapshot or nothing (a new helper flag), never an older layout. Failures to
+  send are bounded (also gives a monitor back under exclusive).
+- frame_limiter_auto_virtual_framegen defaults to disabled on Windows: a
+  165 Hz request makes a 165 Hz display (was 660, a fixed 4x; legacy would
+  give 330). No game-activity target then, so WGC keeps its constant 2x
+  ceiling, which a 165 Hz source never reaches. It also means no automatic
+  game cap and no 1000 Hz for VRR clients; frame_limiter_enable, enabled and
+  vrr still work when set. Linux keeps enabled.
+- Both web UIs' default maps follow per platform: a value equal to the UI's
+  default is pruned on save, so a stale default would flip a choice.
+- Native NVENC's async wait: 100 ms, then 400 ms more; a frame that finishes
+  is sent instead of rebuilding the encoder (gap 250-305 ms, 2 IDRs). Rebuild
+  only after 500 ms or 5 late frames in a row. Only the D3D11 path has the
+  event: VA-API, Linux NVENC and AMF are unchanged.
+- No default sound device at stream start: one warning per outage naming the
+  cause and the setting. No retry.
+
+Tests: test_component_pyrovision_nvenc_wait, test_component_pyrovision_quiet_host,
+regression_windows_per_client_followups (source checks for Windows-only code).
+---
+ docs/configuration.md                         |  25 +-
+ src/audio.cpp                                 |  12 +
+ src/config.cpp                                |  14 +-
+ src/config.h                                  |   2 +
+ src/confighttp.cpp                            |   1 +
+ src/main.cpp                                  |  14 +-
+ src/nvenc/nvenc_base.cpp                      |  21 +-
+ src/nvenc/nvenc_base.h                        |   2 +
+ src/nvhttp.cpp                                |  13 +-
+ .../windows/display_helper_integration.cpp    | 177 ++++++++++++
+ .../windows/display_helper_integration.h      |  22 ++
+ .../windows/display_helper_v2/operations.cpp  |  18 ++
+ .../windows/display_helper_v2/operations.h    |   4 +
+ .../display_helper_v2/state_machine.cpp       |  18 +-
+ .../windows/display_helper_v2/state_machine.h |   1 +
+ .../windows/display_helper_v2/types.h         |   3 +
+ .../windows/virtual_display_cleanup.cpp       |  11 +-
+ .../windows/virtual_display_cleanup.h         |   3 +
+ src/pyrovision_display_restore.h              | 155 ++++++++++
+ src/pyrovision_nvenc_wait.h                   |  51 ++++
+ src/pyrovision_quiet_host.h                   |  32 +++
+ src/stream.cpp                                |   5 +
+ src/webrtc_stream.cpp                         |  10 +-
+ .../web-legacy/configs/tabs/AudioVideo.vue    |  13 +-
+ .../web-legacy/public/assets/locale/en.json   |   2 +-
+ .../public/assets/locale/en_US.json           |   2 +-
+ .../common/assets/web-legacy/stores/config.ts |   6 +-
+ .../assets/web/configs/settingsSchema.ts      |  11 +
+ .../assets/web/public/assets/locale/en.json   |   2 +-
+ .../web/public/assets/locale/en_US.json       |   2 +-
+ .../web/public/assets/locale/ui/en.json       |   2 +-
+ .../common/assets/web/views/DevicesView.vue   |   7 +-
+ .../common/assets/web/views/SettingsView.vue  |   4 +-
+ tests/CMakeLists.txt                          |   4 +
+ tests/unit/test_display_helper_recovery.py    |   4 +
+ tests/unit/test_pyrovision_nvenc_wait.cpp     |  76 +++++
+ tests/unit/test_pyrovision_quiet_host.cpp     | 156 ++++++++++-
+ .../unit/test_windows_per_client_followups.py | 264 ++++++++++++++++++
+ tools/display_settings_helper_v2.cpp          |   5 +
+ 39 files changed, 1137 insertions(+), 37 deletions(-)
+ create mode 100644 src/pyrovision_display_restore.h
+ create mode 100644 src/pyrovision_nvenc_wait.h
+ create mode 100644 tests/unit/test_pyrovision_nvenc_wait.cpp
+ create mode 100644 tests/unit/test_windows_per_client_followups.py
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index d763a33..9237ec7 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -1520,11 +1520,15 @@ dualsense_haptics_gain = 1.5
+         <td>Description</td>
+         <td colspan="2">
+             Controls how the virtual display is positioned relative to your physical monitors whenever <code>virtual_display_mode</code> is not <code>disabled</code>.
++            With <code>extended_primary</code> your monitor stays on, its windows stay where they are and its HDMI or DisplayPort audio keeps working, while the stream shows the desktop with the taskbar and desktop icons, and new programs and games open in the stream. When the stream ends the primary display, positions and refresh rates come back, also at the next start after the engine was killed. With <code>extended</code> the stream starts on an empty extra desktop and programs open on your monitor. <code>exclusive</code> turns your monitor off, and a stream then has no sound when its audio is the PC's only sound device.
+         </td>
+     </tr>
+     <tr>
+         <td>Default</td>
+-        <td colspan="2">@code{}
++        <td colspan="2">Windows: @code{}
++            extended_primary
++            @endcode
++            Linux: @code{}
+             exclusive
+             @endcode</td>
+     </tr>
+@@ -1562,9 +1566,12 @@ relative monitor arrangement. Per-client directions can be saved under
+ **Devices → Arrange client displays**. The editor supports left, right, above, below,
+ alignment and gap, plus **Preserve / manual**. A saved direction or explicit
+ manual rule takes precedence over isolated positioning for that client.
+-`dd_configuration_option = verify_only` verifies the existing extended target
+-and preserves topology and positions; use an automatic preparation option to
+-apply a saved direction. Shared displays use the application layout.
++`dd_configuration_option = verify_only` verifies the existing extended target and
++preserves topology and positions, so a global `extended` variant only takes effect
++with an automatic preparation option, as does a saved direction. On Windows, a global
++`extended_primary` with no `dd_configuration_option` in the config is the exception:
++it is applied, to a virtual display only. Setting `verify_only` keeps it from being
++applied. Shared displays use the application layout.
+ 
+ ### virtual_display_max_clients
+ 
+@@ -1663,7 +1670,8 @@ Display preparation follows Client → Application → Global precedence. A clie
+ `dd_configuration_option` override wins over the application's dedicated or generic
+ preparation setting. A virtual-display selection or layout at a higher level can
+ use its normal virtual layout preparation despite inherited `verify_only`.
+-An explicit `verify_only` at the same or a higher level remains authoritative.
++An explicit `verify_only` at the same or a higher level remains authoritative. An
++`extended_primary` layout on Windows also lifts a `verify_only` that nothing set.
+ These overrides are temporary for the session. If virtual-display creation falls
+ back to a physical output, the virtual-only promotion is not applied.
+ 
+@@ -3570,11 +3578,12 @@ are detected during the stream. The host log reports hook readiness or failure.
+     </tr>
+     <tr>
+         <td>Default</td>
+-        <td colspan="2">@code{}enabled@endcode</td>
++        <td colspan="2">Windows: @code{}disabled@endcode (the display at the rate the client asked for). Linux: @code{}enabled@endcode</td>
+     </tr>
+     <tr>
+         <td>Examples</td>
+         <td colspan="2">@code{}
++            frame_limiter_auto_virtual_framegen = enabled
+             frame_limiter_auto_virtual_framegen = vrr
+             frame_limiter_auto_virtual_framegen = disabled
+             frame_limiter_auto_virtual_framegen = legacy
+@@ -5150,7 +5159,9 @@ Controls high-motion quality boost for the experimental native AMD encoder. Use
+ 
+ ### dd_paused_virtual_display_timeout_secs
+ 
+-Sets how long a paused virtual display may remain ready before the display helper releases it. Set `0` to disable the timeout.
++Sets how long a paused virtual display may remain ready before the display helper releases it. Set `0` to disable the timeout. The default is 7200 (2 hours).
++
++With the Windows default `virtual_display_layout = extended_primary`, a client that disconnects without quitting keeps the primary, taskbar and new windows on that kept display until this timeout (the Pyrovision Host instead ends a plain Desktop stream itself); your monitor stays on, and moving the pointer across or quitting the stream from the client gets them back. When the timeout runs out the display is removed without restoring the saved layout, as with `exclusive`, and Windows picks the primary. It isn't shorter by default because removing the display can end a game still running on it.
+ 
+ ### dd_virtual_display_scale
+ 
+diff --git a/src/audio.cpp b/src/audio.cpp
+index 0be6b63..cdd153e 100644
+--- a/src/audio.cpp
++++ b/src/audio.cpp
+@@ -660,6 +660,18 @@ namespace audio {
+     }
+ 
+     auto sink = ctx.control->sink_info();
++#ifdef _WIN32
++    // Pyrovision: once per outage. Nothing retries during the session: the capture thread gives up
++    // and a later stream tries again (the device notifications only exist after a successful start).
++    static std::atomic_bool no_endpoint_warned {false};
++    if (sink) {
++      no_endpoint_warned = false;
++    } else if (!no_endpoint_warned.exchange(true)) {
++      BOOST_LOG(warning) << "Audio: Windows has no default sound device, so this stream has no sound. If the only one was "
++                            "a monitor's HDMI or DisplayPort audio, it went away with the monitor: keep the monitor on with "
++                            "virtual_display_layout = extended_primary (the default; exclusive turns it off), or add another sound device."sv;
++    }
++#endif
+     if (!sink) {
+       // Let the calling code know it failed
+       ctx.control.reset();
+diff --git a/src/config.cpp b/src/config.cpp
+index 63c99bd..8b2c1c4 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -933,9 +933,10 @@ namespace config {
+     pyrovision_quiet_host::virtual_display_by_default ?
+       video_t::virtual_display_mode_e::per_client :
+       video_t::virtual_display_mode_e::disabled,  // virtual_display_mode
+-    // exclusive: the PC's own monitors are off while a virtual display streams (the owner's
+-    // default, 2026-10-28; the Host's "Keep on" sets extended_isolated)
+-    video_t::virtual_display_layout_e::exclusive,  // virtual_display_layout
++    // Windows: the monitor stays on with its audio, the stream shows the desktop (owner, 2026-11-04)
++    pyrovision_quiet_host::primary_layout_by_default ?
++      video_t::virtual_display_layout_e::extended_primary :
++      video_t::virtual_display_layout_e::exclusive,  // virtual_display_layout
+ 
+     4,  // virtual_display_max_clients
+     false,  // remote_monitor_mute_audio
+@@ -968,6 +969,7 @@ namespace config {
+       0,  // virtual_display_scale_percent
+       0,  // virtual_display_permanent_count
+       false,  // virtual_display_permanent_count_configured
++      false,  // configuration_option_configured
+       {},  // virtual_display_outputs (Linux; empty auto-discovers Vibepollo VKMS connectors)
+       {},  // snapshot_exclude_devices
+       {},  // mode_remapping
+@@ -1068,7 +1070,10 @@ namespace config {
+     false,  // mangohud_always_show_graph
+     "late",  // mangohud_limiter_method
+     false,  // disable_vsync
+-    frame_limiter_t::virtual_display_capture_mode_e::enabled
++    // Windows: the virtual display at the requested rate; Linux: upstream's (pyrovision_quiet_host.h)
++    pyrovision_quiet_host::virtual_display_at_stream_rate_by_default ?
++      frame_limiter_t::virtual_display_capture_mode_e::disabled :
++      frame_limiter_t::virtual_display_capture_mode_e::enabled
+   };
+ 
+   // Windows-only: RTSS defaults
+@@ -1948,6 +1953,7 @@ namespace config {
+     bool_f(vars, "remote_monitor_terminate_on_first_request", video.remote_monitor_terminate_on_first_request);
+     bool_f(vars, "remote_monitor_confirm_app_replacement", video.remote_monitor_confirm_app_replacement);
+ 
++    video.dd.configuration_option_configured = vars.contains("dd_configuration_option");
+     generic_f(vars, "dd_configuration_option", video.dd.configuration_option, dd::config_option_from_view);
+     generic_f(vars, "dd_resolution_option", video.dd.resolution_option, dd::resolution_option_from_view);
+     string_f(vars, "dd_manual_resolution", video.dd.manual_resolution);
+diff --git a/src/config.h b/src/config.h
+index 7697521..c36aa36 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -244,6 +244,7 @@ namespace config {
+       int virtual_display_scale_percent;  ///< Virtual-display scale percent (-1 is automatic; 0 preserves the compositor's choice).
+       int virtual_display_permanent_count;  ///< Number of always-present Sunshine virtual displays to request when explicitly configured.
+       bool virtual_display_permanent_count_configured;  ///< False preserves installs that predate this setting.
++      bool configuration_option_configured;  ///< Pyrovision: the config sets dd_configuration_option (see lift_verify_only_for_primary_layout).
+       std::vector<std::string> virtual_display_outputs;  ///< Linux connector names reserved for private streaming displays; empty enables managed-VKMS discovery.
+       std::vector<std::string> snapshot_exclude_devices;  ///< Device IDs to skip when saving display snapshots.
+       mode_remapping_t mode_remapping;
+@@ -392,6 +393,7 @@ namespace config {
+     // grid, so 1000 Hz keeps every frame within 1 ms of when the game presented it for
+     // clients that pace playback from RTP timestamps.
+     // Legacy uses a fixed 2x refresh; disabled leaves the automatic policy off.
++    // Pyrovision: config.cpp starts with disabled on Windows (pyrovision_quiet_host.h).
+     virtual_display_capture_mode_e virtual_display_capture_mode {
+       virtual_display_capture_mode_e::enabled
+     };
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 2d70d45..ba387fa 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -4005,6 +4005,7 @@ namespace confighttp {
+             "webrtc_session_start_failed",
+             config::video.dd.config_revert_on_disconnect
+           );
++          display_helper_integration::restore_owed_after_aborted_stream();
+         }
+       }
+     }
+diff --git a/src/main.cpp b/src/main.cpp
+index 4a7e2cd..008d6c2 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -933,7 +933,11 @@ int main(int argc, char *argv[]) {
+       return;
+     }
+     BOOST_LOG(warning) << "Startup detected active virtual display(s) with no active stream session; running cleanup.";
+-    (void) platf::virtual_display_cleanup::run("startup_recovery", config::video.dd.config_revert_on_disconnect);
++    // Pyrovision: a restore still owed stays for its own recovery, and no ordinary REVERT can replace it
++    (void) platf::virtual_display_cleanup::run(
++      "startup_recovery",
++      config::video.dd.config_revert_on_disconnect && !display_helper_integration::display_restore_owed()
++    );
+   };
+ #endif
+ 
+@@ -1008,6 +1012,14 @@ int main(int argc, char *argv[]) {
+   }
+ #endif
+ 
++#ifdef _WIN32
++  // Pyrovision: before anything can start a stream, and before the encoder probe's temporary
++  // display: the last run may have been killed with a virtual display's layout applied.
++  display_helper_integration::recover_owed_display_restore([&shutdown_event]() {
++    return shutdown_event->peek();
++  });
++#endif
++
+   std::thread configThread {confighttp::start};
+ 
+   // Produce the capability cache before discovery can advertise the service
+diff --git a/src/nvenc/nvenc_base.cpp b/src/nvenc/nvenc_base.cpp
+index 9061b46..55dcc82 100644
+--- a/src/nvenc/nvenc_base.cpp
++++ b/src/nvenc/nvenc_base.cpp
+@@ -1109,9 +1109,24 @@ namespace nvenc {
+     lock_bitstream.outputBitstream = output_bitstream;
+     lock_bitstream.doNotWait = async_event_handle ? 1 : 0;
+ 
+-    if (async_event_handle && !wait_for_async_event(100)) {
+-      BOOST_LOG(error) << "NvEnc: frame " << frame_index << " encode wait timeout";
+-      return {};
++    if (async_event_handle) {
++      const auto wait_start = std::chrono::steady_clock::now();
++      const auto waited = pyrovision_nvenc_wait::wait_for_frame(
++        [this](const uint32_t timeout_ms) {
++          return wait_for_async_event(timeout_ms);
++        },
++        encoder_state.encode_wait
++      );
++      const auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wait_start).count();
++      using pyrovision_nvenc_wait::outcome_e;
++      if (waited == outcome_e::never_finished || waited == outcome_e::late_too_often) {
++        BOOST_LOG(error) << "NvEnc: frame " << frame_index << " encode wait timeout after " << waited_ms << " ms"
++                         << (waited == outcome_e::late_too_often ? " (too many late frames in a row)" : "") << "; rebuilding the encoder";
++        return {};
++      }
++      if (waited == outcome_e::late) {
++        BOOST_LOG(warning) << "NvEnc: frame " << frame_index << " encoded late, " << waited_ms << " ms; sent, encoder kept";
++      }
+     }
+ 
+     if (nvenc_failed(nvenc->nvEncLockBitstream(encoder, &lock_bitstream))) {
+diff --git a/src/nvenc/nvenc_base.h b/src/nvenc/nvenc_base.h
+index 8580b3b..9291f0a 100644
+--- a/src/nvenc/nvenc_base.h
++++ b/src/nvenc/nvenc_base.h
+@@ -17,6 +17,7 @@
+ #include "nvenc_config.h"
+ #include "nvenc_encoded_frame.h"
+ #include "src/logging.h"
++#include "src/pyrovision_nvenc_wait.h"
+ #include "src/video.h"
+ 
+ /**
+@@ -210,6 +211,7 @@ namespace nvenc {
+       uint64_t last_encoded_frame_index = 0;
+       bool rfi_needs_confirmation = false;
+       std::pair<uint64_t, uint64_t> last_rfi_range;
++      pyrovision_nvenc_wait::state_t encode_wait;
+       logging::min_max_avg_periodic_logger<double> frame_size_logger = {debug, "NvEnc: encoded frame sizes in kB", ""};
+       logging::min_max_avg_periodic_logger<double> nudge_size_logger = {debug, "NvEnc: decoder nudge sizes in bytes", ""};
+       logging::min_max_avg_periodic_logger<double> encode_latency_logger = {debug, "NvEnc: native encode call latency", "ms"};
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index ef5cc10..71586b5 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -55,6 +55,7 @@
+ #include "pyrovision_avcodec_rate.h"
+ #include "pyrovision_cancel_scope.h"
+ #include "pyrovision_gpu_memory.h"
++#include "pyrovision_quiet_host.h"
+ #include "pyrovision_vram_check.h"
+ #include "pyrovision_pairing.h"
+ #include "tls_client_identity_native.h"
+@@ -906,6 +907,7 @@ namespace nvhttp {
+         "cancel",
+         force_display_restore || config::video.dd.config_revert_on_disconnect
+       );
++      display_helper_integration::restore_owed_after_aborted_stream();
+       if (cleanup.helper_revert_dispatched) {
+         display_helper_integration::stop_watchdog();
+       }
+@@ -2767,7 +2769,14 @@ namespace nvhttp {
+         ))
+       );
+       session.dd_config_option_override = preparation.option;
+-      session.virtual_display_preparation_override = preparation.virtual_override;
++      session.virtual_display_preparation_override =
++        preparation.virtual_override ||
++        pyrovision_quiet_host::lift_verify_only_for_primary_layout(
++          config::video.dd.configuration_option_configured,
++          preparation.option.has_value(),
++          session.virtual_display_layout_override.value_or(config::video.virtual_display_layout) ==
++            config::video_t::virtual_display_layout_e::extended_primary
++        );
+     }
+ 
+     static std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session_from_snapshot(
+@@ -5214,6 +5223,7 @@ namespace nvhttp {
+           "launch_aborted",
+           config::video.dd.config_revert_on_disconnect
+         );
++        display_helper_integration::restore_owed_after_aborted_stream();
+       });
+       auto normal_vdd_identity_guard = util::fail_guard([&] {
+         if (launch_session->normal_vdd_identity_newly_reserved) {
+@@ -5937,6 +5947,7 @@ namespace nvhttp {
+         "resume_aborted",
+         config::video.dd.config_revert_on_disconnect
+       );
++      display_helper_integration::restore_owed_after_aborted_stream();
+     });
+     auto normal_vdd_identity_guard = util::fail_guard([&] {
+       if (launch_session->normal_vdd_identity_newly_reserved) {
+diff --git a/src/platform/windows/display_helper_integration.cpp b/src/platform/windows/display_helper_integration.cpp
+index 1a25ae8..c154a4e 100644
+--- a/src/platform/windows/display_helper_integration.cpp
++++ b/src/platform/windows/display_helper_integration.cpp
+@@ -14,6 +14,7 @@
+   #include <condition_variable>
+   #include <cstdint>
+   #include <cstring>
++  #include <ctime>
+   #include <exception>
+   #include <filesystem>
+   #include <functional>
+@@ -50,6 +51,7 @@
+   #include "src/platform/windows/virtual_display.h"
+   #include "src/platform/windows/virtual_display_cleanup.h"
+   #include "src/process.h"
++  #include "src/pyrovision_display_restore.h"
+   #include "src/remote_display_topology.h"
+   #include "src/state_storage.h"
+   #include "src/stream.h"
+@@ -1387,6 +1389,46 @@ namespace {
+   // affect display configuration. On reconnect, we rebuild the full
+   // SingleDisplayConfiguration from current Sunshine config + these fields.
+ 
++  static std::filesystem::path display_restore_owed_file() {
++    return std::filesystem::path(config::nvhttp.file_state).parent_path() / "pyrovision_display_restore_owed";
++  }
++
++  static long long boot_unix_seconds() {
++    return static_cast<long long>(std::time(nullptr)) - static_cast<long long>(GetTickCount64() / 1000);
++  }
++
++  static pyrovision_display_restore::live_t live_displays() {
++    pyrovision_display_restore::live_t live;
++    const auto devices = display_helper_integration::enumerate_devices();
++    // A failed query lists nothing: that says nothing about the desktop
++    if (!devices || devices->empty()) {
++      return live;
++    }
++    live.known = true;
++    for (const auto &device : *devices) {
++      if (device.m_device_id.empty() || !device.m_info) {
++        continue;
++      }
++      const bool is_virtual = VDISPLAY::is_virtual_display_output(device.m_device_id);
++      live.virtual_active = live.virtual_active || is_virtual;
++      if (device.m_info->m_primary) {
++        live.primary = device.m_device_id;
++        live.primary_is_virtual = is_virtual;
++      }
++    }
++    return live;
++  }
++
++  static void write_display_restore_owed(const std::filesystem::path &file, const pyrovision_display_restore::owed_t &owed) {
++    if (!pyrovision_display_restore::write_owed(file, owed)) {
++      BOOST_LOG(warning) << "Display helper: could not write " << file.string() << "; a killed engine wouldn't restore the desktop.";
++    }
++  }
++
++  // Set for a REVERT owed by a stream that's gone: the helper uses the current session snapshot or
++  // nothing (the payload's sunshine_restore_current_only; only the v2 helper reads it).
++  thread_local bool t_revert_current_snapshot_only = false;
++
+   bool dd_feature_enabled() {
+     using config_option_e = config::video_t::dd_t::config_option_e;
+     if (config::video.dd.configuration_option != config_option_e::disabled) {
+@@ -2130,12 +2172,30 @@ namespace {
+     nlohmann::json j = nlohmann::json::object();
+     j["sunshine_prefer_golden_if_current_missing"] = prefer_golden_if_current_missing;
+     j["sunshine_always_restore_from_golden"] = config::video.dd.always_restore_from_golden;
++    if (t_revert_current_snapshot_only) {
++      j["sunshine_restore_current_only"] = true;
++    }
+     if (restore_ticket && *restore_ticket != 0) {
+       j["sunshine_restore_ticket"] = *restore_ticket;
+     }
+     return j.dump();
+   }
+ 
++  // The file's age says how long ago a stream last ran, not when the first one started
++  static void refresh_display_restore_owed_time() {
++    static long long last_refresh = 0;
++    const auto now = static_cast<long long>(std::time(nullptr));
++    if (now - last_refresh < pyrovision_display_restore::refresh_seconds || !stream_is_active_or_pending()) {
++      return;
++    }
++    last_refresh = now;
++    const auto file = display_restore_owed_file();
++    if (auto owed = pyrovision_display_restore::read_owed(file)) {
++      owed->since_unix = now;
++      write_display_restore_owed(file, *owed);
++    }
++  }
++
+   static void watchdog_proc(std::stop_token st) {
+     using namespace std::chrono_literals;
+     constexpr auto kActiveInterval = 5s;
+@@ -2163,6 +2223,7 @@ namespace {
+ 
+     while (!st.stop_requested()) {
+       try {
++        refresh_display_restore_owed_time();
+         if (!dd_feature_enabled()) {
+           if (helper_ready) {
+             platf::display_helper_client::reset_connection();
+@@ -2386,6 +2447,21 @@ namespace display_helper_integration {
+           BOOST_LOG(warning) << "Display helper: APPLY budget expired before dispatch.";
+           return false;
+         }
++        // Pyrovision: before anything changes, so a kill at any later point still restores. The
++        // first APPLY of a stream records the primary; a later one (a resume) keeps that.
++        const auto owed_file = display_restore_owed_file();
++        const bool newly_owed = request.session && request.session->virtual_display &&
++                                !pyrovision_display_restore::owed(owed_file);
++        if (newly_owed) {
++          // An unknown or virtual primary is recorded as none, never as what "differs" later
++          const auto live = live_displays();
++          write_display_restore_owed(owed_file, {
++            boot_unix_seconds(),
++            static_cast<long long>(std::time(nullptr)),
++            live.known && !live.primary_is_virtual ? live.primary : std::string {},
++            0,
++          });
++        }
+         const bool ok = platf::display_helper_client::send_apply_json(
+           *payload,
+           &helper_apply_request_id,
+@@ -2395,6 +2471,9 @@ namespace display_helper_integration {
+           static_cast<int>(remaining_apply_budget.count()),
+           shutdown_class_caller);
+         BOOST_LOG(info) << "Display helper: APPLY dispatch result=" << (ok ? "true" : "false");
++        if (!ok && newly_owed) {
++          pyrovision_display_restore::clear_owed(owed_file);
++        }
+         if (ok && startup_cancellation_predicate()) {
+           BOOST_LOG(debug) << "Display helper: APPLY completion was cancelled before its session state was published.";
+           return false;
+@@ -2616,6 +2695,103 @@ namespace display_helper_integration {
+     return true;
+   }
+ 
++  void clear_display_restore_owed() {
++    pyrovision_display_restore::clear_owed(display_restore_owed_file());
++  }
++
++  bool display_restore_owed() {
++    return pyrovision_display_restore::owed(display_restore_owed_file());
++  }
++
++  bool revert_is_current_snapshot_only() {
++    return t_revert_current_snapshot_only;
++  }
++
++  void restore_owed_after_aborted_stream() {
++    if (!display_restore_owed()) {
++      return;
++    }
++    BOOST_LOG(info) << "Display helper: the stream ended before it started; restoring the desktop from its snapshot.";
++    t_revert_current_snapshot_only = true;
++    const bool sent = revert(false);
++    t_revert_current_snapshot_only = false;
++    if (!sent) {
++      BOOST_LOG(warning) << "Display helper: couldn't send that restore; the next start looks again.";
++    }
++  }
++
++  void recover_owed_display_restore(const std::function<bool()> &stopping) {
++    namespace restore = pyrovision_display_restore;
++    const auto file = display_restore_owed_file();
++    auto owed = restore::read_owed(file);
++    if (!owed) {
++      return;
++    }
++    const auto count_a_try = [&](const char *why) {
++      ++owed->tries;
++      write_display_restore_owed(file, *owed);
++      BOOST_LOG(warning) << "Startup: the last stream's display restore " << why << " (try " << owed->tries << " of " << restore::max_tries << ").";
++    };
++    switch (restore::decide(*owed, live_displays(), boot_unix_seconds(), static_cast<long long>(std::time(nullptr)))) {
++      case restore::action_e::give_up:
++        BOOST_LOG(warning) << "Startup: giving up on the last stream's display restore after " << owed->tries << " tries.";
++        restore::clear_owed(file);
++        return;
++      case restore::action_e::drop:
++        BOOST_LOG(info) << "Startup: no stream ran lately, or the desktop no longer looks like a stream's; leaving it as it is.";
++        restore::clear_owed(file);
++        return;
++      case restore::action_e::retry_later:
++        count_a_try("is waiting: the displays could not be listed");
++        return;
++      case restore::action_e::revert:
++        break;
++    }
++    BOOST_LOG(warning) << "Startup: the last stream's display layout was never restored; restoring it from that stream's snapshot.";
++    t_revert_current_snapshot_only = true;
++    const auto cleanup = platf::virtual_display_cleanup::run(
++      "startup_restore_owed",
++      true,
++      platf::virtual_display_cleanup::revert_order_t::remove_before_restore,
++      false
++    );
++    t_revert_current_snapshot_only = false;
++    if (!cleanup.helper_revert_dispatched) {
++      count_a_try("could not be sent (no display helper)");
++      return;
++    }
++    // Hold everything back a bounded time: a client or the encoder probe's display would otherwise
++    // land in the middle of the restore. The legacy helper reports no status.
++    if (use_legacy_helper_engine()) {
++      return;
++    }
++    const RecoveryTicket ticket {cleanup.restore_ticket_id, cleanup.restore_ticket_generation};
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
++    int missed_replies = 0;
++    while (std::chrono::steady_clock::now() < deadline && !stopping()) {
++      const auto status = query_recovery_status(ticket, false, std::chrono::milliseconds(500));
++      if (!status) {
++        // One missed reply can be the pipe being busy; two mean no outcome is coming
++        if (++missed_replies >= 2) {
++          BOOST_LOG(info) << "Startup: the display restore reports no outcome; carrying on.";
++          return;
++        }
++        continue;
++      }
++      missed_replies = 0;
++      if (status->status == RecoveryStatus::Restored) {
++        BOOST_LOG(info) << "Startup: the last stream's display layout is restored.";
++        return;
++      }
++      if (status->status == RecoveryStatus::Failed) {
++        BOOST_LOG(warning) << "Startup: the last stream's display snapshot could not be applied; leaving the desktop as it is.";
++        return;
++      }
++      std::this_thread::sleep_for(std::chrono::milliseconds(250));
++    }
++    BOOST_LOG(info) << "Startup: the display restore is still running; carrying on.";
++  }
++
+   bool revert(
+     const bool prefer_golden_if_current_missing,
+     const bool override_managed_ownership,
+@@ -2666,6 +2842,7 @@ namespace display_helper_integration {
+       &connection_generation);
+     BOOST_LOG(info) << "Display helper: REVERT dispatch result=" << (ok ? "true" : "false");
+     if (ok) {
++      pyrovision_display_restore::clear_owed(display_restore_owed_file());
+       g_restore_expected.store(true, std::memory_order_relaxed);
+       g_last_revert_us.store(now_steady_us(), std::memory_order_relaxed);
+       if (recovery_ticket && connection_generation != 0) {
+diff --git a/src/platform/windows/display_helper_integration.h b/src/platform/windows/display_helper_integration.h
+index 649a71a..d5ac0be 100644
+--- a/src/platform/windows/display_helper_integration.h
++++ b/src/platform/windows/display_helper_integration.h
+@@ -87,6 +87,28 @@ namespace display_helper_integration {
+   // Terminal user actions may explicitly override managed display ownership.
+   // A saved enabled-to-disabled policy transition may finish old recovery even
+   // though future display automation is disabled. Ordinary REVERTs stay gated.
++  /**
++   * @brief Pyrovision: at startup, before anything can start a stream: if the last run left the
++   *        desktop to a virtual display's stream (a kill or crash), restore it from that stream's
++   *        snapshot and wait a bounded time for the outcome (pyrovision_display_restore.h).
++   */
++  void recover_owed_display_restore(const std::function<bool()> &stopping);
++
++  /** @brief Pyrovision: a paused stream's cleanup deliberately doesn't restore: a later start must not either. */
++  void clear_display_restore_owed();
++
++  /** @brief Pyrovision: a virtual display's stream hasn't given the desktop back. */
++  bool display_restore_owed();
++
++  /** @brief Pyrovision: the REVERT being sent uses the stream's snapshot or nothing. */
++  bool revert_is_current_snapshot_only();
++
++  /**
++   * @brief Pyrovision: a stream that never started left its layout behind (the last session is gone):
++   *        send the REVERT it owes, from its snapshot only. Does nothing when nothing is owed.
++   */
++  void restore_owed_after_aborted_stream();
++
+   bool revert(
+     bool prefer_golden_if_current_missing = true,
+     bool override_managed_ownership = false,
+diff --git a/src/platform/windows/display_helper_v2/operations.cpp b/src/platform/windows/display_helper_v2/operations.cpp
+index c8fd4a4..94588b1 100644
+--- a/src/platform/windows/display_helper_v2/operations.cpp
++++ b/src/platform/windows/display_helper_v2/operations.cpp
+@@ -1151,6 +1151,24 @@ namespace display_helper::v2 {
+       return false;
+     };
+ 
++    // A user who always restores from the golden snapshot keeps that (below)
++    if (state_.current_snapshot_only.load(std::memory_order_acquire) && !golden_first) {
++      bool attempted_current = false;
++      if (try_session(SnapshotTier::Current, "current", attempted_current)) {
++        if (!preserved_live_desktop && !token.is_cancelled()) {
++          (void) storage_.promote_current_to_previous();
++        }
++        outcome.success = true;
++        outcome.snapshot = restored;
++        return outcome;
++      }
++      if (!token.is_cancelled()) {
++        outcome.current_snapshot_rejected = true;
++        BOOST_LOG(warning) << "Restore: the stream's snapshot was refused or is gone; not falling back to an older layout.";
++      }
++      return outcome;
++    }
++
+     if (golden_first) {
+       // Prefer golden snapshot, fallback to session snapshots
+       BOOST_LOG(info) << "Restore: using golden-first strategy (always_restore_from_golden=true)";
+diff --git a/src/platform/windows/display_helper_v2/operations.h b/src/platform/windows/display_helper_v2/operations.h
+index dfd0206..ee2e0be 100644
+--- a/src/platform/windows/display_helper_v2/operations.h
++++ b/src/platform/windows/display_helper_v2/operations.h
+@@ -84,6 +84,8 @@ namespace display_helper::v2 {
+ 
+   struct RecoveryOutcome {
+     bool success = false;
++    /// current_snapshot_only and that snapshot is gone or was refused: not retried.
++    bool current_snapshot_rejected = false;
+     std::optional<Snapshot> snapshot;
+     /// True after recovery left its cancellable grace period and began a
+     /// restore transaction. A cancelled transaction must be treated as having
+@@ -104,6 +106,7 @@ namespace display_helper::v2 {
+   public:
+     std::atomic<bool> always_restore_from_golden {false};
+     std::atomic<bool> prefer_golden_if_current_missing {true};
++    std::atomic<bool> current_snapshot_only {false};
+     std::atomic<bool> restore_on_disconnect {true};
+     /// Boot recovery must not replay a stale session baseline that disables
+     /// the primary of an already restored, entirely physical desktop.
+@@ -134,6 +137,7 @@ namespace display_helper::v2 {
+     void reset_request_progress() {
+       restore_attempted_unconfirmed.store(false, std::memory_order_release);
+       golden_pending_session_fallbacks.store(0, std::memory_order_release);
++      current_snapshot_only.store(false, std::memory_order_release);
+     }
+ 
+   private:
+diff --git a/src/platform/windows/display_helper_v2/state_machine.cpp b/src/platform/windows/display_helper_v2/state_machine.cpp
+index a8adf8d..7a1b8c5 100644
+--- a/src/platform/windows/display_helper_v2/state_machine.cpp
++++ b/src/platform/windows/display_helper_v2/state_machine.cpp
+@@ -1216,6 +1216,7 @@ namespace display_helper::v2 {
+                     << (command.prefer_golden_if_current_missing ? " (prefer golden if current missing)." : ".");
+ 
+     restore_state_.prefer_golden_if_current_missing.store(command.prefer_golden_if_current_missing, std::memory_order_release);
++    restore_state_.current_snapshot_only.store(command.current_snapshot_only, std::memory_order_release);
+     if (command.always_restore_from_golden.has_value()) {
+       restore_state_.always_restore_from_golden.store(*command.always_restore_from_golden, std::memory_order_release);
+     }
+@@ -1233,7 +1234,7 @@ namespace display_helper::v2 {
+     // Give Sunshine a short window to immediately start a new session and DISARM,
+     // avoiding costly restore/apply thrash during fast client switching. The boot
+     // --restore path runs immediately.
+-    const auto grace = command.immediate ? std::chrono::milliseconds(0) : std::chrono::milliseconds(5000);
++    const auto grace = command.immediate || command.current_snapshot_only ? std::chrono::milliseconds(0) : std::chrono::milliseconds(5000);
+     scheduler_.arm_primary(system_.now(), grace);
+     start_recovery(grace, ApplyAction::Revert);
+   }
+@@ -1908,6 +1909,20 @@ namespace display_helper::v2 {
+     }
+ 
+     active_mutation_worker_.reset();
++    if (completed.current_snapshot_rejected) {
++      // Pyrovision: no retries and no older layout (a monitor was unplugged, say)
++      BOOST_LOG(warning) << "Display helper: the stream's snapshot can't be restored; leaving the desktop as it is.";
++      (void) recovery_status_policy_.publish(
++        recovery_status::status::failed,
++        recovery_status_policy_.ticket(),
++        completed.generation,
++        recovery_status_policy_.epoch());
++      clear_recovery_state(true);
++      reset_apply_verification_state();
++      transition(State::Waiting, ApplyAction::Disarm);
++      drain_deferred_mutation_commands();
++      return;
++    }
+     BOOST_LOG(warning) << "Display helper: recovery failed or no valid snapshot found, entering event loop";
+     (void) recovery_status_policy_.publish(
+       completed.display_may_have_changed ? recovery_status::status::failed : recovery_status::status::unknown,
+@@ -1940,6 +1955,7 @@ namespace display_helper::v2 {
+     active_mutation_worker_.reset();
+ 
+     if (completed.success) {
++      restore_state_.current_snapshot_only.store(false, std::memory_order_release);
+       (void) recovery_status_policy_.publish(
+         recovery_status::status::restored,
+         recovery_status_policy_.ticket(),
+diff --git a/src/platform/windows/display_helper_v2/state_machine.h b/src/platform/windows/display_helper_v2/state_machine.h
+index 0f291f9..0847779 100644
+--- a/src/platform/windows/display_helper_v2/state_machine.h
++++ b/src/platform/windows/display_helper_v2/state_machine.h
+@@ -214,6 +214,7 @@ namespace display_helper::v2 {
+         [enqueue = enqueue_, generation](const RecoveryOutcome &outcome) {
+           RecoveryCompleted completed;
+           completed.success = outcome.success;
++          completed.current_snapshot_rejected = outcome.current_snapshot_rejected;
+           completed.snapshot = outcome.snapshot;
+           completed.display_may_have_changed = outcome.display_may_have_changed;
+           completed.staged_state_reset_attempted = outcome.staged_state_reset_attempted;
+diff --git a/src/platform/windows/display_helper_v2/types.h b/src/platform/windows/display_helper_v2/types.h
+index eeb3bd3..e397c72 100644
+--- a/src/platform/windows/display_helper_v2/types.h
++++ b/src/platform/windows/display_helper_v2/types.h
+@@ -176,6 +176,8 @@ namespace display_helper::v2 {
+     std::uint64_t connection_epoch = 0;
+     /// Prefer golden over previous when the current session snapshot is unavailable.
+     bool prefer_golden_if_current_missing = true;
++    /// Pyrovision: the current session snapshot or nothing, never an older layout, and no grace.
++    bool current_snapshot_only = false;
+     /// Optional override of the golden-first strategy carried in the REVERT payload.
+     std::optional<bool> always_restore_from_golden;
+     /// Skip the 5s grace window before the first restore attempt (--restore mode).
+@@ -293,6 +295,7 @@ namespace display_helper::v2 {
+ 
+   struct RecoveryCompleted {
+     bool success = false;
++    bool current_snapshot_rejected = false;
+     std::optional<Snapshot> snapshot;
+     bool display_may_have_changed = false;
+     bool staged_state_reset_attempted = false;
+diff --git a/src/platform/windows/virtual_display_cleanup.cpp b/src/platform/windows/virtual_display_cleanup.cpp
+index 5396b88..fcbc4e1 100644
+--- a/src/platform/windows/virtual_display_cleanup.cpp
++++ b/src/platform/windows/virtual_display_cleanup.cpp
+@@ -178,10 +178,15 @@ namespace platf::virtual_display_cleanup {
+         return;
+       }
+ 
++      display_helper_integration::RecoveryTicket ticket;
+       result.helper_revert_dispatched = display_helper_integration::revert(
+         prefer_golden_if_current_missing,
+-        cleanup_admission_policy == cleanup_admission_policy_t::override_managed_owners
++        cleanup_admission_policy == cleanup_admission_policy_t::override_managed_owners,
++        false,
++        &ticket
+       );
++      result.restore_ticket_id = ticket.id;
++      result.restore_ticket_generation = ticket.connection_generation;
+       // REVERT is asynchronous. A successful send does not establish that the
+       // helper restored or verified the desktop; report dispatch separately.
+     };
+@@ -224,7 +229,9 @@ namespace platf::virtual_display_cleanup {
+         }
+         case cleanup_step_t::database_restore:
+           wait_for_teardown_before_restore();
+-          if (enforce_db_restore && !result.helper_revert_dispatched) {
++          // Pyrovision: a snapshot-only restore has no older layout to fall back to
++          if (enforce_db_restore && !result.helper_revert_dispatched &&
++              !display_helper_integration::revert_is_current_snapshot_only()) {
+             result.database_restore_applied = restore_windows_display_database();
+           }
+           break;
+diff --git a/src/platform/windows/virtual_display_cleanup.h b/src/platform/windows/virtual_display_cleanup.h
+index e4cbecc..aac5e02 100644
+--- a/src/platform/windows/virtual_display_cleanup.h
++++ b/src/platform/windows/virtual_display_cleanup.h
+@@ -85,6 +85,9 @@ namespace platf::virtual_display_cleanup {
+     bool database_restore_applied {false};
+     // Explicit termination observes an active physical output after recovery.
+     bool physical_display_recovered {false};
++    // Pyrovision: the REVERT's display_helper_integration::RecoveryTicket (0: none).
++    std::uint64_t restore_ticket_id {0};
++    std::uint64_t restore_ticket_generation {0};
+   };
+ 
+   cleanup_result_t run(
+diff --git a/src/pyrovision_display_restore.h b/src/pyrovision_display_restore.h
+new file mode 100644
+index 0000000..a8ff639
+--- /dev/null
++++ b/src/pyrovision_display_restore.h
+@@ -0,0 +1,155 @@
++/**
++ * @file src/pyrovision_display_restore.h
++ * @brief Pyrovision: a file that says a virtual display's stream hasn't given the desktop back.
++ *
++ * The display helper keeps the desktop's saved state, but with dd_config_revert_on_disconnect off
++ * (the default, and what the Host writes) it doesn't restore when the engine dies, and it drops its
++ * restore task. The engine then starts knowing nothing about the stream. The file is written when a
++ * virtual display's first APPLY goes out, its time refreshed while a stream runs, and removed when a
++ * REVERT has gone out or a paused stream's cleanup chose not to restore. Found at startup, it owes a
++ * REVERT only if it is recent and the desktop still looks like a stream's.
++ */
++#pragma once
++
++#include <algorithm>
++#include <cctype>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <optional>
++#include <sstream>
++#include <string>
++#include <system_error>
++
++namespace pyrovision_display_restore {
++  /// Starts that may fail to restore (the helper doesn't start) before the file is given up.
++  inline constexpr int max_tries = 3;
++  /// Two readings of the boot time (now minus uptime) further apart than this are different boots.
++  inline constexpr long long same_boot_seconds = 300;
++  /// A stream refreshes the file's time; older than this, no stream ran lately and the layout may be
++  /// the user's own by now.
++  inline constexpr long long max_age_seconds = 24 * 3600;
++  /// How often a running stream refreshes it.
++  inline constexpr long long refresh_seconds = 600;
++
++  struct owed_t {
++    long long boot_unix = 0;  ///< When the PC booted, at the APPLY (0: unknown)
++    long long since_unix = 0;  ///< When the APPLY went out, or a stream last refreshed it
++    std::string primary;  ///< The physical primary before the APPLY (empty: unknown)
++    int tries = 0;  ///< Starts that couldn't restore
++  };
++
++  struct live_t {
++    bool known = false;  ///< Displays were listed (a failed query lists none)
++    bool virtual_active = false;
++    std::string primary;  ///< Empty: no active display is primary
++    bool primary_is_virtual = false;
++  };
++
++  enum class action_e {
++    revert,  ///< The desktop is still a stream's: restore it
++    drop,  ///< It isn't, and this may be the user's own layout by now: leave it
++    give_up,  ///< Too many starts couldn't restore
++    retry_later,  ///< The displays couldn't be listed: count a try, keep the file
++  };
++
++  /// Whole or not at all: a temp file, then a rename. False when it didn't get written.
++  inline bool write_owed(const std::filesystem::path &file, const owed_t &owed) {
++    auto temp = file;
++    temp += ".tmp";
++    {
++      std::ofstream out(temp, std::ios::trunc);
++      out << "boot=" << owed.boot_unix << "\nsince=" << owed.since_unix << "\ntries=" << owed.tries
++          << "\nprimary=" << owed.primary << "\n";
++      out.flush();
++      if (!out) {
++        std::error_code ignored;
++        std::filesystem::remove(temp, ignored);
++        return false;
++      }
++    }
++    std::error_code error;
++    std::filesystem::rename(temp, file, error);
++    if (error) {
++      std::error_code ignored;
++      std::filesystem::remove(temp, ignored);
++      return false;
++    }
++    return true;
++  }
++
++  /// A file that can't be parsed is still owed, with nothing known about it.
++  inline std::optional<owed_t> read_owed(const std::filesystem::path &file) {
++    std::error_code ignored;
++    if (!std::filesystem::exists(file, ignored)) {
++      return std::nullopt;
++    }
++    owed_t owed;
++    std::ifstream in(file);
++    std::string line;
++    while (std::getline(in, line)) {
++      const auto equals = line.find('=');
++      if (equals == std::string::npos) {
++        continue;
++      }
++      const auto key = line.substr(0, equals);
++      const auto value = line.substr(equals + 1);
++      if (key == "boot") {
++        owed.boot_unix = std::atoll(value.c_str());
++      } else if (key == "since") {
++        owed.since_unix = std::atoll(value.c_str());
++      } else if (key == "tries") {
++        owed.tries = std::atoi(value.c_str());
++      } else if (key == "primary") {
++        owed.primary = value;
++      }
++    }
++    return owed;
++  }
++
++  inline bool owed(const std::filesystem::path &file) {
++    std::error_code ignored;
++    return std::filesystem::exists(file, ignored);
++  }
++
++  inline void clear_owed(const std::filesystem::path &file) {
++    std::error_code ignored;
++    std::filesystem::remove(file, ignored);
++  }
++
++  inline std::string lower(std::string text) {
++    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
++      return static_cast<char>(std::tolower(c));
++    });
++    return text;
++  }
++
++  /**
++   * @brief What a start does with a file it found.
++   *
++   * A killed engine's display can already be gone when it starts again, and Windows has then picked
++   * a primary itself (or, under exclusive, has no active display), so in the same boot a primary
++   * other than the recorded one, or none, counts too. After a reboot neither does: Windows starts
++   * from its own saved layout, the user may have changed it, and monitors may just be off.
++   */
++  inline action_e decide(const owed_t &owed, const live_t &live, const long long boot_unix, const long long now_unix) {
++    if (owed.tries >= max_tries) {
++      return action_e::give_up;
++    }
++    if (owed.since_unix != 0 && now_unix - owed.since_unix > max_age_seconds) {
++      return action_e::drop;
++    }
++    if (!live.known) {
++      return action_e::retry_later;
++    }
++    if (live.virtual_active || live.primary_is_virtual) {
++      return action_e::revert;
++    }
++    const bool same_boot = owed.boot_unix != 0 && std::llabs(owed.boot_unix - boot_unix) <= same_boot_seconds;
++    if (live.primary.empty()) {
++      return same_boot ? action_e::revert : action_e::retry_later;
++    }
++    const bool primary_moved = !owed.primary.empty() && lower(owed.primary) != lower(live.primary);
++    return same_boot && primary_moved ? action_e::revert : action_e::drop;
++  }
++}  // namespace pyrovision_display_restore
+diff --git a/src/pyrovision_nvenc_wait.h b/src/pyrovision_nvenc_wait.h
+new file mode 100644
+index 0000000..855c05b
+--- /dev/null
++++ b/src/pyrovision_nvenc_wait.h
+@@ -0,0 +1,51 @@
++/**
++ * @file src/pyrovision_nvenc_wait.h
++ * @brief Pyrovision: how long native NVENC's async path waits for a frame before it gives up.
++ *
++ * Upstream gave a frame one fixed 100 ms wait; a timeout returned an empty packet, which ends the
++ * encode loop's session and rebuilds the encoder: a gap of about 250-305 ms and two IDRs, 54 times
++ * in 6.3 min at 1080p60 on the VM with NVENC at most 43 % busy (VM report 2026-11-03-0009). The
++ * frame is usually only late, so it gets a longer wait and is sent. The encoder is rebuilt only when
++ * a frame doesn't finish at all, or when frames keep arriving late.
++ */
++#pragma once
++
++#include <cstdint>
++
++namespace pyrovision_nvenc_wait {
++  /// Upstream's wait: anything that finishes within it is a normal frame.
++  inline constexpr std::uint32_t first_wait_ms = 100;
++  /// The wait after that: 500 ms in all for one frame, then the encoder counts as stuck.
++  inline constexpr std::uint32_t second_wait_ms = 400;
++  /// Late frames in a row (each over 100 ms, so under 10 fps) that count as a stuck encoder.
++  inline constexpr std::uint32_t late_frames_before_rebuild = 5;
++
++  enum class outcome_e {
++    on_time,  ///< Finished within the first wait
++    late,  ///< Finished within the second wait: send it, keep the encoder
++    never_finished,  ///< Not finished after both waits: rebuild
++    late_too_often,  ///< Finished, but too many in a row were late: rebuild
++  };
++
++  struct state_t {
++    std::uint32_t late_in_a_row = 0;
++  };
++
++  /**
++   * @brief Wait for one frame's completion event.
++   * @param wait Called with a timeout in ms; true when the event was signalled.
++   * @param state The encoder's count of late frames.
++   * @return What the caller does with the frame.
++   */
++  template<class Wait>
++  outcome_e wait_for_frame(Wait &&wait, state_t &state) {
++    if (wait(first_wait_ms)) {
++      state.late_in_a_row = 0;
++      return outcome_e::on_time;
++    }
++    if (!wait(second_wait_ms)) {
++      return outcome_e::never_finished;
++    }
++    return ++state.late_in_a_row >= late_frames_before_rebuild ? outcome_e::late_too_often : outcome_e::late;
++  }
++}  // namespace pyrovision_nvenc_wait
+diff --git a/src/pyrovision_quiet_host.h b/src/pyrovision_quiet_host.h
+index 8564c09..a08c768 100644
+--- a/src/pyrovision_quiet_host.h
++++ b/src/pyrovision_quiet_host.h
+@@ -28,4 +28,36 @@ namespace pyrovision_quiet_host {
+ #else
+     false;
+ #endif
++
++  /**
++   * Whether virtual_display_layout defaults to extended_primary (else exclusive). Windows: yes
++   * (owner decisions 2026-11-03 and -04): the PC's monitor stays on and its HDMI audio stays the
++   * capture endpoint, and the stream shows the desktop with the taskbar, where programs and games
++   * open. Linux: exclusive, as before.
++   */
++  inline constexpr bool primary_layout_by_default = virtual_display_by_default;
++
++  /**
++   * Whether this session lifts the inherited dd_configuration_option = verify_only to the virtual
++   * layout's preparation (session.virtual_display_preparation_override), which applies to a virtual
++   * target only: a physical output or a fallback to one stays on verify_only. Without it the layout
++   * would do nothing: verify_only applies no primary or position from the global level.
++   * @param option_configured dd_configuration_option is in the config, verify_only included.
++   * @param option_overridden An application or client sets its own preparation.
++   * @param layout_is_extended_primary The session's effective layout.
++   */
++  constexpr bool lift_verify_only_for_primary_layout(
++    const bool option_configured,
++    const bool option_overridden,
++    const bool layout_is_extended_primary
++  ) {
++    return primary_layout_by_default && !option_configured && !option_overridden && layout_is_extended_primary;
++  }
++
++  /**
++   * Whether frame_limiter_auto_virtual_framegen defaults to disabled (else upstream's enabled): the
++   * virtual display runs at the rate the client asked for, not a fixed 4x of it (165 Hz gave 660 Hz,
++   * VM report 2026-11-03-0009). Windows: yes. Linux: as before.
++   */
++  inline constexpr bool virtual_display_at_stream_rate_by_default = virtual_display_by_default;
+ }  // namespace pyrovision_quiet_host
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 466b202..2c1f4c4 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -297,6 +297,10 @@ namespace stream {
+           virtual_display_guid_bytes,
+           platf::virtual_display_cleanup::idle_stream_cleanup_recovery_policy()
+         );
++        if (!enforce_display_restore) {
++          // Pyrovision: deliberately not restored; a later start must not undo a layout changed since
++          display_helper_integration::clear_display_restore_owed();
++        }
+         if (cleanup.helper_revert_dispatched) {
+           display_helper_integration::stop_watchdog();
+         }
+@@ -3858,6 +3862,7 @@ namespace stream {
+           platf::virtual_display_cleanup::idle_stream_cleanup_recovery_policy()
+         );
+         if (is_paused) {
++          display_helper_integration::clear_display_restore_owed();
+           BOOST_LOG(info) << "Display cleanup: shared stream runtime paused with revert-on-disconnect disabled; "
+                           << "removed virtual display(s) without restoring physical display configuration.";
+         }
+diff --git a/src/webrtc_stream.cpp b/src/webrtc_stream.cpp
+index 233055c..1f7678a 100644
+--- a/src/webrtc_stream.cpp
++++ b/src/webrtc_stream.cpp
+@@ -55,6 +55,7 @@
+ #include "crypto.h"
+ #include "file_handler.h"
+ #include "globals.h"
++#include "pyrovision_quiet_host.h"
+ #include "host_stats.h"
+ #include "hdr_request_policy.h"
+ #include "httpcommon.h"
+@@ -2995,7 +2996,14 @@ namespace webrtc_stream {
+         proc::display_policy::virtual_display_override(*launch_session).value_or(false)
+       );
+       launch_session->dd_config_option_override = display_preparation.option;
+-      launch_session->virtual_display_preparation_override = display_preparation.virtual_override;
++      launch_session->virtual_display_preparation_override =
++        display_preparation.virtual_override ||
++        pyrovision_quiet_host::lift_verify_only_for_primary_layout(
++          config::video.dd.configuration_option_configured,
++          display_preparation.option.has_value(),
++          launch_session->virtual_display_layout_override.value_or(config::video.virtual_display_layout) ==
++            config::video_t::virtual_display_layout_e::extended_primary
++        );
+ 
+       auto key = crypto::rand(16);
+       launch_session->gcm_key.assign(key.begin(), key.end());
+diff --git a/src_assets/common/assets/web-legacy/configs/tabs/AudioVideo.vue b/src_assets/common/assets/web-legacy/configs/tabs/AudioVideo.vue
+index 9317824..658a985 100644
+--- a/src_assets/common/assets/web-legacy/configs/tabs/AudioVideo.vue
++++ b/src_assets/common/assets/web-legacy/configs/tabs/AudioVideo.vue
+@@ -56,7 +56,7 @@ watch(
+     if (typeof next === 'string' && next !== 'disabled' && prev === 'disabled') {
+       const currentLayout = config.value?.['virtual_display_layout'];
+       if (!currentLayout || currentLayout === 'disabled') {
+-        store.updateOption('virtual_display_layout', 'exclusive');
++        store.updateOption('virtual_display_layout', store.defaults.virtual_display_layout);
+       }
+     }
+   },
+@@ -195,20 +195,25 @@ const virtualDisplayLayout = computed<
+   },
+ });
+ 
++const layoutLabel = (layout: string) =>
++  store.defaults.virtual_display_layout === layout
++    ? `${t(`config.virtual_display_layout_${layout}`)} ${t('_common.default_parenthetical')}`
++    : t(`config.virtual_display_layout_${layout}`);
++
+ const virtualDisplayLayoutOptions = computed(() => [
+   {
+     value: 'exclusive',
+-    label: `${t('config.virtual_display_layout_exclusive')} ${t('_common.default_parenthetical')}`,
++    label: layoutLabel('exclusive'),
+     description: t('config.virtual_display_layout_exclusive_desc'),
+   },
+   {
+     value: 'extended',
+-    label: t('config.virtual_display_layout_extended'),
++    label: layoutLabel('extended'),
+     description: t('config.virtual_display_layout_extended_desc'),
+   },
+   {
+     value: 'extended_primary',
+-    label: t('config.virtual_display_layout_extended_primary'),
++    label: layoutLabel('extended_primary'),
+     description: t('config.virtual_display_layout_extended_primary_desc'),
+   },
+   {
+diff --git a/src_assets/common/assets/web-legacy/public/assets/locale/en.json b/src_assets/common/assets/web-legacy/public/assets/locale/en.json
+index b7ac2c6..d6699c8 100644
+--- a/src_assets/common/assets/web-legacy/public/assets/locale/en.json
++++ b/src_assets/common/assets/web-legacy/public/assets/locale/en.json
+@@ -2115,7 +2115,7 @@
+     "virtual": {
+       "title": "Smoother capture for virtual displays",
+       "modeVrr": "VRR — always 1000 Hz, frames captured within 1 ms",
+-      "modeEnabled": "Automatic — 1000 Hz for VRR clients, otherwise 4× the stream rate (recommended)",
++      "modeEnabled": "Automatic — 1000 Hz for VRR clients, otherwise 4× the stream rate",
+       "modeDisabled": "Off — stream rate, no automatic game cap",
+       "modeLegacy": "Compatibility — 2× the stream rate",
+       "summaryVrr": "The virtual screen always runs at 1000 Hz, so every game frame is captured within 1 ms of being drawn and VRR clients receive accurate frame timing. Games stay capped to the stream rate.",
+diff --git a/src_assets/common/assets/web-legacy/public/assets/locale/en_US.json b/src_assets/common/assets/web-legacy/public/assets/locale/en_US.json
+index d6bce4b..f097d0b 100644
+--- a/src_assets/common/assets/web-legacy/public/assets/locale/en_US.json
++++ b/src_assets/common/assets/web-legacy/public/assets/locale/en_US.json
+@@ -1434,7 +1434,7 @@
+     "virtual": {
+       "title": "Smoother capture for virtual displays",
+       "modeVrr": "VRR — always 1000 Hz, frames captured within 1 ms",
+-      "modeEnabled": "Automatic — 1000 Hz for VRR clients, otherwise 4× the stream rate (recommended)",
++      "modeEnabled": "Automatic — 1000 Hz for VRR clients, otherwise 4× the stream rate",
+       "modeDisabled": "Off — stream rate, no automatic game cap",
+       "modeLegacy": "Compatibility — 2× the stream rate",
+       "summaryVrr": "The virtual screen always runs at 1000 Hz, so every game frame is captured within 1 ms of being drawn and VRR clients receive accurate frame timing. Games stay capped to the stream rate.",
+diff --git a/src_assets/common/assets/web-legacy/stores/config.ts b/src_assets/common/assets/web-legacy/stores/config.ts
+index b7af307..1b5ca8a 100644
+--- a/src_assets/common/assets/web-legacy/stores/config.ts
++++ b/src_assets/common/assets/web-legacy/stores/config.ts
+@@ -418,6 +418,10 @@ export const useConfigStore = defineStore('config', () => {
+   // that equal the default doesn't silently flip the user's effective choice.
+   function applyOsAwareDefaults() {
+     defaultMap.virtual_display_mode = isWindows10Host.value ? 'disabled' : 'per_client';
++    // Pyrovision: Windows' virtual display is primary, the monitor stays on, at the stream's rate
++    const windows = metadata.value?.platform === 'windows';
++    defaultMap.virtual_display_layout = windows ? 'extended_primary' : 'exclusive';
++    defaultMap.frame_limiter_auto_virtual_framegen = windows ? 'disabled' : 'enabled';
+   }
+ 
+   // --- Autosave (PATCH) queue ------------------------------------------------
+@@ -643,7 +647,7 @@ export const useConfigStore = defineStore('config', () => {
+       }
+       const virtualCaptureKey = 'frame_limiter_auto_virtual_framegen';
+       if (!Object.prototype.hasOwnProperty.call(data, virtualCaptureKey)) {
+-        (data as Record<string, unknown>)[virtualCaptureKey] = 'enabled';
++        (data as Record<string, unknown>)[virtualCaptureKey] = defaultMap[virtualCaptureKey];
+       } else {
+         const raw = (data as Record<string, unknown>)[virtualCaptureKey];
+         const normalized = String(raw ?? '')
+diff --git a/src_assets/common/assets/web/configs/settingsSchema.ts b/src_assets/common/assets/web/configs/settingsSchema.ts
+index 65cfbf9..a0b19d5 100644
+--- a/src_assets/common/assets/web/configs/settingsSchema.ts
++++ b/src_assets/common/assets/web/configs/settingsSchema.ts
+@@ -1125,6 +1125,17 @@ export const settingsCategories: SettingsCategory[] = [
+   },
+ ];
+ 
++/** Pyrovision: on Windows the virtual display is primary, the monitor stays on, at the stream's rate. */
++export function platformSettingsDefaults(platform: unknown): Record<string, unknown> {
++  return String(platform ?? '').toLocaleLowerCase().includes('windows')
++    ? {
++        ...settingsDefaults,
++        virtual_display_layout: 'extended_primary',
++        frame_limiter_auto_virtual_framegen: 'disabled',
++      }
++    : { ...settingsDefaults };
++}
++
+ export const settingsDefaults: Record<string, unknown> = {
+   ...extendedDefaults,
+   gamepad: 'auto',
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index fae8233..aa0f3c5 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -2138,7 +2138,7 @@
+     "virtual": {
+       "title": "Virtual-screen game smoothness",
+       "modeVrr": "VRR — always 1000 Hz, frames captured within 1 ms",
+-      "modeEnabled": "Automatic — 1000 Hz for VRR clients, otherwise 4× the stream rate (recommended)",
++      "modeEnabled": "Automatic — 1000 Hz for VRR clients, otherwise 4× the stream rate",
+       "modeDisabled": "Off — stream rate, no automatic game cap",
+       "modeLegacy": "Compatibility — 2× the stream rate",
+       "summaryVrr": "The virtual screen always runs at 1000 Hz, so every game frame is captured within 1 ms of being drawn and VRR clients receive accurate frame timing. Games stay capped to the stream rate.",
+diff --git a/src_assets/common/assets/web/public/assets/locale/en_US.json b/src_assets/common/assets/web/public/assets/locale/en_US.json
+index 2a3814d..4458955 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en_US.json
++++ b/src_assets/common/assets/web/public/assets/locale/en_US.json
+@@ -1418,7 +1418,7 @@
+     "virtual": {
+       "title": "Virtual-screen game smoothness",
+       "modeVrr": "VRR — always 1000 Hz, frames captured within 1 ms",
+-      "modeEnabled": "Automatic — 1000 Hz for VRR clients, otherwise 4× the stream rate (recommended)",
++      "modeEnabled": "Automatic — 1000 Hz for VRR clients, otherwise 4× the stream rate",
+       "modeDisabled": "Off — stream rate, no automatic game cap",
+       "modeLegacy": "Compatibility — 2× the stream rate",
+       "summaryVrr": "The virtual screen always runs at 1000 Hz, so every game frame is captured within 1 ms of being drawn and VRR clients receive accurate frame timing. Games stay capped to the stream rate.",
+diff --git a/src_assets/common/assets/web/public/assets/locale/ui/en.json b/src_assets/common/assets/web/public/assets/locale/ui/en.json
+index bde3b61..d2ec236 100644
+--- a/src_assets/common/assets/web/public/assets/locale/ui/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/ui/en.json
+@@ -2087,7 +2087,7 @@
+           "required": "Required"
+         },
+         "frame_generation": {
+-          "automatic": "Automatic — 1000 Hz for VRR clients, otherwise 4× the stream rate (recommended)",
++          "automatic": "Automatic — 1000 Hz for VRR clients, otherwise 4× the stream rate",
+           "automatic_linux": "Automatic — 4× virtual display; cap games to the stream rate (recommended)",
+           "compatibility": "Compatibility — 2× the stream rate",
+           "compatibility_linux": "Compatibility — 2× virtual display; cap games to the stream rate",
+diff --git a/src_assets/common/assets/web/views/DevicesView.vue b/src_assets/common/assets/web/views/DevicesView.vue
+index 5bbf873..dc702c7 100644
+--- a/src_assets/common/assets/web/views/DevicesView.vue
++++ b/src_assets/common/assets/web/views/DevicesView.vue
+@@ -22,7 +22,7 @@ import ClientSettingsEditor, {
+   type HdrProfileEntry,
+ } from '@/components/devices/ClientSettingsEditor.vue';
+ import DisplayTopologyEditor from '@/components/devices/DisplayTopologyEditor.vue';
+-import { settingsDefaults } from '@/configs/settingsSchema';
++import { platformSettingsDefaults } from '@/configs/settingsSchema';
+ import { formatRelativeTime } from '@/utils/format';
+ 
+ const { locale, t } = useI18n();
+@@ -450,7 +450,10 @@ async function loadCommonSettings(): Promise<void> {
+     const configured = Object.fromEntries(
+       Object.entries(configResponse).filter(([key]) => key !== 'status'),
+     );
+-    commonSettings.value = { ...settingsDefaults, ...configured };
++    commonSettings.value = {
++      ...platformSettingsDefaults(metadataResponse.platform || platform.value),
++      ...configured,
++    };
+     metadata.value = { ...metadataResponse, platform: metadataResponse.platform || platform.value };
+   } catch {
+     commonSettingsError.value = t('ui.devices.common_settings_unavailable');
+diff --git a/src_assets/common/assets/web/views/SettingsView.vue b/src_assets/common/assets/web/views/SettingsView.vue
+index ec96c7a..dc7232c 100644
+--- a/src_assets/common/assets/web/views/SettingsView.vue
++++ b/src_assets/common/assets/web/views/SettingsView.vue
+@@ -41,7 +41,7 @@ import {
+   gamepadOptionsForPlatform,
+   restartRequiredKeys,
+   settingsCategories,
+-  settingsDefaults,
++  platformSettingsDefaults,
+   type SettingsField,
+   type SettingsGroup,
+   type SettingsOption,
+@@ -811,7 +811,7 @@ async function load(): Promise<void> {
+     const configured = normalizeConfiguredValues(
+       Object.fromEntries(Object.entries(response).filter(([key]) => key !== 'status')),
+     );
+-    const defaults = { ...settingsDefaults };
++    const defaults = platformSettingsDefaults(metadata.platform);
+     const buildNumber = Number(metadata.windows_build_number ?? 0);
+     const majorVersion = Number(metadata.windows_major_version ?? 0);
+     if (
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 25290da..eee01d4 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -943,6 +943,7 @@ sunshine_register_component(NAME test_component_pyrovision_quiet_host TEST_SOURC
+     LINK_LIBRARIES nlohmann_json::nlohmann_json
+     # config.cpp's video_t initializer is read from the source (no test target links config.cpp)
+     DEFINITIONS "PYROVISION_CONFIG_CPP=\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src/config.cpp\"")
++sunshine_register_component(NAME test_component_pyrovision_nvenc_wait TEST_SOURCE unit/test_pyrovision_nvenc_wait.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_output_mode TEST_SOURCE unit/test_pyrovision_output_mode.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/video_policy.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json)
+@@ -1416,6 +1417,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision (0053): what the engine tells clients and users, and quiet permission denials.
+     add_test(NAME regression_client_facing_text
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_client_facing_text.py")
++    # Pyrovision (0054): Windows per_client defaults, NVENC wait, audio warning (code not built here).
++    add_test(NAME regression_windows_per_client_followups
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_windows_per_client_followups.py")
+ endif()
+ if(Python3_Interpreter_FOUND AND SUNSHINE_TEST_GXX)
+     add_test(NAME regression_windows_color_profile
+diff --git a/tests/unit/test_display_helper_recovery.py b/tests/unit/test_display_helper_recovery.py
+index 42fff00..db1ec46 100644
+--- a/tests/unit/test_display_helper_recovery.py
++++ b/tests/unit/test_display_helper_recovery.py
+@@ -195,6 +195,10 @@ namespace {
+   auto &g_last_revert_us = integration_fake::last_revert;
+   auto &g_restore_generation = integration_fake::restore_generation;
+   void clear_active_session() { ++integration_fake::active_clears; }
++  std::string display_restore_owed_file() { return {}; }
++}
++namespace pyrovision_display_restore {
++  void clear_owed(const std::string &) {}
+ }
+ namespace display_helper_integration {
+ ''' + ticket_declaration + integration + r'''
+diff --git a/tests/unit/test_pyrovision_nvenc_wait.cpp b/tests/unit/test_pyrovision_nvenc_wait.cpp
+new file mode 100644
+index 0000000..b2f9696
+--- /dev/null
++++ b/tests/unit/test_pyrovision_nvenc_wait.cpp
+@@ -0,0 +1,76 @@
++/**
++ * @file tests/unit/test_pyrovision_nvenc_wait.cpp
++ * @brief Native NVENC's async wait: a late frame is sent, the encoder is rebuilt only when stuck.
++ */
++#include "src/pyrovision_nvenc_wait.h"
++
++#include <cstdint>
++#include <gtest/gtest.h>
++#include <vector>
++
++namespace {
++  using namespace pyrovision_nvenc_wait;
++
++  /// A completion event that fires after `finish_ms`; records each wait's timeout.
++  struct fake_event_t {
++    std::uint32_t finish_ms;
++    std::vector<std::uint32_t> waits {};
++    std::uint32_t elapsed_ms = 0;
++
++    bool operator()(const std::uint32_t timeout_ms) {
++      waits.push_back(timeout_ms);
++      if (elapsed_ms + timeout_ms >= finish_ms) {
++        return true;
++      }
++      elapsed_ms += timeout_ms;
++      return false;
++    }
++  };
++
++  outcome_e frame(const std::uint32_t finish_ms, state_t &state) {
++    fake_event_t event {finish_ms};
++    return wait_for_frame(event, state);
++  }
++}  // namespace
++
++TEST(PyrovisionNvencWait, AFrameWithinTheFirstWaitIsNormal) {
++  state_t state;
++  fake_event_t event {6};
++  EXPECT_EQ(wait_for_frame(event, state), outcome_e::on_time);
++  EXPECT_EQ(event.waits, (std::vector<std::uint32_t> {100}));
++}
++
++TEST(PyrovisionNvencWait, ASingleStallIsSentNotRebuilt) {
++  // The VM's stalls: upstream rebuilt on each (gap 250-305 ms, 2 IDRs)
++  state_t state;
++  fake_event_t event {150};
++  EXPECT_EQ(wait_for_frame(event, state), outcome_e::late);
++  EXPECT_EQ(event.waits, (std::vector<std::uint32_t> {100, 400}));
++}
++
++TEST(PyrovisionNvencWait, AFrameThatNeverFinishesRebuildsWithinTheBound) {
++  state_t state;
++  fake_event_t event {100000};
++  EXPECT_EQ(wait_for_frame(event, state), outcome_e::never_finished);
++  EXPECT_EQ(event.elapsed_ms, 500u);
++  EXPECT_EQ(first_wait_ms + second_wait_ms, 500u);
++}
++
++TEST(PyrovisionNvencWait, RepeatedLateFramesRebuild) {
++  state_t state;
++  for (std::uint32_t i = 1; i < late_frames_before_rebuild; ++i) {
++    EXPECT_EQ(frame(200, state), outcome_e::late) << i;
++  }
++  EXPECT_EQ(frame(200, state), outcome_e::late_too_often);
++}
++
++TEST(PyrovisionNvencWait, ANormalFrameForgivesEarlierLateOnes) {
++  state_t state;
++  for (int round = 0; round < 3; ++round) {
++    for (std::uint32_t i = 1; i < late_frames_before_rebuild; ++i) {
++      EXPECT_EQ(frame(200, state), outcome_e::late);
++    }
++    EXPECT_EQ(frame(5, state), outcome_e::on_time);
++    EXPECT_EQ(state.late_in_a_row, 0u);
++  }
++}
+diff --git a/tests/unit/test_pyrovision_quiet_host.cpp b/tests/unit/test_pyrovision_quiet_host.cpp
+index ba5f1d8..857cca7 100644
+--- a/tests/unit/test_pyrovision_quiet_host.cpp
++++ b/tests/unit/test_pyrovision_quiet_host.cpp
+@@ -3,9 +3,13 @@
+  * @brief Patch 0009's quiet host: no update check at stream start, Lutris off unless configured,
+  *        a virtual display by default on Windows only.
+  */
++#include "src/config.h"
+ #include "src/config_lutris.h"
++#include "src/framegen_policy.h"
++#include "src/pyrovision_display_restore.h"
+ #include "src/pyrovision_quiet_host.h"
+ 
++#include <filesystem>
+ #include <fstream>
+ #include <gtest/gtest.h>
+ #include <iterator>
+@@ -61,7 +65,7 @@ namespace {
+     std::string expression = source.substr(start, marker - start);
+     const auto question = expression.find('?');
+     if (question != std::string::npos) {
+-      EXPECT_NE(expression.find("pyrovision_quiet_host::virtual_display_by_default"), std::string::npos) << expression;
++      EXPECT_NE(expression.find("pyrovision_quiet_host::"), std::string::npos) << expression;
+       const auto colon = expression.find(':', expression.find(enum_type, question) + enum_type.size() + 2);
+       expression = pyrovision_quiet_host::virtual_display_by_default ? expression.substr(question, colon - question) :
+                                                                        expression.substr(colon);
+@@ -84,13 +88,159 @@ TEST(PyrovisionQuietHost, AVirtualDisplayByDefaultOnWindowsOnly) {
+   const auto layout = video_default(source, "virtual_display_layout", "virtual_display_layout_e");
+ #ifdef _WIN32
+   // Upstream's per_client: a display at the client's mode (load_config still turns it off on
+-  // Windows 10), with the PC's monitors off while it streams (exclusive)
++  // Windows 10), with the PC's monitor on and the stream showing the desktop (owner, 2026-11-04)
+   EXPECT_TRUE(pyrovision_quiet_host::virtual_display_by_default);
+   EXPECT_EQ(mode, "per_client");
++  EXPECT_EQ(layout, "extended_primary");
+ #else
+   // Linux: the Pyrovision Host makes the display (display_prepare_cmd); the engine never does
+   EXPECT_FALSE(pyrovision_quiet_host::virtual_display_by_default);
+   EXPECT_EQ(mode, "disabled");
+-#endif
+   EXPECT_EQ(layout, "exclusive");
++#endif
++}
++
++TEST(PyrovisionQuietHost, ThePrimaryLayoutTakesEffectUnlessPreparationWasChosen) {
++  using pyrovision_quiet_host::lift_verify_only_for_primary_layout;
++  // The default config, or the Host's: applied on Windows; nothing changes on Linux
++  EXPECT_EQ(lift_verify_only_for_primary_layout(false, false, true), pyrovision_quiet_host::primary_layout_by_default);
++  // An explicit dd_configuration_option at any level stays
++  EXPECT_FALSE(lift_verify_only_for_primary_layout(true, false, true));
++  EXPECT_FALSE(lift_verify_only_for_primary_layout(false, true, true));
++  // Another layout keeps its documented verify_only behaviour
++  EXPECT_FALSE(lift_verify_only_for_primary_layout(false, false, false));
++}
++
++TEST(PyrovisionQuietHost, TheVirtualDisplayRunsAtTheRequestedRateOnWindows) {
++  std::ifstream file(PYROVISION_CONFIG_CPP);
++  ASSERT_TRUE(file.good()) << PYROVISION_CONFIG_CPP;
++  const std::string source {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
++  // config.cpp's frame_limiter_t initializer picks by the same rule; the positional default is last
++  const auto block = source.substr(source.find("frame_limiter_t frame_limiter {"));
++  const auto choice = block.substr(0, block.find("};"));
++  EXPECT_NE(choice.find("pyrovision_quiet_host::virtual_display_at_stream_rate_by_default ?"), std::string::npos) << choice;
++  const auto disabled_at = choice.find("virtual_display_capture_mode_e::disabled");
++  const auto enabled_at = choice.find("virtual_display_capture_mode_e::enabled");
++  ASSERT_NE(disabled_at, std::string::npos) << choice;
++  ASSERT_NE(enabled_at, std::string::npos) << choice;
++  EXPECT_LT(disabled_at, enabled_at) << "the true branch is disabled: " << choice;
++#ifdef _WIN32
++  EXPECT_TRUE(pyrovision_quiet_host::virtual_display_at_stream_rate_by_default);
++#else
++  EXPECT_FALSE(pyrovision_quiet_host::virtual_display_at_stream_rate_by_default);
++#endif
++}
++
++TEST(PyrovisionQuietHost, EveryExplicitCaptureModeKeepsItsRefreshAndOnlyDisabledIsTheRequestedRate) {
++  using mode_e = config::frame_limiter_t::virtual_display_capture_mode_e;
++  // What a 165 Hz request becomes on the virtual display, per config value
++  const auto display_millihz = [](const mode_e mode, const bool client_vrr) {
++    config::frame_limiter_t limiter {};
++    limiter.virtual_display_capture_mode = mode;
++    const auto policy = framegen::make_stream_start_policy({
++      .fps = 165,
++      .fps_scaled = 165000,
++      .uses_virtual_display = true,
++      .auto_virtual_framegen_limiter = limiter.virtual_display_limiter_enabled(),
++      .virtual_display_refresh_multiplier = limiter.fixed_virtual_display_refresh_multiplier(),
++      .virtual_display_fixed_refresh_millihz = limiter.fixed_virtual_display_refresh_millihz(client_vrr),
++    });
++    return policy.framegen_refresh_millihz.value_or(165000u);
++  };
++  EXPECT_EQ(display_millihz(mode_e::disabled, false), 165000u);
++  EXPECT_EQ(display_millihz(mode_e::disabled, true), 165000u);  // a VRR client too: exact rate
++  EXPECT_EQ(display_millihz(mode_e::legacy, false), 330000u);
++  EXPECT_EQ(display_millihz(mode_e::enabled, false), 660000u);
++  EXPECT_EQ(display_millihz(mode_e::enabled, true), 1000000u);
++  EXPECT_EQ(display_millihz(mode_e::vrr, false), 1000000u);
++}
++
++namespace {
++  namespace restore = pyrovision_display_restore;
++
++  restore::live_t physical(const std::string &primary) {
++    restore::live_t live;
++    live.known = true;
++    live.primary = primary;
++    return live;
++  }
++}  // namespace
++
++TEST(PyrovisionQuietHost, AnOwedFileThatCantBeWrittenSaysSo) {
++  EXPECT_FALSE(restore::write_owed(std::filesystem::temp_directory_path() / "no_such_folder_pv" / "owed", {}));
++}
++
++TEST(PyrovisionQuietHost, TheOwedFileRoundTripsAndAnOldOneIsStillOwed) {
++  const auto file = std::filesystem::temp_directory_path() / "pyrovision_test_display_restore_owed";
++  restore::clear_owed(file);
++  EXPECT_FALSE(restore::owed(file));
++  EXPECT_FALSE(restore::read_owed(file).has_value());
++  EXPECT_TRUE(restore::write_owed(file, {1000, 2000, "{DP-1}", 2}));
++  EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(file) += ".tmp"));
++  const auto read = restore::read_owed(file);
++  ASSERT_TRUE(read.has_value());
++  EXPECT_EQ(read->boot_unix, 1000);
++  EXPECT_EQ(read->since_unix, 2000);
++  EXPECT_EQ(read->primary, "{DP-1}");
++  EXPECT_EQ(read->tries, 2);
++  std::ofstream(file, std::ios::trunc) << "1\n";  // what the first version wrote
++  const auto old = restore::read_owed(file);
++  ASSERT_TRUE(old.has_value());
++  EXPECT_EQ(old->boot_unix, 0);
++  restore::clear_owed(file);
++  restore::clear_owed(file);  // nothing to remove: no error
++  EXPECT_FALSE(restore::owed(file));
++}
++
++TEST(PyrovisionQuietHost, ARestoreIsOwedOnlyWhileTheDesktopLooksLikeAStreams) {
++  const long long now = 100000;
++  const restore::owed_t owed {1000, now - 60, "{DP-1}", 0};
++  const long long same_boot = 1000 + 60;
++  const long long later_boot = 90000;
++  const auto decide = [&](const restore::owed_t &file, const restore::live_t &live, const long long boot) {
++    return restore::decide(file, live, boot, now);
++  };
++
++  auto live = physical("{DP-1}");
++  live.virtual_active = true;
++  EXPECT_EQ(decide(owed, live, later_boot), restore::action_e::revert);  // the display is still there
++  live = physical("{VD}");
++  live.virtual_active = true;
++  live.primary_is_virtual = true;
++  EXPECT_EQ(decide(owed, live, later_boot), restore::action_e::revert);
++
++  // A killed engine's display is gone and Windows picked another monitor: restore, in this boot
++  EXPECT_EQ(decide(owed, physical("{DP-2}"), same_boot), restore::action_e::revert);
++  // The same layout, or a reboot later: it may be the user's own
++  EXPECT_EQ(decide(owed, physical("{dp-1}"), same_boot), restore::action_e::drop);
++  EXPECT_EQ(decide(owed, physical("{DP-2}"), later_boot), restore::action_e::drop);
++  // Nothing recorded (the first version's file, or an unknown or virtual primary at the APPLY)
++  EXPECT_EQ(decide({}, physical("{DP-2}"), same_boot), restore::action_e::drop);
++  EXPECT_EQ(decide({1000, now - 60, "", 0}, physical("{DP-2}"), same_boot), restore::action_e::drop);
++}
++
++TEST(PyrovisionQuietHost, NoPrimaryAloneNeedsListedDisplaysAndTheSameBoot) {
++  const long long now = 100000;
++  const restore::owed_t owed {1000, now - 60, "{DP-1}", 0};
++  // A failed query lists nothing: not "no primary". Nothing is spent, and it stays bounded
++  EXPECT_EQ(restore::decide(owed, {}, 1000, now), restore::action_e::retry_later);
++  EXPECT_EQ(restore::decide(owed, {}, 90000, now), restore::action_e::retry_later);
++  // Displays listed, none active, in this boot: a kill under exclusive
++  EXPECT_EQ(restore::decide(owed, physical(""), 1060, now), restore::action_e::revert);
++  // A later boot: maybe monitors are just off
++  EXPECT_EQ(restore::decide(owed, physical(""), 90000, now), restore::action_e::retry_later);
++}
++
++TEST(PyrovisionQuietHost, AnOldFileOrTooManyTriesEndIt) {
++  const long long now = 1000000;
++  restore::owed_t owed {now - 100, now - restore::max_age_seconds - 1, "{DP-1}", 0};
++  EXPECT_EQ(restore::decide(owed, physical("{DP-2}"), now - 100, now), restore::action_e::drop);  // a deliberate change
++  owed.since_unix = now - restore::max_age_seconds;
++  EXPECT_EQ(restore::decide(owed, physical("{DP-2}"), now - 100, now), restore::action_e::revert);
++
++  owed.tries = restore::max_tries - 1;
++  EXPECT_EQ(restore::decide(owed, {}, now - 100, now), restore::action_e::retry_later);
++  owed.tries = restore::max_tries;
++  EXPECT_EQ(restore::decide(owed, {}, now - 100, now), restore::action_e::give_up);
++  EXPECT_EQ(restore::decide(owed, physical("{DP-2}"), now - 100, now), restore::action_e::give_up);
+ }
+diff --git a/tests/unit/test_windows_per_client_followups.py b/tests/unit/test_windows_per_client_followups.py
+new file mode 100644
+index 0000000..3924299
+--- /dev/null
++++ b/tests/unit/test_windows_per_client_followups.py
+@@ -0,0 +1,264 @@
++#!/usr/bin/env python3
++"""Pyrovision (0054): the Windows per_client follow-ups (VM reports 2026-11-03-0003C and -0009).
++
++Source checks on every OS, for code only the Windows build compiles: what the defaults are in the
++engine and in both web UIs (a UI default that differs from the engine's makes "pruned as the
++default" flip the user's choice), that a 1x display gets no 2x/4x activity admission, native NVENC's
++wait, and the warning when there is no audio endpoint. The engine's rules are unit-tested in
++test_component_pyrovision_quiet_host and test_component_pyrovision_nvenc_wait.
++"""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def expect(ok, what):
++    if not ok:
++        failures.append(what)
++
++
++def code(text):
++    return re.sub(r"//[^\n]*", " ", text)
++
++
++# 1. The layout
++config_cpp = code(read("src/config.cpp"))
++expect(
++    re.search(
++        r"primary_layout_by_default \?\s*video_t::virtual_display_layout_e::extended_primary :\s*"
++        r"video_t::virtual_display_layout_e::exclusive",
++        config_cpp,
++    ),
++    "config.cpp: extended_primary on Windows, exclusive elsewhere",
++)
++# It must take effect under the default verify_only, for a virtual target only, unless chosen
++expect(
++    re.search(
++        r'configuration_option_configured = vars\.contains\("dd_configuration_option"\);\s*'
++        r'generic_f\(vars, "dd_configuration_option"',
++        config_cpp,
++    ),
++    "config.cpp: whether the option is set is read before parsing consumes it",
++)
++for rel, name in (("src/nvhttp.cpp", "session"), ("src/webrtc_stream.cpp", "launch_session")):
++    source = code(read(rel))
++    expect(
++        re.search(
++            r"virtual_display_preparation_override =\s*\w+\.virtual_override \|\|\s*"
++            r"pyrovision_quiet_host::lift_verify_only_for_primary_layout\(\s*"
++            r"config::video\.dd\.configuration_option_configured,\s*\w+\.option\.has_value\(\),\s*"
++            + name + r"(\.|->)virtual_display_layout_override\.value_or\(config::video\.virtual_display_layout\) ==\s*"
++            r"config::video_t::virtual_display_layout_e::extended_primary",
++            source,
++        ),
++        f"{rel}: lifts through the virtual-only override",
++    )
++policy = code(read("src/session_display_policy.h"))
++expect(
++    re.search(
++        r"\(session\.virtual_display \|\| virtual_display_intended\) && session\.virtual_display_preparation_override &&\s*"
++        r"option == preparation_e::verify_only",
++        policy,
++    ),
++    "session_display_policy.h: the lift needs a virtual target, so a physical stream or fallback keeps verify_only",
++)
++helpers = code(read("src/platform/windows/display_helper_request_helpers.cpp"))
++expect(
++    "return {ExtendedPrimary, Prep::EnsurePrimary, false};" in helpers,
++    "request helpers: extended_primary prepares EnsurePrimary",
++)
++# A killed engine owes the desktop a REVERT at its next start
++integration = code(read("src/platform/windows/display_helper_integration.cpp"))
++expect(
++    re.search(
++        r"APPLY budget expired before dispatch\.\";\s*return false;\s*\}\s*const auto owed_file = display_restore_owed_file\(\);\s*"
++        r"const bool newly_owed = request\.session && request\.session->virtual_display &&\s*!pyrovision_display_restore::owed\(owed_file\);"
++        r"\s*if \(newly_owed\) \{.*?live\.known && !live\.primary_is_virtual \? live\.primary : std::string \{\}.*?const bool ok = platf::display_helper_client::send_apply_json\(",
++        integration,
++        re.DOTALL,
++    ),
++    "display_helper_integration.cpp: owed after the budget check, right before a virtual display's APPLY, not for a physical one",
++)
++expect(
++    re.search(r"APPLY dispatch result=.*?;\s*if \(!ok && newly_owed\) \{\s*pyrovision_display_restore::clear_owed\(owed_file\);", integration),
++    "display_helper_integration.cpp: an APPLY that didn't go out leaves no file",
++)
++expect(
++    re.search(r"if \(ok\) \{\s*pyrovision_display_restore::clear_owed\(display_restore_owed_file\(\)\);\s*g_restore_expected", integration),
++    "display_helper_integration.cpp: settled only once a REVERT went out",
++)
++expect("!devices || devices->empty()" in integration, "an empty device list is unknown, not a desktop without a primary")
++recover = re.search(r"void recover_owed_display_restore\(.*?\n  \}\n", integration, re.DOTALL)
++expect(recover, "display_helper_integration.cpp: the recovery exists")
++if recover:
++    body = recover.group(0)
++    expect(
++        -1 < body.find("restore::decide(") < body.find("t_revert_current_snapshot_only = true;") < body.find("virtual_display_cleanup::run("),
++        "the recovery decides from the live state, then reverts this stream's snapshot only",
++    )
++    expect("t_revert_current_snapshot_only = false;" in body, "the current-only flag ends with the recovery's REVERT")
++    expect("count_a_try(" in body and "action_e::give_up" in body and "action_e::drop" in body, "every outcome is handled, the failures bounded")
++main_cpp = code(read("src/main.cpp"))
++recovery_at = main_cpp.find("recover_owed_display_restore(")
++expect(
++    -1 < recovery_at < main_cpp.find("std::thread configThread {confighttp::start};") < main_cpp.find("std::thread httpThread {nvhttp::start};"),
++    "main.cpp: the recovery runs before the web UI and the listeners open",
++)
++expect(
++    recovery_at < main_cpp.find("startup_probe();"),
++    "main.cpp: the recovery runs before the encoder probe's temporary display",
++)
++expect("if (startup_probe_succeeded) {\n    startup_display_recovery();" in main_cpp, "main.cpp: the normal stale-display cleanup still runs")
++expect("if (!shutdown_event->peek() && !has_startup_stream_activity() && display_helper_integration::display_restore_owed())" not in main_cpp, "main.cpp: the normal cleanup no longer returns early for an owed restore")
++cleanup = code(read("src/platform/windows/virtual_display_cleanup.cpp"))
++expect("clear_display_restore_owed" not in cleanup, "virtual_display_cleanup.cpp: a generic cleanup never forgets what is owed")
++expect(
++    re.search(r"enforce_db_restore && !result\.helper_revert_dispatched &&\s*!display_helper_integration::revert_is_current_snapshot_only\(\)", cleanup),
++    "virtual_display_cleanup.cpp: no database fallback for a snapshot-only restore",
++)
++stream_cpp = code(read("src/stream.cpp"))
++expect(stream_cpp.count("clear_display_restore_owed()") == 2, "stream.cpp: only the two paused paths that deliberately don't restore clear it")
++expect(
++    re.search(r"if \(!enforce_display_restore\) \{\s*display_helper_integration::clear_display_restore_owed\(\);", stream_cpp),
++    "stream.cpp: the paused timeout clears it only when it doesn't restore",
++)
++expect(
++    re.search(r'"startup_recovery",\s*config::video\.dd\.config_revert_on_disconnect && !display_helper_integration::display_restore_owed\(\)', main_cpp),
++    "main.cpp: the normal cleanup sends no ordinary REVERT while a restore is owed",
++)
++for rel, reason in (("src/nvhttp.cpp", "cancel"), ("src/nvhttp.cpp", "launch_aborted"), ("src/nvhttp.cpp", "resume_aborted"), ("src/confighttp.cpp", "webrtc_session_start_failed")):
++    expect(
++        re.search(r'"' + reason + r'",.*?\);\s*display_helper_integration::restore_owed_after_aborted_stream\(\);', code(read(rel)), re.DOTALL),
++        f"{rel}: {reason} sends the owed restore",
++    )
++expect("process.cpp" and "clear_display_restore_owed" not in code(read("src/process.cpp")), "process.cpp: a quit clears only through its REVERT")
++expect("refresh_display_restore_owed_time();" in integration, "the watchdog refreshes the file's time while a stream runs")
++# This stream's snapshot or nothing
++operations = code(read("src/platform/windows/display_helper_v2/operations.cpp"))
++only = re.search(r"if \(state_\.current_snapshot_only\.load\(std::memory_order_acquire\) && !golden_first\) \{(.*?)\n    \}\n\n    if \(golden_first\)", operations, re.DOTALL)
++expect(only, "operations.cpp: the current-only recovery comes before every fallback")
++if only:
++    expect("SnapshotTier::Current" in only.group(1), "the current-only recovery tries Current")
++    expect("Previous" not in only.group(1) and "try_golden" not in only.group(1), "the current-only recovery tries nothing older")
++    expect("current_snapshot_rejected = true" in only.group(1), "a refusal is reported, not retried")
++machine = code(read("src/platform/windows/display_helper_v2/state_machine.cpp"))
++expect(
++    re.search(r"if \(completed\.current_snapshot_rejected\) \{.*?clear_recovery_state\(true\);.*?transition\(State::Waiting", machine, re.DOTALL),
++    "state_machine.cpp: a refused current-only recovery stops",
++)
++expect(
++    "restore_state_.current_snapshot_only.store(command.current_snapshot_only" in machine,
++    "state_machine.cpp: every REVERT sets it, so it can't leak into a later one",
++)
++expect('j.find("sunshine_restore_current_only")' in read("tools/display_settings_helper_v2.cpp"), "the helper reads the payload's flag")
++
++# 2. The display's refresh
++expect(
++    re.search(
++        r"virtual_display_at_stream_rate_by_default \?\s*frame_limiter_t::virtual_display_capture_mode_e::disabled :\s*"
++        r"frame_limiter_t::virtual_display_capture_mode_e::enabled",
++        config_cpp,
++    ),
++    "config.cpp: the virtual display at the stream's rate on Windows, upstream's elsewhere",
++)
++for spelled, mode in (("legacy", "legacy"), ("vrr", "vrr"), ("enabled", "enabled"), ("disabled", "disabled")):
++    expect(
++        re.search(
++            r'virtual_capture_mode == "' + spelled + r'"[^{]*\{\s*frame_limiter\.virtual_display_capture_mode = mode_e::' + mode,
++            config_cpp,
++        ),
++        f"config.cpp: frame_limiter_auto_virtual_framegen = {spelled} still parses",
++    )
++# At 1x no game-activity target exists, so WGC keeps the session's initial 2x ceiling (330/s at
++# 165 Hz, never reached by a 165 Hz source): every composed frame is admitted.
++display_wgc = code(read("src/platform/windows/display_wgc.cpp"))
++expect(
++    "if (!::config::frame_limiter.game_aware_virtual_display_refresh_enabled() ||" in display_wgc,
++    "display_wgc.cpp: no activity admission when the capture mode isn't game aware",
++)
++config_h = code(read("src/config.h"))
++expect(
++    re.search(
++        r"game_aware_virtual_display_refresh_enabled\(\) const \{\s*return virtual_display_capture_mode == "
++        r"virtual_display_capture_mode_e::enabled \|\|\s*virtual_display_capture_mode == virtual_display_capture_mode_e::vrr;",
++        config_h,
++    ),
++    "config.h: only enabled and vrr are game aware",
++)
++ipc = code(read("src/platform/windows/ipc/ipc_session.cpp"))
++expect(
++    re.search(r"wgc_initial_activity_admission_fps[^}]*target_fps \* 2;", ipc, re.DOTALL),
++    "ipc_session.cpp: the initial admission is twice the stream's rate",
++)
++
++# 1 + 2 in the web UIs
++legacy_store = read("src_assets/common/assets/web-legacy/stores/config.ts")
++expect("defaultMap.virtual_display_layout = windows ? 'extended_primary' : 'exclusive';" in legacy_store, "legacy UI: layout default")
++expect(
++    "defaultMap.frame_limiter_auto_virtual_framegen = windows ? 'disabled' : 'enabled';" in legacy_store,
++    "legacy UI: capture mode default",
++)
++expect(
++    "[virtualCaptureKey] = defaultMap[virtualCaptureKey];" in legacy_store,
++    "legacy UI: a config without the capture mode shows the platform's default",
++)
++schema = read("src_assets/common/assets/web/configs/settingsSchema.ts")
++expect(
++    re.search(
++        r"platformSettingsDefaults[^}]*includes\('windows'\)[^}]*virtual_display_layout: 'extended_primary',\s*"
++        r"frame_limiter_auto_virtual_framegen: 'disabled',",
++        schema,
++        re.DOTALL,
++    ),
++    "web UI: Windows defaults",
++)
++expect("virtual_display_layout: 'exclusive'," in schema, "web UI: Linux keeps exclusive")
++expect("frame_limiter_auto_virtual_framegen: 'enabled'," in schema, "web UI: Linux keeps enabled")
++for view in ("SettingsView", "DevicesView"):
++    expect(
++        "platformSettingsDefaults(" in read(f"src_assets/common/assets/web/views/{view}.vue"),
++        f"{view}: uses the platform's defaults",
++    )
++
++# 3. NVENC
++nvenc = code(read("src/nvenc/nvenc_base.cpp"))
++expect("wait_for_async_event(100)" not in nvenc, "nvenc_base.cpp: no fixed one-shot wait")
++wait = re.search(r"if \(async_event_handle\) \{.*?NvEncLockBitstream", nvenc, re.DOTALL)
++expect(wait, "nvenc_base.cpp: the wait comes before the bitstream lock")
++if wait:
++    body = wait.group(0)
++    expect("pyrovision_nvenc_wait::wait_for_frame(" in body, "nvenc_base.cpp: waits through the policy")
++    expect("encoder_state.encode_wait" in body, "nvenc_base.cpp: the count lives in encoder_state, reset with the encoder")
++    expect(
++        re.search(r"never_finished \|\| waited == outcome_e::late_too_often\) \{.*?encode wait timeout.*?return \{\};", body, re.DOTALL),
++        "nvenc_base.cpp: only a stuck encoder returns the empty frame that rebuilds it",
++    )
++    expect("encoded late" in body, "nvenc_base.cpp: a late frame is logged, for the VM's count")
++expect(
++    "lock_bitstream.doNotWait = async_event_handle ? 1 : 0;" in nvenc,
++    "nvenc_base.cpp: the paths without an event (Linux) keep the driver's blocking lock",
++)
++
++# 4. No endpoint
++audio = read("src/audio.cpp")
++start = audio[audio.rindex("int start_audio_control(audio_ctx_t &ctx)") :]
++start = start[: start.index("void stop_audio_control")]
++block = re.search(r"#ifdef _WIN32\n\s*// Pyrovision.*?#endif", start, re.DOTALL)
++expect(block, "audio.cpp: the warning is Windows only, in start_audio_control")
++if block:
++    expect("virtual_display_layout" in block.group(0), "audio.cpp: the warning names the setting")
++    expect("HDMI" in block.group(0), "audio.cpp: the warning names the cause")
++    expect("no_endpoint_warned.exchange(true)" in block.group(0), "audio.cpp: one warning per outage")
++
++if failures:
++    print("\n".join(failures))
++    sys.exit(1)
++print("Windows per_client follow-ups: OK")
+diff --git a/tools/display_settings_helper_v2.cpp b/tools/display_settings_helper_v2.cpp
+index 1a62c3e..d6e56c8 100644
+--- a/tools/display_settings_helper_v2.cpp
++++ b/tools/display_settings_helper_v2.cpp
+@@ -495,6 +495,11 @@ namespace {
+         out.always_restore_from_golden = it->get<bool>();
+       }
+ 
++      it = j.find("sunshine_restore_current_only");
++      if (it != j.end() && it->is_boolean()) {
++        out.current_snapshot_only = it->get<bool>();
++      }
++
+       it = j.find("sunshine_restore_ticket");
+       if (it != j.end() && it->is_number_unsigned()) {
+         out.restore_ticket = it->get<std::uint64_t>();
+-- 
+2.56.0
+

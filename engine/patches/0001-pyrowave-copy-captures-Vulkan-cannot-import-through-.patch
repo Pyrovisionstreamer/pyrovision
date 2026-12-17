@@ -1,0 +1,833 @@
+From b81955840e26030127f41101396fd5cbce102486 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 21 Oct 2026 20:11:09 +0000
+Subject: [PATCH 01/13] pyrowave: copy captures Vulkan cannot import through
+ EGL
+
+Hyprland on NVIDIA hands the capture over as a compressed block-linear
+DMA-BUF (modifier 0x0300000000e08014). Vulkan lists no matching
+VkDrmFormatModifierProperties entry, so PyroWave failed with "GPU cannot
+import capture modifier" and the stream never started.
+
+When the capture modifier is not importable, copy the frame through EGL
+(dlopen'd, on the same render node) into a buffer allocated with a
+modifier Vulkan can sample, and import that instead. The copy costs about
+0.4 ms per 1440p frame and is only done on that path; directly importable
+captures are untouched. The first copy logs one info line naming the
+modifiers, and a debug line reports the average and maximum copy time every
+600 frames.
+
+New files: pyrowave_egl_blit.{h,cpp}. pyrowave-linux now links gbm and
+dlopens EGL at runtime.
+
+---
+ cmake/compile_definitions/linux.cmake    |   4 +-
+ src/platform/linux/pyrowave_core.cpp     | 118 +++++-
+ src/platform/linux/pyrowave_core.h       |   4 +
+ src/platform/linux/pyrowave_egl_blit.cpp | 474 +++++++++++++++++++++++
+ src/platform/linux/pyrowave_egl_blit.h   |  43 ++
+ src/platform/linux/pyrowave_encode.cpp   |  18 +-
+ 6 files changed, 650 insertions(+), 11 deletions(-)
+ create mode 100644 src/platform/linux/pyrowave_egl_blit.cpp
+ create mode 100644 src/platform/linux/pyrowave_egl_blit.h
+
+diff --git a/cmake/compile_definitions/linux.cmake b/cmake/compile_definitions/linux.cmake
+index 9e4b164..5841da6 100644
+--- a/cmake/compile_definitions/linux.cmake
++++ b/cmake/compile_definitions/linux.cmake
+@@ -427,11 +427,13 @@ if(SUNSHINE_ENABLE_PYROWAVE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+         VERBATIM)
+     add_library(pyrowave-linux STATIC
+         "${CMAKE_SOURCE_DIR}/src/platform/linux/pyrowave_core.cpp"
++        "${CMAKE_SOURCE_DIR}/src/platform/linux/pyrowave_egl_blit.cpp"
+         "${PYROWAVE_SHADER_DIR}/pyrowave.spv.inc")
+     target_compile_features(pyrowave-linux PRIVATE cxx_std_17)
+     target_compile_options(pyrowave-linux PRIVATE -fvisibility=hidden)
+     target_include_directories(pyrowave-linux PRIVATE "${CMAKE_BINARY_DIR}/generated-src" ${LIBDRM_INCLUDE_DIRS})
+-    target_link_libraries(pyrowave-linux PRIVATE pyrowave granite-vulkan)
++    # EGL is resolved at runtime (dlopen) for the unimportable-modifier copy fallback.
++    target_link_libraries(pyrowave-linux PRIVATE pyrowave granite-vulkan gbm ${CMAKE_DL_LIBS})
+     list(APPEND PLATFORM_LIBRARIES pyrowave-linux)
+     list(APPEND PLATFORM_TARGET_FILES "${CMAKE_SOURCE_DIR}/src/platform/linux/pyrowave_encode.cpp")
+ endif()
+diff --git a/src/platform/linux/pyrowave_core.cpp b/src/platform/linux/pyrowave_core.cpp
+index 2b834f3..226f227 100644
+--- a/src/platform/linux/pyrowave_core.cpp
++++ b/src/platform/linux/pyrowave_core.cpp
+@@ -3,6 +3,8 @@
+  */
+ #include "pyrowave_core.h"
+ 
++#include "pyrowave_egl_blit.h"
++
+ #include "command_buffer.hpp"
+ #include "context.hpp"
+ #include "device.hpp"
+@@ -10,6 +12,7 @@
+ 
+ #include <algorithm>
+ #include <cerrno>
++#include <cstdio>
+ #include <cstring>
+ #include <drm_fourcc.h>
+ #include <fcntl.h>
+@@ -17,6 +20,7 @@
+ #include <poll.h>
+ #include <sys/stat.h>
+ #include <sys/sysmacros.h>
++#include <utility>
+ 
+ namespace pyrowave::linux_gpu {
+   namespace {
+@@ -68,6 +72,12 @@ namespace pyrowave::linux_gpu {
+     Vulkan::ImageHandle planes[3];
+     Vulkan::BufferHandle meta_gpu, bits_gpu, meta_cpu, bits_cpu;
+     bool initialized = false;
++    std::string render_node;
++    // Copies captures whose modifier Vulkan cannot import; created on first need.
++    std::unique_ptr<egl_blitter_t> blitter;
++    std::uint64_t fallback_modifier = DRM_FORMAT_MOD_INVALID;
++    std::string notice;
++    double blit_ms = 0;
+ 
+     ~impl_t() {
+       if (initialized) {
+@@ -124,6 +134,11 @@ namespace pyrowave::linux_gpu {
+         }
+         const char *extensions[] = {VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME};
+         if (context.init_device(gpu, VK_NULL_HANDLE, extensions, 1)) {
++          if (drm.hasRender) {
++            render_node = "/dev/dri/renderD" + std::to_string(drm.renderMinor);
++          } else if (exact) {
++            render_node = c.render_device;
++          }
+           found = true;
+           break;
+         }
+@@ -181,6 +196,77 @@ namespace pyrowave::linux_gpu {
+       return device.create_image(info, &data);
+     }
+ 
++    // Single-allocation modifiers Vulkan can import and sample for this format.
++    std::vector<VkDrmFormatModifierPropertiesEXT> modifiers_for(VkFormat format) {
++      VkDrmFormatModifierPropertiesListEXT mods {VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT};
++      VkFormatProperties2 props {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &mods};
++      vkGetPhysicalDeviceFormatProperties2(context.get_gpu(), format, &props);
++      std::vector<VkDrmFormatModifierPropertiesEXT> list(mods.drmFormatModifierCount);
++      mods.pDrmFormatModifierProperties = list.data();
++      vkGetPhysicalDeviceFormatProperties2(context.get_gpu(), format, &props);
++      list.resize(mods.drmFormatModifierCount);
++      list.erase(std::remove_if(list.begin(), list.end(), [](auto &m) {
++                   return !m.drmFormatModifierPlaneCount || m.drmFormatModifierPlaneCount > 4 ||
++                          !(m.drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
++                 }),
++                 list.end());
++      return list;
++    }
++
++    bool importable(const egl::surface_descriptor_t &s) {
++      auto format = format_for(s.fourcc);
++      if (format == VK_FORMAT_UNDEFINED || s.modifier == DRM_FORMAT_MOD_INVALID) {
++        return true;  // import() reports the precise failure.
++      }
++      auto list = modifiers_for(format);
++      return std::any_of(list.begin(), list.end(), [&](auto &m) {
++        return m.drmFormatModifier == s.modifier;
++      });
++    }
++
++    // EGL can often read layouts Vulkan cannot (e.g. NVIDIA compressed
++    // block-linear). Copy those into a buffer allocated with an importable modifier.
++    const egl::surface_descriptor_t *reimport(const egl::surface_descriptor_t &s, std::string &error) {
++      std::vector<std::uint64_t> wanted;
++      for (auto &m : modifiers_for(format_for(s.fourcc))) {
++        // Prefer tiled layouts: linear is rarely renderable and slower to sample.
++        if (m.drmFormatModifier == DRM_FORMAT_MOD_LINEAR) {
++          wanted.push_back(m.drmFormatModifier);
++        } else {
++          wanted.insert(wanted.begin(), m.drmFormatModifier);
++        }
++      }
++      if (wanted.empty()) {
++        error = "Vulkan exposes no DMA-BUF modifier for capture fourcc";
++        return nullptr;
++      }
++      if (!blitter) {
++        if (render_node.empty()) {
++          error = "GPU cannot import capture modifier and its DRM render node is unknown";
++          return nullptr;
++        }
++        std::string detail;
++        blitter = egl_blitter_t::create(render_node, detail);
++        if (!blitter) {
++          error = "GPU cannot import capture modifier and the EGL copy fallback is unavailable: " + detail;
++          return nullptr;
++        }
++      }
++      auto *copy = blitter->blit(s, wanted, error);
++      if (!copy) {
++        return nullptr;
++      }
++      blit_ms = blitter->last_blit_ms();
++      if (copy->modifier != fallback_modifier) {
++        fallback_modifier = copy->modifier;
++        char detail[192];
++        std::snprintf(detail, sizeof detail, "Vulkan cannot import capture modifier 0x%016llx (fourcc 0x%08x); copying through EGL into modifier 0x%016llx (%.3f ms)",
++                      (unsigned long long) s.modifier, s.fourcc, (unsigned long long) copy->modifier, blit_ms);
++        notice = detail;
++      }
++      return copy;
++    }
++
+     Vulkan::ImageHandle import(const egl::surface_descriptor_t &s, std::string &error) {
+       // Vulkan does not implicitly wait on the DMA-BUF reservation fence.
+       pollfd ready {s.fds[0], POLLIN, 0};
+@@ -197,17 +283,15 @@ namespace pyrowave::linux_gpu {
+         error = "capture format or explicit DMA-BUF modifier unsupported";
+         return {};
+       }
+-      VkDrmFormatModifierPropertiesListEXT mods {VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT};
+-      VkFormatProperties2 props {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &mods};
+-      vkGetPhysicalDeviceFormatProperties2(context.get_gpu(), format, &props);
+-      std::vector<VkDrmFormatModifierPropertiesEXT> list(mods.drmFormatModifierCount);
+-      mods.pDrmFormatModifierProperties = list.data();
+-      vkGetPhysicalDeviceFormatProperties2(context.get_gpu(), format, &props);
++      auto list = modifiers_for(format);
+       auto mod = std::find_if(list.begin(), list.end(), [&](auto &m) {
+         return m.drmFormatModifier == s.modifier;
+       });
+-      if (mod == list.end() || !mod->drmFormatModifierPlaneCount || mod->drmFormatModifierPlaneCount > 4) {
+-        error = "GPU cannot import capture modifier";
++      if (mod == list.end()) {
++        char detail[96];
++        std::snprintf(detail, sizeof detail, " (fourcc 0x%08x, modifier 0x%016llx, %zu candidates)",
++                      s.fourcc, (unsigned long long) s.modifier, list.size());
++        error = std::string("GPU cannot import capture modifier") + detail;
+         return {};
+       }
+       std::array<VkSubresourceLayout, 4> layouts {};
+@@ -273,6 +357,14 @@ namespace pyrowave::linux_gpu {
+     return core;
+   }
+ 
++  std::string core_t::take_notice() {
++    return std::exchange(impl->notice, {});
++  }
++
++  double core_t::last_copy_ms() const {
++    return impl->blit_ms;
++  }
++
+   bool core_t::encode(const source_t &s, std::size_t budget, std::size_t boundary, std::vector<std::uint8_t> &bitstream, std::vector<packet_t> &packets, std::string &error) {
+     auto &d = *impl;
+     budget = std::min<std::size_t>(budget, UINT32_MAX) & ~std::size_t(3);
+@@ -281,7 +373,15 @@ namespace pyrowave::linux_gpu {
+       return false;
+     }
+     d.device.next_frame_context();
+-    auto source = s.surface ? d.import(*s.surface, error) :
++    d.blit_ms = 0;
++    const egl::surface_descriptor_t *surface = s.surface;
++    if (surface && !d.importable(*surface)) {
++      surface = d.reimport(*surface, error);
++      if (!surface) {
++        return false;
++      }
++    }
++    auto source = surface ? d.import(*surface, error) :
+                               (s.pixels && s.stride >= s.width * 4 ? d.upload(s.pixels, s.width, s.height, s.stride, VK_FORMAT_B8G8R8A8_UNORM) : Vulkan::ImageHandle {});
+     if (!source) {
+       if (error.empty()) {
+diff --git a/src/platform/linux/pyrowave_core.h b/src/platform/linux/pyrowave_core.h
+index 9996b75..06684f0 100644
+--- a/src/platform/linux/pyrowave_core.h
++++ b/src/platform/linux/pyrowave_core.h
+@@ -40,6 +40,10 @@ namespace pyrowave::linux_gpu {
+     static std::unique_ptr<core_t> create(const config_t &config, std::string &error);
+     ~core_t();
+     bool encode(const source_t &source, std::size_t budget, std::size_t boundary, std::vector<std::uint8_t> &bitstream, std::vector<packet_t> &packets, std::string &error);
++    /** One-shot diagnostic (e.g. the EGL copy fallback was engaged); empty when there is nothing new. */
++    std::string take_notice();
++    /** Milliseconds the last encode spent copying an unimportable DMA-BUF (0 on the direct path). */
++    double last_copy_ms() const;
+ 
+   private:
+     struct impl_t;
+diff --git a/src/platform/linux/pyrowave_egl_blit.cpp b/src/platform/linux/pyrowave_egl_blit.cpp
+new file mode 100644
+index 0000000..163bc70
+--- /dev/null
++++ b/src/platform/linux/pyrowave_egl_blit.cpp
+@@ -0,0 +1,474 @@
++/** @file src/platform/linux/pyrowave_egl_blit.cpp
++ * @brief EGL copy of DMA-BUFs whose modifier Vulkan cannot import.
++ *
++ * EGL and GL are resolved at runtime from libEGL rather than through the GLAD
++ * tables used by the capture backends: those tables are process-global and
++ * deliberately loaded once, and this library is also linked standalone by the
++ * GPU integration test.
++ */
++#ifndef EGL_NO_X11
++  #define EGL_NO_X11 1
++#endif
++#include "pyrowave_egl_blit.h"
++
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GL/glcorearb.h>
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <chrono>
++#include <cstdio>
++#include <dlfcn.h>
++#include <fcntl.h>
++#include <gbm.h>
++#include <poll.h>
++#include <unistd.h>
++
++namespace pyrowave::linux_gpu {
++  namespace {
++    std::string hex(std::uint64_t v) {
++      char s[24];
++      std::snprintf(s, sizeof s, "0x%llx", (unsigned long long) v);
++      return s;
++    }
++
++    struct api_t {
++      void *lib = nullptr;
++      PFNEGLGETPROCADDRESSPROC GetProcAddress;
++      PFNEGLGETPLATFORMDISPLAYPROC GetPlatformDisplay;
++      PFNEGLINITIALIZEPROC Initialize;
++      PFNEGLTERMINATEPROC Terminate;
++      PFNEGLQUERYSTRINGPROC QueryString;
++      PFNEGLBINDAPIPROC BindAPI;
++      PFNEGLQUERYAPIPROC QueryAPI;
++      PFNEGLCHOOSECONFIGPROC ChooseConfig;
++      PFNEGLCREATECONTEXTPROC CreateContext;
++      PFNEGLDESTROYCONTEXTPROC DestroyContext;
++      PFNEGLMAKECURRENTPROC MakeCurrent;
++      PFNEGLGETCURRENTDISPLAYPROC GetCurrentDisplay;
++      PFNEGLGETCURRENTCONTEXTPROC GetCurrentContext;
++      PFNEGLGETCURRENTSURFACEPROC GetCurrentSurface;
++      PFNEGLCREATEIMAGEPROC CreateImage;
++      PFNEGLDESTROYIMAGEPROC DestroyImage;
++      PFNEGLCREATESYNCPROC CreateSync;
++      PFNEGLDESTROYSYNCPROC DestroySync;
++      PFNEGLCLIENTWAITSYNCPROC ClientWaitSync;
++      PFNEGLGETERRORPROC GetError;
++      PFNEGLQUERYDMABUFMODIFIERSEXTPROC QueryDmaBufModifiers;
++
++      PFNGLGENTEXTURESPROC GenTextures;
++      PFNGLDELETETEXTURESPROC DeleteTextures;
++      PFNGLBINDTEXTUREPROC BindTexture;
++      PFNGLGENFRAMEBUFFERSPROC GenFramebuffers;
++      PFNGLDELETEFRAMEBUFFERSPROC DeleteFramebuffers;
++      PFNGLBINDFRAMEBUFFERPROC BindFramebuffer;
++      PFNGLFRAMEBUFFERTEXTURE2DPROC FramebufferTexture2D;
++      PFNGLCHECKFRAMEBUFFERSTATUSPROC CheckFramebufferStatus;
++      PFNGLBLITFRAMEBUFFERPROC BlitFramebuffer;
++      PFNGLGETERRORPROC GetGLError;
++      void (*EGLImageTargetTexture2DOES)(GLenum, void *);
++
++      ~api_t() {
++        if (lib) {
++          dlclose(lib);
++        }
++      }
++
++      template<class T>
++      bool sym(T &f, const char *name) {
++        f = reinterpret_cast<T>(dlsym(lib, name));
++        if (!f) {
++          f = reinterpret_cast<T>(GetProcAddress(name));
++        }
++        return f != nullptr;
++      }
++
++      template<class T>
++      bool proc(T &f, const char *name) {
++        f = reinterpret_cast<T>(GetProcAddress(name));
++        return f != nullptr;
++      }
++
++      bool load_egl() {
++        lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
++        if (!lib || !(GetProcAddress = reinterpret_cast<PFNEGLGETPROCADDRESSPROC>(dlsym(lib, "eglGetProcAddress")))) {
++          return false;
++        }
++        return sym(GetPlatformDisplay, "eglGetPlatformDisplay") && sym(Initialize, "eglInitialize") &&
++               sym(Terminate, "eglTerminate") && sym(QueryString, "eglQueryString") && sym(BindAPI, "eglBindAPI") &&
++               sym(QueryAPI, "eglQueryAPI") && sym(ChooseConfig, "eglChooseConfig") &&
++               sym(CreateContext, "eglCreateContext") && sym(DestroyContext, "eglDestroyContext") &&
++               sym(MakeCurrent, "eglMakeCurrent") && sym(GetCurrentDisplay, "eglGetCurrentDisplay") &&
++               sym(GetCurrentContext, "eglGetCurrentContext") && sym(GetCurrentSurface, "eglGetCurrentSurface") &&
++               sym(CreateImage, "eglCreateImage") && sym(DestroyImage, "eglDestroyImage") &&
++               sym(CreateSync, "eglCreateSync") && sym(DestroySync, "eglDestroySync") &&
++               sym(ClientWaitSync, "eglClientWaitSync") && sym(GetError, "eglGetError") &&
++               proc(QueryDmaBufModifiers, "eglQueryDmaBufModifiersEXT");
++      }
++
++      bool load_gl() {
++        return proc(GenTextures, "glGenTextures") && proc(DeleteTextures, "glDeleteTextures") &&
++               proc(BindTexture, "glBindTexture") && proc(GenFramebuffers, "glGenFramebuffers") &&
++               proc(DeleteFramebuffers, "glDeleteFramebuffers") && proc(BindFramebuffer, "glBindFramebuffer") &&
++               proc(FramebufferTexture2D, "glFramebufferTexture2D") &&
++               proc(CheckFramebufferStatus, "glCheckFramebufferStatus") && proc(BlitFramebuffer, "glBlitFramebuffer") &&
++               proc(GetGLError, "glGetError") && proc(EGLImageTargetTexture2DOES, "glEGLImageTargetTexture2DOES");
++      }
++    };
++
++    std::vector<EGLAttrib> image_attribs(const egl::surface_descriptor_t &s) {
++      static constexpr EGLAttrib plane_attr[4][5] = {
++        {EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE0_PITCH_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT},
++        {EGL_DMA_BUF_PLANE1_FD_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT},
++        {EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_DMA_BUF_PLANE2_PITCH_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT},
++        {EGL_DMA_BUF_PLANE3_FD_EXT, EGL_DMA_BUF_PLANE3_OFFSET_EXT, EGL_DMA_BUF_PLANE3_PITCH_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT},
++      };
++      std::vector<EGLAttrib> a {EGL_WIDTH, s.width, EGL_HEIGHT, s.height, EGL_LINUX_DRM_FOURCC_EXT, EGLAttrib(s.fourcc)};
++      for (int i = 0; i < 4; ++i) {
++        if (s.fds[i] < 0) {
++          continue;
++        }
++        a.insert(a.end(), {plane_attr[i][0], s.fds[i], plane_attr[i][1], s.offsets[i], plane_attr[i][2], s.pitches[i]});
++        a.insert(a.end(), {plane_attr[i][3], EGLAttrib(s.modifier & 0xffffffff), plane_attr[i][4], EGLAttrib(s.modifier >> 32)});
++      }
++      a.push_back(EGL_NONE);
++      return a;
++    }
++  }  // namespace
++
++  struct egl_blitter_t::impl_t {
++    api_t api;
++    int drm_fd = -1;
++    gbm_device *gbm = nullptr;
++    EGLDisplay display = EGL_NO_DISPLAY;
++    EGLContext context = EGL_NO_CONTEXT;
++    GLuint read_fbo = 0;
++    bool gl_ready = false;
++    double last_ms = 0;
++
++    struct slot_t {
++      gbm_bo *bo = nullptr;
++      egl::surface_descriptor_t sd;
++      EGLImage image = EGL_NO_IMAGE;
++      GLuint tex = 0, fbo = 0;
++    };
++
++    std::array<slot_t, slot_count> slots;
++    unsigned next = 0;
++    // Geometry the ring was allocated for.
++    int width = 0, height = 0;
++    std::uint32_t fourcc = 0;
++    std::vector<std::uint64_t> requested;
++
++    // Restores a foreign context the calling thread had current; our own stays bound.
++    struct current_guard_t {
++      api_t &api;
++      EGLDisplay display;
++      EGLContext context;
++      EGLSurface draw, read;
++      EGLenum bound_api;
++      EGLContext ours;
++
++      current_guard_t(api_t &a, EGLContext own):
++          api(a),
++          display(a.GetCurrentDisplay()),
++          context(a.GetCurrentContext()),
++          draw(a.GetCurrentSurface(EGL_DRAW)),
++          read(a.GetCurrentSurface(EGL_READ)),
++          bound_api(a.QueryAPI()),
++          ours(own) {}
++
++      ~current_guard_t() {
++        if (context != EGL_NO_CONTEXT && context != ours) {
++          api.BindAPI(bound_api);
++          api.MakeCurrent(display, draw, read, context);
++        } else if (bound_api != EGL_OPENGL_API) {
++          api.BindAPI(bound_api);
++        }
++      }
++    };
++
++    bool make_current() {
++      if (api.GetCurrentContext() == context) {
++        return true;
++      }
++      api.BindAPI(EGL_OPENGL_API);
++      return api.MakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context);
++    }
++
++    void destroy_slot(slot_t &s) {
++      if (s.fbo) {
++        api.DeleteFramebuffers(1, &s.fbo);
++      }
++      if (s.tex) {
++        api.DeleteTextures(1, &s.tex);
++      }
++      if (s.image != EGL_NO_IMAGE) {
++        api.DestroyImage(display, s.image);
++      }
++      egl::reset_surface(s.sd);
++      if (s.bo) {
++        gbm_bo_destroy(s.bo);
++      }
++      s = {};
++    }
++
++    void destroy_slots() {
++      for (auto &s : slots) {
++        destroy_slot(s);
++      }
++      width = height = 0;
++      fourcc = 0;
++    }
++
++    ~impl_t() {
++      if (context != EGL_NO_CONTEXT) {
++        current_guard_t guard {api, context};
++        if (make_current()) {
++          destroy_slots();
++          if (read_fbo) {
++            api.DeleteFramebuffers(1, &read_fbo);
++          }
++        }
++        api.MakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++        api.DestroyContext(display, context);
++      }
++      if (display != EGL_NO_DISPLAY) {
++        api.Terminate(display);
++      }
++      if (gbm) {
++        gbm_device_destroy(gbm);
++      }
++      if (drm_fd >= 0) {
++        close(drm_fd);
++      }
++    }
++
++    bool init(const std::string &node, std::string &error) {
++      if (!api.load_egl()) {
++        error = "libEGL with EGL 1.5 and EGL_EXT_image_dma_buf_import_modifiers is unavailable";
++        return false;
++      }
++      drm_fd = open(node.c_str(), O_RDWR | O_CLOEXEC);
++      if (drm_fd < 0 || !(gbm = gbm_create_device(drm_fd))) {
++        error = "cannot open GBM device " + node;
++        return false;
++      }
++      display = api.GetPlatformDisplay(EGL_PLATFORM_GBM_KHR, gbm, nullptr);
++      EGLint major, minor;
++      if (display == EGL_NO_DISPLAY || !api.Initialize(display, &major, &minor)) {
++        error = "EGL display creation failed on " + node;
++        return false;
++      }
++      auto extensions = std::string(api.QueryString(display, EGL_EXTENSIONS) ?: "");
++      for (auto ext : {"EGL_KHR_surfaceless_context", "EGL_EXT_image_dma_buf_import_modifiers"}) {
++        if (extensions.find(ext) == std::string::npos) {
++          error = std::string("EGL display lacks ") + ext;
++          return false;
++        }
++      }
++      const EGLint config_attr[] {EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE};
++      EGLConfig config = nullptr;
++      EGLint count = 0;
++      current_guard_t guard {api, EGL_NO_CONTEXT};
++      if (!api.BindAPI(EGL_OPENGL_API) || !api.ChooseConfig(display, config_attr, &config, 1, &count) || !count) {
++        error = "no EGL OpenGL config";
++        return false;
++      }
++      const EGLint context_attr[] {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_NONE};
++      context = api.CreateContext(display, config, EGL_NO_CONTEXT, context_attr);
++      if (context == EGL_NO_CONTEXT || !api.MakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) {
++        error = "EGL context creation failed";
++        return false;
++      }
++      if (!api.load_gl()) {
++        error = "OpenGL 3.0 with GL_OES_EGL_image is unavailable";
++        return false;
++      }
++      api.GenFramebuffers(1, &read_fbo);
++      // Leave the thread as it was found; the encoder rebinds per frame.
++      guard.ours = EGL_NO_CONTEXT;
++      if (guard.context == EGL_NO_CONTEXT) {
++        api.MakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++      }
++      return true;
++    }
++
++    // Modifiers EGL can render to for this format, preserving the caller's order.
++    std::vector<std::uint64_t> renderable(std::uint32_t format, const std::vector<std::uint64_t> &wanted) {
++      EGLint n = 0;
++      if (!api.QueryDmaBufModifiers(display, format, 0, nullptr, nullptr, &n) || n <= 0) {
++        return {};
++      }
++      std::vector<EGLuint64KHR> mods(n);
++      std::vector<EGLBoolean> external(n);
++      api.QueryDmaBufModifiers(display, format, n, mods.data(), external.data(), &n);
++      std::vector<std::uint64_t> result;
++      for (auto m : wanted) {
++        for (EGLint i = 0; i < n; ++i) {
++          if (mods[i] == m && !external[i]) {
++            result.push_back(m);
++          }
++        }
++      }
++      return result;
++    }
++
++    bool allocate(slot_t &s, std::string &error) {
++      auto mods = renderable(fourcc, requested);
++      if (mods.empty()) {
++        error = "no DMA-BUF modifier is both EGL-renderable and Vulkan-importable for fourcc " + hex(fourcc);
++        return false;
++      }
++      s.bo = gbm_bo_create_with_modifiers2(gbm, width, height, fourcc, mods.data(), mods.size(), GBM_BO_USE_RENDERING);
++      if (!s.bo) {
++        error = "GBM could not allocate an intermediate capture buffer";
++        return false;
++      }
++      s.sd.width = width;
++      s.sd.height = height;
++      s.sd.fourcc = fourcc;
++      s.sd.modifier = gbm_bo_get_modifier(s.bo);
++      int planes = gbm_bo_get_plane_count(s.bo);
++      if (planes <= 0 || planes > 4) {
++        error = "invalid intermediate plane count";
++        return false;
++      }
++      for (int i = 0; i < planes; ++i) {
++        s.sd.fds[i] = gbm_bo_get_fd_for_plane(s.bo, i);
++        s.sd.pitches[i] = gbm_bo_get_stride_for_plane(s.bo, i);
++        s.sd.offsets[i] = gbm_bo_get_offset(s.bo, i);
++        if (s.sd.fds[i] < 0) {
++          error = "exporting intermediate DMA-BUF failed";
++          return false;
++        }
++      }
++      auto attribs = image_attribs(s.sd);
++      s.image = api.CreateImage(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs.data());
++      if (s.image == EGL_NO_IMAGE) {
++        error = "EGL cannot import the intermediate DMA-BUF (" + hex(api.GetError()) + ")";
++        return false;
++      }
++      api.GenTextures(1, &s.tex);
++      api.BindTexture(GL_TEXTURE_2D, s.tex);
++      api.EGLImageTargetTexture2DOES(GL_TEXTURE_2D, s.image);
++      api.BindTexture(GL_TEXTURE_2D, 0);
++      api.GenFramebuffers(1, &s.fbo);
++      api.BindFramebuffer(GL_DRAW_FRAMEBUFFER, s.fbo);
++      api.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.tex, 0);
++      auto status = api.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
++      api.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++      if (status != GL_FRAMEBUFFER_COMPLETE) {
++        error = "intermediate DMA-BUF is not renderable (" + hex(status) + ")";
++        return false;
++      }
++      return true;
++    }
++
++    const egl::surface_descriptor_t *blit(const egl::surface_descriptor_t &src, const std::vector<std::uint64_t> &modifiers, std::string &error) {
++      if (src.fds[0] < 0 || src.width <= 0 || src.height <= 0) {
++        error = "invalid capture DMA-BUF";
++        return nullptr;
++      }
++      // GL on some drivers does not wait on the DMA-BUF reservation fence either.
++      pollfd ready {src.fds[0], POLLIN, 0};
++      int waited;
++      do {
++        waited = poll(&ready, 1, 1000);
++      } while (waited < 0 && errno == EINTR);
++      if (waited <= 0 || !(ready.revents & POLLIN)) {
++        error = "capture DMA-BUF producer fence did not signal";
++        return nullptr;
++      }
++      auto start = std::chrono::steady_clock::now();
++      current_guard_t guard {api, context};
++      if (!make_current()) {
++        error = "EGL context activation failed";
++        return nullptr;
++      }
++      if (src.width != width || src.height != height || src.fourcc != fourcc || modifiers != requested) {
++        destroy_slots();
++        width = src.width;
++        height = src.height;
++        fourcc = src.fourcc;
++        requested = modifiers;
++      }
++      auto &slot = slots[next];
++      if (!slot.bo && !allocate(slot, error)) {
++        destroy_slot(slot);
++        return nullptr;
++      }
++      next = (next + 1) % slot_count;
++
++      while (api.GetGLError() != GL_NO_ERROR) {
++      }
++      auto attribs = image_attribs(src);
++      EGLImage image = api.CreateImage(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs.data());
++      if (image == EGL_NO_IMAGE) {
++        error = "EGL cannot import capture DMA-BUF (fourcc " + hex(src.fourcc) + ", modifier " + hex(src.modifier) + ", error " + hex(api.GetError()) + ")";
++        return nullptr;
++      }
++      GLuint tex = 0;
++      api.GenTextures(1, &tex);
++      api.BindTexture(GL_TEXTURE_2D, tex);
++      api.EGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
++      api.BindTexture(GL_TEXTURE_2D, 0);
++      api.BindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
++      api.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
++      auto status = api.CheckFramebufferStatus(GL_READ_FRAMEBUFFER);
++      bool ok = status == GL_FRAMEBUFFER_COMPLETE;
++      if (ok) {
++        api.BindFramebuffer(GL_DRAW_FRAMEBUFFER, slot.fbo);
++        api.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++        api.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++      }
++      api.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
++      api.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
++      auto gl_error = api.GetGLError();
++      if (!ok || gl_error != GL_NO_ERROR) {
++        api.DeleteTextures(1, &tex);
++        api.DestroyImage(display, image);
++        error = "EGL blit of capture DMA-BUF failed (framebuffer " + hex(status) + ", GL error " + hex(gl_error) + ")";
++        return nullptr;
++      }
++      // Vulkan imports the copy next. Neither side reliably attaches implicit
++      // fences on every driver, so wait for completion on the CPU; the encoder
++      // is synchronous per frame anyway.
++      EGLSync sync = api.CreateSync(display, EGL_SYNC_FENCE, nullptr);
++      EGLint waited_sync = sync == EGL_NO_SYNC ? EGL_FALSE : api.ClientWaitSync(display, sync, EGL_SYNC_FLUSH_COMMANDS_BIT, 1000000000);
++      if (sync != EGL_NO_SYNC) {
++        api.DestroySync(display, sync);
++      }
++      api.DeleteTextures(1, &tex);
++      api.DestroyImage(display, image);
++      if (waited_sync != EGL_CONDITION_SATISFIED) {
++        error = "EGL blit fence did not signal";
++        return nullptr;
++      }
++      last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++      return &slot.sd;
++    }
++  };
++
++  egl_blitter_t::egl_blitter_t():
++      impl(std::make_unique<impl_t>()) {}
++
++  egl_blitter_t::~egl_blitter_t() = default;
++
++  std::unique_ptr<egl_blitter_t> egl_blitter_t::create(const std::string &render_node, std::string &error) {
++    auto blitter = std::unique_ptr<egl_blitter_t>(new egl_blitter_t);
++    if (!blitter->impl->init(render_node, error)) {
++      return {};
++    }
++    return blitter;
++  }
++
++  const egl::surface_descriptor_t *egl_blitter_t::blit(const egl::surface_descriptor_t &source, const std::vector<std::uint64_t> &modifiers, std::string &error) {
++    return impl->blit(source, modifiers, error);
++  }
++
++  double egl_blitter_t::last_blit_ms() const {
++    return impl->last_ms;
++  }
++}  // namespace pyrowave::linux_gpu
+diff --git a/src/platform/linux/pyrowave_egl_blit.h b/src/platform/linux/pyrowave_egl_blit.h
+new file mode 100644
+index 0000000..414dcf8
+--- /dev/null
++++ b/src/platform/linux/pyrowave_egl_blit.h
+@@ -0,0 +1,43 @@
++/** @file src/platform/linux/pyrowave_egl_blit.h
++ * @brief EGL copy of DMA-BUFs whose modifier Vulkan cannot import.
++ *
++ * Some drivers expose more DMA-BUF modifiers to EGL than to Vulkan (NVIDIA's
++ * compressed block-linear layouts, for example). Such a capture is imported
++ * with EGL and blitted into a GBM buffer allocated with a modifier the Vulkan
++ * encoder can import.
++ */
++#pragma once
++#include "dmabuf_surface.h"
++
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace pyrowave::linux_gpu {
++  class egl_blitter_t {
++  public:
++    /** @param render_node DRM node of the GPU the Vulkan encoder runs on. */
++    static std::unique_ptr<egl_blitter_t> create(const std::string &render_node, std::string &error);
++    ~egl_blitter_t();
++
++    /**
++     * Copy @p source into an intermediate buffer whose modifier is one of
++     * @p modifiers. The copy has completed on the GPU when this returns. The
++     * returned descriptor and its FDs stay owned by the blitter and remain valid
++     * until the same ring slot is reused (slot_count blits later) or the
++     * blitter is destroyed.
++     */
++    const egl::surface_descriptor_t *blit(const egl::surface_descriptor_t &source, const std::vector<std::uint64_t> &modifiers, std::string &error);
++
++    /** GPU-side milliseconds spent in the most recent blit (CPU wall time from submit to fence). */
++    double last_blit_ms() const;
++
++    static constexpr int slot_count = 2;
++
++  private:
++    struct impl_t;
++    egl_blitter_t();
++    std::unique_ptr<impl_t> impl;
++  };
++}  // namespace pyrowave::linux_gpu
+diff --git a/src/platform/linux/pyrowave_encode.cpp b/src/platform/linux/pyrowave_encode.cpp
+index 05e4035..984aa77 100644
+--- a/src/platform/linux/pyrowave_encode.cpp
++++ b/src/platform/linux/pyrowave_encode.cpp
+@@ -7,6 +7,7 @@
+ #include "src/pyrowave_host.h"
+ #include "src/pyrowave_protocol.h"
+ 
++#include <algorithm>
+ #include <cstring>
+ #include <limits>
+ 
+@@ -96,10 +97,23 @@ namespace pyrowave::host {
+         }
+         bool records = params.framing == policy::framing_e::records;
+         auto boundary = records ? std::size_t(UINT32_MAX) : protocol::LENGTH_PREFIXED_PACKET_BOUNDARY;
+-        if (!core->encode(source, budget.bytes_per_frame(), boundary, scratch, packets, detail)) {
++        const bool encoded = core->encode(source, budget.bytes_per_frame(), boundary, scratch, packets, detail);
++        if (auto notice = core->take_notice(); !notice.empty()) {
++          BOOST_LOG(info) << "PyroWave: " << notice;
++        }
++        if (!encoded) {
+           BOOST_LOG(error) << "PyroWave: " << detail;
+           return -1;
+         }
++        if (auto copy_ms = core->last_copy_ms(); copy_ms > 0) {
++          copy_total_ms += copy_ms;
++          copy_max_ms = std::max(copy_max_ms, copy_ms);
++          if (++copy_frames == 600) {
++            BOOST_LOG(debug) << "PyroWave: EGL capture copy avg " << copy_total_ms / copy_frames << " ms, max " << copy_max_ms << " ms over " << copy_frames << " frames";
++            copy_total_ms = copy_max_ms = 0;
++            copy_frames = 0;
++          }
++        }
+         if (records) {
+           if (packets.size() != 1) {
+             return -1;
+@@ -132,6 +146,8 @@ namespace pyrowave::host {
+       std::unique_ptr<linux_gpu::core_t> core;
+       std::vector<std::uint8_t> scratch;
+       std::vector<linux_gpu::packet_t> packets;
++      double copy_total_ms = 0, copy_max_ms = 0;
++      int copy_frames = 0;
+     };
+   }  // namespace
+ 
+-- 
+2.56.0
+

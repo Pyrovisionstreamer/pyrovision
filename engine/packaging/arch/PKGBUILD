@@ -1,0 +1,423 @@
+# Pyrovision: one package, one version. Built from the repo this PKGBUILD sits in. Two programs,
+# which stay separate executables with their own licence files (docs/design/consolidation-plan.md §2):
+#   the engine  Vibepollo at the commit pinned in engine/UPSTREAM, plus engine/patches, built with
+#               CUDA; installed as /usr/bin/pyrovision-engine with the user unit
+#               pyrovision-engine.service. Vibepollo is a Sunshine/Apollo fork (GPL-3.0) with
+#               PyroWave; see engine/README.md.
+#   the app     Pyrovision (host/app, Tauri 2) as a native binary, /usr/bin/pyrovision, with its
+#               desktop entry and icons. GPL-3.0-only too (host/app/LICENSE). It's built only
+#               from a tree that has host/app; without it the package has the engine alone.
+#
+# Version (docs/release.md): <VERSION without '-'>, epoch 2 (the engine-only package was
+# 1:2.0.2.daily...pyrovision.N, which a 0.x version must sort above). A new engine release
+# (engine/UPSTREAM) or any other change to what's packaged bumps VERSION or pkgrel.
+#
+# Builds the pyrovision repo this PKGBUILD sits in (its checked-out HEAD, committed
+# changes only). Elsewhere, or to build another source, set PYROVISION_SOURCE; without it, and
+# outside a checkout, it builds the public repository's main:
+#   PYROVISION_SOURCE='git+https://github.com/Pyrovisionstreamer/pyrovision.git#branch=main' makepkg
+# Options (environment):
+#   _run_unit_tests=true      also build and run the engine's unit tests (skips the ones
+#                             that need a GPU, see _skip_tests below)
+#   _run_unit_tests=build     build the unit tests and only list them (ctest -N): Gitea's
+#                             engine.yml runs them in its own test jobs, from this build tree
+#   _run_unit_tests=configure configure and list the unit tests as =build does, but build
+#                             none of them: the engine comes out as with =build (Vibepollo's
+#                             configure with tests differs for the engine too). engine.yml's
+#                             package job, whose tests nobody runs
+#   _ci_part=engine|host      build one of the two programs only, for engine.yml's parallel
+#                             jobs: prepare(), build() and check() do that part's steps, and
+#                             package() does nothing (run makepkg with --noarchive). engine.yml
+#                             then packages both with makepkg --repackage. Default: all
+#   _cuda_architectures=86    compile CUDA for these architectures only: 86 for a local
+#                             build for an RTX 30 series card, `dist` for the distribution list
+#                             (75;86;89;120 plus PTX, what CI and releases build; see
+#                             engine/scripts/build.sh). Default: Vibepollo's list, 7.5 to
+#                             12.1 with PTX for each, which takes much longer
+#   _openssl=3|system         the OpenSSL the engine links (engine/scripts/build.sh's
+#                             PYROVISION_OPENSSL). Default 3: the package must start on a
+#                             system that still has OpenSSL 3 (Omarchy's mirror), and an
+#                             OpenSSL 4 system gets OpenSSL 3 from Arch's openssl-3 (which the
+#                             build then uses: /usr/include/openssl-3, /usr/lib/openssl-3).
+#                             system: whatever the build system has; Gitea's engine.yml builds
+#                             and tests with that (OpenSSL 4 in its image), and never packages it
+# The engine work tree is fetched by engine/scripts/fetch.sh (a shallow fetch of the
+# pinned commit and its submodules, about 200 MB) during prepare(); the Host's npm and
+# cargo dependencies are fetched there too (by their lock files).
+#
+# The package has the engine, not Vibepollo's Linux "machine host": no root
+# session broker, system services, DKMS modules, sysusers or pacman hooks. Those serve a
+# whole-machine KDE setup; Pyrovision runs the engine in the user's own session.
+#
+# The root auto-installer (engine/packaging/installer) accepts this package name with the paths
+# below only; scripts/ci/check-engine-package.py checks a build against it.
+
+: "${_run_unit_tests:=false}"
+: "${_ci_part:=all}"
+case $_ci_part in all|engine|host) ;; *) echo "_ci_part=$_ci_part: all, engine or host" >&2; exit 1 ;; esac
+: "${_cuda_architectures:=}"
+: "${_openssl:=3}"
+case $_openssl in 3|system) ;; *) echo "_openssl=$_openssl: 3 or system" >&2; exit 1 ;; esac
+# ctest -E regex: pyrowave_linux_gpu and vulkan_drm_node_gpu need a GPU; machine_tray_metadata is
+# registered upstream without an interpreter (ctest reports "Not Run"; it passes when run by hand)
+_skip_tests='pyrowave_linux_gpu|vulkan_drm_node_gpu|machine_tray_metadata'
+
+_repo_dir=$(git -C "${startdir:-.}" rev-parse --show-toplevel 2>/dev/null || true)
+if [[ -z ${PYROVISION_SOURCE:-} ]]; then
+  if [[ -n $_repo_dir && -f $_repo_dir/engine/UPSTREAM ]]; then
+    PYROVISION_SOURCE="git+file://$_repo_dir"
+  else
+    PYROVISION_SOURCE='git+https://github.com/Pyrovisionstreamer/pyrovision.git#branch=main'
+  fi
+fi
+
+# The Host when the tree has its source (see the top of this file)
+_with_host=false
+# Cargo's build directory for the Host. PYROVISION_CARGO_TARGET_DIR keeps it somewhere that
+# outlives the build (Gitea's engine.yml: the cache volume), so unchanged crates aren't
+# recompiled; otherwise it's in $srcdir, fresh each build (releases)
+_host_target() { printf '%s' "${PYROVISION_CARGO_TARGET_DIR:-$srcdir/host-target}"; }
+if [[ -n $_repo_dir && -d $_repo_dir/host/app ]]; then
+  _with_host=true
+fi
+
+pkgname='pyrovision'
+# pkgver() keeps it in sync with VERSION
+pkgver=0.2.4
+pkgrel=30
+# The engine-only package was 1:2.0.2.daily.d20261019.1.6.g7ff7975.pyrovision.N, and before
+# it the Sunshine-based 2026.914.233613.pyrovision.N; the product version needs epoch 2 to
+# count as an upgrade of both
+epoch=2
+pkgdesc="Pyrovision: stream your PC to the TV"
+arch=('x86_64')
+url='https://pyrovision.app'
+license=('GPL-3.0-only')
+install=pyrovision.install
+# The packages this one took over from; the root auto-installer removes them with --ask=4, and
+# refuses when a package that isn't ours is in the way. `conflicts` is what makes pacman replace
+# them under -U, which ignores `replaces`.
+conflicts=('pyrovision-engine' 'pyrovision-host' 'sunshine' 'vibepollo')
+replaces=('pyrovision-engine' 'pyrovision-host')
+
+# Linked libraries of the engine (pacman -Qo of its ldd), plus the tools it runs (python: the
+# root auto-installer, /usr/bin/python3 in pyrovision-engine-install and setup-installer.sh);
+# libglvnd (EGL) is loaded at run time. Built without its tray (the app's is the only one).
+# libssl.so and libcrypto.so: makepkg writes them with the soname the engine was linked
+# against, libssl.so=3-64 with the default _openssl=3: OpenSSL 3's libraries, which the openssl
+# 3.x package provides and, on an OpenSSL 4 system, Arch's openssl-3. (Patch 0180: the engine
+# builds against either; a package linked against 4 can't start where there is only 3.)
+depends=(
+  'avahi'
+  'curl'
+  'gcc-libs'
+  'glib2'
+  'gtk3'
+  'hicolor-icon-theme'
+  'libcap'
+  'libcrypto.so'
+  'libdrm'
+  'libevdev'
+  'libglvnd'
+  'libmfx'
+  'libnotify'
+  'libpipewire'
+  'libpulse'
+  'libssl.so'
+  'libva'
+  'libx11'
+  'libxcb'
+  'libxext'
+  'libxfixes'
+  'libxrandr'
+  'libxtst'
+  'mesa'
+  'miniupnpc'
+  'numactl'
+  'openssl'
+  'opus'
+  'python'
+  'sqlite'
+  'udev'
+  'vulkan-icd-loader'
+  'wayland'
+  'which'
+)
+
+# Linked libraries of the app (pacman -Qo of its ldd); libayatana-appindicator is
+# loaded at run time for the tray icon
+if [[ $_with_host == true ]]; then
+  depends+=(
+    'coreutils'
+    'cairo'
+    'dbus'
+    'gdk-pixbuf2'
+    'glibc'
+    'libayatana-appindicator'
+    'libsoup3'
+    'webkit2gtk-4.1'
+  )
+fi
+optdepends=(
+  'nvidia-utils: NVENC encoding (the driver provides libcuda and libnvidia-encode)'
+)
+
+# Vibepollo's, with cuda (required, not detected) and ninja (engine/scripts/build.sh); the
+# Host's: rust (cargo) and nodejs/npm (its UI and the Tauri CLI)
+makedepends=(
+  'appstream'
+  'appstream-glib'
+  'cmake'
+  'cuda'
+  'desktop-file-utils'
+  'gcc'
+  'git'
+  'make'
+  'ninja'
+  'python-jinja'
+  'shaderc'
+)
+if [[ $_with_host == true ]]; then
+  makedepends+=('nodejs' 'npm' 'rust')
+fi
+# OpenSSL 3 to link (_openssl=3): the system's openssl 3.x, or openssl-3 beside OpenSSL 4
+if [[ $_openssl == 3 ]]; then
+  makedepends+=('libssl.so=3-64' 'libcrypto.so=3-64')
+fi
+
+# A few unit tests compile engine code with the system compiler and need Boost's headers;
+# the machine-host manifest test runs jq
+if [[ "${_run_unit_tests::1}" == "t" || $_run_unit_tests == build || $_run_unit_tests == configure ]]; then
+  makedepends+=('boost' 'jq')
+fi
+
+source=("pyrovision::$PYROVISION_SOURCE")
+sha256sums=('SKIP')
+
+pkgver() {
+  local product
+  product=$(< "$srcdir/pyrovision/VERSION")
+  # pacman versions can't hold '-': 0.2.0-rc.1 becomes 0.2.0rc.1, which sorts before 0.2.0
+  printf '%s' "${product//-/}"
+}
+
+# Which programs this run builds (_ci_part)
+_part_engine() { [[ $_ci_part != host ]]; }
+_part_host() { [[ $_with_host == true && $_ci_part != engine ]]; }
+
+prepare() {
+  cd "$srcdir/pyrovision/engine"
+  # Fetches the pinned commit with its submodules into work/vibepollo and applies patches/
+  if _part_engine; then
+    scripts/apply.sh
+  fi
+  if _part_host; then
+    cd "$srcdir/pyrovision/host/app"
+    npm ci --no-audit --no-fund --ignore-scripts
+    cargo fetch --locked
+  fi
+}
+
+build() {
+  _part_engine || { _build_host; return; }
+  cd "$srcdir/pyrovision/engine"
+  # makepkg's lto option adds -flto=auto, and GCC's lto-wrapper then runs one LTRANS process
+  # per online CPU at each link (32 on the Ubuntu runner), whatever the job's CPU quota or
+  # memory cap. CI sets PV_LTO_JOBS (engine.yml, release.yml) to cap it. Only the link flags
+  # change: GCC takes the count from the link line, and the compile lines (ccache's keys) stay
+  # as they are. Local builds, without the variable, keep -flto=auto
+  if [[ ${PV_LTO_JOBS-} =~ ^[1-9][0-9]*$ ]]; then
+    LDFLAGS=${LDFLAGS//-flto=auto/-flto=$PV_LTO_JOBS}
+  fi
+  export CUDA_ARCHITECTURES="$_cuda_architectures"
+  # The package is the CUDA build (NVIDIA hosts need it; cuda is a makedepends): without
+  # nvcc, build.sh fails here instead of detecting its absence and packaging an engine
+  # without CUDA. A build without it (an AMD PC) runs scripts/build.sh --no-cuda directly;
+  # makepkg can't take that flag, so the variable below also tells build.sh not to suggest it.
+  export PYROVISION_CUDA=on PYROVISION_CUDA_FROM_PKGBUILD=1
+  # The OpenSSL to link (_openssl, above)
+  export PYROVISION_OPENSSL=$_openssl
+  # The commit the engine reports: the repository's HEAD, as packages always had (build.sh's
+  # own default, for local builds, is the last commit that changed engine/). The same
+  # expression build.sh used to evaluate here, so the version string is unchanged
+  export COMMIT=${COMMIT:-$(git -C "$srcdir/pyrovision/engine" rev-parse --short HEAD 2>/dev/null || (source ./UPSTREAM && echo "${commit:0:7}"))}
+  # tools/dev's engine compile cache is for local builds, never a package's
+  unset PYROVISION_ENGINE_LAUNCHER
+  if [[ "${_run_unit_tests::1}" == "t" ]]; then
+    scripts/build.sh --tests -E "$_skip_tests"
+  elif [[ $_run_unit_tests == build ]]; then
+    scripts/build.sh --tests -N -E "$_skip_tests"
+  elif [[ $_run_unit_tests == configure ]]; then
+    PYROVISION_TESTS_UNBUILT=1 scripts/build.sh --tests -N -E "$_skip_tests"
+  else
+    scripts/build.sh
+  fi
+  # Upstream's PKGBUILD validates the generated metadata the same way
+  appstreamcli validate --no-net "work/build/io.github.Nonary.vibepollo.metainfo.xml"
+  appstream-util validate "work/build/io.github.Nonary.vibepollo.metainfo.xml"
+  desktop-file-validate "work/build/io.github.Nonary.vibepollo.desktop"
+  desktop-file-validate "work/build/io.github.Nonary.vibepollo.terminal.desktop"
+
+  _part_host || return 0
+  _build_host
+}
+
+_build_host() {
+  _part_host || return 0
+  # The Host: the web UI (npm run build, through tauri.conf.json's beforeBuildCommand)
+  # embedded in a release binary, without the deb/rpm/AppImage bundles
+  # makepkg's lto option adds -flto=auto (build() may have made it -flto=$PV_LTO_JOBS in
+  # LDFLAGS): the C parts of Rust crates (ring) would come out as GCC LTO bitcode, which Rust's
+  # linker (rust-lld) can't link
+  cd "$srcdir/pyrovision/host/app"
+  local ldflags=${LDFLAGS//-flto=auto/}
+  [[ -n ${PV_LTO_JOBS-} ]] && ldflags=${ldflags//-flto=$PV_LTO_JOBS/}
+  CFLAGS=${CFLAGS//-flto=auto/} CXXFLAGS=${CXXFLAGS//-flto=auto/} LDFLAGS=$ldflags \
+    CARGO_TARGET_DIR="$(_host_target)" npx tauri build --no-bundle -- --locked
+  desktop-file-validate "$srcdir/pyrovision/engine/packaging/arch/pyrovision.desktop"
+}
+
+check() {
+  _part_engine || { _check_host; return; }
+  # `--version` on its own reads no config and writes no log
+  "$srcdir/pyrovision/engine/work/build/vibepollo" --version | tee "$srcdir/version.txt"
+  grep -q 'Pyrovision Engine version: .*-pyrovision\.' "$srcdir/version.txt"
+  # One tray icon: the engine must not link the tray library
+  if readelf -d "$srcdir/pyrovision/engine/work/build/vibepollo" | grep -q appindicator; then
+    echo "the engine links libayatana-appindicator: it was built with its tray" >&2
+    return 1
+  fi
+  _check_openssl
+  _check_host
+}
+
+# _openssl=3: the engine links OpenSSL 3's libraries and nothing of another OpenSSL, and no
+# compile read the system's headers when they aren't 3.x (/usr/include/openssl next to
+# openssl-3's /usr/include/openssl-3: a source that missed the include directory would have
+# compiled against OpenSSL 4's headers and linked 3)
+_check_openssl() {
+  [[ $_openssl == 3 ]] || return 0
+  local engine="$srcdir/pyrovision/engine" needed
+  needed=$(readelf -d "$engine/work/build/vibepollo" | grep -Po '\(NEEDED\).*\[\Klib(ssl|crypto)\.so[^]]*' | sort | tr '\n' ' ')
+  if [[ $needed != 'libcrypto.so.3 libssl.so.3 ' ]]; then
+    echo "_openssl=3, but the engine's OpenSSL libraries are: ${needed:-none}" >&2
+    return 1
+  fi
+  if ! grep -Eq '^#\s*define\s+OPENSSL_VERSION_MAJOR\s+3\b' /usr/include/openssl/opensslv.h; then
+    local leaked
+    leaked=$(ninja -C "$engine/work/build" -t deps | grep -cE '^ *(/usr)?/include/openssl/' || true)
+    if [[ $leaked != 0 ]]; then
+      echo "_openssl=3, but $leaked dependencies of the build are the system's OpenSSL headers" \
+        "(/usr/include/openssl, not 3.x): ninja -C work/build -t deps lists them" >&2
+      return 1
+    fi
+  fi
+}
+
+_check_host() {
+  _part_host || return 0
+  # The Host binary carries its UI (Tauri embeds dist/ only in a release build; a dev
+  # build loads the dev server instead): the asset table names the Vite bundle
+  if ! grep -qa '/assets/index-' "$(_host_target)/release/pyrovision-host"; then
+    echo "pyrovision-host has no embedded UI: not a tauri release build" >&2
+    return 1
+  fi
+}
+
+# Licence files of the code linked into the binary, as third-party/<name>/<file>.
+# PyroWave, Granite and volk (MIT) are vendored in the Vibepollo tree and always there. The
+# statically linked FFmpeg is built from build-deps' sources without any software encoder (no
+# x264, x265 or SVT-AV1; engine/scripts/build-ffmpeg.sh), with nv-codec-headers' headers
+# (FFmpeg's licence covers what it links); fetch.sh checks those sources out. The release
+# workflow's licence check requires FFmpeg's; see docs/release.md.
+_install_third_party_licences() {
+  local dest=$1 entry name dir f
+  local -a entries=(
+    'pyrowave:work/vibepollo/third-party/pyrowave/pyrowave'
+    'granite:work/vibepollo/third-party/pyrowave/pyrowave/Granite'
+    'volk:work/vibepollo/third-party/pyrowave/pyrowave/Granite/third_party/volk'
+    'build-deps:work/vibepollo/third-party/build-deps'
+    'ffmpeg:work/vibepollo/third-party/build-deps/third-party/FFmpeg/FFmpeg'
+    'nlohmann-json:work/build/_deps/json-src'
+    'boost:work/build/_deps/boost-src'
+  )
+  for entry in "${entries[@]}"; do
+    name=${entry%%:*} dir=${entry#*:}
+    [[ -d $dir ]] || continue
+    for f in "$dir"/COPYING* "$dir"/LICENSE* "$dir"/PATENTS*; do
+      [[ -f $f ]] && install -Dm644 "$f" "$dest/$name/${f##*/}"
+    done
+  done
+  return 0
+}
+
+package() {
+  # One part only (_ci_part): nothing to package; engine.yml packages with --repackage
+  [[ $_ci_part == all ]] || return 0
+  cd "$srcdir/pyrovision/engine"
+  local stage="$srcdir/stage"
+  rm -rf "$stage"
+  DESTDIR="$stage" cmake --install work/build
+
+  # Only the engine: the binary under the product's name and its assets (shaders). No `vibepollo`
+  # or `sunshine` name for the binary: the process is pyrovision-engine (the kernel shows its
+  # first 15 characters, "pyrovision-engi"). No icons either: it has no window and no tray.
+  install -Dm755 "$stage/usr/bin/vibepollo" "$pkgdir/usr/bin/pyrovision-engine"
+  install -d "$pkgdir/usr/share"
+  cp -a "$stage/usr/share/pyrovision" "$pkgdir/usr/share/pyrovision"
+  # Vibepollo's package lifecycle (pacman hooks library, migrations) and its pre-login machine-host apps
+  rm -rf "$pkgdir/usr/share/pyrovision/arch-package-hooks" "$pkgdir/usr/share/pyrovision/installer-migrations" \
+    "$pkgdir/usr/share/pyrovision/prelogin"
+  # Input group + uaccess, and the uhid module; not Vibepollo's 70-vibepollo-uinput.rules, which
+  # hands the devices to its machine-host account
+  install -Dm644 packaging/arch/60-pyrovision.rules "$pkgdir/usr/lib/udev/rules.d/60-pyrovision.rules"
+  install -Dm644 packaging/arch/60-pyrovision.conf "$pkgdir/usr/lib/modules-load.d/60-pyrovision.conf"
+  # KDE Plasma 6.3 and older (Debian 13): KWin gives its screen capture protocol only to a program
+  # whose .desktop file asks for it in X-KDE-Wayland-Interfaces. The engine looks for the file
+  # under <PROJECT_FQDN>.kwin.desktop, the name cmake --install gives its own copy; without it the
+  # engine writes one into ~/.local/share/applications and the first capture may fail. Ours has
+  # the product's text; NoDisplay keeps it out of app menus
+  local kwin=io.github.Nonary.vibepollo.kwin.desktop
+  [[ -f $stage/usr/share/applications/$kwin ]] \
+    || { echo "error: the engine build installs no $kwin: did its name or SUNSHINE_ENABLE_KWIN change?" >&2; return 1; }
+  install -Dm644 packaging/arch/kwin-permission.desktop "$pkgdir/usr/share/applications/$kwin"
+  # The engine's licence and the app's stay apart: they aren't the same terms
+  local licences="$pkgdir/usr/share/licenses/pyrovision"
+  install -Dm644 work/vibepollo/LICENSE "$licences/engine/LICENSE"
+  install -Dm644 NOTICE "$licences/engine/NOTICE"
+  install -Dm644 work/vibepollo/NOTICE "$licences/engine/NOTICE.vibepollo"
+  _install_third_party_licences "$licences/engine/third-party"
+
+  install -Dm644 packaging/arch/pyrovision-engine.service "$pkgdir/usr/lib/systemd/user/pyrovision-engine.service"
+  install -Dm644 packaging/arch/engine.conf "$pkgdir/usr/share/pyrovision/engine.conf"
+  # The stay-awake script that config's session hooks run (session_connect_cmd /
+  # session_disconnect_cmd). Not in /usr/bin: nobody runs it by hand.
+  install -Dm755 packaging/arch/pyrovision-stream "$pkgdir/usr/share/pyrovision/pyrovision-stream"
+  # What an older config of the user's own may still run
+  install -d "$pkgdir/usr/share/pyrovision-engine"
+  ln -s ../pyrovision/pyrovision-stream "$pkgdir/usr/share/pyrovision-engine/pyrovision-stream"
+  # The auto-installer's setup, so a PC that got this package has what it needs to set it up
+  local f
+  for f in setup-installer.sh pyrovision-engine-install; do
+    install -Dm755 "packaging/installer/$f" "$pkgdir/usr/share/pyrovision/installer/$f"
+  done
+  for f in pyrovision-engine-install.path pyrovision-engine-install.service; do
+    install -Dm644 "packaging/installer/$f" "$pkgdir/usr/share/pyrovision/installer/$f"
+  done
+
+  [[ $_with_host == true ]] || return 0
+  cd "$srcdir/pyrovision"
+  install -Dm755 "$(_host_target)/release/pyrovision-host" "$pkgdir/usr/bin/pyrovision"
+  # What an older config, autostart entry or key binding still runs
+  ln -s pyrovision "$pkgdir/usr/bin/pyrovision-host"
+  install -Dm644 engine/packaging/arch/pyrovision.desktop "$pkgdir/usr/share/applications/pyrovision.desktop"
+  local icons=host/app/src-tauri/icons
+  install -Dm644 "$icons/32x32.png" "$pkgdir/usr/share/icons/hicolor/32x32/apps/pyrovision.png"
+  install -Dm644 "$icons/128x128.png" "$pkgdir/usr/share/icons/hicolor/128x128/apps/pyrovision.png"
+  install -Dm644 "$icons/128x128@2x.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/pyrovision.png"
+  install -Dm644 "$icons/icon.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/pyrovision.png"
+  install -Dm644 host/app/LICENSE "$licences/app/LICENSE"
+  install -Dm644 host/app/NOTICE "$licences/app/NOTICE"
+  # The crates' and npm packages' licence texts (scripts/host-notices.py, from the lock files)
+  install -Dm644 host/app/THIRD-PARTY-NOTICES "$licences/app/THIRD-PARTY-NOTICES"
+}

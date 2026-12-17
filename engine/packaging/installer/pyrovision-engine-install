@@ -1,0 +1,589 @@
+#!/usr/bin/python3 -I
+"""Install a dropped Pyrovision package as root, after checking it is only what it claims.
+
+Run by pyrovision-engine-install.service (root) when a pyrovision package appears in the
+inbox (pyrovision-engine-install.path). The inbox belongs to the user, so everything in it
+is untrusted: each package is copied into a root-only directory first and only that copy is
+checked and installed.
+
+Pyrovision is one package (engine/packaging/arch/PKGBUILD): the engine binary, its user unit,
+udev rules and assets, and the desktop app with its entry and icons. It takes over from the
+two packages it used to be, pyrovision-engine and pyrovision-host.
+
+A package is installed only when all of these hold:
+  - its file name is pyrovision-<version>-x86_64.pkg.tar.zst and its .PKGINFO names the same
+    package and the same version, in pacman's format, for x86_64, newer than the one installed
+    and than the two packages it replaces, whose dependencies are already installed (nothing
+    else gets pulled in);
+  - every entry is on the path allowlist, owned by root, a regular file, directory or one of
+    its known symlinks, with no setuid/setgid/sticky bits, nothing group- or world-writable and no
+    extended attributes (no file capabilities);
+  - libarchive, which is what pacman unpacks with, lists exactly the entries that were checked
+    here: this reads the archive with Python's tarfile, which ends quietly at a bad header;
+  - the files that act as root are byte-identical to the approved ones (pinned): the
+    install scriptlet, udev rules and modules-load file, and the setup script and units the
+    owner is told to run with sudo. The package's copy of this checker must be this file, byte
+    for byte: a new checker comes only through the owner's own sudo (pacman -U or the setup);
+  - no installed package that isn't ours is in its way, either way round. pacman runs with
+    --ask=4, which answers yes to removing a conflicting package: that is how the two old
+    packages go, since -U ignores `replaces`. It would remove anything else in a conflict just
+    the same, so this looks first (foreign_conflicts) and refuses.
+Anything else is rejected and nothing is installed. Changing an allowlist or a pin
+means editing this root-owned file, which needs sudo, so the user approves it.
+
+The result of the last run is in /var/lib/pyrovision-installer/status.json: "time",
+"result" (the worst of the run: rejected > failed > installed) and "results", one entry
+per file with "file", "package", "result" and "version"/"reason"/"pacman".
+"""
+
+import datetime
+import fnmatch
+import hashlib
+import json
+import os
+import posixpath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+
+BASE = "/var/lib/pyrovision-installer"
+INBOX = BASE + "/inbox"
+WORK = BASE + "/work"
+STATUS = BASE + "/status.json"
+
+SUFFIX = "-x86_64.pkg.tar.zst"
+MAX_PACKAGE_BYTES = 200 * 1024 * 1024
+MAX_UNPACKED_BYTES = 1024 * 1024 * 1024
+MAX_MEMBERS = 5000
+
+METADATA = {".PKGINFO", ".BUILDINFO", ".MTREE", ".INSTALL"}
+
+PKGINFO_KEYS = {
+    "pkgname", "pkgbase", "xdata", "pkgver", "pkgdesc", "url", "builddate", "packager",
+    "size", "arch", "license", "conflict", "provides", "depend", "optdepend",
+    "makedepend", "checkdepend", "replaces",
+}
+
+# What this package may replace, and all it may ever make pacman remove
+OWN_PACKAGES = {"pyrovision", "pyrovision-engine", "pyrovision-host"}
+
+# This file, as it was when it started: the package's copy of it must be the same
+with open(__file__, "rb") as _self:
+    OWN_BYTES = _self.read()
+SELF_COPY = "usr/share/pyrovision/installer/pyrovision-engine-install"
+
+BSDTAR = "/usr/bin/bsdtar"  # libarchive's, which pacman itself depends on
+# [epoch:]pkgver-pkgrel, starting with a digit: pacman's own format and nothing that a program
+# reading it as an argument could take for an option
+PACKAGE_VERSION = re.compile(r"(?:[0-9]+:)?[0-9][0-9A-Za-z._+]*-[0-9]+(?:\.[0-9]+)?")
+# A dependency: a package name, then perhaps a version comparison
+DEPENDENCY = re.compile(r"[a-z0-9@_+][a-z0-9@._+-]*(?:(?:<=|>=|<|>|=)[0-9A-Za-z._:+~-]+)?")
+
+
+class Spec:
+    """What one package may contain.
+
+    files:     regular files (fnmatch patterns; "*" also matches "/")
+    links:     the only symlinks allowed, with their exact targets
+    dir_trees: directories inside these trees may be created
+    pinned:    sha256 of the files that run or act as root; a package must carry each
+               of them, byte-identical. ".INSTALL" is allowed only when it is pinned.
+               Update a pin (with sudo) after reading the changed file:
+               `bsdtar -xOf <package> <path> | sha256sum`.
+    conflicts, provides, replaces: the only values allowed in .PKGINFO
+    """
+
+    def __init__(self, name, files, links, dir_trees, pinned, conflicts, provides, replaces):
+        self.name = name
+        self.files = files
+        self.links = links
+        self.dir_trees = dir_trees
+        self.pinned = pinned
+        self.conflicts = conflicts
+        self.provides = provides
+        self.replaces = replaces
+        self.dirs = set()
+        for p in files + list(links) + [t + "/x" for t in dir_trees]:
+            self.dirs |= _parents(p.split("*")[0])
+        self.dirs.discard("")
+
+    def dir_allowed(self, name):
+        if name in self.dirs:
+            return True
+        return any(name == t or name.startswith(t + "/") for t in self.dir_trees)
+
+    def file_allowed(self, name):
+        return any(fnmatch.fnmatchcase(name, p) for p in self.files)
+
+
+def _parents(path):
+    parts = path.split("/")
+    return {"/".join(parts[:i]) for i in range(1, len(parts))}
+
+
+PACKAGE = Spec(
+    name="pyrovision",
+    files=[
+        "usr/bin/pyrovision",
+        "usr/bin/pyrovision-engine",
+        "usr/lib/systemd/user/pyrovision-engine.service",
+        "usr/lib/udev/rules.d/60-pyrovision.rules",
+        "usr/lib/modules-load.d/60-pyrovision.conf",
+        "usr/share/applications/pyrovision.desktop",
+        # KWin's screen capture permission for the engine (KDE Plasma 6.3 and older)
+        "usr/share/applications/io.github.Nonary.vibepollo.kwin.desktop",
+        "usr/share/icons/hicolor/*/apps/pyrovision.png",
+        "usr/share/pyrovision/*",
+        "usr/share/licenses/pyrovision/*",
+    ],
+    links={
+        "usr/bin/pyrovision-host": "pyrovision",
+        # What a config of the user's own, not one the engine's move recognised, may still run
+        "usr/share/pyrovision-engine/pyrovision-stream": "../pyrovision/pyrovision-stream",
+    },
+    dir_trees=[
+        "usr/share/pyrovision",
+        "usr/share/licenses/pyrovision",
+        "usr/share/icons/hicolor",
+    ],
+    pinned={
+        ".INSTALL": "8a9df0451a7829d8c4b7ab47bc21860868d352c3f7ed49205d6292600d55677c",
+        "usr/lib/udev/rules.d/60-pyrovision.rules": "45df29e71c4cdafe44a005824861969feb55dfe8a8a74fca7b0ad7742fba0196",
+        "usr/lib/modules-load.d/60-pyrovision.conf": "60108ef960dd41f2b77fced58dd2b4d4765a76d5e814d635107542af03a9057e",
+        # What Host and docs tell the owner to run with sudo
+        "usr/share/pyrovision/installer/setup-installer.sh": "35aff13f05b150674b0d04ab373ea7f68a11d5993edc098c2fffaf6f23b3fbb0",
+        "usr/share/pyrovision/installer/pyrovision-engine-install.path": "90e85e1968baaa252e7085c177a0caef998d8edb29e13c331e985902c8cc0b1b",
+        "usr/share/pyrovision/installer/pyrovision-engine-install.service": "f456fb6a85bd1301623aa9436599470aa47e938e71d542e8a6221783b3289893",
+    },
+    conflicts={"pyrovision-engine", "pyrovision-host", "sunshine", "vibepollo"},
+    provides=set(),
+    replaces={"pyrovision-engine", "pyrovision-host"},
+)
+
+SPECS = {PACKAGE.name: PACKAGE}
+
+
+class Rejected(Exception):
+    pass
+
+
+def spec_for_filename(name):
+    """The spec of <pkgname>-<version>-x86_64.pkg.tar.zst, or raises Rejected."""
+    if "/" in name or not name.endswith(SUFFIX):
+        raise Rejected("file name is not <package>-<version>" + SUFFIX)
+    if "-debug-" in name:
+        raise Rejected("debug packages are not installed automatically")
+    for spec in SPECS.values():
+        rest = name[len(spec.name) + 1:]
+        if name.startswith(spec.name + "-") and rest[:1].isdigit():
+            if not PACKAGE_VERSION.fullmatch(rest[:-len(SUFFIX)]):
+                raise Rejected(f"file name has no package version: {name}")
+            return spec
+    raise Rejected("not a Pyrovision package: the name must start with one of "
+                   + ", ".join(f"{n}-<version>" for n in SPECS))
+
+
+def parse_pkginfo(text):
+    info = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition(" = ")
+        if not sep:
+            raise Rejected(f".PKGINFO line not understood: {line!r}")
+        info.setdefault(key, []).append(value)
+    return info
+
+
+def libarchive_listing(path):
+    """What libarchive sees in the package, one line per entry: `bsdtar -tv`'s."""
+    try:
+        r = subprocess.run([BSDTAR, "-tvf", path], capture_output=True, text=True, errors="replace",
+                           env={"LC_ALL": "C", "PATH": "/usr/bin"})
+    except OSError as e:
+        raise Rejected(f"can't list the package with {BSDTAR}, so it can't be checked: {e}") from None
+    if r.returncode != 0 or r.stderr.strip():
+        raise Rejected(f"{BSDTAR} couldn't read the package: {r.stderr.strip()[:300]} (exit {r.returncode})")
+    return r.stdout.splitlines()
+
+
+LISTING_LINE = re.compile(r"([-dlbcpsh?])([-rwxsStT]{9})\S*\s+\d+\s+(\S+)\s+(\S+)\s+(\d+)\s+\S+\s+\S+\s+\S+\s(.+)")
+
+
+def _mode_of(permissions):
+    mode = 0
+    for i, c in enumerate(permissions):
+        if c in "rwxst":
+            mode |= 1 << (8 - i)
+    if permissions[2] in "sS":
+        mode |= 0o4000
+    if permissions[5] in "sS":
+        mode |= 0o2000
+    if permissions[8] in "tT":
+        mode |= 0o1000
+    return mode
+
+
+def compare_with_listing(checked, listing):
+    """Raises Rejected unless libarchive's listing is exactly the entries checked, in order."""
+    if len(checked) != len(listing):
+        raise Rejected(f"tarfile saw {len(checked)} entries and libarchive {len(listing)}: not installing what "
+                       "wasn't checked")
+    for entry, line in zip(checked, listing):
+        m = LISTING_LINE.fullmatch(line)
+        if not m:
+            raise Rejected(f"libarchive's listing not understood: {line!r}")
+        kind, permissions, owner, group, size, shown = m.groups()
+        link = None
+        if kind == "l":
+            shown, _, link = shown.partition(" -> ")
+        name = shown[2:] if shown.startswith("./") else shown
+        name = name.rstrip("/")
+        seen = (name, kind, _mode_of(permissions), link, int(size) if kind == "-" else None)
+        if seen != entry:
+            raise Rejected(f"tarfile and libarchive disagree about an entry: checked {entry}, listed {seen}")
+        if owner not in ("0", "root") or group not in ("0", "root"):
+            raise Rejected(f"{name}: not owned by root in libarchive's listing ({owner}/{group})")
+
+
+def check_package(path, spec):
+    """Returns the parsed .PKGINFO, or raises Rejected with the reason."""
+    found_pins = {}
+    checked = []
+    found_self = False
+    pkginfo = None
+    total = 0
+    seen = set()
+    try:
+        with tarfile.open(path, "r:zst") as tar:
+            for count, m in enumerate(tar, 1):
+                if count > MAX_MEMBERS:
+                    raise Rejected("too many entries")
+                name = m.name
+                if name.startswith("./"):
+                    name = name[2:]
+                name = name.rstrip("/")
+                if (not name or name.startswith("/") or posixpath.normpath(name) != name
+                        or ".." in name.split("/")):
+                    raise Rejected(f"bad path {m.name!r}")
+                # A name may appear only once. This loop checks the last copy of a member while
+                # pacman takes the first .INSTALL and .PKGINFO it finds, so a repeated name could
+                # pair an approved copy with a different one that pacman runs as root.
+                if name in seen:
+                    raise Rejected(f"{name}: appears more than once")
+                seen.add(name)
+                if m.uid != 0 or m.gid != 0:
+                    raise Rejected(f"{name}: not owned by root")
+                if m.mode & 0o7000:
+                    raise Rejected(f"{name}: setuid, setgid or sticky bit")
+                if m.pax_headers and any(k.startswith("SCHILY.xattr") or "xattr" in k.lower()
+                                         for k in m.pax_headers):
+                    raise Rejected(f"{name}: extended attributes (file capabilities?)")
+                total += max(m.size, 0)
+                if total > MAX_UNPACKED_BYTES:
+                    raise Rejected("unpacked size too large")
+
+                if m.issym():
+                    checked.append((name, "l", m.mode & 0o7777, m.linkname, None))
+                elif m.isdir():
+                    checked.append((name, "d", m.mode & 0o7777, None, None))
+                elif m.isfile():
+                    checked.append((name, "-", m.mode & 0o7777, None, m.size))
+                else:
+                    checked.append((name, "?", m.mode & 0o7777, None, None))
+                # A symlink's own mode means nothing
+                if not m.issym() and m.mode & 0o022:
+                    raise Rejected(f"{name}: group- or world-writable")
+
+                if m.isdir():
+                    if name not in METADATA and not spec.dir_allowed(name):
+                        raise Rejected(f"directory not allowed: {name}")
+                    continue
+                if m.issym():
+                    if spec.links.get(name) != m.linkname:
+                        raise Rejected(f"symlink not allowed: {name} -> {m.linkname}")
+                    continue
+                if not m.isfile():
+                    raise Rejected(f"{name}: not a regular file, directory or known symlink")
+                if name == ".INSTALL" and ".INSTALL" not in spec.pinned:
+                    raise Rejected(f"{spec.name} may not have an install scriptlet (.INSTALL)")
+                if name not in METADATA and not spec.file_allowed(name):
+                    raise Rejected(f"file not allowed: {name}")
+
+                if name == SELF_COPY:
+                    if tar.extractfile(m).read() != OWN_BYTES:
+                        raise Rejected(f"{name}: this package brings a new auto-installer, which only you can "
+                                       "approve: install this package with sudo pacman -U <file>, then run "
+                                       "sudo /usr/share/pyrovision/installer/setup-installer.sh")
+                    found_self = True
+                if name in spec.pinned or name == ".PKGINFO":
+                    data = tar.extractfile(m).read()
+                    if name == ".PKGINFO":
+                        pkginfo = parse_pkginfo(data.decode("utf-8"))
+                    else:
+                        found_pins[name] = hashlib.sha256(data).hexdigest()
+    except Rejected:
+        raise
+    except (tarfile.TarError, OSError, EOFError, UnicodeDecodeError, ValueError) as e:
+        raise Rejected(f"not a readable package: {e}") from None
+
+    if pkginfo is None:
+        raise Rejected("no .PKGINFO")
+    if not found_self:
+        raise Rejected(f"{SELF_COPY} missing (expected this checker's own copy)")
+    compare_with_listing(checked, libarchive_listing(path))
+    for name, digest in spec.pinned.items():
+        if name not in found_pins:
+            raise Rejected(f"{name} missing (expected the approved file)")
+        if found_pins[name] != digest:
+            raise Rejected(f"{name} differs from the approved one (sha256 {found_pins[name]})")
+
+    unknown = set(pkginfo) - PKGINFO_KEYS
+    if unknown:
+        raise Rejected(f".PKGINFO has fields that are not allowed: {sorted(unknown)}")
+    if pkginfo.get("pkgname") != [spec.name]:
+        raise Rejected(f"package name is {pkginfo.get('pkgname')}, not {spec.name} (as its file name says)")
+    if pkginfo.get("arch") != ["x86_64"]:
+        raise Rejected(f"arch is {pkginfo.get('arch')}")
+    if len(pkginfo.get("pkgver", [])) != 1:
+        raise Rejected("no single pkgver")
+    version = pkginfo["pkgver"][0]
+    if not PACKAGE_VERSION.fullmatch(version):
+        raise Rejected(f"pkgver isn't a package version: {version!r}")
+    in_name = os.path.basename(path)[len(spec.name) + 1:-len(SUFFIX)]
+    if version != in_name:
+        raise Rejected(f"the file name says version {in_name!r} and .PKGINFO {version!r}")
+    for dep in pkginfo.get("depend", []):
+        if not DEPENDENCY.fullmatch(dep):
+            raise Rejected(f"dependency isn't one: {dep!r}")
+    if not set(pkginfo.get("conflict", [])) <= spec.conflicts:
+        raise Rejected(f"conflicts not allowed: {pkginfo.get('conflict')}")
+    if not set(pkginfo.get("provides", [])) <= spec.provides:
+        raise Rejected(f"provides not allowed: {pkginfo.get('provides')}")
+    if not set(pkginfo.get("replaces", [])) <= spec.replaces:
+        raise Rejected(f"replaces not allowed: {pkginfo.get('replaces')}")
+    return pkginfo
+
+
+def _bare_name(dep):
+    """sunshine>=1.0 -> sunshine"""
+    for op in ("<", ">", "="):
+        dep = dep.split(op, 1)[0]
+    return dep.strip()
+
+
+def _desc_lists(text):
+    """A local database entry's %SECTION% -> its lines."""
+    sections = {}
+    current = None
+    for line in text.splitlines():
+        if line.startswith("%") and line.endswith("%") and len(line) > 2:
+            current = sections.setdefault(line[1:-1], [])
+        elif line and current is not None:
+            current.append(line)
+    return sections
+
+
+def foreign_conflicts(pkginfo):
+    """Installed packages that aren't ours and that --ask=4 would remove.
+
+    Both ways round: one whose name or `provides` matches a `conflict` of ours, and one whose own
+    `conflict` names us (pacman -Q can't see that one). Reads pacman's local database, so it sees
+    every conflict at once: pacman stops at the first. No database is an answer of its own: with
+    nothing to read this can't say nothing is in the way.
+    """
+    conf = subprocess.run(["/usr/bin/pacman-conf", "DBPath"], capture_output=True, text=True)
+    db = conf.stdout.strip()
+    if conf.returncode != 0 or not db:
+        raise Rejected(f"can't tell where pacman's database is: {conf.stderr.strip()[:200]}")
+    local_db = os.path.join(db, "local")
+    ours = set(pkginfo.get("conflict", []))
+    me = set(pkginfo["pkgname"]) | {_bare_name(p) for p in pkginfo.get("provides", [])}
+    found = set()
+    try:
+        entries = os.listdir(local_db)
+    except OSError as e:
+        raise Rejected(f"can't read pacman's database: {e}") from None
+    seen_any = False
+    for entry in entries:
+        try:
+            with open(os.path.join(local_db, entry, "desc"), encoding="utf-8", errors="replace") as f:
+                desc = _desc_lists(f.read())
+        except OSError:
+            continue  # ALPM_DB_VERSION and the like
+        name = (desc.get("NAME") or [None])[0]
+        if not name:
+            continue
+        seen_any = True
+        if name in OWN_PACKAGES:
+            continue
+        names = {name} | {_bare_name(p) for p in desc.get("PROVIDES", [])}
+        if names & ours or {_bare_name(c) for c in desc.get("CONFLICTS", [])} & me:
+            found.add(name)
+    if not seen_any:
+        raise Rejected(f"pacman's database at {local_db} is empty: can't tell what's installed")
+    return sorted(found)
+
+
+def check_system(pkginfo):
+    """Newer than the installed version, and nothing else would be installed."""
+    new = pkginfo["pkgver"][0]
+    for installed in sorted(OWN_PACKAGES):
+        q = subprocess.run(["/usr/bin/pacman", "-Q", installed], capture_output=True, text=True)
+        if q.returncode != 0:
+            continue
+        # -Q also answers for a package that provides the name: only ours count here, and
+        # foreign_conflicts deals with the others
+        answer, old = q.stdout.split()[:2]
+        if answer != installed:
+            continue
+        v = subprocess.run(["/usr/bin/vercmp", new, old], capture_output=True, text=True, check=True)
+        if int(v.stdout.strip()) <= 0:
+            raise Rejected(f"{new} is not newer than the installed {installed} {old}")
+    foreign = foreign_conflicts(pkginfo)
+    if foreign:
+        raise Rejected(f"would have to remove packages that aren't Pyrovision's: {foreign}")
+    deps = pkginfo.get("depend", [])
+    if deps:
+        t = subprocess.run(["/usr/bin/pacman", "-T", "--", *deps], capture_output=True, text=True)
+        missing = t.stdout.split()
+        # 127 is pacman's "some are missing"; anything else means it didn't answer
+        if t.returncode not in (0, 127):
+            raise Rejected(f"pacman couldn't check the dependencies (exit {t.returncode}): {t.stderr.strip()[:200]}")
+        if t.returncode == 127 and not missing:
+            raise Rejected("pacman says dependencies are missing and names none")
+        if missing:
+            raise Rejected(f"dependencies not installed (install them yourself): {missing}")
+    return new
+
+
+def take_from_inbox(name):
+    """Copies an inbox file into the root-only work dir and removes it from the inbox."""
+    inbox_fd = os.open(INBOX, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=inbox_fd)
+        except OSError as e:
+            raise Rejected(f"can't open: {e}") from None
+        try:
+            st = os.fstat(src)
+            if not stat.S_ISREG(st.st_mode):
+                raise Rejected("not a regular file")
+            if st.st_size > MAX_PACKAGE_BYTES:
+                raise Rejected("package too large")
+            dst_path = os.path.join(WORK, name)
+            dst = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            copied = 0
+            try:
+                with os.fdopen(dst, "wb") as out:
+                    while chunk := os.read(src, 1 << 20):
+                        copied += len(chunk)
+                        if copied > MAX_PACKAGE_BYTES:
+                            raise Rejected("package too large")
+                        out.write(chunk)
+            except BaseException:
+                os.unlink(dst_path)  # nothing half-copied stays in the root-only folder
+                raise
+            return dst_path
+        finally:
+            os.close(src)
+    finally:
+        remove_from_inbox(name, inbox_fd)
+        os.close(inbox_fd)
+
+
+def remove_from_inbox(name, inbox_fd):
+    """Removes an inbox entry, a directory too, or the path unit would start this again and again
+    until systemd stops it. Through the inbox's fd, and a directory's contents by theirs: nothing in
+    it is followed out of the inbox."""
+    try:
+        os.unlink(name, dir_fd=inbox_fd)
+    except IsADirectoryError:
+        try:
+            shutil.rmtree(name, dir_fd=inbox_fd)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def discard_from_inbox(name):
+    inbox_fd = os.open(INBOX, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        remove_from_inbox(name, inbox_fd)
+    finally:
+        os.close(inbox_fd)
+
+
+def write_status(status):
+    tmp = STATUS + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(status, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATUS)
+
+
+def process(name):
+    """Check and install one inbox file; returns its result entry."""
+    status = {"file": name}
+    copy = None
+    try:
+        try:
+            spec = spec_for_filename(name)
+        except Rejected:
+            # Don't leave a file that can never be installed in the inbox
+            discard_from_inbox(name)
+            raise
+        status["package"] = spec.name
+        copy = take_from_inbox(name)
+        pkginfo = check_package(copy, spec)
+        version = check_system(pkginfo)
+        status["version"] = version
+        r = subprocess.run(["/usr/bin/pacman", "-U", "--noconfirm", "--ask=4", copy],
+                           capture_output=True, text=True, env={"LC_ALL": "C", "PATH": "/usr/bin"})
+        status["pacman"] = (r.stdout + r.stderr)[-4000:]
+        status["result"] = "installed" if r.returncode == 0 else "failed"
+    except Rejected as e:
+        status["result"] = "rejected"
+        status["reason"] = str(e)
+    except Exception as e:  # the user waits on status.json, whatever went wrong here
+        status["result"] = "failed"
+        status["reason"] = f"the installer's own check failed: {e}"
+    finally:
+        if copy:
+            try:
+                os.unlink(copy)
+            except OSError:
+                pass
+    print(json.dumps(status), flush=True)
+    return status
+
+
+SEVERITY = {"installed": 0, "failed": 1, "rejected": 2}
+
+
+def main():
+    if os.geteuid() != 0:
+        print("must run as root (from pyrovision-engine-install.service)", file=sys.stderr)
+        return 2
+    os.makedirs(WORK, mode=0o700, exist_ok=True)
+    names = sorted(n for n in os.listdir(INBOX) if not n.startswith("."))
+    if not names:
+        return 0
+    results = [process(name) for name in names]
+    worst = max((r["result"] for r in results), key=lambda r: SEVERITY[r])
+    write_status({
+        "time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "result": worst,
+        "results": results,
+    })
+    return 0 if worst == "installed" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,163 @@
+#!/bin/bash
+# Pyrovision: stay awake while streaming. Installed as /usr/share/pyrovision/pyrovision-stream;
+# the default config runs it as the engine's session_connect_cmd (first client connects) and
+# session_disconnect_cmd (last client leaves).
+#   start: wake the monitors and keep the desktop from idling/locking during the stream
+#   stop:  give idle control back (Omarchy: unless the user had Stay Awake on already)
+# GNOME and KDE: a D-Bus inhibit lasts only as long as its caller, so `start` runs
+# `pyrovision stay-awake` as the user unit pyrovision-stay-awake, bound to the engine's unit (it
+# stops with the engine, also on a crash); `stop` stops it. Other desktops take the Omarchy and
+# Hyprland path below.
+set -u
+
+holder=pyrovision-stay-awake.service
+
+# hyprland, gnome, kde or other, as the Host's desktop.rs reads it. The engine runs this with the
+# user manager's environment; when the session put neither variable there, ask the session bus
+# who owns GNOME's or KDE's session name.
+desktop() {
+  [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && { echo hyprland; return; }
+  [[ -n ${SWAYSOCK:-} || -n ${GAMESCOPE_WAYLAND_DISPLAY:-} ]] && { echo other; return; }
+  local d
+  IFS=: read -ra d <<< "${XDG_CURRENT_DESKTOP:-}"
+  local n
+  for n in "${d[@]}"; do
+    n=${n,,}
+    n=${n// /}
+    case $n in
+      hyprland) echo hyprland; return ;;
+      sway) echo other; return ;;
+      kde) echo kde; return ;;
+      gnome) echo gnome; return ;;
+    esac
+  done
+  if [[ -z ${XDG_CURRENT_DESKTOP:-} ]]; then
+    if has_owner org.gnome.SessionManager; then echo gnome; return; fi
+    if has_owner org.kde.Solid.PowerManagement; then echo kde; return; fi
+  fi
+  echo other
+}
+
+has_owner() {
+  [[ $(timeout 5 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus \
+    org.freedesktop.DBus NameHasOwner s "$1" 2>/dev/null) == 'b true' ]]
+}
+
+# The engine's unit (pyrovision-engine.service or a test instance's), from this process's
+# cgroup. Outside a user service (engine started from a terminal, hook run by hand) it is the
+# packaged unit while that runs, else none: BindsTo= implies Requires=, so binding to a stopped
+# engine unit would start a second engine. Tests set PYROVISION_STREAM_CGROUP_FILE in place of
+# /proc/self/cgroup.
+engine_unit() {
+  local line unit=
+  while IFS= read -r line; do
+    [[ $line == 0::* ]] || continue
+    unit=${line##*/}
+    [[ $line == */user@*.service/* && $unit == *.service && $unit != user@* && $unit != "$holder" ]] || unit=
+  done < "${PYROVISION_STREAM_CGROUP_FILE:-/proc/self/cgroup}"
+  if [[ -z $unit ]] && systemctl --user is-active --quiet pyrovision-engine.service; then
+    unit=pyrovision-engine.service
+  fi
+  printf '%s\n' "$unit"
+}
+
+# No engine unit: the holder is unbound and lasts until `stop` or the session's end
+run_holder() {
+  local bind=()
+  [[ -n $1 ]] && bind=(-p BindsTo="$1" -p After="$1")
+  systemd-run --user --quiet --collect --unit="$holder" \
+    "${bind[@]}" \
+    -- "$2" stay-awake --desktop "$3"
+}
+
+# GNOME and KDE: the holder unit
+session_hold() {
+  local d=$1 host engine
+  if systemctl --user is-active --quiet "$holder"; then
+    # A second client, or a stop that never came
+    return 0
+  fi
+  if ! host=$(command -v pyrovision); then
+    echo "pyrovision-stream: the Pyrovision Host is not installed; nothing keeps this $d session awake" >&2
+    return 0
+  fi
+  engine=$(engine_unit)
+  if ! run_holder "$engine" "$host" "$d"; then
+    # Two starts at once: the other one won
+    systemctl --user is-active --quiet "$holder" && return 0
+    # The last stream's holder is still stopping: let it finish, then try once more
+    systemctl --user stop "$holder" 2>/dev/null
+    if ! run_holder "$engine" "$host" "$d"; then
+      echo "pyrovision-stream: could not start $holder" >&2
+      return 1
+    fi
+  fi
+  # As below: a moment for the outputs to light before capture starts
+  sleep 1
+}
+
+session_release() {
+  if systemctl --user is-active --quiet "$holder"; then
+    systemctl --user stop "$holder"
+  fi
+  return 0
+}
+
+if [[ ${1:-} == start || ${1:-} == stop ]]; then
+  d=$(desktop)
+  # Release on any desktop but Hyprland (no holder there): the session bus lookup can time out
+  # at stop although it answered at start
+  if [[ $1 == stop && $d != hyprland ]]; then
+    session_release
+  fi
+  case $d in
+    gnome | kde)
+      if [[ $1 == start ]]; then session_hold "$d"; fi
+      exit
+      ;;
+    other)
+      if ! command -v omarchy >/dev/null && ! command -v hyprctl >/dev/null; then
+        echo "pyrovision-stream: no stay-awake for this desktop (XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-unset})" >&2
+        exit 0
+      fi
+      ;;
+  esac
+fi
+
+# Who turned stay-awake on; the Host (host/app/core/src/platform/linux.rs) uses the same file.
+# XDG_STATE_HOME counts only when absolute (the XDG spec)
+state=${XDG_STATE_HOME:-}
+[[ $state == /* ]] || state=$HOME/.local/state
+marker="$state/pyrovision/set-stay-awake"
+# Before 2026-10-26 this script kept the file here whatever XDG_STATE_HOME said; a stream
+# started before the update may have left it
+old_marker="$HOME/.local/state/pyrovision/set-stay-awake"
+
+case "${1:-}" in
+  start)
+    omarchy system wake >/dev/null 2>&1 || hyprctl dispatch 'hl.dsp.dpms({ action = "enable" })' >/dev/null
+    if [[ $(omarchy toggle idle status) != *'"enabled":true'* ]]; then
+      mkdir -p "${marker%/*}"
+      touch "$marker"
+      omarchy toggle idle stay-awake >/dev/null
+    fi
+    # Give the compositor a moment to light the outputs before capture starts
+    sleep 1
+    ;;
+  stop)
+    ours=
+    for m in "$marker" "$old_marker"; do
+      if [[ -f $m ]]; then
+        rm -f "$m"
+        ours=1
+      fi
+    done
+    if [[ -n $ours ]]; then
+      omarchy toggle idle allow-idle >/dev/null
+    fi
+    ;;
+  *)
+    echo "Usage: pyrovision-stream start|stop" >&2
+    exit 1
+    ;;
+esac

@@ -1,0 +1,1527 @@
+From 1a7af772131eb1bf4e636b3b90413842ed263a9a Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 03:39:01 +0000
+Subject: [PATCH 171/172] stream: the burst guard and the pace latch (not wired
+ yet)
+
+N6, part 2. A pure header, src/pyrovision_burst_latch.h. Nothing calls it yet (0174 feeds it, 0175
+paces a latched session through 0152's controller).
+
+A client that announces no link gets its H.264/HEVC/AV1 frames unpaced, and FFmpeg VA-API's
+keyframes stay about 1 MB whatever the bitrate, so behind a slower hop a keyframe loses its tail and
+the stream falls into a keyframe loop (16 of 27 unpaced loopback runs behind 100 Mbit/s with a
+256 KiB queue at 40 Mbps; 22 of 22 paced runs clean). A lower bitrate doesn't shrink those
+keyframes; a pace does.
+
+- Guard: a large frame (0152's rule) and the frames sent while it drains (max(100 ms, 3 frames, its
+  wire bits over the rate), at most 500 ms) are no evidence for a bitrate cut. Unasked large frames
+  (scene cuts) are steady load: when their windows cover more than half of the last 2 s the guard
+  yields for them; keyframes the client asked for always guard.
+- Evidence windows and triggers after Rubylight's rust/core/src/keyframe_loss.rs
+  (https://github.com/RamazanKara/Rubylight, by RamazanKara, the original author of Rubylight,
+  formerly Butterpollo; GPL-3.0-only): a keyframe reported incomplete latches in or out of any
+  window; three frames lost within 2 s (reported or refused, a refused frame's report not counted
+  again); a refused keyframe; a repeated request after a keyframe went out, from a client without
+  reports. Host-change windows (1 s after a keyframe the host made itself or one nobody asked for
+  and no loss explains, 0.5 s after the stream's first) hold back requests and ordinary-frame
+  reports; a recovery keyframe after a loss on send opens none; a request 15 frames after the
+  keyframe that answered the previous one, within 500 ms, is the decoder's queue, not the network.
+- States, the owner's rule of 2026-11-10 in place of Rubylight's startup/send/sustained kinds: the
+  first trigger latches provisional (every frame paced) whatever it is and whenever it comes; more
+  loss meanwhile restarts its clock; after 10 s and 120 frames clean it lifts: ordinary frames
+  unpaced again, keyframes and other large frames paced for the session; any trigger after the lift
+  (a lost or refused keyframe, three frames lost or refused within 2 s, a repeated request; on a
+  frame sent after it) sustains it: every frame paced for the rest of the session. Nothing is
+  remembered across sessions (Rubylight's 24 h memory is not taken).
+- network_loss(): the classification of a reported frame (not refused, a keyframe, or outside a
+  host-change window), the same with the latch off, for the rate controller.
+- A repeated request is a trigger about the newest keyframe (the one asked for again, as
+  keyframe_loss.rs), so one about a keyframe sent before the lift sustains nothing, and one about a
+  keyframe sent before the latch doesn't restart the provisional clock.
+- Refusals aren't stale reports: no frame-age fence (one reported before its frame's sent() was
+  dropped); the frame-age fence counts in frames, so a long period can't overflow it.
+- Back-to-back large frames (0041 serves three keyframes at once) stack their guard windows from the
+  queue's end, at most guard_max past the last send.
+- unanswerable(): a request an intra-only codec can't answer leaves nothing pending.
+- Decision D-3, pending with the owner: by default the lift's 120 frames are counted from the
+  latch (Rubylight's rule); the alternative, behind count_lift_frames_from_loss(), counts them from
+  the last loss. The two differ
+  only under 12 frames a second (the engine sends at least minimum_fps_target, 20 by default; 10
+  with it at 0 on a 30 fps client), which 0172's 60 fps model never reaches.
+
+Modified by Pyrovision, November 2026 (the states, no memory, the guard).
+
+Tests: test_component_pyrovision_burst_latch, 47 of 47, also clean under ASan/UBSan: the
+triggers, windows and the decoder's re-ask after keyframe_loss.rs's tests, re-derived for the four
+states; the lift needing both 10 s and 120 frames; every kind of trigger after the lift sustaining
+(three ordinary frames in 2 s among them) and none on a frame sent before it; a new session's
+latch starting unpaced; stale, future and wrapped frame numbers; the guard's window, drain, IDR
+storm and masking bound; and review A1's: a repeat about a keyframe sent before the lift or the
+latch, D-3's option, a refusal before its sent(), a long period with future frames, keyframes
+past the ring, a request just before the host's keyframe, two requests with no keyframe between,
+two refused frames and one reported, the decoder queue's boundary at 15 frames, the windows' exact
+ends, a keyframe lost with an unknown period, unanswerable(), and stacked guard windows. Both
+tests of the repeat about a keyframe sent before the lift or the latch fail without that fix
+(review A2's L4: the provisional-clock one now sends a frame after the latch first).
+
+---
+ src/pyrovision_burst_latch.h               | 542 +++++++++++++
+ tests/CMakeLists.txt                       |   2 +
+ tests/unit/test_pyrovision_burst_latch.cpp | 883 +++++++++++++++++++++
+ 3 files changed, 1427 insertions(+)
+ create mode 100644 src/pyrovision_burst_latch.h
+ create mode 100644 tests/unit/test_pyrovision_burst_latch.cpp
+
+diff --git a/src/pyrovision_burst_latch.h b/src/pyrovision_burst_latch.h
+new file mode 100644
+index 0000000..a7abbfe
+--- /dev/null
++++ b/src/pyrovision_burst_latch.h
+@@ -0,0 +1,542 @@
++/**
++ * @file src/pyrovision_burst_latch.h
++ * @brief Pyrovision (N6): burst loss on a client that announces no link. The guard keeps a
++ *        burst's loss out of the bitrate controller's evidence (pyrovision_link_rate.h), and the
++ *        latch paces the session after such a loss.
++ *
++ * A client that announces no link or route gets its H.264/HEVC/AV1 frames unpaced, in 64 KiB
++ * batches at about 800 Mbps, and FFmpeg VA-API's keyframes stay about 1 MB whatever the bitrate.
++ * Behind a slower hop with a shallow queue a keyframe loses its tail, the client asks again, the
++ * next keyframe is lost the same way, and the picture stays frozen (16 of 27 unpaced loopback runs
++ * behind a 100 Mbit/s, 256 KiB queue at 40 Mbps, 22 of 22 paced runs clean). A lower bitrate
++ * shrinks none of those keyframes; a pace does.
++ *
++ * - **Guard (guard_t)**: a large frame (0152's rule: a keyframe, or large_frame_multiple average
++ *   frames) and the frames sent while it drains (max(100 ms, 3 frames, its wire bits over the
++ *   rate), at most 500 ms) are no evidence for a bitrate cut. Large frames the client did not ask
++ *   for (scene cuts) are steady load: when their windows cover more than half of the last 2 s the
++ *   guard yields for them. Keyframes the client asked for are a symptom and always guard.
++ * - **Evidence windows (Rubylight's keyframe_loss.rs, F10)**: after a keyframe the host made on its
++ *   own (an encoder reopen, a display switch, HDR, a keyframe nobody asked for) requests and reports
++ *   on ordinary frames are the client reacting to the host's change for host_change_window; after
++ *   the stream's first keyframe for startup_window. A keyframe the host sent whole and the client
++ *   reports incomplete counts in or out of any window. A client that reports its losses (FEC
++ *   status) asks again with its decoder, so its repeated requests are no evidence; a request
++ *   decode_queue frames or more after the keyframe that answered the previous one, within repeat of
++ *   it, is a decoder queue overflowing, not the network.
++ * - **Triggers (as keyframe_loss.rs)**: a keyframe reported incomplete; three distinct frames
++ *   reported unrecoverable within loss_window (a frame the socket refused counts too, and a report
++ *   on a refused frame is not counted again); a keyframe the socket refused; a repeated request
++ *   after a keyframe went out, from a client without FEC reports.
++ * - **States (the owner's rule, 2026-11-10, in place of Rubylight's kinds)**: the first trigger
++ *   latches **provisional** (every frame paced) whatever the trigger and whenever it comes; more
++ *   loss meanwhile only restarts the clock. After provisional_lift and lift_frames clean it is
++ *   **lifted**: ordinary frames go unpaced again, keyframes and other large frames stay paced for
++ *   the session. Any trigger after the lift (on a frame sent after it) makes it **sustained**:
++ *   every frame paced for the rest of the session. Nothing is remembered across sessions.
++ *
++ * Written after Rubylight's rust/core/src/keyframe_loss.rs (https://github.com/RamazanKara/Rubylight,
++ * by RamazanKara, the original author of Rubylight, formerly Butterpollo; GPL-3.0-only): its
++ * triggers, windows and constants. Modified by Pyrovision, November 2026: the owner's states in
++ * place of its startup/send/sustained kinds, no loss memory across sessions, and the guard. Pure:
++ * no clock or I/O, the caller passes everything. Not thread-safe: the owner holds a lock.
++ */
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <optional>
++#include <string_view>
++#include <utility>
++
++namespace pyrovision_burst_latch {
++  using clock = std::chrono::steady_clock;
++  using duration = clock::duration;
++  using time_point = clock::time_point;
++  using namespace std::chrono_literals;
++
++  // --- Rubylight's keyframe_loss.rs constants ---
++
++  /// A second keyframe request this soon after the first, with a keyframe sent in between: that
++  /// keyframe didn't arrive
++  inline constexpr duration repeat = 500ms;
++  /// The client's decode queue: a request this many frames after a keyframe can be its overflow
++  inline constexpr std::uint32_t decode_queue = 15;
++  /// Losses counted toward a latch are this recent...
++  inline constexpr duration loss_window = 2s;
++  /// ...and this many distinct frames latch
++  inline constexpr std::size_t loss_frames = 3;
++  /// After a keyframe the host made on its own, requests and ordinary-frame reports are the client
++  /// reacting to the change
++  inline constexpr duration host_change_window = 1s;
++  /// The same after the stream's first keyframe
++  inline constexpr duration startup_window = repeat;
++  /// A provisional latch lifts after this long without further loss, once video flowed...
++  inline constexpr duration provisional_lift = 10s;
++  /// ...and at least this many frames were sent since it latched
++  inline constexpr std::uint32_t lift_frames = 120;
++  /// Keyframes remembered to match the client's reports
++  inline constexpr std::size_t keyframes_kept = 8;
++  /// Frames the socket refused, remembered so the client's report on one isn't counted again
++  inline constexpr std::size_t refused_kept = 16;
++
++  // --- The guard ---
++
++  /// A large frame's window is at least this long...
++  inline constexpr duration guard_min = 100ms;
++  /// ...and this many frame intervals...
++  inline constexpr std::uint32_t guard_min_frames = 3;
++  /// ...and at most this long
++  inline constexpr duration guard_max = 500ms;
++  /// The guard yields for unasked large frames when their windows cover more than this share of
++  /// the last masking_span
++  inline constexpr double masking_share = 0.5;
++  inline constexpr duration masking_span = 2s;
++
++  /**
++   * The guard: whether a frame (and a request) is evidence about the rate or about a burst
++   */
++  class guard_t {
++  public:
++    /**
++     * The host is sending a frame.
++     * @param large a keyframe, or a frame of large_frame_multiple average frames (0152's rule)
++     * @param unasked a large frame the client did not ask for (a scene cut, the host's own keyframe)
++     * @param wire_bits the frame's wire bits (datagrams with their framing)
++     * @param rate_bps max(the rate the link delivered, the video's rate): how fast it drains
++     * @return the frame is guarded (large itself, or sent while one drains)
++     */
++    bool sent(const time_point now, const bool large, const bool unasked, const std::uint64_t wire_bits, const std::uint64_t rate_bps, const duration period) {
++      while (!unasked_.empty() && unasked_.front().second <= now - masking_span) {
++        unasked_.pop_front();
++      }
++      if (large) {
++        const auto window = window_for(wire_bits, rate_bps, period);
++        if (unasked) {
++          const bool yields = coverage(now) > masking_share;
++          unasked_.emplace_back(now, now + window);
++          if (yields) {
++            ++yielded_;
++            return now < until_;
++          }
++        }
++        // Back-to-back large frames drain one after the other (0041 serves three keyframes at
++        // once): the window runs from the queue's end, at most guard_max past this send
++        until_ = std::min(std::max(until_, now) + window, now + guard_max);
++        return true;
++      }
++      return now < until_;
++    }
++
++    /// A request made now is a burst's (inside a window)
++    bool request_guarded(const time_point now) const {
++      return now < until_;
++    }
++
++    /// The window of a large frame of @p wire_bits draining at @p rate_bps
++    static duration window_for(const std::uint64_t wire_bits, const std::uint64_t rate_bps, const duration period) {
++      duration drain = duration::zero();
++      if (rate_bps > 0) {
++        drain = std::chrono::duration_cast<duration>(std::chrono::duration<double>(double(wire_bits) / double(rate_bps)));
++      }
++      return std::min(std::max({guard_min, period * guard_min_frames, drain}), guard_max);
++    }
++
++    /// Unasked large frames the guard let count (the masking bound)
++    std::uint64_t yielded() const {
++      return yielded_;
++    }
++
++  private:
++    /// The share of the last masking_span the unasked windows cover
++    double coverage(const time_point now) const {
++      const auto from = now - masking_span;
++      duration covered = duration::zero();
++      time_point reach = from;
++      for (const auto &[start, end] : unasked_) {
++        const auto s = std::max({start, from, reach});
++        const auto e = std::min(end, now);
++        if (e > s) {
++          covered += e - s;
++          reach = e;
++        }
++      }
++      return std::chrono::duration<double>(covered).count() / std::chrono::duration<double>(masking_span).count();
++    }
++
++    time_point until_ {};
++    std::deque<std::pair<time_point, time_point>> unasked_;
++    std::uint64_t yielded_ = 0;
++  };
++
++  // --- The latch ---
++
++  enum class state_e {
++    none,  ///< unpaced
++    provisional,  ///< the first episode: every frame paced until it stays clean
++    lifted,  ///< ordinary frames unpaced again; keyframes and other large frames paced
++    sustained,  ///< every frame paced for the rest of the session
++  };
++
++  inline std::string_view state_name(const state_e s) {
++    switch (s) {
++      case state_e::none: return "none";
++      case state_e::provisional: return "provisional";
++      case state_e::lifted: return "lifted";
++      case state_e::sustained: return "sustained";
++    }
++    return "none";
++  }
++
++  enum class trigger_e {
++    keyframe_lost,  ///< a keyframe the host sent whole, reported incomplete
++    frames_lost,  ///< three distinct frames reported unrecoverable (or refused) in loss_window
++    keyframe_refused,  ///< the host's socket refused a keyframe
++    frames_refused,  ///< three frames lost, the last of them refused by the host's socket
++    repeated_request,  ///< a client without reports asked again after a keyframe went out
++  };
++
++  inline std::string_view trigger_name(const trigger_e t) {
++    switch (t) {
++      case trigger_e::keyframe_lost: return "a keyframe arrived incomplete";
++      case trigger_e::frames_lost: return "three frames arrived incomplete within two seconds";
++      case trigger_e::keyframe_refused: return "a keyframe was lost on send";
++      case trigger_e::frames_refused: return "three frames were lost within two seconds, on send";
++      case trigger_e::repeated_request: return "the client asked again for a keyframe that was sent";
++    }
++    return "";
++  }
++
++  /// Why a keyframe was made (the sender knows)
++  enum class keyframe_e {
++    client,  ///< the client asked (an IDR or invalidation request since the last keyframe)
++    recovery,  ///< the sender asked after a loss of its own (0141's refused frame, 0042's backlog)
++    host,  ///< the host made it on its own: an encoder reopen, a display switch, HDR, the encoder's own
++  };
++
++  /// A change of the latch's state
++  struct change_t {
++    state_e from = state_e::none;
++    state_e to = state_e::none;
++    std::optional<trigger_e> trigger;  ///< none for a lift
++  };
++
++  /// A request's verdict
++  struct request_t {
++    bool network = false;  ///< evidence about the network (not the host's change, not a decoder overflow)
++    std::optional<change_t> change;  ///< the request latched
++  };
++
++  class latch_t {
++  public:
++    /// Disabled (wifi_pacing = off, a Pyrovision client, PyroWave, an already paced session)
++    latch_t() = default;
++
++    /// @p reports: the client announced FEC reports, so its repeated requests are its decoder's
++    latch_t(const bool enabled, const bool reports):
++        enabled_ {enabled},
++        reports_ {reports} {}
++
++    bool enabled() const {
++      return enabled_;
++    }
++
++    /**
++     * Decision D-3 (pending): count the lift's lift_frames from the last loss that restarted the
++     * clean time (the owner's "120 clean frames") instead of from the latch (Rubylight's, the
++     * default). For the sim's comparison
++     */
++    void count_lift_frames_from_loss(const bool yes) {
++      lift_frames_from_loss_ = yes;
++    }
++
++    /// The last request can't be answered with a keyframe (an intra-only codec): the next
++    /// keyframe is not its answer (keyframe_loss.rs's unanswerable)
++    void unanswerable() {
++      request_pending_ = false;
++    }
++
++    state_e state() const {
++      return state_;
++    }
++
++    /// Every frame goes paced (provisional or sustained)
++    bool paces_every_frame() const {
++      return state_ == state_e::provisional || state_ == state_e::sustained;
++    }
++
++    /// Keyframes and other large frames go paced (any latched state)
++    bool paces_large_frames() const {
++      return state_ != state_e::none;
++    }
++
++    /**
++     * The host is sending @p frame (after 0042's and the refusal skips; decoder nudges excluded).
++     * @p keyframe with @p why; the stream's first keyframe opens the startup window
++     */
++    void sent(const std::uint32_t frame, const bool keyframe, const keyframe_e why, const time_point now) {
++      ++frames_;
++      last_sent_ = frame;
++      if (!keyframe) {
++        since_keyframe_ = std::min<std::uint32_t>(since_keyframe_ + 1, UINT32_MAX - 1);
++        return;
++      }
++      const bool first = !first_keyframe_sent_;
++      first_keyframe_sent_ = true;
++      const bool requested = std::exchange(request_pending_, false);
++      if (why == keyframe_e::host) {
++        host_change_ = window_t {frame, now + host_change_window};
++      } else if (first) {
++        host_change_ = window_t {frame, now + startup_window};
++      } else if (requested || why == keyframe_e::recovery) {
++        // An answer: to the client's request, or to a loss the host saw (that opens no window: the
++        // losses around it are what the latch counts)
++        keyframe_since_request_ = keyframe_since_request_ || requested;
++      } else {
++        // Nobody asked and no loss explains it: the encoder's own (keyframe_loss.rs)
++        host_change_ = window_t {frame, now + host_change_window};
++      }
++      keyframes_[next_keyframe_] = frame;
++      next_keyframe_ = (next_keyframe_ + 1) % keyframes_kept;
++      since_keyframe_ = 0;
++    }
++
++    /// An ordinary frame's report counts (not inside a host-change window it was sent in)
++    bool report_counts(const std::uint32_t frame, const time_point now) const {
++      return !(host_change_ && now < host_change_->until && after_or_at(frame, host_change_->frame));
++    }
++
++    /**
++     * Whether a frame the client reports incomplete is evidence about the network, by
++     * unrecoverable()'s rules (a refused frame was counted on send; an ordinary frame inside a
++     * host-change window is the client reacting). Pure, and the same with the latch off, so the
++     * rate controller (pyrovision_link_rate.h) shares the classification
++     */
++    bool network_loss(const std::uint32_t frame, const time_point now) const {
++      if (refused(frame)) {
++        return false;
++      }
++      return is_keyframe(frame) || report_counts(frame, now);
++    }
++
++    /**
++     * The client reported @p frame unrecoverable (a block given up or lost whole). Latches on a
++     * keyframe at once (in or out of any window), else on the third distinct frame in loss_window
++     */
++    std::optional<change_t> unrecoverable(const std::uint32_t frame, const duration period, const time_point now) {
++      if (!enabled_ || refused(frame)) {
++        return std::nullopt;
++      }
++      if (is_keyframe(frame)) {
++        return trigger(trigger_e::keyframe_lost, frame, now);
++      }
++      if (!report_counts(frame, now)) {
++        return std::nullopt;
++      }
++      return count_loss(frame, period, now, trigger_e::frames_lost);
++    }
++
++    /// The host's socket refused @p frame (its last block's data not all out). Call it after
++    /// sent() for the frame: a keyframe is known as one from there
++    std::optional<change_t> refused_on_send(const std::uint32_t frame, const duration period, const time_point now) {
++      // Remembered with the latch off too: network_loss() leaves the frame to the send count
++      refused_[next_refused_] = frame;
++      next_refused_ = (next_refused_ + 1) % refused_kept;
++      if (!enabled_) {
++        return std::nullopt;
++      }
++      if (is_keyframe(frame)) {
++        return trigger(trigger_e::keyframe_refused, frame, now);
++      }
++      // The host's own loss, as it happens: no stale-report fence (a refusal reported before the
++      // frame's sent() would wrap it)
++      return count_loss(frame, period, now, trigger_e::frames_refused, false);
++    }
++
++    /// A keyframe or reference-invalidation request
++    request_t requested(const time_point now) {
++      request_t r;
++      const auto gap = last_request_ ? std::optional<duration>(now - *last_request_) : std::nullopt;
++      const bool soon = gap && *gap < repeat;
++      const bool repeated = keyframe_since_request_ && since_keyframe_ < decode_queue && soon;
++      const bool overflow = keyframe_since_request_ && since_keyframe_ >= decode_queue && soon;
++      keyframe_since_request_ = false;
++      request_pending_ = true;
++      if (host_change_ && now < host_change_->until) {
++        // The request reacts to the host's change: the next pair, after the window, can show a loss
++        last_request_.reset();
++        return r;
++      }
++      last_request_ = now;
++      r.network = !overflow;
++      if (enabled_ && repeated && !reports_) {
++        // It asks again for the newest keyframe: the frame the trigger is about (keyframe_loss.rs),
++        // so one sent before a lift sustains nothing
++        if (const auto keyframe = newest_keyframe()) {
++          r.change = trigger(trigger_e::repeated_request, *keyframe, now);
++        }
++      }
++      return r;
++    }
++
++    /// Lifts a provisional latch after provisional_lift and lift_frames clean
++    std::optional<change_t> tick(const time_point now) {
++      if (state_ != state_e::provisional) {
++        return std::nullopt;
++      }
++      if (now - clean_since_ >= provisional_lift && frames_ - latch_frames_ >= lift_frames) {
++        state_ = state_e::lifted;
++        lift_frame_ = last_sent_;
++        change_frame_ = last_sent_;
++        losses_.fill(std::nullopt);
++        return change_t {state_e::provisional, state_e::lifted, std::nullopt};
++      }
++      return std::nullopt;
++    }
++
++  private:
++    struct window_t {
++      std::uint32_t frame = 0;
++      time_point until;
++    };
++
++    static bool after_or_at(const std::uint32_t a, const std::uint32_t b) {
++      return std::uint32_t(a - b) < (1u << 31);
++    }
++
++    /// The provisional latch's clean time starts again (and, counting lift frames from the last
++    /// loss, its frames)
++    void restart_clean(const time_point now) {
++      clean_since_ = now;
++      if (lift_frames_from_loss_) {
++        latch_frames_ = frames_;
++      }
++    }
++
++    std::optional<std::uint32_t> newest_keyframe() const {
++      return keyframes_[(next_keyframe_ + keyframes_kept - 1) % keyframes_kept];
++    }
++
++    bool is_keyframe(const std::uint32_t frame) const {
++      for (const auto &k : keyframes_) {
++        if (k && *k == frame) {
++          return true;
++        }
++      }
++      return false;
++    }
++
++    bool refused(const std::uint32_t frame) const {
++      for (const auto &r : refused_) {
++        if (r && *r == frame) {
++          return true;
++        }
++      }
++      return false;
++    }
++
++    /// The frame was sent after the latch's last change (a provisional latch and a lifted one learn
++    /// only from frames sent under them)
++    bool after_change(const std::uint32_t frame) const {
++      return !change_frame_ || std::uint32_t(frame - *change_frame_) - 1 < (1u << 31);
++    }
++
++    std::optional<change_t> count_loss(const std::uint32_t frame, const duration period, const time_point now, const trigger_e why, const bool fenced = true) {
++      // A report about a frame sent more than loss_window ago (or one not sent yet) is no current
++      // congestion; without a frame period nothing can tell, so nothing counts. In frames, so the
++      // product can't overflow (keyframe_loss.rs saturates)
++      if (period <= duration::zero()) {
++        return std::nullopt;
++      }
++      if (fenced && std::uint64_t(std::uint32_t(last_sent_ - frame)) >= std::uint64_t((loss_window + period - duration(1)) / period)) {
++        return std::nullopt;
++      }
++      if (state_ == state_e::sustained || !after_change(frame)) {
++        return std::nullopt;
++      }
++      for (auto &l : losses_) {
++        if (l && now - l->second >= loss_window) {
++          l.reset();
++        }
++      }
++      for (const auto &l : losses_) {
++        if (l && l->first == frame) {
++          return std::nullopt;
++        }
++      }
++      if (state_ == state_e::provisional) {
++        restart_clean(now);  // loss under the pace: the lift waits; the latch watch judges the pace
++      }
++      auto slot = std::find_if(losses_.begin(), losses_.end(), [](const auto &l) {
++        return !l.has_value();
++      });
++      if (slot == losses_.end()) {
++        slot = std::min_element(losses_.begin(), losses_.end(), [](const auto &a, const auto &b) {
++          return a->second < b->second;
++        });
++      }
++      *slot = std::make_pair(frame, now);
++      for (const auto &l : losses_) {
++        if (!l) {
++          return std::nullopt;
++        }
++      }
++      return trigger(why, frame, now);
++    }
++
++    /// A trigger: none latches provisional, lifted latches sustained; a provisional latch only waits
++    /// longer for its lift
++    std::optional<change_t> trigger(const trigger_e why, const std::uint32_t frame, const time_point now) {
++      switch (state_) {
++        case state_e::none:
++          state_ = state_e::provisional;
++          clean_since_ = now;
++          latch_frames_ = frames_;
++          change_frame_ = last_sent_;
++          losses_.fill(std::nullopt);
++          return change_t {state_e::none, state_e::provisional, why};
++        case state_e::provisional:
++          if (after_change(frame)) {
++            restart_clean(now);
++          }
++          return std::nullopt;
++        case state_e::lifted:
++          if (!lift_frame_ || std::uint32_t(frame - *lift_frame_) - 1 < (1u << 31)) {
++            state_ = state_e::sustained;
++            change_frame_ = last_sent_;
++            return change_t {state_e::lifted, state_e::sustained, why};
++          }
++          return std::nullopt;
++        case state_e::sustained:
++          return std::nullopt;
++      }
++      return std::nullopt;
++    }
++
++    bool enabled_ = false;
++    bool reports_ = false;
++    bool lift_frames_from_loss_ = false;
++    state_e state_ = state_e::none;
++    std::uint64_t frames_ = 0;
++    std::uint32_t last_sent_ = 0;
++    bool first_keyframe_sent_ = false;
++    std::uint32_t since_keyframe_ = 0;
++    bool keyframe_since_request_ = false;
++    bool request_pending_ = false;
++    std::optional<time_point> last_request_;
++    std::optional<window_t> host_change_;
++    std::array<std::optional<std::uint32_t>, keyframes_kept> keyframes_ {};
++    std::size_t next_keyframe_ = 0;
++    std::array<std::optional<std::uint32_t>, refused_kept> refused_ {};
++    std::size_t next_refused_ = 0;
++    std::array<std::optional<std::pair<std::uint32_t, time_point>>, loss_frames> losses_ {};
++    time_point clean_since_ {};
++    std::uint64_t latch_frames_ = 0;
++    std::optional<std::uint32_t> change_frame_;
++    std::optional<std::uint32_t> lift_frame_;
++  };
++}  // namespace pyrovision_burst_latch
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index f6b4a79..bd43d6f 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -964,6 +964,8 @@ sunshine_register_component(NAME test_component_pyrovision_wifi_pacing TEST_SOUR
+         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_avcodec_rate.cpp")
+ # Pyrovision (N6): the link-rate controller for clients without their own bitrate tuner
+ sunshine_register_component(NAME test_component_pyrovision_link_rate TEST_SOURCE unit/test_pyrovision_link_rate.cpp)
++# Pyrovision (N6): the burst guard and the pace latch
++sunshine_register_component(NAME test_component_pyrovision_burst_latch TEST_SOURCE unit/test_pyrovision_burst_latch.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_wlr_capture TEST_SOURCE unit/test_pyrovision_wlr_capture.cpp)
+diff --git a/tests/unit/test_pyrovision_burst_latch.cpp b/tests/unit/test_pyrovision_burst_latch.cpp
+new file mode 100644
+index 0000000..72f5b8a
+--- /dev/null
++++ b/tests/unit/test_pyrovision_burst_latch.cpp
+@@ -0,0 +1,883 @@
++/**
++ * @file tests/unit/test_pyrovision_burst_latch.cpp
++ * @brief Pyrovision (N6): the burst guard and the pace latch (pyrovision_burst_latch.h).
++ *
++ * The trigger and window cases follow Rubylight's keyframe_loss tests (rust/core/src/keyframe_loss/
++ * tests.rs, RamazanKara, GPL-3.0-only), re-derived for the owner's states (modified by Pyrovision,
++ * November 2026): a first episode is provisional whatever its trigger, a trigger after the lift
++ * sustains it. Not ported: the 24 h loss memory and its tests, the startup/send kinds and the
++ * pacing rates (0152's pacer paces a latched session).
++ */
++#include "src/pyrovision_burst_latch.h"
++
++#include <gtest/gtest.h>
++
++namespace bl = pyrovision_burst_latch;
++using namespace std::chrono_literals;
++
++namespace {
++  constexpr auto period = std::chrono::microseconds(16667);
++
++  /// A 60 fps sender: frame n leaves at n x period after the start
++  struct rig_t {
++    bl::latch_t latch;
++    bl::time_point base = bl::time_point {} + std::chrono::hours(1);
++    std::uint32_t frame = 0;
++    bl::time_point now = base;
++
++    explicit rig_t(const bool reports = true):
++        latch {true, reports} {}
++
++    /// Sends one frame
++    void send(const bool keyframe = false, const bl::keyframe_e why = bl::keyframe_e::client) {
++      ++frame;
++      now = base + period * frame;
++      latch.sent(frame, keyframe, why, now);
++    }
++
++    /// Sends ordinary frames until the latch lifts (at most @p limit)
++    bool run_until_lift(const int limit) {
++      for (int i = 0; i < limit; ++i) {
++        send();
++        if (const auto c = latch.tick(now); c && c->to == bl::state_e::lifted) {
++          return true;
++        }
++      }
++      return false;
++    }
++
++    /// Sends @p n ordinary frames, lifting when due
++    std::optional<bl::change_t> run(const int n) {
++      std::optional<bl::change_t> last;
++      for (int i = 0; i < n; ++i) {
++        send();
++        if (auto c = latch.tick(now)) {
++          last = c;
++        }
++      }
++      return last;
++    }
++  };
++}  // namespace
++
++TEST(PyrovisionBurstLatch, AFirstKeyframeLostInsideTheStartupWindowLatchesProvisional) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);  // the stream's first keyframe
++  const auto keyframe = r.frame;
++  r.send();
++  r.send();
++  const auto c = r.latch.unrecoverable(keyframe, period, r.base + period * keyframe + 50ms);
++  ASSERT_TRUE(c);
++  EXPECT_EQ(c->to, bl::state_e::provisional);
++  EXPECT_EQ(*c->trigger, bl::trigger_e::keyframe_lost);
++  EXPECT_TRUE(r.latch.paces_every_frame());
++}
++
++TEST(PyrovisionBurstLatch, AKeyframeLostAtMinuteFiveAsTheFirstEpisodeIsProvisional) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(5 * 60 * 60);
++  r.send(true, bl::keyframe_e::client);
++  const auto c = r.latch.unrecoverable(r.frame, period, r.now + 30ms);
++  ASSERT_TRUE(c);
++  EXPECT_EQ(c->to, bl::state_e::provisional) << "Rubylight would latch for the session here; the owner's first episode is provisional";
++}
++
++TEST(PyrovisionBurstLatch, AHostKeyframeLost200MsIntoItsWindowLatches) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(600);
++  r.send(true, bl::keyframe_e::host);  // a display switch
++  const auto keyframe = r.frame;
++  r.run(12);
++  EXPECT_FALSE(r.latch.report_counts(r.frame, r.now)) << "ordinary frames inside the window are the client reacting";
++  const auto c = r.latch.unrecoverable(keyframe, period, r.base + period * keyframe + 200ms);
++  ASSERT_TRUE(c) << "a keyframe the host sent whole and the client reports incomplete counts in or out of the window";
++  EXPECT_EQ(c->to, bl::state_e::provisional);
++}
++
++TEST(PyrovisionBurstLatch, ThreeOrdinaryFramesLostInTwoSecondsLatchProvisional) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  EXPECT_FALSE(r.latch.unrecoverable(r.frame - 30, period, r.now));
++  EXPECT_FALSE(r.latch.unrecoverable(r.frame - 20, period, r.now));
++  EXPECT_FALSE(r.latch.unrecoverable(r.frame - 20, period, r.now)) << "the same frame counts once";
++  const auto c = r.latch.unrecoverable(r.frame - 10, period, r.now);
++  ASSERT_TRUE(c);
++  EXPECT_EQ(*c->trigger, bl::trigger_e::frames_lost);
++  EXPECT_EQ(c->to, bl::state_e::provisional);
++}
++
++TEST(PyrovisionBurstLatch, TwoLossesOrThreeSpreadOverMoreThanTwoSecondsDontLatch) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  EXPECT_FALSE(r.latch.unrecoverable(r.frame, period, r.now));
++  r.run(80);
++  EXPECT_FALSE(r.latch.unrecoverable(r.frame, period, r.now));
++  r.run(80);
++  EXPECT_FALSE(r.latch.unrecoverable(r.frame, period, r.now)) << "the first loss is more than 2 s old";
++  EXPECT_EQ(r.latch.state(), bl::state_e::none);
++}
++
++TEST(PyrovisionBurstLatch, AReportOnAFrameSentMoreThanTwoSecondsAgoCountsNothing) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  for (std::uint32_t back : {200u, 190u, 180u}) {
++    EXPECT_FALSE(r.latch.unrecoverable(r.frame - back, period, r.now));
++  }
++  EXPECT_EQ(r.latch.state(), bl::state_e::none);
++}
++
++TEST(PyrovisionBurstLatch, ARefusedKeyframeLatchesAtOnceAndThreeRefusedFramesLatch) {
++  {
++    rig_t r;
++    r.send(true, bl::keyframe_e::client);
++    r.run(300);
++    r.send(true, bl::keyframe_e::client);
++    const auto c = r.latch.refused_on_send(r.frame, period, r.now);
++    ASSERT_TRUE(c);
++    EXPECT_EQ(*c->trigger, bl::trigger_e::keyframe_refused);
++  }
++  {
++    rig_t r;
++    r.send(true, bl::keyframe_e::client);
++    r.run(300);
++    EXPECT_FALSE(r.latch.refused_on_send(r.frame, period, r.now));
++    r.run(2);
++    EXPECT_FALSE(r.latch.refused_on_send(r.frame, period, r.now));
++    r.run(2);
++    const auto c = r.latch.refused_on_send(r.frame, period, r.now);
++    ASSERT_TRUE(c);
++    EXPECT_EQ(*c->trigger, bl::trigger_e::frames_refused);
++  }
++}
++
++TEST(PyrovisionBurstLatch, TheClientsReportOnARefusedFrameIsNotCountedAgain) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  const auto refused = r.frame;
++  EXPECT_FALSE(r.latch.refused_on_send(refused, period, r.now));
++  r.run(2);
++  EXPECT_FALSE(r.latch.unrecoverable(refused, period, r.now));
++  EXPECT_FALSE(r.latch.unrecoverable(r.frame, period, r.now));
++  EXPECT_EQ(r.latch.state(), bl::state_e::none) << "two distinct frames, not three";
++}
++
++TEST(PyrovisionBurstLatch, OrdinaryFrameReportsAndRequestsInsideAHostChangeWindowAreNoEvidence) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  r.send(true, bl::keyframe_e::host);
++  r.run(3);
++  for (int i = 0; i < 3; ++i) {
++    EXPECT_FALSE(r.latch.unrecoverable(r.frame - i, period, r.now));
++  }
++  EXPECT_EQ(r.latch.state(), bl::state_e::none);
++  EXPECT_FALSE(r.latch.requested(r.now).network);
++  r.run(70);  // past the 1 s window
++  EXPECT_TRUE(r.latch.report_counts(r.frame, r.now));
++  EXPECT_TRUE(r.latch.requested(r.now).network);
++}
++
++TEST(PyrovisionBurstLatch, TheStartupWindowHoldsBackRequestsForHalfASecond) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(6);  // 100 ms
++  EXPECT_FALSE(r.latch.requested(r.now).network);
++  r.run(30);  // 600 ms
++  EXPECT_TRUE(r.latch.requested(r.now).network);
++}
++
++TEST(PyrovisionBurstLatch, ARepeatedRequestLatchesOnlyAClientWithoutReports) {
++  for (const bool reports : {false, true}) {
++    rig_t r {reports};
++    r.send(true, bl::keyframe_e::client);
++    r.run(300);
++    EXPECT_FALSE(r.latch.requested(r.now).change);
++    r.send(true, bl::keyframe_e::client);  // the keyframe answering it
++    r.run(5);
++    const auto req = r.latch.requested(r.now);  // asked again 100 ms later: it didn't arrive
++    EXPECT_TRUE(req.network);
++    if (reports) {
++      EXPECT_FALSE(req.change) << "a client that reports its losses: its decoder asked again";
++    } else {
++      ASSERT_TRUE(req.change);
++      EXPECT_EQ(*req.change->trigger, bl::trigger_e::repeated_request);
++    }
++  }
++}
++
++TEST(PyrovisionBurstLatch, ARequestFifteenFramesAfterTheAnsweringKeyframeIsTheDecodersOverflow) {
++  rig_t r {false};
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  r.latch.requested(r.now);
++  r.send(true, bl::keyframe_e::client);
++  r.run(16);  // 280 ms, within repeat of the first request
++  const auto req = r.latch.requested(r.now);
++  EXPECT_FALSE(req.network);
++  EXPECT_FALSE(req.change);
++}
++
++TEST(PyrovisionBurstLatch, AProvisionalLatchLiftsAfterTenSecondsAndOneHundredTwentyFramesClean) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  r.send(true, bl::keyframe_e::client);
++  ASSERT_TRUE(r.latch.unrecoverable(r.frame, period, r.now));
++  EXPECT_FALSE(r.run(9 * 60)) << "9 s: not yet";
++  const auto c = r.run(70);
++  ASSERT_TRUE(c);
++  EXPECT_EQ(c->to, bl::state_e::lifted);
++  EXPECT_FALSE(r.latch.paces_every_frame());
++  EXPECT_TRUE(r.latch.paces_large_frames()) << "keyframes stay paced for the session";
++}
++
++TEST(PyrovisionBurstLatch, LossUnderTheProvisionalPaceDelaysTheLiftButNeverSustains) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  r.send(true, bl::keyframe_e::client);
++  ASSERT_TRUE(r.latch.unrecoverable(r.frame, period, r.now));
++  r.run(8 * 60);
++  for (int i = 0; i < 3; ++i) {
++    r.run(2);
++    EXPECT_FALSE(r.latch.unrecoverable(r.frame, period, r.now));
++  }
++  EXPECT_EQ(r.latch.state(), bl::state_e::provisional);
++  EXPECT_FALSE(r.run(9 * 60)) << "the clock restarted at the last loss";
++  ASSERT_TRUE(r.run(90));
++  EXPECT_EQ(r.latch.state(), bl::state_e::lifted);
++}
++
++TEST(PyrovisionBurstLatch, LossOnFramesSentBeforeTheLatchDoesntDelayTheLift) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  const auto before = r.frame;
++  r.send(true, bl::keyframe_e::client);
++  ASSERT_TRUE(r.latch.unrecoverable(r.frame, period, r.now));
++  r.run(30);  // half a second later, reports still arrive about frames sent before the latch
++  for (int i = 0; i < 3; ++i) {
++    EXPECT_FALSE(r.latch.unrecoverable(before - i, period, r.now));
++  }
++  r.run(9 * 60);
++  ASSERT_TRUE(r.run(40)) << "the late reports were about frames sent unpaced: the lift keeps its time";
++}
++
++TEST(PyrovisionBurstLatch, ATriggerAfterTheLiftSustainsAndNothingLiftsASustainedLatch) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  r.send(true, bl::keyframe_e::client);
++  ASSERT_TRUE(r.latch.unrecoverable(r.frame, period, r.now));
++  ASSERT_TRUE(r.run(11 * 60));
++  ASSERT_EQ(r.latch.state(), bl::state_e::lifted);
++  r.send(true, bl::keyframe_e::client);
++  const auto c = r.latch.unrecoverable(r.frame, period, r.now);
++  ASSERT_TRUE(c);
++  EXPECT_EQ(c->from, bl::state_e::lifted);
++  EXPECT_EQ(c->to, bl::state_e::sustained);
++  EXPECT_TRUE(r.latch.paces_every_frame());
++  EXPECT_FALSE(r.run(60 * 60));
++  EXPECT_EQ(r.latch.state(), bl::state_e::sustained);
++}
++
++TEST(PyrovisionBurstLatch, ThreeOrdinaryFramesAfterTheLiftSustainTooButNotFramesSentBeforeIt) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  r.send(true, bl::keyframe_e::client);
++  ASSERT_TRUE(r.latch.unrecoverable(r.frame, period, r.now));
++  ASSERT_TRUE(r.run_until_lift(11 * 60));
++  const auto lift = r.frame;
++  r.run(3);
++  for (std::uint32_t f : {lift - 2, lift - 1, lift}) {
++    EXPECT_FALSE(r.latch.unrecoverable(f, period, r.now));
++  }
++  EXPECT_EQ(r.latch.state(), bl::state_e::lifted);
++  for (std::uint32_t f : {lift + 1, lift + 2}) {
++    EXPECT_FALSE(r.latch.unrecoverable(f, period, r.now));
++  }
++  const auto c = r.latch.unrecoverable(lift + 3, period, r.now);
++  ASSERT_TRUE(c);
++  EXPECT_EQ(c->to, bl::state_e::sustained);
++}
++
++TEST(PyrovisionBurstLatch, ADisabledLatchNeverLatches) {
++  bl::latch_t latch;
++  const auto now = bl::time_point {} + std::chrono::hours(1);
++  latch.sent(1, true, bl::keyframe_e::client, now);
++  EXPECT_FALSE(latch.unrecoverable(1, period, now + 50ms));
++  EXPECT_FALSE(latch.refused_on_send(1, period, now + 50ms));
++  EXPECT_EQ(latch.state(), bl::state_e::none);
++}
++
++namespace {
++  /// A rig whose first episode lifted: a keyframe lost 5 s in, then clean until the lift
++  rig_t lifted(const bool reports = true) {
++    rig_t r {reports};
++    r.send(true, bl::keyframe_e::client);
++    r.run(300);
++    r.send(true, bl::keyframe_e::client);
++    EXPECT_TRUE(r.latch.unrecoverable(r.frame, period, r.now));
++    EXPECT_TRUE(r.run_until_lift(11 * 60));
++    EXPECT_EQ(r.latch.state(), bl::state_e::lifted);
++    return r;
++  }
++}  // namespace
++
++TEST(PyrovisionBurstLatch, TheLiftNeedsBothTenSecondsAndOneHundredTwentyFrames) {
++  {
++    // A still desktop: 5 frames a second, so 120 frames take 24 s
++    rig_t r;
++    r.send(true, bl::keyframe_e::client);
++    r.run(300);
++    r.send(true, bl::keyframe_e::client);
++    ASSERT_TRUE(r.latch.unrecoverable(r.frame, period, r.now));
++    const auto latched = r.now;
++    int frames = 0;
++    std::optional<bl::change_t> c;
++    while (!c && frames < 200) {
++      r.frame += 1;
++      r.now += 200ms;
++      r.latch.sent(r.frame, false, bl::keyframe_e::client, r.now);
++      ++frames;
++      c = r.latch.tick(r.now);
++      if (r.now - latched >= 10s && frames < 120) {
++        EXPECT_FALSE(c) << "10 s passed but only " << frames << " frames";
++      }
++    }
++    ASSERT_TRUE(c);
++    EXPECT_EQ(frames, 120);
++    EXPECT_GE(r.now - latched, 23s);
++  }
++  {
++    // 120 frames in 2 s: the clock decides
++    rig_t r;
++    r.send(true, bl::keyframe_e::client);
++    r.run(300);
++    r.send(true, bl::keyframe_e::client);
++    ASSERT_TRUE(r.latch.unrecoverable(r.frame, period, r.now));
++    const auto latched = r.now;
++    r.run(130);
++    EXPECT_EQ(r.latch.state(), bl::state_e::provisional);
++    EXPECT_FALSE(r.latch.tick(latched + 9s)) << "120 frames, 9 s";
++    const auto c = r.latch.tick(latched + 10s);
++    ASSERT_TRUE(c);
++    EXPECT_EQ(c->to, bl::state_e::lifted);
++  }
++}
++
++TEST(PyrovisionBurstLatch, ALostKeyframeSentBeforeTheLiftDoesntSustainButOneSentAfterDoes) {
++  // A keyframe sent under the provisional pace, reported lost only after the lift
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  r.send(true, bl::keyframe_e::client);
++  ASSERT_TRUE(r.latch.unrecoverable(r.frame, period, r.now));
++  r.run(60);
++  r.send(true, bl::keyframe_e::client);
++  const auto under_provisional = r.frame;
++  ASSERT_TRUE(r.run_until_lift(11 * 60));
++  EXPECT_FALSE(r.latch.unrecoverable(under_provisional, period, r.now)) << "sent before the lift";
++  EXPECT_EQ(r.latch.state(), bl::state_e::lifted);
++  // One sent after the lift
++  r.send(true, bl::keyframe_e::client);
++  const auto c = r.latch.unrecoverable(r.frame, period, r.now);
++  ASSERT_TRUE(c);
++  EXPECT_EQ(c->from, bl::state_e::lifted);
++  EXPECT_EQ(c->to, bl::state_e::sustained);
++  EXPECT_EQ(*c->trigger, bl::trigger_e::keyframe_lost);
++}
++
++TEST(PyrovisionBurstLatch, EveryKindOfTriggerAfterTheLiftSustains) {
++  {
++    auto r = lifted();
++    r.send(true, bl::keyframe_e::client);
++    const auto c = r.latch.refused_on_send(r.frame, period, r.now);
++    ASSERT_TRUE(c);
++    EXPECT_EQ(c->to, bl::state_e::sustained);
++    EXPECT_EQ(*c->trigger, bl::trigger_e::keyframe_refused);
++  }
++  {
++    auto r = lifted();
++    for (int i = 0; i < 2; ++i) {
++      r.run(2);
++      EXPECT_FALSE(r.latch.refused_on_send(r.frame, period, r.now));
++    }
++    r.run(2);
++    const auto c = r.latch.refused_on_send(r.frame, period, r.now);
++    ASSERT_TRUE(c);
++    EXPECT_EQ(c->to, bl::state_e::sustained);
++    EXPECT_EQ(*c->trigger, bl::trigger_e::frames_refused);
++  }
++  {
++    // Three ordinary frames lost within 2 s (the owner's rule: any trigger)
++    auto r = lifted();
++    r.run(60);
++    for (int i = 0; i < 2; ++i) {
++      EXPECT_FALSE(r.latch.unrecoverable(r.frame, period, r.now));
++      r.run(30);
++    }
++    const auto c = r.latch.unrecoverable(r.frame, period, r.now);
++    ASSERT_TRUE(c);
++    EXPECT_EQ(c->to, bl::state_e::sustained);
++    EXPECT_EQ(*c->trigger, bl::trigger_e::frames_lost);
++    EXPECT_TRUE(r.latch.paces_every_frame());
++  }
++  {
++    // A client without reports asks again for a keyframe sent after the lift
++    auto r = lifted(false);
++    r.run(60);
++    EXPECT_FALSE(r.latch.requested(r.now).change);
++    r.send(true, bl::keyframe_e::client);
++    r.run(5);
++    const auto req = r.latch.requested(r.now);
++    ASSERT_TRUE(req.change);
++    EXPECT_EQ(req.change->to, bl::state_e::sustained);
++    EXPECT_EQ(*req.change->trigger, bl::trigger_e::repeated_request);
++  }
++  {
++    // Three ordinary frames spread over more than 2 s after the lift: no trigger, it stays lifted
++    auto r = lifted();
++    for (int i = 0; i < 3; ++i) {
++      r.run(80);
++      EXPECT_FALSE(r.latch.unrecoverable(r.frame, period, r.now));
++    }
++    EXPECT_EQ(r.latch.state(), bl::state_e::lifted);
++  }
++}
++
++TEST(PyrovisionBurstLatch, NothingCarriesToTheNextSession) {
++  auto r = lifted();
++  r.send(true, bl::keyframe_e::client);
++  ASSERT_TRUE(r.latch.unrecoverable(r.frame, period, r.now));
++  ASSERT_EQ(r.latch.state(), bl::state_e::sustained);
++  // The client reconnects: a new session gets a new latch, which starts unpaced and whose first
++  // episode is provisional again
++  rig_t next;
++  EXPECT_EQ(next.latch.state(), bl::state_e::none);
++  EXPECT_FALSE(next.latch.paces_large_frames());
++  next.send(true, bl::keyframe_e::client);
++  next.run(3);
++  const auto c = next.latch.unrecoverable(1, period, next.now);
++  ASSERT_TRUE(c);
++  EXPECT_EQ(c->to, bl::state_e::provisional);
++  EXPECT_EQ(r.latch.state(), bl::state_e::sustained) << "and the old session's latch is its own";
++}
++
++TEST(PyrovisionBurstLatch, AKeyframeNobodyAskedForOpensAHostChangeWindow) {
++  // keyframe_loss.rs: a request is answered, then a keyframe nobody asked for and no loss explains
++  // (the encoder's own) goes out, and the client asks once more: not a repeat
++  rig_t r {false};
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  EXPECT_FALSE(r.latch.requested(r.now).change);
++  r.send(true, bl::keyframe_e::client);  // the answer
++  r.run(10);
++  r.send(true, bl::keyframe_e::client);  // the sender thought so, but no request was pending
++  r.run(5);
++  const auto req = r.latch.requested(r.now);
++  EXPECT_FALSE(req.network);
++  EXPECT_FALSE(req.change);
++  EXPECT_EQ(r.latch.state(), bl::state_e::none);
++}
++
++TEST(PyrovisionBurstLatch, TheRecoveryKeyframeAfterALossOnSendOpensNoWindow) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  EXPECT_FALSE(r.latch.refused_on_send(r.frame, period, r.now));
++  r.send(true, bl::keyframe_e::recovery);
++  r.run(3);
++  EXPECT_TRUE(r.latch.report_counts(r.frame, r.now));
++  EXPECT_FALSE(r.latch.unrecoverable(r.frame - 1, period, r.now));
++  const auto c = r.latch.unrecoverable(r.frame, period, r.now);
++  ASSERT_TRUE(c) << "the losses around it are what the latch counts";
++  EXPECT_EQ(*c->trigger, bl::trigger_e::frames_lost);
++}
++
++TEST(PyrovisionBurstLatch, LossWindowExpiresIndividualEntries) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  const auto start = r.now;
++  r.run(1);
++  EXPECT_FALSE(r.latch.unrecoverable(r.frame, period, start));
++  r.run(1);
++  EXPECT_FALSE(r.latch.unrecoverable(r.frame, period, start + 1s));
++  r.run(1);
++  // Exactly two seconds expires the first, but keeps the second
++  EXPECT_FALSE(r.latch.unrecoverable(r.frame, period, start + bl::loss_window));
++  r.run(1);
++  EXPECT_TRUE(r.latch.unrecoverable(r.frame, period, start + bl::loss_window + period));
++}
++
++TEST(PyrovisionBurstLatch, StaleAndFutureFramesCountNothingAcrossAWrap) {
++  for (const int fps : {30, 60, 120, 240}) {
++    const auto p = std::chrono::duration_cast<bl::duration>(std::chrono::duration<double>(1. / fps));
++    bl::latch_t latch {true, true};
++    const auto now = bl::time_point {} + std::chrono::hours(1);
++    for (std::uint32_t f = 1; f <= 1000; ++f) {
++      latch.sent(f, f == 1, bl::keyframe_e::client, now);
++    }
++    for (const std::uint32_t f : {2u, 3u, 4u, 1001u}) {
++      EXPECT_FALSE(latch.unrecoverable(f, p, now + 1s)) << fps << " fps, frame " << f;
++    }
++    EXPECT_FALSE(latch.unrecoverable(998, p, now + 1s));
++    EXPECT_FALSE(latch.unrecoverable(999, p, now + 1s));
++    EXPECT_TRUE(latch.unrecoverable(1000, p, now + 1s)) << fps << " fps";
++  }
++  bl::latch_t latch {true, true};
++  const auto now = bl::time_point {} + std::chrono::hours(1);
++  latch.sent(UINT32_MAX - 5, true, bl::keyframe_e::client, now);
++  for (std::uint32_t f = UINT32_MAX - 4; f != 2; ++f) {
++    latch.sent(f, false, bl::keyframe_e::client, now);
++  }
++  EXPECT_FALSE(latch.unrecoverable(UINT32_MAX, period, now + 1s));
++  EXPECT_FALSE(latch.unrecoverable(0, period, now + 1s));
++  EXPECT_TRUE(latch.unrecoverable(1, period, now + 1s));
++}
++
++TEST(PyrovisionBurstLatch, AnUnknownFramePeriodCountsNoOrdinaryLoss) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  for (int i = 0; i < 10; ++i) {
++    EXPECT_FALSE(r.latch.unrecoverable(r.frame - i, bl::duration::zero(), r.now));
++  }
++  EXPECT_EQ(r.latch.state(), bl::state_e::none);
++}
++
++TEST(PyrovisionBurstLatch, TheRateControllerSharesTheClassificationWithTheLatchOff) {
++  bl::latch_t off {false, true};
++  const auto t0 = bl::time_point {} + std::chrono::hours(1);
++  std::uint32_t f = 0;
++  auto now = t0;
++  const auto send = [&](const bool keyframe, const bl::keyframe_e why) {
++    ++f;
++    now = t0 + period * f;
++    off.sent(f, keyframe, why, now);
++  };
++  send(true, bl::keyframe_e::client);
++  for (int i = 0; i < 300; ++i) {
++    send(false, bl::keyframe_e::client);
++  }
++  EXPECT_TRUE(off.network_loss(f, now));
++  EXPECT_FALSE(off.refused_on_send(f, period, now));
++  EXPECT_FALSE(off.network_loss(f, now)) << "a refused frame was counted on send";
++  send(true, bl::keyframe_e::host);
++  const auto host = f;
++  send(false, bl::keyframe_e::client);
++  EXPECT_FALSE(off.network_loss(f, now)) << "inside the host's window";
++  EXPECT_TRUE(off.network_loss(host, now)) << "a lost keyframe counts in the window";
++  EXPECT_FALSE(off.requested(now).network);
++  EXPECT_EQ(off.state(), bl::state_e::none);
++}
++
++// --- Review A1 ---
++
++TEST(PyrovisionBurstLatch, ARepeatedRequestForAKeyframeSentBeforeTheLiftDoesntSustain) {
++  // Review A1 (M-1): the request asks again for the newest keyframe, sent under the provisional
++  // pace; the trigger is about it, not about the last frame sent (after the lift)
++  rig_t r {false};
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  r.send(true, bl::keyframe_e::client);
++  ASSERT_TRUE(r.latch.unrecoverable(r.frame, period, r.now));
++  const auto latched = r.now;
++  while (r.now < latched + 9900ms) {
++    r.send();
++  }
++  EXPECT_FALSE(r.latch.requested(r.now).change);
++  r.send(true, bl::keyframe_e::client);  // the answer, sent before the lift
++  while (r.now < latched + 10s) {
++    r.send();
++  }
++  const auto lift = r.latch.tick(r.now);
++  ASSERT_TRUE(lift);
++  ASSERT_EQ(lift->to, bl::state_e::lifted);
++  r.send();
++  EXPECT_FALSE(r.latch.requested(r.now).change);
++  EXPECT_EQ(r.latch.state(), bl::state_e::lifted);
++  // The same for a keyframe sent after the lift sustains
++  EXPECT_FALSE(r.latch.requested(r.now + 600ms).change);  // a fresh request (over 500 ms)
++  r.send(true, bl::keyframe_e::client);
++  r.send();
++  const auto again = r.latch.requested(r.now);
++  ASSERT_TRUE(again.change);
++  EXPECT_EQ(again.change->to, bl::state_e::sustained);
++}
++
++TEST(PyrovisionBurstLatch, AProvisionalClockDoesntRestartForARepeatAboutAKeyframeSentBeforeTheLatch) {
++  rig_t r {false};
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  EXPECT_FALSE(r.latch.requested(r.now).change);
++  r.send(true, bl::keyframe_e::client);  // the answer
++  const auto answer = r.frame;
++  r.run(3);
++  // The latch comes from elsewhere first (three frames lost), then the repeat about the answer
++  for (std::uint32_t f : {answer + 1, answer + 2}) {
++    EXPECT_FALSE(r.latch.unrecoverable(f, period, r.now));
++  }
++  const auto c = r.latch.unrecoverable(r.frame, period, r.now);
++  ASSERT_TRUE(c);
++  const auto latched = r.now;
++  // A frame goes out under the pace before the repeat (review A2's L4: without it the last frame
++  // sent was the latch's own, and the old trigger restarted nothing either)
++  r.send();
++  const auto again = r.latch.requested(r.now + 30ms);
++  EXPECT_FALSE(again.change);
++  // The lift keeps its time: 10 s and 120 frames after the latch
++  std::optional<bl::change_t> lift;
++  while (!lift && r.now < latched + 11s) {
++    r.send();
++    lift = r.latch.tick(r.now);
++  }
++  ASSERT_TRUE(lift);
++  EXPECT_LT(r.now - latched, 10s + 2 * period);
++}
++
++TEST(PyrovisionBurstLatch, CountingTheLiftsFramesFromTheLastLossIsAnOption) {
++  // Decision D-3 (pending): the owner's "120 clean frames" counted from the last loss. The default
++  // (Rubylight's) counts from the latch; the option is the sim's comparison arm
++  for (const bool from_loss : {false, true}) {
++    rig_t r;
++    r.latch.count_lift_frames_from_loss(from_loss);
++    r.send(true, bl::keyframe_e::client);
++    r.run(300);
++    r.send(true, bl::keyframe_e::client);
++    ASSERT_TRUE(r.latch.unrecoverable(r.frame, period, r.now));
++    for (int i = 0; i < 540; ++i) {
++      r.send();
++    }
++    EXPECT_FALSE(r.latch.unrecoverable(r.frame, period, r.now));  // restarts the clock
++    const auto lost = r.now;
++    // A still picture: 2 frames a second for 10 s
++    std::optional<bl::change_t> c;
++    for (int i = 1; i <= 20 && !c; ++i) {
++      r.frame += 1;
++      r.now = lost + 500ms * i;
++      r.latch.sent(r.frame, false, bl::keyframe_e::client, r.now);
++      c = r.latch.tick(r.now);
++    }
++    EXPECT_EQ(c.has_value(), !from_loss) << "from the last loss " << from_loss;
++  }
++}
++
++TEST(PyrovisionBurstLatch, ARefusalBeforeItsFramesSentStillCounts) {
++  // Review A1 (L-1): refusals aren't stale reports; three refused frames latch whatever the order
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  for (int i = 0; i < 2; ++i) {
++    EXPECT_FALSE(r.latch.refused_on_send(r.frame + 1, period, r.now));  // before its sent()
++    r.send();
++    r.run(1);
++  }
++  const auto c = r.latch.refused_on_send(r.frame + 1, period, r.now);
++  ASSERT_TRUE(c);
++  EXPECT_EQ(*c->trigger, bl::trigger_e::frames_refused);
++}
++
++TEST(PyrovisionBurstLatch, AFutureFrameWithALongPeriodDoesntOverflowTheFence) {
++  // Review A1 (L-3): period x frames overflowed for long periods and wrapped numbers
++  bl::latch_t latch {true, true};
++  const auto now = bl::time_point {} + std::chrono::hours(1);
++  latch.sent(10, true, bl::keyframe_e::client, now);
++  latch.sent(11, false, bl::keyframe_e::client, now);
++  for (const std::uint32_t future : {12u, 13u, 14u}) {
++    // (2^32 + 1) ns x (2^32 - k) frames wraps to -k (2^32 + 1) + ... in 64 bits: negative, "recent"
++    EXPECT_FALSE(latch.unrecoverable(future, std::chrono::nanoseconds(4'294'967'297), now)) << future;
++  }
++  EXPECT_EQ(latch.state(), bl::state_e::none);
++}
++
++TEST(PyrovisionBurstLatch, KeyframesPastTheRingAreOrdinaryFrames) {
++  // keyframe_loss.rs: only recent keyframes match reports (8)
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  const auto old = r.frame;
++  r.run(300);
++  for (int i = 0; i < 8; ++i) {
++    EXPECT_FALSE(r.latch.requested(r.now).change);
++    r.send(true, bl::keyframe_e::client);
++    r.run(40);
++  }
++  const auto c = r.latch.unrecoverable(old, std::chrono::seconds(1), r.now);  // a long period: not stale
++  EXPECT_FALSE(c) << "an evicted keyframe is one ordinary loss";
++}
++
++TEST(PyrovisionBurstLatch, ARequestJustBeforeTheHostsKeyframeDoesntMakeItTheAnswer) {
++  rig_t r {false};
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  EXPECT_FALSE(r.latch.requested(r.now).change);
++  r.send(true, bl::keyframe_e::host);  // the encoder reopened, whatever was asked
++  r.run(3);
++  const auto again = r.latch.requested(r.now);
++  EXPECT_FALSE(again.network);
++  EXPECT_FALSE(again.change);
++}
++
++TEST(PyrovisionBurstLatch, TwoRequestsWithNoKeyframeBetweenAreNoRepeat) {
++  rig_t r {false};
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  EXPECT_FALSE(r.latch.requested(r.now).change);
++  r.run(3);
++  EXPECT_FALSE(r.latch.requested(r.now).change);
++  EXPECT_EQ(r.latch.state(), bl::state_e::none);
++}
++
++TEST(PyrovisionBurstLatch, TwoRefusedFramesAndOneReportedLatch) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  EXPECT_FALSE(r.latch.refused_on_send(r.frame, period, r.now));
++  r.run(2);
++  EXPECT_FALSE(r.latch.refused_on_send(r.frame, period, r.now));
++  r.run(2);
++  const auto c = r.latch.unrecoverable(r.frame, period, r.now);
++  ASSERT_TRUE(c);
++  EXPECT_EQ(*c->trigger, bl::trigger_e::frames_lost);
++}
++
++TEST(PyrovisionBurstLatch, TheDecoderQueueStartsAtFifteenFrames) {
++  // 14 frames after the answer is a repeat; 15 is the decoder's queue (keyframe_loss.rs's
++  // since_keyframe >= DECODE_QUEUE)
++  for (const int after : {14, 15}) {
++    rig_t r {false};
++    r.send(true, bl::keyframe_e::client);
++    r.run(300);
++    const auto first = r.now;
++    EXPECT_FALSE(r.latch.requested(first).change);
++    r.send(true, bl::keyframe_e::client);
++    for (int i = 0; i < after; ++i) {
++      r.frame += 1;
++      r.latch.sent(r.frame, false, bl::keyframe_e::client, first + std::chrono::milliseconds(10 + i));
++    }
++    const auto req = r.latch.requested(first + 300ms);
++    EXPECT_EQ(req.change.has_value(), after < 15) << after;
++    EXPECT_EQ(req.network, after < 15) << after;
++  }
++}
++
++TEST(PyrovisionBurstLatch, TheWindowsEndExactlyAtTheirLength) {
++  // keyframe_loss.rs: now < until (the end excluded)
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  const auto first = r.now;
++  EXPECT_FALSE(r.latch.requested(first + bl::startup_window - 1ms).network);
++  EXPECT_TRUE(r.latch.requested(first + bl::startup_window).network);
++  r.run(300);
++  r.send(true, bl::keyframe_e::host);
++  const auto host = r.now;
++  const auto frame = r.frame;
++  r.run(1);
++  EXPECT_FALSE(r.latch.report_counts(frame + 1, host + bl::host_change_window - 1ms));
++  EXPECT_TRUE(r.latch.report_counts(frame + 1, host + bl::host_change_window));
++}
++
++TEST(PyrovisionBurstLatch, AnUnknownPeriodStillLatchesOnAKeyframe) {
++  rig_t r;
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  r.send(true, bl::keyframe_e::client);
++  EXPECT_TRUE(r.latch.unrecoverable(r.frame, bl::duration::zero(), r.now));
++}
++
++TEST(PyrovisionBurstLatch, AnUnanswerableRequestLeavesNothingPending) {
++  // keyframe_loss.rs: an intra-only codec can't answer with a keyframe; the next keyframe isn't
++  // the answer, so a request after it is no repeat
++  rig_t r {false};
++  r.send(true, bl::keyframe_e::client);
++  r.run(300);
++  EXPECT_FALSE(r.latch.requested(r.now).change);
++  r.latch.unanswerable();
++  r.send(true, bl::keyframe_e::recovery);
++  r.run(3);
++  EXPECT_FALSE(r.latch.requested(r.now).change);
++}
++
++TEST(PyrovisionBurstGuard, BackToBackLargeFramesStackTheirWindows) {
++  // Review A1 (L-2): 0041 serves three keyframes at once; they drain one after the other
++  bl::guard_t g;
++  const auto t0 = bl::time_point {} + std::chrono::hours(1);
++  for (int i = 0; i < 3; ++i) {
++    EXPECT_TRUE(g.sent(t0 + std::chrono::milliseconds(i), true, false, 6'000'000, 40'000'000, period));  // 150 ms each
++  }
++  EXPECT_TRUE(g.request_guarded(t0 + 400ms));
++  EXPECT_FALSE(g.request_guarded(t0 + 2ms + bl::guard_max));
++}
++
++// --- The guard ---
++
++TEST(PyrovisionBurstGuard, AWindowFollowsTheDrainTimeBetweenAHundredAndFiveHundredMilliseconds) {
++  EXPECT_EQ(bl::guard_t::window_for(1, 40'000'000, period), bl::duration(100ms)) << "three frames at 60 fps are 50 ms";
++  // 0.99 MB at 40 Mbit/s: about 200 ms
++  const auto w = bl::guard_t::window_for(990'000 * 8, 40'000'000, period);
++  EXPECT_GT(w, 190ms);
++  EXPECT_LT(w, 210ms);
++  EXPECT_EQ(bl::guard_t::window_for(990'000 * 8, 10'000'000, period), bl::duration(500ms));
++  EXPECT_EQ(bl::guard_t::window_for(990'000 * 8, 0, period), bl::duration(100ms));
++}
++
++TEST(PyrovisionBurstGuard, ALargeFrameAndTheFramesWhileItDrainsAreGuarded) {
++  bl::guard_t g;
++  const auto t0 = bl::time_point {} + std::chrono::hours(1);
++  EXPECT_FALSE(g.sent(t0, false, false, 400'000, 40'000'000, period));
++  EXPECT_TRUE(g.sent(t0 + period, true, false, 7'920'000, 40'000'000, period));
++  EXPECT_TRUE(g.sent(t0 + period * 6, false, false, 400'000, 40'000'000, period));
++  EXPECT_TRUE(g.request_guarded(t0 + period * 6));
++  EXPECT_FALSE(g.sent(t0 + period * 14, false, false, 400'000, 40'000'000, period)) << "about 200 ms later it has drained";
++  EXPECT_FALSE(g.request_guarded(t0 + period * 14));
++}
++
++TEST(PyrovisionBurstGuard, AnIdrStormOfAskedKeyframesStaysGuardedWhateverItsRate) {
++  // 0041's rate, one keyframe per 500 ms, at a 20 Mbps ask: windows of about 417 ms, 83 % coverage
++  bl::guard_t g;
++  const auto t0 = bl::time_point {} + std::chrono::hours(1);
++  int guarded = 0;
++  int frames = 0;
++  for (int i = 0; i < 600; ++i) {
++    const auto now = t0 + period * i;
++    const bool keyframe = i % 30 == 0;
++    guarded += g.sent(now, keyframe, false, keyframe ? 7'920'000 : 330'000, 19'000'000, period) ? 1 : 0;
++    ++frames;
++  }
++  EXPECT_GT(guarded, frames * 8 / 10);
++  EXPECT_EQ(g.yielded(), 0u);
++}
++
++TEST(PyrovisionBurstGuard, FrequentUnaskedLargeFramesAreSteadyLoadAndTheGuardYields) {
++  // A scene cut every 0.5 s with windows of about 300 ms: past half of 2 s, they count
++  bl::guard_t g;
++  const auto t0 = bl::time_point {} + std::chrono::hours(1);
++  for (int i = 0; i < 600; ++i) {
++    const auto now = t0 + period * i;
++    const bool cut = i % 30 == 0;
++    g.sent(now, cut, true, cut ? 7'920'000 : 330'000, 26'400'000, period);
++  }
++  EXPECT_GT(g.yielded(), 10u);
++}
++
++TEST(PyrovisionBurstGuard, AnOccasionalSceneCutIsGuarded) {
++  bl::guard_t g;
++  const auto t0 = bl::time_point {} + std::chrono::hours(1);
++  int cuts_guarded = 0;
++  for (int i = 0; i < 1200; ++i) {
++    const auto now = t0 + period * i;
++    const bool cut = i % 300 == 0;
++    const bool guarded = g.sent(now, cut, true, cut ? 7'920'000 : 330'000, 26'400'000, period);
++    cuts_guarded += cut && guarded ? 1 : 0;
++  }
++  EXPECT_EQ(cuts_guarded, 4);
++  EXPECT_EQ(g.yielded(), 0u);
++}
+-- 
+2.56.0
+

@@ -1,0 +1,91 @@
+From c4ad64bd8d8a0b3885d0876e25e15004bebab845 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 14:29:45 +0000
+Subject: [PATCH 68/68] api: the key file is written before the API listens,
+ even when Windows holds it
+
+The Windows VM saw the API answer about 0.4 s before pyrovision-control.json
+held the new key, so a reader got 401 after every restart. In the code the
+file is already written before the server listens: publish() runs in
+confighttp::start before accept_and_run starts the server, and the Linux test
+instance agrees (a reader polling every 5 ms through a start with a stale
+key in the file: the first answer was a 200 with the new key, never a 401).
+The order is now stated where it is relied on.
+
+What can still leave the old key in the file is a failed write: on Windows
+MoveFileExW can't replace a file another program has open (the Host or a
+script reading it, a virus scanner looking at the new one), and publish()
+gave up at once, leaving the API refusing the file's key until the next
+start. It now tries again every 50 ms for up to 2 s before it gives up, and
+says when it needed more than one attempt.
+
+Windows: not built here. The VM's timing (a reader that reads the file
+while the engine is down, then connects through Windows' ~2 s retry of a
+closed loopback port, sends the old key to the new engine) would still give
+one 401 per such reader; Pyrovision Host reads the file again after a 401
+and retries once (engine.rs `send`).
+---
+ src/confighttp.cpp            |  2 ++
+ src/confighttp_pyrovision.cpp | 21 +++++++++++++++++----
+ 2 files changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 1d5e30e..1d241b3 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -1668,6 +1668,8 @@ namespace confighttp {
+     // Pyrovision: for the Host on this PC only
+     server.config.address = "127.0.0.1";
+     server.config.port = port_https;
++    // The key file before the server listens (accept_and_run below): nothing may answer with a
++    // key the file doesn't hold yet
+     pyrovision_control_key::publish(port_https);
+ 
+     auto accept_and_run = [&](auto *server) {
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index 8829f0e..d74e76a 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -8,11 +8,13 @@
+ 
+ // standard includes
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
+ #include <filesystem>
+ #include <sstream>
+ #include <string>
+ #include <string_view>
++#include <thread>
+ #include <vector>
+ 
+ #ifdef _WIN32
+@@ -452,10 +454,21 @@ namespace pyrovision_control_key {
+     contents["key"] = current_key();
+     contents["port"] = https_port;
+     const auto path = std::filesystem::path(config::sunshine.config_file).parent_path() / std::string(control_file_name);
+-    if (!confighttp::write_control_file(path, contents.dump())) {
+-      BOOST_LOG(error) << "Couldn't write "sv << path.string() << ": Pyrovision Host can't reach the engine"sv;
+-      return false;
++    // The API listens only after this returns (confighttp::start), so a reader never meets the new
++    // key before the file holds it. Windows refuses to replace a file another program has open
++    // (the Host reading it, a virus scanner looking at the new one): try again for a while
++    // rather than leave the old key there, which the API would refuse until the next start.
++    constexpr int attempts = 40;
++    for (int attempt = 1; attempt <= attempts; ++attempt) {
++      if (confighttp::write_control_file(path, contents.dump())) {
++        if (attempt > 1) {
++          BOOST_LOG(info) << "Wrote "sv << path.string() << " at attempt "sv << attempt;
++        }
++        return true;
++      }
++      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+     }
+-    return true;
++    BOOST_LOG(error) << "Couldn't write "sv << path.string() << ": Pyrovision Host can't reach the engine"sv;
++    return false;
+   }
+ }  // namespace pyrovision_control_key
+-- 
+2.56.0
+

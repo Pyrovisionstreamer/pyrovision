@@ -1,0 +1,2029 @@
+From 85288307db4d119f08458e8d5fc3b484a2e98b09 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 01 Nov 2026 15:47:04 +0000
+Subject: [PATCH] wlgrab: explicit DMA-BUF modifiers for the capture when GBM
+ gives none
+
+Pyrovision. Since the PC's GPU became an AMD RX 9000-series GPU (radeonsi/RADV, gfx1201, Mesa
+26.2.5), every PyroWave stream ended on its first frame: "PyroWave: capture format or
+explicit DMA-BUF modifier unsupported", then "encoding failed; ending the video stream". The
+wlr capture allocates its buffers (0029's ring) with plain gbm_bo_create, and on radeonsi
+gbm_bo_get_modifier then reports DRM_FORMAT_MOD_INVALID (an implicit layout; XRGB8888,
+ARGB8888 and XBGR8888 at 2560x1440 all do). PyroWave's import() refused that outright, and
+importable() returned true for it, so 0001's EGL copy fallback was never tried. On NVIDIA the
+same call returns a real block-linear modifier, which is why this never showed before.
+H.264/HEVC/AV1 on VA-API were unaffected (EGL imports implicit layouts).
+
+Zero-copy: the capture's Wayland interface (wlgrab only; output listings don't ask) listens to
+zwp_linux_dmabuf_v1's default feedback (v4+: the format table and the tranches of the
+compositor's main device, compared as GPUs, since a primary and a render node of one card
+differ as dev_t; v3: the modifier events) and keeps the modifiers the compositor accepts per
+fourcc. The linux-dmabuf bind is clamped to the version this build knows (5). The capture
+ring's first buffer still comes from gbm_bo_create. Only when that buffer reports no modifier,
+the compositor named explicit modifiers for the fourcc that give a single-plane buffer (the
+capture hands the encoders one plane), and the capture's render node is the compositor's main
+GPU, does the ring allocate with gbm_bo_create_with_modifiers2 and that list (the driver
+picks; the ring keeps the list it started with). Hyprland on the RX 9000-series GPU names 9 explicit
+modifiers for ARGB8888, RADV imports and samples all 9, and radeonsi picks
+0x0200000000082305 (GFX12 with DCC), so PyroWave imports the capture directly.
+
+Failures: only real evidence against explicit buffers counts, at most once per explicit ring,
+in a process-wide record (a failure reinitializes the capture, which builds a new dmabuf_t;
+explicit_history_t and ring_proof_t in src/platform/linux/pyrovision_dmabuf_modifiers.h, the
+locked, never-destroyed instance in pyrovision_dmabuf_history.cpp). A ring is its fourcc,
+modifier and buffers (each buffer's DMA-BUF inode). Evidence: the compositor refusing the
+buffer (linux-dmabuf params failed); an explicit allocation failing with an errno other than
+ENOMEM (0027 owns out-of-memory; errno 0 is no evidence); a consumer rejecting one of the
+ring's own buffers before the ring proved itself (PyroWave's Vulkan import or EGL copy
+import, through an observer like 0027's; the VA-API path's EGL import or GL bind, not for
+memory); and, backoff only, a screencopy failing before the ring delivered a frame (a
+compositor that takes the buffer but can't copy into it would otherwise reinit forever; an
+output going to sleep or changing mode looks the same). Ending a ring (a stream under 2 s, a
+reconnect, a display switch, a resize, a second client's reinit) never counts, nor does
+anything about another buffer, such as a lingering session's import failure while a second
+session joins (EGL_BAD_PARAMETER for about a second, with implicit buffers too). A ring proves
+itself when it delivered 60 frames over 2 s and a consumer imported one of its buffers, with
+nothing counted against it; that marks the fourcc as working and clears the count. After 3 in
+a row: a fourcc that never worked, with no backoff-only evidence among them, keeps the
+implicit layout until the engine restarts (at most 3 reinits, not a loop); otherwise the next
+rings back off for 30 s, doubling up to 10 min. A ring kept implicit by a backoff, or by a first
+explicit allocation that failed (with evidence: retried after 30 s; for memory or with an
+unusable buffer, no evidence: retried after 30 s, doubling up to 10 min while it keeps
+failing), ends at its next frame once explicit buffers are allowed again, so the stream
+returns to zero-copy without waiting for a reinit; a given-up fourcc never retries. Successful
+imports are reported every frame, but skip the fstat and the lock (an atomic flag) unless some
+explicit ring still waits for its first import, so NVIDIA and proved rings pay nothing. The log says which ("until the engine restarts" or
+"backing off for N s").
+
+Safety net: PyroWave sends an implicit-layout capture of a known fourcc with an fd to 0001's
+EGL copy (EGL imports it without modifier attributes) instead of failing, and logs it once
+("Capture has no explicit DMA-BUF modifier (implicit layout ...)"). This is PyroWave's import
+rule, so it applies to captures from any backend (wlr, KMS, PipeWire) that hand over an
+implicit layout with an fd; before, all of them failed. Unknown fourccs and captures without
+an fd still reach import(), which reports them as before.
+
+wlr capture on NVIDIA (the plain allocation already has a modifier) is unchanged: the ring
+stays on gbm_bo_create without consulting the history, and PyroWave's import/copy decision
+for an explicit modifier is the same as before (listed by Vulkan: imported; not listed:
+copied, whatever the fd). The only new thing there is the capture's feedback protocol
+traffic. Not run on NVIDIA hardware (the PC has none now).
+
+Known gap: the Vulkan encoder path (encoder = vulkan, vulkan_encode.cpp) reports neither
+imports nor rejections, so with it a ring never proves itself (the count is never cleared)
+and its import failures aren't evidence; refusals, allocation and screencopy failures still
+count.
+
+Test only: PYROVISION_TEST_CAPTURE_MODIFIERS=implicit keeps every capture buffer on
+gbm_bo_create (the copy path), a list of hex modifiers keeps only those of the compositor's;
+anything else is logged and ignored.
+
+Measured on the test instance (encoder = vaapi, adapter /dev/dri/renderD128, capture of the
+2560x1440 LG on DP-1 at 165 Hz, 1080p60 headless clients built against the TV's
+moonlight-common-c, GPU otherwise idle per DRM fdinfo, monitors awake, 2026-11-01, 20 s each):
+- Before (release 15): PyroWave ended on the first frame, 0 frames.
+- After: PyroWave 1197 frames, 60.0 fps, host latency p50 1.4 ms, p95 1.6 ms, zero-copy.
+  H.264 59.9 fps (2.5 / 2.9 ms), HEVC 59.9 (2.2 / 3.5), AV1 60.0 (2.2 / 3.2), every stream
+  decoded by ffmpeg without errors (the last frame of each dump, cut off when pvclient is
+  killed, left out). Release 15 on the same PC: H.264 2.4 / 2.8 ms, HEVC 2.2 / 3.6, AV1
+  2.1 / 3.1, so VA-API's EGL import of the DCC capture costs nothing.
+- Copy path (PYROVISION_TEST_CAPTURE_MODIFIERS=implicit): PyroWave 60.0 fps, 1.6 / 1.9 ms;
+  EGL copy 0.15-0.18 ms average per frame, 2.3 ms max. Earlier, with a GPU benchmark holding
+  the GPU at 100%, the copy took about 8 ms per frame and PyroWave's host latency was 29 ms
+  copied against 7.8 ms zero-copy.
+Unit test test_component_pyrovision_dmabuf_modifiers (17 tests): the PyroWave route for
+implicit, explicit listed/unlisted, unknown fourcc and missing fd; the ring's first-buffer
+decision order; the feedback tranches (order, duplicates, out-of-range indices,
+DRM_FORMAT_MOD_INVALID never a candidate); the evidence rules as pure functions
+(once per ring, give-up for never-worked fourccs, teardown/resize/short streams never
+counting, only the current ring's own buffers rejectable, a proof needing frames and an import
+in either order with nothing counted, screencopy failures into new rings only backing off with
+no unbounded loop, a proved ring clearing the count, backoff 30 s to 10 min and its reset, an
+implicit ring returning to explicit buffers mid-stream after a backoff or a memory failure,
+the growing retry delay, which rings want import reports, and no retries once given up);
+the frame half of a proof (60 frames over 2 s); the test variable's parser.
+
+---
+ cmake/compile_definitions/linux.cmake         |   2 +
+ src/platform/linux/graphics.cpp               |  10 +
+ .../linux/pyrovision_dmabuf_history.cpp       | 126 +++++
+ .../linux/pyrovision_dmabuf_modifiers.h       | 464 ++++++++++++++++++
+ src/platform/linux/pyrowave_core.cpp          |  51 +-
+ src/platform/linux/pyrowave_core.h            |   6 +
+ src/platform/linux/pyrowave_egl_blit.cpp      |  17 +-
+ src/platform/linux/pyrowave_egl_blit.h        |   2 +
+ src/platform/linux/pyrowave_encode.cpp        |   5 +
+ src/platform/linux/wayland.cpp                | 319 +++++++++++-
+ src/platform/linux/wayland.h                  |  71 ++-
+ src/platform/linux/wlgrab.cpp                 |   4 +-
+ tests/CMakeLists.txt                          |   1 +
+ .../unit/test_pyrovision_dmabuf_modifiers.cpp | 413 ++++++++++++++++
+ 14 files changed, 1473 insertions(+), 18 deletions(-)
+ create mode 100644 src/platform/linux/pyrovision_dmabuf_history.cpp
+ create mode 100644 src/platform/linux/pyrovision_dmabuf_modifiers.h
+ create mode 100644 tests/unit/test_pyrovision_dmabuf_modifiers.cpp
+
+diff --git a/cmake/compile_definitions/linux.cmake b/cmake/compile_definitions/linux.cmake
+index 2b88e8e..60c55cd 100644
+--- a/cmake/compile_definitions/linux.cmake
++++ b/cmake/compile_definitions/linux.cmake
+@@ -224,6 +224,7 @@ if(WAYLAND_FOUND)
+     list(APPEND PLATFORM_TARGET_FILES
+             "${CMAKE_SOURCE_DIR}/src/platform/linux/wlgrab.cpp"
+             "${CMAKE_SOURCE_DIR}/src/platform/linux/wayland.h"
++            "${CMAKE_SOURCE_DIR}/src/platform/linux/pyrovision_dmabuf_modifiers.h"
+             "${CMAKE_SOURCE_DIR}/src/platform/linux/wayland.cpp")
+ endif()
+ 
+@@ -376,6 +377,7 @@ list(APPEND PLATFORM_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/platform/linux/publish.cpp"
+         "${CMAKE_SOURCE_DIR}/src/platform/linux/graphics.h"
+         "${CMAKE_SOURCE_DIR}/src/platform/linux/graphics.cpp"
++        "${CMAKE_SOURCE_DIR}/src/platform/linux/pyrovision_dmabuf_history.cpp"
+         "${CMAKE_SOURCE_DIR}/src/platform/linux/misc.h"
+         "${CMAKE_SOURCE_DIR}/src/platform/linux/misc.cpp"
+         "${CMAKE_SOURCE_DIR}/src/platform/linux/mangohud_policy.h"
+diff --git a/src/platform/linux/graphics.cpp b/src/platform/linux/graphics.cpp
+index 055d050..de31156 100644
+--- a/src/platform/linux/graphics.cpp
++++ b/src/platform/linux/graphics.cpp
+@@ -10,6 +10,7 @@
+ 
+ // local includes
+ #include "graphics.h"
++#include "pyrovision_dmabuf_modifiers.h"
+ #include "src/file_handler.h"
+ #include "src/pyrovision_gpu_memory.h"
+ #include "src/logging.h"
+@@ -776,6 +777,10 @@ namespace egl {
+         pyrovision_gpu_memory::note(pyrovision_gpu_memory::source_e::egl);
+       }
+       BOOST_LOG(error) << "Couldn't import RGB Image: "sv << util::hex(egl_error).to_string_view();
++      if (egl_error != EGL_BAD_ALLOC) {
++        // Pyrovision 0039: evidence against the capture's explicit buffer, if it is one
++        pyrovision_dmabuf_modifiers::process::import_result(xrgb.fourcc, xrgb.modifier, xrgb.fds[0], false, "EGL import (VA-API path)");
++      }
+ 
+       return std::nullopt;
+     }
+@@ -796,6 +801,9 @@ namespace egl {
+     if (import_error != GL_NO_ERROR) {
+       if (import_error == GL_OUT_OF_MEMORY) {
+         pyrovision_gpu_memory::note(pyrovision_gpu_memory::source_e::gl);
++      } else {
++        // Pyrovision 0039: evidence against the capture's explicit buffer, if it is one
++        pyrovision_dmabuf_modifiers::process::import_result(xrgb.fourcc, xrgb.modifier, xrgb.fds[0], false, "GL bind (VA-API path)");
+       }
+       static std::atomic_bool warned {false};
+       if (!warned.exchange(true, std::memory_order_relaxed)) {
+@@ -807,6 +815,8 @@ namespace egl {
+       return std::nullopt;
+     }
+ 
++    // Pyrovision 0039: the capture's explicit buffer imported (half of its ring's proof)
++    pyrovision_dmabuf_modifiers::process::import_result(xrgb.fourcc, xrgb.modifier, xrgb.fds[0], true, "EGL import (VA-API path)");
+     return rgb;
+   }
+ 
+diff --git a/src/platform/linux/pyrovision_dmabuf_history.cpp b/src/platform/linux/pyrovision_dmabuf_history.cpp
+new file mode 100644
+index 0000000..3054008
+--- /dev/null
++++ b/src/platform/linux/pyrovision_dmabuf_history.cpp
+@@ -0,0 +1,126 @@
++/**
++ * @file src/platform/linux/pyrovision_dmabuf_history.cpp
++ * @brief Pyrovision 0039: the process-wide record of explicit-modifier capture buffers.
++ */
++// standard includes
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <mutex>
++#include <string>
++
++// platform includes
++#include <sys/stat.h>
++
++// local includes
++#include "pyrovision_dmabuf_modifiers.h"
++#include "src/logging.h"
++
++using namespace std::literals;
++
++namespace pyrovision_dmabuf_modifiers::process {
++  namespace {
++    struct shared_t {
++      std::mutex mutex;
++      explicit_history_t history;
++      /// history.import_wanted(), for the import hot path without the lock or an fstat
++      std::atomic<bool> import_wanted {false};
++
++      void update() {
++        import_wanted.store(history.import_wanted(), std::memory_order_relaxed);
++      }
++    };
++
++    /// Never destroyed: capture and encode threads may still report while the process exits
++    shared_t &shared() {
++      static auto *instance = new shared_t;
++      return *instance;
++    }
++
++    std::string hex(std::uint64_t value, int digits) {
++      char text[24];
++      std::snprintf(text, sizeof text, "0x%0*llx", digits, (unsigned long long) value);
++      return text;
++    }
++
++    void log(const verdict_t &verdict, std::uint32_t format, const char *what) {
++      if (verdict.kind == verdict_t::given_up) {
++        BOOST_LOG(warning) << "[wayland] Explicit-modifier capture buffers of fourcc "sv << hex(format, 8) << " never worked and failed "sv
++                           << explicit_history_t::failures_to_give_up << " times in a row (last: "sv << what
++                           << "); the implicit layout until the engine restarts (PyroWave copies it through EGL)"sv;
++      } else if (verdict.kind == verdict_t::backing_off) {
++        BOOST_LOG(warning) << "[wayland] Explicit-modifier capture buffers of fourcc "sv << hex(format, 8) << " failed "sv
++                           << explicit_history_t::failures_to_give_up << " times in a row (last: "sv << what << "); the implicit layout, backing off for "sv
++                           << std::chrono::duration_cast<std::chrono::seconds>(verdict.backoff).count() << " s"sv;
++      } else if (verdict.counted) {
++        BOOST_LOG(info) << "[wayland] Explicit-modifier capture buffers of fourcc "sv << hex(format, 8) << ": "sv << what << " (counted)"sv;
++      }
++    }
++
++    void log_proved(bool proved, std::uint32_t format) {
++      if (proved) {
++        BOOST_LOG(debug) << "[wayland] Explicit-modifier capture ring of fourcc "sv << hex(format, 8) << " proved itself (frames delivered and imported)"sv;
++      }
++    }
++  }  // namespace
++
++  bool explicit_allowed(std::uint32_t format) {
++    auto &s = shared();
++    std::lock_guard lock(s.mutex);
++    return s.history.allowed(format, std::chrono::steady_clock::now());
++  }
++
++  bool explicit_given_up(std::uint32_t format) {
++    auto &s = shared();
++    std::lock_guard lock(s.mutex);
++    return s.history.given_up(format);
++  }
++
++  void explicit_allocated(std::uint32_t format, std::uint64_t modifier) {
++    auto &s = shared();
++    std::lock_guard lock(s.mutex);
++    s.history.note_allocated(format, modifier);
++    s.update();
++  }
++
++  void explicit_buffer(std::uint32_t format, std::uint64_t inode) {
++    auto &s = shared();
++    std::lock_guard lock(s.mutex);
++    s.history.note_buffer(format, inode);
++  }
++
++  void explicit_frames(std::uint32_t format) {
++    auto &s = shared();
++    std::lock_guard lock(s.mutex);
++    log_proved(s.history.note_frames(format), format);
++  }
++
++  void explicit_failed(std::uint32_t format, evidence_e evidence, const char *what) {
++    auto &s = shared();
++    std::lock_guard lock(s.mutex);
++    log(s.history.note_failed(format, evidence, std::chrono::steady_clock::now()), format, what);
++    s.update();
++  }
++
++  void import_result(std::uint32_t format, std::uint64_t modifier, int fd, bool ok, const char *consumer) {
++    if (modifier == mod_invalid || fd < 0) {
++      return;
++    }
++    auto &s = shared();
++    if (ok && !s.import_wanted.load(std::memory_order_relaxed)) {
++      // Every frame of every stream: no ring waits for an import (NVIDIA, or proved)
++      return;
++    }
++    struct stat buffer {};
++    if (fstat(fd, &buffer)) {
++      return;
++    }
++    std::lock_guard lock(s.mutex);
++    if (ok) {
++      log_proved(s.history.note_imported(format, modifier, buffer.st_ino), format);
++    } else {
++      log(s.history.note_rejected(format, modifier, buffer.st_ino, std::chrono::steady_clock::now()), format, consumer);
++    }
++    s.update();
++  }
++}  // namespace pyrovision_dmabuf_modifiers::process
+diff --git a/src/platform/linux/pyrovision_dmabuf_modifiers.h b/src/platform/linux/pyrovision_dmabuf_modifiers.h
+new file mode 100644
+index 0000000..085b499
+--- /dev/null
++++ b/src/platform/linux/pyrovision_dmabuf_modifiers.h
+@@ -0,0 +1,464 @@
++/**
++ * @file src/platform/linux/pyrovision_dmabuf_modifiers.h
++ * @brief Pyrovision: DMA-BUF modifier rules for the wlr capture and PyroWave's import (0039).
++ *
++ * Header-only and free of Wayland, GBM and Vulkan types, so the unit test compiles it alone
++ * and both the capture (C++23) and pyrowave-linux (C++17) include it.
++ */
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace pyrovision_dmabuf_modifiers {
++  /// DRM_FORMAT_MOD_INVALID: no explicit modifier, the layout is the driver's implicit one
++  constexpr std::uint64_t mod_invalid = 0x00ffffffffffffffULL;
++
++  /// One entry of zwp_linux_dmabuf_feedback_v1's format table (16 bytes each, protocol v4+)
++  struct format_table_entry_t {
++    std::uint32_t format;
++    std::uint32_t padding;
++    std::uint64_t modifier;
++  };
++
++  static_assert(sizeof(format_table_entry_t) == 16, "the protocol's format table entry is 16 bytes");
++
++  /**
++   * The modifiers the compositor accepts per fourcc, in the order it announced them: from the
++   * linux-dmabuf v4+ feedback tranches for its main device, or the v3 modifier events.
++   */
++  class compositor_modifiers_t {
++  public:
++    void add(std::uint32_t format, std::uint64_t modifier) {
++      auto it = std::find_if(formats.begin(), formats.end(), [&](const auto &f) {
++        return f.first == format;
++      });
++      if (it == formats.end()) {
++        formats.push_back({format, {}});
++        it = formats.end() - 1;
++      }
++      if (std::find(it->second.begin(), it->second.end(), modifier) == it->second.end()) {
++        it->second.push_back(modifier);
++      }
++    }
++
++    /// A tranche's formats: indices into the format table; out-of-range indices are ignored
++    void add_tranche(const format_table_entry_t *table, std::size_t entries, const std::uint16_t *indices, std::size_t count) {
++      if (!table) {
++        return;
++      }
++      for (std::size_t i = 0; i < count; ++i) {
++        if (indices[i] < entries) {
++          add(table[indices[i]].format, table[indices[i]].modifier);
++        }
++      }
++    }
++
++    /// The explicit modifiers to allocate a capture buffer of this fourcc with (never
++    /// DRM_FORMAT_MOD_INVALID, which only says the compositor also takes implicit layouts)
++    std::vector<std::uint64_t> explicit_for(std::uint32_t format) const {
++      std::vector<std::uint64_t> result;
++      for (const auto &f : formats) {
++        if (f.first != format) {
++          continue;
++        }
++        for (auto m : f.second) {
++          if (m != mod_invalid) {
++            result.push_back(m);
++          }
++        }
++      }
++      return result;
++    }
++
++    bool empty() const {
++      return formats.empty();
++    }
++
++    void clear() {
++      formats.clear();
++      main_device.reset();
++    }
++
++    /// The compositor's main device (a dev_t; v4+ feedback only): the capture allocates with
++    /// these modifiers only on that GPU
++    std::optional<std::uint64_t> main_device;
++
++  private:
++    std::vector<std::pair<std::uint32_t, std::vector<std::uint64_t>>> formats;
++  };
++
++  /**
++   * The frame half of an explicit-modifier capture ring's proof: it delivered at least
++   * min_frames frames over at least min_time since its first one. explicit_history_t also wants
++   * a consumer's successful import of one of its buffers.
++   */
++  class ring_proof_t {
++  public:
++    using clock = std::chrono::steady_clock;
++    static constexpr int min_frames = 60;
++    static constexpr clock::duration min_time = std::chrono::seconds {2};
++
++    /// A frame delivered; true once, when the ring has just proved itself
++    bool on_frame(clock::time_point now) {
++      if (done) {
++        return false;
++      }
++      if (!frames++) {
++        first = now;
++      }
++      done = frames >= min_frames && now - first >= min_time;
++      return done;
++    }
++
++    bool proved() const {
++      return done;
++    }
++
++    /// Frames delivered so far (up to the proof)
++    int delivered() const {
++      return frames;
++    }
++
++  private:
++    int frames = 0;
++    clock::time_point first {};
++    bool done = false;
++  };
++
++  /// What a piece of evidence against explicit buffers changed
++  struct verdict_t {
++    enum kind_e {
++      none,  ///< counted (or not counted); explicit buffers stay allowed
++      backing_off,  ///< the next rings use the implicit layout for `backoff`
++      given_up,  ///< the implicit layout until the engine restarts
++    } kind = none;
++
++    std::chrono::steady_clock::duration backoff {};
++    bool counted = false;  ///< the evidence counted (the ring's first, against a current explicit ring)
++  };
++
++  /// How far a piece of evidence can go
++  enum class evidence_e {
++    may_give_up,  ///< a refusal, a failed allocation, a consumer rejecting the ring's buffer
++    backoff_only,  ///< a screencopy failure into a new explicit ring (also an output going to sleep or changing mode)
++  };
++
++  /**
++   * When the capture may allocate explicit-modifier buffers for a fourcc. Kept for the process:
++   * evidence against them reinitializes the capture, which builds a new dmabuf_t.
++   *
++   * A ring: note_allocated starts one (its fourcc and modifier), note_buffer adds each of its
++   * buffers (the DMA-BUF's inode). Only real evidence counts, at most once per ring: the
++   * compositor refusing the buffer, an explicit allocation failing with an errno other than
++   * ENOMEM (0027 owns out-of-memory), a consumer (PyroWave's Vulkan import or EGL copy, the
++   * VA-API path's EGL import) rejecting one of the ring's own buffers before the ring proved
++   * itself, or (backoff only) a screencopy failure before the ring delivered a frame. Teardown
++   * (a short stream, a reconnect, a display switch, a resize) and anything about another
++   * buffer never count.
++   *
++   * A ring proves itself when it delivered frames (ring_proof_t) and a consumer imported one of
++   * its buffers, and nothing was counted against it; that marks the fourcc as working and clears
++   * the count. After failures_to_give_up in a row: a fourcc that never worked, with no
++   * backoff-only evidence among them, is given up until the engine restarts; otherwise the
++   * next rings back off (first_backoff, doubled each time up to max_backoff). A capture ring
++   * kept implicit by a backoff ends at its first frame after it (end_implicit_ring).
++   * Not thread-safe; the caller locks.
++   */
++  class explicit_history_t {
++  public:
++    using clock = std::chrono::steady_clock;
++    static constexpr int failures_to_give_up = 3;
++    static constexpr clock::duration first_backoff = std::chrono::seconds {30};
++    static constexpr clock::duration max_backoff = std::chrono::minutes {10};
++
++    /// A new explicit ring of this fourcc, allocated with this modifier
++    void note_allocated(std::uint32_t format, std::uint64_t modifier) {
++      auto &s = state(format);
++      s.modifier = modifier;
++      s.buffers.clear();
++      s.ring_counted = false;
++      s.ring_frames = false;
++      s.ring_imported = false;
++      s.ring_proved = false;
++    }
++
++    /// A buffer of the current explicit ring (its DMA-BUF's inode)
++    void note_buffer(std::uint32_t format, std::uint64_t inode) {
++      auto &s = state(format);
++      if (inode && std::find(s.buffers.begin(), s.buffers.end(), inode) == s.buffers.end()) {
++        s.buffers.push_back(inode);
++      }
++    }
++
++    /// The current ring delivered enough frames (ring_proof_t). True when the ring has just proved itself
++    bool note_frames(std::uint32_t format) {
++      auto &s = state(format);
++      s.ring_frames = true;
++      return try_prove(s);
++    }
++
++    /// A consumer imported a capture DMA-BUF. True when the current ring has just proved itself
++    bool note_imported(std::uint32_t format, std::uint64_t modifier, std::uint64_t inode) {
++      // Every frame of a stream imports: done before scanning the ring's buffers
++      for (const auto &s : states) {
++        if (s.format == format && (s.ring_imported || s.ring_proved || s.ring_counted)) {
++          return false;
++        }
++      }
++      auto *s = ring_of(format, modifier, inode);
++      if (!s) {
++        return false;
++      }
++      s->ring_imported = true;
++      return try_prove(*s);
++    }
++
++    /// The compositor refused the current ring's buffer, GBM couldn't allocate one (not out of
++    /// memory), or (backoff_only) a screencopy into a new explicit ring failed
++    verdict_t note_failed(std::uint32_t format, evidence_e evidence, clock::time_point now) {
++      return count(state(format), evidence, now);
++    }
++
++    /// A consumer couldn't import a capture DMA-BUF: evidence only when it is one of the current
++    /// explicit ring's buffers and that ring hasn't proved itself
++    verdict_t note_rejected(std::uint32_t format, std::uint64_t modifier, std::uint64_t inode, clock::time_point now) {
++      auto *s = ring_of(format, modifier, inode);
++      if (!s || s->ring_proved) {
++        return {};
++      }
++      return count(*s, evidence_e::may_give_up, now);
++    }
++
++    /// Whether a capture ring of this fourcc starting now may allocate explicit-modifier buffers
++    /// Whether some current explicit ring still waits for a consumer's import (the import hot
++    /// path skips everything while none does)
++    bool import_wanted() const {
++      for (const auto &s : states) {
++        if (s.modifier != mod_invalid && !s.ring_imported && !s.ring_counted && !s.given_up) {
++          return true;
++        }
++      }
++      return false;
++    }
++
++    /// Whether explicit buffers of this fourcc are given up until the engine restarts
++    bool given_up(std::uint32_t format) const {
++      for (const auto &s : states) {
++        if (s.format == format) {
++          return s.given_up;
++        }
++      }
++      return false;
++    }
++
++    bool allowed(std::uint32_t format, clock::time_point now) const {
++      for (const auto &s : states) {
++        if (s.format == format) {
++          return !s.given_up && now >= s.implicit_until;
++        }
++      }
++      return true;
++    }
++
++  private:
++    struct state_t {
++      std::uint32_t format = 0;
++      std::uint64_t modifier = mod_invalid;  ///< the current explicit ring's
++      std::vector<std::uint64_t> buffers;  ///< the current explicit ring's DMA-BUF inodes
++      bool ring_counted = false;
++      bool ring_frames = false;
++      bool ring_imported = false;
++      bool ring_proved = false;
++      bool worked = false;
++      bool given_up = false;
++      int failures = 0;
++      int backoff_only = 0;
++      clock::duration backoff {};
++      clock::time_point implicit_until {};
++    };
++
++    state_t *ring_of(std::uint32_t format, std::uint64_t modifier, std::uint64_t inode) {
++      for (auto &s : states) {
++        if (s.format == format && s.modifier == modifier && modifier != mod_invalid && inode &&
++            std::find(s.buffers.begin(), s.buffers.end(), inode) != s.buffers.end()) {
++          return &s;
++        }
++      }
++      return nullptr;
++    }
++
++    static bool try_prove(state_t &s) {
++      if (s.ring_proved || s.ring_counted || !s.ring_frames || !s.ring_imported) {
++        return false;
++      }
++      s.ring_proved = true;
++      s.worked = true;
++      s.failures = 0;
++      s.backoff_only = 0;
++      s.backoff = {};
++      return true;
++    }
++
++    verdict_t count(state_t &s, evidence_e evidence, clock::time_point now) {
++      if (s.ring_counted || s.given_up) {
++        return {};
++      }
++      s.ring_counted = true;
++      if (evidence == evidence_e::backoff_only) {
++        ++s.backoff_only;
++      }
++      if (++s.failures < failures_to_give_up) {
++        return {verdict_t::none, {}, true};
++      }
++      const bool may_give_up = !s.backoff_only;
++      s.failures = 0;
++      s.backoff_only = 0;
++      if (!s.worked && may_give_up) {
++        s.given_up = true;
++        return {verdict_t::given_up, {}, true};
++      }
++      s.backoff = s.backoff == clock::duration {} ? first_backoff : std::min<clock::duration>(s.backoff * 2, max_backoff);
++      s.implicit_until = now + s.backoff;
++      return {verdict_t::backing_off, s.backoff, true};
++    }
++
++    state_t &state(std::uint32_t format) {
++      for (auto &s : states) {
++        if (s.format == format) {
++          return s;
++        }
++      }
++      states.emplace_back();
++      states.back().format = format;
++      return states.back();
++    }
++
++    std::vector<state_t> states;
++  };
++
++  /**
++   * The process-wide explicit_history_t (pyrovision_dmabuf_history.cpp, Linux engine only):
++   * locked, logged, and never destroyed, so no static destructor can race a capture thread.
++   */
++  namespace process {
++    bool explicit_allowed(std::uint32_t format);
++    bool explicit_given_up(std::uint32_t format);
++    void explicit_allocated(std::uint32_t format, std::uint64_t modifier);
++    void explicit_buffer(std::uint32_t format, std::uint64_t inode);
++    void explicit_frames(std::uint32_t format);
++    /// @param what for the log: "the compositor refused the buffer", ...
++    void explicit_failed(std::uint32_t format, evidence_e evidence, const char *what);
++    /// A consumer imported (ok) or couldn't import a capture DMA-BUF; only the current explicit
++    /// ring's own buffers count. @param fd the DMA-BUF (its inode identifies the buffer)
++    void import_result(std::uint32_t format, std::uint64_t modifier, int fd, bool ok, const char *consumer);
++  }  // namespace process
++
++  /// What the capture ring's first buffer decides
++  enum class ring_choice_e {
++    implicit,  ///< keep gbm_bo_create's buffer: it has a modifier (NVIDIA, as before 0039)
++    implicit_no_candidates,  ///< no modifier, and the compositor named no explicit one to use
++    implicit_backing_off,  ///< no modifier, but explicit buffers of this fourcc are backing off or given up (explicit_history_t)
++    try_explicit,  ///< no modifier: allocate with the compositor's explicit modifiers
++  };
++
++  /**
++   * The ring's decision after its first gbm_bo_create: explicit modifiers only when that buffer
++   * reports none (radeonsi; NVIDIA reports its block-linear one, and that path stays as it was),
++   * explicit buffers of the fourcc are allowed (explicit_history_t) and there are candidates.
++   */
++  constexpr ring_choice_e first_buffer_choice(std::uint64_t implicit_allocation_modifier, bool explicit_allowed, std::size_t explicit_candidates) {
++    if (implicit_allocation_modifier != mod_invalid) {
++      return ring_choice_e::implicit;
++    }
++    if (!explicit_allowed) {
++      return ring_choice_e::implicit_backing_off;
++    }
++    return explicit_candidates ? ring_choice_e::try_explicit : ring_choice_e::implicit_no_candidates;
++  }
++
++  /**
++   * Whether an implicit capture ring ends at its next frame so the next one tries explicit
++   * buffers: only a ring that was meant to retry them (kept implicit by a backoff, or by a first
++   * allocation that failed for memory or gave an unusable buffer), not before `not_before`, and
++   * once explicit buffers are allowed (asked only then, so other rings never lock the history).
++   */
++  /// The next retry delay of a ring whose explicit allocation failed without evidence (out of
++  /// memory, or a buffer the capture can't use): 30 s, doubled each time up to 10 min
++  inline std::chrono::steady_clock::duration next_retry_delay(std::chrono::steady_clock::duration current) {
++    return current == std::chrono::steady_clock::duration {} ? explicit_history_t::first_backoff : std::min(current * 2, explicit_history_t::max_backoff);
++  }
++
++  template<class Allowed>
++  bool end_implicit_ring(bool retry_explicit, std::chrono::steady_clock::time_point now, std::chrono::steady_clock::time_point not_before, Allowed &&explicit_allowed_now) {
++    return retry_explicit && now >= not_before && explicit_allowed_now();
++  }
++
++  /**
++   * PYROVISION_TEST_CAPTURE_MODIFIERS (test only): "implicit" allows no explicit modifier (an
++   * empty list); otherwise hex modifiers ("0x0200000000000305", with or without 0x) separated
++   * by commas or spaces. nullopt when anything else is in it (the variable is then ignored).
++   */
++  inline std::optional<std::vector<std::uint64_t>> parse_test_modifiers(const char *value) {
++    if (!value) {
++      return std::nullopt;
++    }
++    const std::string text(value);
++    if (text == "implicit") {
++      return std::vector<std::uint64_t> {};
++    }
++    std::vector<std::uint64_t> list;
++    std::size_t i = 0;
++    while (i < text.size()) {
++      if (text[i] == ',' || text[i] == ' ') {
++        ++i;
++        continue;
++      }
++      std::size_t end = text.find_first_of(", ", i);
++      std::string token = text.substr(i, end == std::string::npos ? std::string::npos : end - i);
++      i = end == std::string::npos ? text.size() : end;
++      if (token.size() > 2 && token[0] == '0' && (token[1] == 'x' || token[1] == 'X')) {
++        token = token.substr(2);
++      }
++      if (token.empty() || token.size() > 16 || token.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
++        return std::nullopt;
++      }
++      list.push_back(std::stoull(token, nullptr, 16));
++    }
++    if (list.empty()) {
++      return std::nullopt;
++    }
++    return list;
++  }
++
++  /// How PyroWave reads a DMA-BUF capture
++  enum class pyrowave_route_e {
++    import_direct,  ///< Vulkan imports it (or import() reports why it can't: unknown fourcc, no fd)
++    copy_through_egl,  ///< 0001's EGL copy into a buffer with a modifier Vulkan can import
++  };
++
++  /**
++   * @param known_fourcc PyroWave has a Vulkan format for the capture's fourcc
++   * @param has_fd the capture has its first plane's DMA-BUF fd (only consulted for an implicit layout)
++   * @param modifier the capture's modifier (DRM_FORMAT_MOD_INVALID: implicit layout)
++   * @param vulkan_lists_modifier Vulkan lists the modifier as importable and sampleable
++   */
++  constexpr pyrowave_route_e pyrowave_route(bool known_fourcc, bool has_fd, std::uint64_t modifier, bool vulkan_lists_modifier) {
++    if (!known_fourcc) {
++      return pyrowave_route_e::import_direct;
++    }
++    if (modifier == mod_invalid) {
++      // An implicit layout: Vulkan can't take one, EGL imports it without modifier attributes.
++      // Without an fd there is nothing to copy.
++      return has_fd ? pyrowave_route_e::copy_through_egl : pyrowave_route_e::import_direct;
++    }
++    // An explicit modifier: as before 0039 (0001), whatever the fd
++    return vulkan_lists_modifier ? pyrowave_route_e::import_direct : pyrowave_route_e::copy_through_egl;
++  }
++}  // namespace pyrovision_dmabuf_modifiers
+diff --git a/src/platform/linux/pyrowave_core.cpp b/src/platform/linux/pyrowave_core.cpp
+index bf5e6da..7a673c2 100644
+--- a/src/platform/linux/pyrowave_core.cpp
++++ b/src/platform/linux/pyrowave_core.cpp
+@@ -4,6 +4,7 @@
+ #include "pyrowave_core.h"
+ 
+ #include "pyrowave_egl_blit.h"
++#include "pyrovision_dmabuf_modifiers.h"
+ 
+ #include "command_buffer.hpp"
+ #include "context.hpp"
+@@ -26,6 +27,13 @@
+ namespace pyrowave::linux_gpu {
+   namespace {
+     std::atomic<void (*)(oom_source_e)> out_of_memory_observer {nullptr};
++    std::atomic<void (*)(std::uint32_t, std::uint64_t, int, bool, const char *)> import_observer {nullptr};
++
++    void notify_import(const egl::surface_descriptor_t &s, bool ok, const char *what) {
++      if (auto *observer = import_observer.load()) {
++        observer(s.fourcc, s.modifier, s.fds[0], ok, what);
++      }
++    }
+ 
+     void note_vulkan_result(VkResult result) {
+       if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+@@ -161,6 +169,10 @@ namespace pyrowave::linux_gpu {
+     out_of_memory_observer.store(observer);
+   }
+ 
++  void set_import_observer(void (*observer)(std::uint32_t, std::uint64_t, int, bool, const char *)) {
++    import_observer.store(observer);
++  }
++
+   void notify_out_of_memory(oom_source_e source) {
+     if (auto *observer = out_of_memory_observer.load()) {
+       observer(source);
+@@ -323,15 +335,21 @@ namespace pyrowave::linux_gpu {
+       return list;
+     }
+ 
++    // Pyrovision 0039: an implicit-layout capture (DRM_FORMAT_MOD_INVALID: wlr capture on
++    // radeonsi without explicit modifiers) of a known fourcc goes to the EGL copy too; unknown
++    // fourccs and missing fds still reach import(), which reports the precise failure. An
++    // explicit modifier is decided as before.
+     bool importable(const egl::surface_descriptor_t &s) {
++      namespace route = pyrovision_dmabuf_modifiers;
+       auto format = format_for(s.fourcc);
+-      if (format == VK_FORMAT_UNDEFINED || s.modifier == DRM_FORMAT_MOD_INVALID) {
+-        return true;  // import() reports the precise failure.
++      bool listed = false;
++      if (format != VK_FORMAT_UNDEFINED && s.modifier != DRM_FORMAT_MOD_INVALID) {
++        auto list = modifiers_for(format);
++        listed = std::any_of(list.begin(), list.end(), [&](auto &m) {
++          return m.drmFormatModifier == s.modifier;
++        });
+       }
+-      auto list = modifiers_for(format);
+-      return std::any_of(list.begin(), list.end(), [&](auto &m) {
+-        return m.drmFormatModifier == s.modifier;
+-      });
++      return route::pyrowave_route(format != VK_FORMAT_UNDEFINED, s.fds[0] >= 0, s.modifier, listed) == route::pyrowave_route_e::import_direct;
+     }
+ 
+     // EGL can often read layouts Vulkan cannot (e.g. NVIDIA compressed
+@@ -364,14 +382,23 @@ namespace pyrowave::linux_gpu {
+       }
+       auto *copy = blitter->blit(s, wanted, error);
+       if (!copy) {
++        if (blitter->last_import_rejected()) {
++          notify_import(s, false, "PyroWave EGL copy import");
++        }
+         return nullptr;
+       }
+       blit_ms = blitter->last_blit_ms();
+       if (copy->modifier != fallback_modifier) {
+         fallback_modifier = copy->modifier;
+-        char detail[192];
+-        std::snprintf(detail, sizeof detail, "Vulkan cannot import capture modifier 0x%016llx (fourcc 0x%08x); copying through EGL into modifier 0x%016llx (%.3f ms)",
+-                      (unsigned long long) s.modifier, s.fourcc, (unsigned long long) copy->modifier, blit_ms);
++        char detail[224];
++        if (s.modifier == DRM_FORMAT_MOD_INVALID) {
++          // Pyrovision 0039
++          std::snprintf(detail, sizeof detail, "Capture has no explicit DMA-BUF modifier (implicit layout, fourcc 0x%08x), which Vulkan cannot import; copying through EGL into modifier 0x%016llx (%.3f ms)",
++                        s.fourcc, (unsigned long long) copy->modifier, blit_ms);
++        } else {
++          std::snprintf(detail, sizeof detail, "Vulkan cannot import capture modifier 0x%016llx (fourcc 0x%08x); copying through EGL into modifier 0x%016llx (%.3f ms)",
++                        (unsigned long long) s.modifier, s.fourcc, (unsigned long long) copy->modifier, blit_ms);
++        }
+         notice = std::string(detail) + "; EGL copy context priority " + blitter->context_priority();
+       }
+       return copy;
+@@ -438,6 +465,8 @@ namespace pyrowave::linux_gpu {
+       if (!image) {
+         close(info.external.handle);
+         error = "Vulkan DMA-BUF import failed";
++        // Pyrovision 0039 (Granite doesn't say whether it was memory)
++        notify_import(s, false, "PyroWave Vulkan import");
+       }
+       return image;
+     }
+@@ -509,6 +538,10 @@ namespace pyrowave::linux_gpu {
+       }
+       return false;
+     }
++    if (s.surface) {
++      // Pyrovision 0039: the capture was imported (directly, or by the EGL copy)
++      notify_import(*s.surface, true, "PyroWave");
++    }
+     d.timings.import_end = std::chrono::steady_clock::now();
+     const std::uint32_t transparent = 0;
+     auto cursor = s.cursor ? d.upload(s.cursor, s.cursor_width, s.cursor_height, s.cursor_width * 4, VK_FORMAT_B8G8R8A8_UNORM) : d.upload(&transparent, 1, 1, 4, VK_FORMAT_B8G8R8A8_UNORM);
+diff --git a/src/platform/linux/pyrowave_core.h b/src/platform/linux/pyrowave_core.h
+index 5043c5d..51891d9 100644
+--- a/src/platform/linux/pyrowave_core.h
++++ b/src/platform/linux/pyrowave_core.h
+@@ -60,6 +60,12 @@ namespace pyrowave::linux_gpu {
+   void set_out_of_memory_observer(void (*observer)(oom_source_e source));
+   void notify_out_of_memory(oom_source_e source);
+ 
++  /// Pyrovision 0039: @p observer is called, on the encoding thread, when the core imported a
++  /// capture DMA-BUF (ok: Vulkan directly, or the EGL copy) or couldn't (Vulkan's import of a
++  /// modifier it lists, or the EGL copy's import; not for memory). @p fd is the capture's first
++  /// plane. nullptr: none.
++  void set_import_observer(void (*observer)(std::uint32_t fourcc, std::uint64_t modifier, int fd, bool ok, const char *what));
++
+   class core_t {
+   public:
+     static std::unique_ptr<core_t> create(const config_t &config, std::string &error);
+diff --git a/src/platform/linux/pyrowave_egl_blit.cpp b/src/platform/linux/pyrowave_egl_blit.cpp
+index b1ac707..150c09e 100644
+--- a/src/platform/linux/pyrowave_egl_blit.cpp
++++ b/src/platform/linux/pyrowave_egl_blit.cpp
+@@ -26,6 +26,7 @@
+ #include <unistd.h>
+ 
+ #include "pyrowave_core.h"
++#include "pyrovision_dmabuf_modifiers.h"
+ 
+ namespace pyrowave::linux_gpu {
+   namespace {
+@@ -136,7 +137,11 @@ namespace pyrowave::linux_gpu {
+           continue;
+         }
+         a.insert(a.end(), {plane_attr[i][0], s.fds[i], plane_attr[i][1], s.offsets[i], plane_attr[i][2], s.pitches[i]});
+-        a.insert(a.end(), {plane_attr[i][3], EGLAttrib(s.modifier & 0xffffffff), plane_attr[i][4], EGLAttrib(s.modifier >> 32)});
++        // Pyrovision 0039: an implicit layout (DRM_FORMAT_MOD_INVALID) is imported without
++        // modifier attributes, as the driver allocated it
++        if (s.modifier != pyrovision_dmabuf_modifiers::mod_invalid) {
++          a.insert(a.end(), {plane_attr[i][3], EGLAttrib(s.modifier & 0xffffffff), plane_attr[i][4], EGLAttrib(s.modifier >> 32)});
++        }
+       }
+       a.push_back(EGL_NONE);
+       return a;
+@@ -152,6 +157,7 @@ namespace pyrowave::linux_gpu {
+     GLuint read_fbo = 0;
+     bool gl_ready = false;
+     double last_ms = 0;
++    bool import_rejected = false;
+     std::string priority = "default";
+ 
+     struct slot_t {
+@@ -412,6 +418,7 @@ namespace pyrowave::linux_gpu {
+     }
+ 
+     const egl::surface_descriptor_t *blit(const egl::surface_descriptor_t &src, const std::vector<std::uint64_t> &modifiers, std::string &error) {
++      import_rejected = false;
+       if (src.fds[0] < 0 || src.width <= 0 || src.height <= 0) {
+         error = "invalid capture DMA-BUF";
+         return nullptr;
+@@ -454,6 +461,8 @@ namespace pyrowave::linux_gpu {
+         const auto egl_error = api.GetError();
+         if (egl_error == EGL_BAD_ALLOC) {
+           notify_out_of_memory(oom_source_e::egl);
++        } else {
++          import_rejected = true;
+         }
+         error = "EGL cannot import capture DMA-BUF (fourcc " + hex(src.fourcc) + ", modifier " + hex(src.modifier) + ", error " + hex(egl_error) + ")";
+         return nullptr;
+@@ -468,6 +477,8 @@ namespace pyrowave::linux_gpu {
+       if (const auto bind_error = api.GetGLError(); bind_error != GL_NO_ERROR) {
+         if (bind_error == GL_OUT_OF_MEMORY) {
+           notify_out_of_memory(oom_source_e::gl);
++        } else {
++          import_rejected = true;
+         }
+         api.DeleteTextures(1, &tex);
+         api.DestroyImage(display, image);
+@@ -538,4 +549,8 @@ namespace pyrowave::linux_gpu {
+   double egl_blitter_t::last_blit_ms() const {
+     return impl->last_ms;
+   }
++
++  bool egl_blitter_t::last_import_rejected() const {
++    return impl->import_rejected;
++  }
+ }  // namespace pyrowave::linux_gpu
+diff --git a/src/platform/linux/pyrowave_egl_blit.h b/src/platform/linux/pyrowave_egl_blit.h
+index c22d344..283c7c2 100644
+--- a/src/platform/linux/pyrowave_egl_blit.h
++++ b/src/platform/linux/pyrowave_egl_blit.h
+@@ -37,6 +37,8 @@ namespace pyrowave::linux_gpu {
+ 
+     /** GPU-side milliseconds spent in the most recent blit (CPU wall time from submit to fence). */
+     double last_blit_ms() const;
++    /** Pyrovision 0039: the last blit failed importing the source (not for memory). */
++    bool last_import_rejected() const;
+ 
+     static constexpr int slot_count = 2;
+ 
+diff --git a/src/platform/linux/pyrowave_encode.cpp b/src/platform/linux/pyrowave_encode.cpp
+index 5360238..654c61a 100644
+--- a/src/platform/linux/pyrowave_encode.cpp
++++ b/src/platform/linux/pyrowave_encode.cpp
+@@ -8,6 +8,7 @@
+ #include "src/logging.h"
+ #include "src/platform/common.h"
+ #include "src/pyrovision_gpu_memory.h"
++#include "src/platform/linux/pyrovision_dmabuf_modifiers.h"
+ #include "src/pyrowave_host.h"
+ #include "src/pyrowave_protocol.h"
+ 
+@@ -114,6 +115,10 @@ namespace pyrowave::host {
+             config.render_device = capture_device;
+           }
+           linux_gpu::set_out_of_memory_observer(record_out_of_memory);
++          // Pyrovision 0039: imports and rejections of the wlr capture's explicit buffers
++          linux_gpu::set_import_observer([](std::uint32_t fourcc, std::uint64_t modifier, int fd, bool ok, const char *what) {
++            pyrovision_dmabuf_modifiers::process::import_result(fourcc, modifier, fd, ok, what);
++          });
+           // PYROVISION_TEST_OOM=vulkan (test only): the encoder's Vulkan setup runs out of memory
+           if (pyrovision_gpu_memory::inject(pyrovision_gpu_memory::fault_site_e::vulkan)) {
+             BOOST_LOG(warning) << "TEST ONLY (PYROVISION_TEST_OOM): failing the PyroWave encoder setup with VK_ERROR_OUT_OF_DEVICE_MEMORY";
+diff --git a/src/platform/linux/wayland.cpp b/src/platform/linux/wayland.cpp
+index 13b3fed..6756ab0 100644
+--- a/src/platform/linux/wayland.cpp
++++ b/src/platform/linux/wayland.cpp
+@@ -3,15 +3,20 @@
+  * @brief Definitions for Wayland capture.
+  */
+ // standard includes
++#include <algorithm>
+ #include <cerrno>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <optional>
+ 
+ // platform includes
+ #include <drm_fourcc.h>
+ #include <fcntl.h>
+ #include <gbm.h>
+ #include <poll.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ #include <wayland-client.h>
+ #include <wayland-util.h>
+@@ -191,9 +196,109 @@ namespace wl {
+         &CLASS_CALL(interface_t, add_interface),
+         &CLASS_CALL(interface_t, del_interface)
+       } {
++    dmabuf_listener.format = &CLASS_CALL(interface_t, dmabuf_format);
++    dmabuf_listener.modifier = &CLASS_CALL(interface_t, dmabuf_modifier);
++    feedback_listener.done = &CLASS_CALL(interface_t, feedback_done);
++    feedback_listener.format_table = &CLASS_CALL(interface_t, feedback_format_table);
++    feedback_listener.main_device = &CLASS_CALL(interface_t, feedback_main_device);
++    feedback_listener.tranche_done = &CLASS_CALL(interface_t, feedback_tranche_done);
++    feedback_listener.tranche_target_device = &CLASS_CALL(interface_t, feedback_tranche_target_device);
++    feedback_listener.tranche_formats = &CLASS_CALL(interface_t, feedback_tranche_formats);
++    feedback_listener.tranche_flags = &CLASS_CALL(interface_t, feedback_tranche_flags);
+   }
+ 
+-  void interface_t::listen(wl_registry *registry) {
++  interface_t::~interface_t() {
++    if (dmabuf_feedback) {
++      zwp_linux_dmabuf_feedback_v1_destroy(dmabuf_feedback);
++    }
++    unmap_format_table();
++  }
++
++  // Pyrovision 0039: the modifiers the compositor accepts, for the capture's allocation
++  void interface_t::dmabuf_modifier(zwp_linux_dmabuf_v1 *, std::uint32_t format, std::uint32_t modifier_hi, std::uint32_t modifier_lo) {
++    dmabuf_modifiers.add(format, (std::uint64_t(modifier_hi) << 32) | modifier_lo);
++  }
++
++  void interface_t::unmap_format_table() {
++    if (format_table) {
++      munmap(const_cast<pyrovision_dmabuf_modifiers::format_table_entry_t *>(format_table), format_table_bytes);
++    }
++    format_table = nullptr;
++    format_table_bytes = 0;
++  }
++
++  void interface_t::feedback_format_table(zwp_linux_dmabuf_feedback_v1 *, std::int32_t fd, std::uint32_t size) {
++    unmap_format_table();
++    void *table = size ? mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
++    close(fd);
++    if (table == MAP_FAILED) {
++      BOOST_LOG(warning) << "[wayland] Could not map the linux-dmabuf format table ("sv << size << " bytes)"sv;
++      return;
++    }
++    format_table = static_cast<const pyrovision_dmabuf_modifiers::format_table_entry_t *>(table);
++    format_table_bytes = size;
++  }
++
++  namespace {
++    bool read_device(wl_array *device, dev_t &out) {
++      if (!device || device->size != sizeof(dev_t)) {
++        return false;
++      }
++      std::memcpy(&out, device->data, sizeof(dev_t));
++      return true;
++    }
++
++    /// Whether two dev_t name the same GPU (a primary node and a render node of one card do)
++    bool same_gpu(dev_t a, dev_t b) {
++      if (a == b) {
++        return true;
++      }
++      drmDevicePtr da = nullptr, db = nullptr;
++      bool same = false;
++      if (!drmGetDeviceFromDevId(a, 0, &da) && !drmGetDeviceFromDevId(b, 0, &db)) {
++        same = drmDevicesEqual(da, db);
++      }
++      if (da) {
++        drmFreeDevice(&da);
++      }
++      if (db) {
++        drmFreeDevice(&db);
++      }
++      return same;
++    }
++  }  // namespace
++
++  void interface_t::feedback_main_device(zwp_linux_dmabuf_feedback_v1 *, wl_array *device) {
++    have_main_device = read_device(device, feedback_main_device_id);
++  }
++
++  void interface_t::feedback_tranche_target_device(zwp_linux_dmabuf_feedback_v1 *, wl_array *device) {
++    dev_t target {};
++    // The tranches of the compositor's own device: what it renders (copies the capture) with.
++    // No valid main device (it comes first, and the protocol requires it): no tranche
++    tranche_on_main_device = read_device(device, target) && have_main_device && same_gpu(target, feedback_main_device_id);
++  }
++
++  void interface_t::feedback_tranche_formats(zwp_linux_dmabuf_feedback_v1 *, wl_array *indices) {
++    if (!tranche_on_main_device || !indices) {
++      return;
++    }
++    feedback_pending.add_tranche(format_table, format_table_bytes / sizeof(pyrovision_dmabuf_modifiers::format_table_entry_t), static_cast<const std::uint16_t *>(indices->data), indices->size / sizeof(std::uint16_t));
++  }
++
++  void interface_t::feedback_done(zwp_linux_dmabuf_feedback_v1 *) {
++    // Each done ends a complete set of tranches (the first one and every later change)
++    if (have_main_device) {
++      // Sent with the first set; a later one may leave it out
++      feedback_pending.main_device = std::uint64_t(feedback_main_device_id);
++    }
++    dmabuf_modifiers = std::move(feedback_pending);
++    feedback_pending.clear();
++    tranche_on_main_device = false;
++  }
++
++  void interface_t::listen(wl_registry *registry, bool want_dmabuf_modifiers) {
++    this->want_dmabuf_modifiers = want_dmabuf_modifiers;
+     wl_registry_add_listener(registry, &listener, this);
+   }
+ 
+@@ -224,8 +329,20 @@ namespace wl {
+       this->interface[WLR_EXPORT_DMABUF] = true;
+     } else if (!std::strcmp(interface, zwp_linux_dmabuf_v1_interface.name)) {
+       BOOST_LOG(info) << "[wayland] Found interface: "sv << interface << '(' << id << ") version "sv << version;
++      // Pyrovision 0039: at most the version this build knows (it now listens to its events)
++      version = std::min<std::uint32_t>(version, zwp_linux_dmabuf_v1_interface.version);
+       dmabuf_interface = (zwp_linux_dmabuf_v1 *) wl_registry_bind(registry, id, &zwp_linux_dmabuf_v1_interface, version);
+ 
++      // Pyrovision 0039: the capture learns the modifiers it accepts (the events arrive with the
++      // next roundtrip); output listings don't ask
++      if (!want_dmabuf_modifiers) {
++      } else if (version >= ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION) {
++        dmabuf_feedback = zwp_linux_dmabuf_v1_get_default_feedback(dmabuf_interface);
++        zwp_linux_dmabuf_feedback_v1_add_listener(dmabuf_feedback, &feedback_listener, this);
++      } else if (version >= ZWP_LINUX_DMABUF_V1_MODIFIER_SINCE_VERSION) {
++        zwp_linux_dmabuf_v1_add_listener(dmabuf_interface, &dmabuf_listener, this);
++      }
++
+       this->interface[LINUX_DMABUF] = true;
+     }
+   }
+@@ -274,6 +391,13 @@ namespace wl {
+     ring.clear();
+     copying = nullptr;
+     ring_high_water = 0;
++    // Pyrovision 0039: the next ring's first buffer decides its allocation again. Ending a ring
++    // is never evidence against explicit buffers (a short stream, a reconnect, a resize)
++    ring_alloc = ring_alloc_e::undecided;
++    ring_candidates.clear();
++    ring_proof = {};
++    ring_retry_explicit = false;
++    ring_retry_not_before = {};
+   }
+ 
+   void dmabuf_t::drop_slot(ring_slot_t *slot) {
+@@ -311,6 +435,155 @@ namespace wl {
+     }
+   }  // namespace
+ 
++  namespace {
++    std::string hex64(std::uint64_t value) {
++      char text[24];
++      std::snprintf(text, sizeof text, "0x%016llx", (unsigned long long) value);
++      return text;
++    }
++
++    std::string hex32(std::uint32_t value) {
++      char text[12];
++      std::snprintf(text, sizeof text, "0x%08x", value);
++      return text;
++    }
++
++    /// PYROVISION_TEST_CAPTURE_MODIFIERS (test only): "implicit" keeps every capture buffer on
++    /// gbm_bo_create, as before 0039; a list of hex modifiers ("0x0200000000000305,...") keeps
++    /// only those of the compositor's, to compare layouts in one build. Unset: all of them.
++    const std::optional<std::vector<std::uint64_t>> &test_capture_modifiers() {
++      static const std::optional<std::vector<std::uint64_t>> only = []() -> std::optional<std::vector<std::uint64_t>> {
++        const char *value = std::getenv("PYROVISION_TEST_CAPTURE_MODIFIERS");
++        if (!value || !*value) {
++          return std::nullopt;
++        }
++        auto list = pyrovision_dmabuf_modifiers::parse_test_modifiers(value);
++        if (!list) {
++          BOOST_LOG(warning) << "TEST ONLY: PYROVISION_TEST_CAPTURE_MODIFIERS="sv << value << " is neither \"implicit\" nor a list of hex modifiers; ignored"sv;
++        } else {
++          BOOST_LOG(warning) << "TEST ONLY: PYROVISION_TEST_CAPTURE_MODIFIERS="sv << value << ", "sv << list->size()
++                             << " explicit capture modifier(s) allowed"sv;
++        }
++        return list;
++      }();
++      return only;
++    }
++  }  // namespace
++
++  // Pyrovision 0039: the compositor's explicit modifiers for the capture's fourcc that give a
++  // single-plane buffer (the capture hands the encoders one plane: sd.fds[0]), when the capture
++  // allocates on the compositor's own GPU
++  std::vector<std::uint64_t> dmabuf_t::explicit_candidates() {
++    std::vector<std::uint64_t> result;
++    if (!compositor_modifiers) {
++      return result;
++    }
++    if (compositor_modifiers->main_device) {
++      struct stat node {};
++      if (fstat(gbm_device_get_fd(gbm_device), &node) || !same_gpu(node.st_rdev, dev_t(*compositor_modifiers->main_device))) {
++        return result;
++      }
++    }
++    const auto &only = test_capture_modifiers();
++    for (auto modifier : compositor_modifiers->explicit_for(dmabuf_info.format)) {
++      if (only && std::find(only->begin(), only->end(), modifier) == only->end()) {
++        continue;
++      }
++      if (gbm_device_get_format_modifier_plane_count(gbm_device, dmabuf_info.format, modifier) == 1) {
++        result.push_back(modifier);
++      }
++    }
++    return result;
++  }
++
++  struct gbm_bo *dmabuf_t::create_explicit(const std::vector<std::uint64_t> &candidates) {
++    errno = 0;
++    auto *bo = gbm_bo_create_with_modifiers2(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, candidates.data(), candidates.size(), GBM_BO_USE_RENDERING);
++    if (bo && (gbm_bo_get_plane_count(bo) != 1 || gbm_bo_get_offset(bo, 0) != 0 || gbm_bo_get_modifier(bo) == DRM_FORMAT_MOD_INVALID)) {
++      BOOST_LOG(warning) << "[wayland] GBM gave a capture buffer with explicit modifier "sv << hex64(gbm_bo_get_modifier(bo)) << ", "sv
++                         << gbm_bo_get_plane_count(bo) << " plane(s), that the capture can't hand over; keeping the implicit layout"sv;
++      gbm_bo_destroy(bo);
++      errno = 0;
++      return nullptr;
++    }
++    return bo;
++  }
++
++  struct gbm_bo *dmabuf_t::allocate_bo() {
++    namespace mods = pyrovision_dmabuf_modifiers;
++    if (ring_alloc == ring_alloc_e::explicit_modifiers) {
++      // The ring's first buffer got these. Out of memory is the GPU memory check's (0027);
++      // any other failure counts against the explicit buffers (the capture reinitializes)
++      auto *bo = create_explicit(ring_candidates);
++      if (!bo && errno && errno != ENOMEM) {
++        const int saved_errno = errno;
++        mods::process::explicit_failed(ring_format, mods::evidence_e::may_give_up, "GBM could not allocate another buffer");
++        errno = saved_errno;
++      }
++      return bo;
++    }
++    errno = 0;
++    auto *bo = gbm_bo_create(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
++    if (!bo || ring_alloc != ring_alloc_e::undecided) {
++      return bo;
++    }
++    // The ring's first buffer decides. One with a modifier (NVIDIA) keeps the ring as before.
++    ring_alloc = ring_alloc_e::implicit;
++    const auto implicit_modifier = gbm_bo_get_modifier(bo);
++    const bool allowed = implicit_modifier != mods::mod_invalid || mods::process::explicit_allowed(dmabuf_info.format);
++    auto candidates = allowed && implicit_modifier == mods::mod_invalid ? explicit_candidates() : std::vector<std::uint64_t> {};
++    switch (mods::first_buffer_choice(implicit_modifier, allowed, candidates.size())) {
++      case mods::ring_choice_e::implicit:
++        return bo;
++      case mods::ring_choice_e::implicit_backing_off:  // logged when it started
++        // A given-up fourcc never retries (no history lock every frame)
++        ring_retry_explicit = !mods::process::explicit_given_up(dmabuf_info.format);
++        return bo;
++      case mods::ring_choice_e::implicit_no_candidates:
++        if (const auto &only = test_capture_modifiers(); only && only->empty()) {
++          BOOST_LOG(info) << "[wayland] TEST ONLY: capture buffers keep the implicit layout (fourcc "sv << hex32(dmabuf_info.format) << "); PyroWave copies them through EGL"sv;
++        } else {
++          BOOST_LOG(info) << "[wayland] Capture buffers have no explicit DMA-BUF modifier (fourcc "sv << hex32(dmabuf_info.format)
++                          << ") and the compositor named none to allocate with on this GPU; PyroWave copies them through EGL"sv;
++        }
++        return bo;
++      case mods::ring_choice_e::try_explicit:
++        break;
++    }
++    auto *explicit_bo = create_explicit(candidates);
++    if (!explicit_bo) {
++      const int gbm_errno = errno;
++      BOOST_LOG(info) << "[wayland] GBM could not allocate a capture buffer with the compositor's "sv << candidates.size()
++                      << " explicit modifiers; keeping the implicit layout for this ring (PyroWave copies it through EGL)"sv;
++      const auto now = std::chrono::steady_clock::now();
++      if (gbm_errno && gbm_errno != ENOMEM) {
++        // Evidence against explicit buffers, once for this attempt; the ring retries them after
++        // the first backoff's time, if the history still allows them then
++        mods::process::explicit_allocated(dmabuf_info.format, mods::mod_invalid);
++        mods::process::explicit_failed(dmabuf_info.format, mods::evidence_e::may_give_up, "GBM could not allocate the first buffer");
++        ring_retry_explicit = !mods::process::explicit_given_up(dmabuf_info.format);
++        ring_retry_not_before = now + mods::explicit_history_t::first_backoff;
++      } else {
++        // Out of memory (0027's) or an unusable buffer (errno 0): no evidence; this ring tries
++        // explicit buffers again after retry_delay (30 s, doubling to 10 min while it fails)
++        retry_delay = mods::next_retry_delay(retry_delay);
++        ring_retry_explicit = true;
++        ring_retry_not_before = now + retry_delay;
++      }
++      errno = 0;
++      return bo;
++    }
++    gbm_bo_destroy(bo);
++    ring_alloc = ring_alloc_e::explicit_modifiers;
++    ring_candidates = std::move(candidates);
++    retry_delay = {};
++    mods::process::explicit_allocated(dmabuf_info.format, gbm_bo_get_modifier(explicit_bo));
++    BOOST_LOG(info) << "[wayland] Capture buffers: GBM gives no modifier for fourcc "sv << hex32(dmabuf_info.format)
++                    << "; allocating with the compositor's "sv << ring_candidates.size() << " explicit modifiers, got "sv
++                    << hex64(gbm_bo_get_modifier(explicit_bo));
++    return explicit_bo;
++  }
++
+   dmabuf_t::ring_slot_t *dmabuf_t::acquire_slot() {
+     constexpr auto idle_slot_lifetime = 2s;
+     const auto now = std::chrono::steady_clock::now();
+@@ -346,8 +619,7 @@ namespace wl {
+     }
+ 
+     auto slot = std::make_unique<ring_slot_t>();
+-    errno = 0;
+-    slot->bo = gbm_bo_create(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
++    slot->bo = allocate_bo();
+     if (!slot->bo) {
+       const int gbm_errno = errno;
+       if (gbm_errno == ENOMEM) {
+@@ -359,6 +631,17 @@ namespace wl {
+     }
+     slot->stride = gbm_bo_get_stride(slot->bo);
+     slot->modifier = gbm_bo_get_modifier(slot->bo);
++    if (ring_alloc == ring_alloc_e::explicit_modifiers) {
++      // Pyrovision 0039: the ring's buffers, by their DMA-BUF's inode, so consumer reports about
++      // another buffer (a lingering session's) are never blamed on this ring
++      if (const int fd = gbm_bo_get_fd(slot->bo); fd >= 0) {
++        struct stat buffer {};
++        if (!fstat(fd, &buffer)) {
++          pyrovision_dmabuf_modifiers::process::explicit_buffer(dmabuf_info.format, buffer.st_ino);
++        }
++        close(fd);
++      }
++    }
+     slot->last_used = now;
+     ring.push_back(std::move(slot));
+     if (ring.size() > ring_high_water) {
+@@ -395,9 +678,11 @@ namespace wl {
+     zwlr_screencopy_manager_v1 *screencopy_manager,
+     zwp_linux_dmabuf_v1 *dmabuf_interface,
+     wl_output *output,
+-    bool blend_cursor
++    bool blend_cursor,
++    const pyrovision_dmabuf_modifiers::compositor_modifiers_t *compositor_modifiers
+   ) {
+     this->dmabuf_interface = dmabuf_interface;
++    this->compositor_modifiers = compositor_modifiers;
+     // Reset state
+     shm_info.supported = false;
+     dmabuf_info.supported = false;
+@@ -484,6 +769,14 @@ namespace wl {
+       ring_height = dmabuf_info.height;
+       ring_format = dmabuf_info.format;
+     }
++    // Pyrovision 0039: a ring kept implicit by a backoff ends when explicit buffers are allowed
++    // again, so the stream returns to zero-copy without waiting for a reinit
++    if (pyrovision_dmabuf_modifiers::end_implicit_ring(ring_retry_explicit, std::chrono::steady_clock::now(), ring_retry_not_before, [&] {
++          return pyrovision_dmabuf_modifiers::process::explicit_allowed(dmabuf_info.format);
++        })) {
++      BOOST_LOG(info) << "[wayland] Trying explicit-modifier capture buffers again; new capture buffers"sv;
++      destroy_ring();
++    }
+     auto *slot = acquire_slot();
+     if (!slot) {
+       zwlr_screencopy_frame_v1_destroy(frame);
+@@ -586,6 +879,13 @@ namespace wl {
+       self->get_next_frame()->destroy();
+       self->drop_slot(self->copying);
+     }
++    if (self->ring_alloc == ring_alloc_e::explicit_modifiers) {
++      // Pyrovision 0039: the compositor refused an explicit-modifier buffer. The capture
++      // reinitializes; explicit_history_t decides whether the next one tries them again (images
++      // still holding the old slots keep their own fds)
++      pyrovision_dmabuf_modifiers::process::explicit_failed(self->ring_format, pyrovision_dmabuf_modifiers::evidence_e::may_give_up, "the compositor refused the buffer");
++      self->destroy_ring();
++    }
+ 
+     zwp_linux_buffer_params_v1_destroy(params);
+     zwlr_screencopy_frame_v1_destroy(frame);
+@@ -626,6 +926,11 @@ namespace wl {
+       drop_slot(copying);
+     }
+     copying = nullptr;
++    if (ring_alloc == ring_alloc_e::explicit_modifiers && ring_proof.on_frame(std::chrono::steady_clock::now())) {
++      // Pyrovision 0039: the frame half of the ring's proof (with a consumer's import, it marks
++      // this fourcc's explicit buffers as working and clears the count)
++      pyrovision_dmabuf_modifiers::process::explicit_frames(ring_format);
++    }
+ 
+     zwlr_screencopy_frame_v1_destroy(frame);
+     status = READY;
+@@ -634,6 +939,12 @@ namespace wl {
+   // Failed callback
+   void dmabuf_t::failed(zwlr_screencopy_frame_v1 *frame) {
+     BOOST_LOG(error) << "[wayland] Frame capture failed"sv;
++    if (ring_alloc == ring_alloc_e::explicit_modifiers && !ring_proof.delivered()) {
++      // Pyrovision 0039: a compositor that takes the explicit buffer but can't copy into it would
++      // otherwise reinit forever. It is also what an output going to sleep or changing mode looks
++      // like, so this evidence only ever backs off (explicit_history_t)
++      pyrovision_dmabuf_modifiers::process::explicit_failed(ring_format, pyrovision_dmabuf_modifiers::evidence_e::backoff_only, "a screencopy into a new explicit buffer failed");
++    }
+ 
+     // Clean up resources (the slot returns to the ring when the frame lets go of it)
+     copying = nullptr;
+diff --git a/src/platform/linux/wayland.h b/src/platform/linux/wayland.h
+index f3d05a9..42766cd 100644
+--- a/src/platform/linux/wayland.h
++++ b/src/platform/linux/wayland.h
+@@ -12,6 +12,8 @@
+ #include <vector>
+ 
+ #ifdef SUNSHINE_BUILD_WAYLAND
++  #include <sys/types.h>
++
+   #include <linux-dmabuf-unstable-v1.h>
+   #include <wlr-screencopy-unstable-v1.h>
+   #include <xdg-output-unstable-v1.h>
+@@ -19,6 +21,7 @@
+ 
+ // local includes
+ #include "graphics.h"
++#include "pyrovision_dmabuf_modifiers.h"
+ 
+ /**
+  * The classes defined in this macro block should only be used by
+@@ -57,7 +60,9 @@ namespace wl {
+     dmabuf_t &operator=(const dmabuf_t &) = delete;
+     dmabuf_t &operator=(dmabuf_t &&) = delete;
+ 
+-    void listen(zwlr_screencopy_manager_v1 *screencopy_manager, zwp_linux_dmabuf_v1 *dmabuf_interface, wl_output *output, bool blend_cursor = false);
++    /// @param compositor_modifiers Pyrovision 0039: the modifiers the compositor accepts (the
++    /// interface_t's, which outlives the capture), or nullptr for the implicit layout only
++    void listen(zwlr_screencopy_manager_v1 *screencopy_manager, zwp_linux_dmabuf_v1 *dmabuf_interface, wl_output *output, bool blend_cursor = false, const pyrovision_dmabuf_modifiers::compositor_modifiers_t *compositor_modifiers = nullptr);
+     static void buffer_params_created(void *data, struct zwp_linux_buffer_params_v1 *params, struct wl_buffer *wl_buffer);
+     static void buffer_params_failed(void *data, struct zwp_linux_buffer_params_v1 *params);
+     void buffer(zwlr_screencopy_frame_v1 *frame, std::uint32_t format, std::uint32_t width, std::uint32_t height, std::uint32_t stride);
+@@ -103,8 +108,42 @@ namespace wl {
+     ring_slot_t *acquire_slot();
+     void destroy_ring();
+     void drop_slot(ring_slot_t *slot);
++    /**
++     * Pyrovision 0039: a capture buffer for the ring. The ring's first buffer comes from
++     * gbm_bo_create as before; when it reports no modifier (radeonsi gives an implicit layout,
++     * DRM_FORMAT_MOD_INVALID, which PyroWave's Vulkan import can't take) and the compositor
++     * named explicit single-plane modifiers for the fourcc, the ring allocates with those
++     * instead (gbm_bo_create_with_modifiers2, the driver picks). A buffer with a modifier
++     * (NVIDIA) keeps the ring on gbm_bo_create. nullptr with errno from the failed call.
++     */
++    struct gbm_bo *allocate_bo();
++    std::vector<std::uint64_t> explicit_candidates();
++    struct gbm_bo *create_explicit(const std::vector<std::uint64_t> &candidates);
+ 
+     zwp_linux_dmabuf_v1 *dmabuf_interface {nullptr};
++    const pyrovision_dmabuf_modifiers::compositor_modifiers_t *compositor_modifiers {nullptr};
++
++    enum class ring_alloc_e {
++      undecided,  ///< The ring's first buffer decides
++      implicit,  ///< gbm_bo_create, as before 0039
++      explicit_modifiers,  ///< gbm_bo_create_with_modifiers2 with the compositor's modifiers
++    };
++
++    ring_alloc_e ring_alloc {ring_alloc_e::undecided};
++    /// The explicit modifiers the ring's first buffer was allocated with (kept for the ring,
++    /// so later feedback changes don't alter it mid-stream)
++    std::vector<std::uint64_t> ring_candidates;
++    /// This explicit ring's frames (the frame half of its proof, explicit_history_t)
++    pyrovision_dmabuf_modifiers::ring_proof_t ring_proof;
++    /// This ring is implicit only for now (a backoff, or a first explicit allocation that failed
++    /// for memory or gave an unusable buffer): from ring_retry_not_before on, once explicit
++    /// buffers are allowed, the ring ends at its next frame and the next one tries them again
++    bool ring_retry_explicit {false};
++    std::chrono::steady_clock::time_point ring_retry_not_before {};
++    /// The retry delay after first explicit allocations that failed without evidence (out of
++    /// memory, an unusable buffer): kept across rings, doubled each time (next_retry_delay),
++    /// reset by a successful one
++    std::chrono::steady_clock::duration retry_delay {};
+ 
+     struct {
+       bool supported {false};
+@@ -184,13 +223,16 @@ namespace wl {
+     };
+ 
+     interface_t() noexcept;
++    ~interface_t();
+ 
+     interface_t(interface_t &&) = delete;
+     interface_t(const interface_t &) = delete;
+     interface_t &operator=(const interface_t &) = delete;
+     interface_t &operator=(interface_t &&) = delete;
+ 
+-    void listen(wl_registry *registry);
++    /// @param want_dmabuf_modifiers Pyrovision 0039: ask the compositor for its DMA-BUF modifiers
++    /// (the capture; output listings don't need them)
++    void listen(wl_registry *registry, bool want_dmabuf_modifiers = false);
+ 
+     bool operator[](interface_e bit) const {
+       return interface[bit];
+@@ -200,11 +242,36 @@ namespace wl {
+     zwlr_screencopy_manager_v1 *screencopy_manager {nullptr};
+     zwp_linux_dmabuf_v1 *dmabuf_interface {nullptr};
+     zxdg_output_manager_v1 *output_manager {nullptr};
++    /// Pyrovision 0039: the DMA-BUF modifiers the compositor accepts per fourcc, from the
++    /// linux-dmabuf default feedback (v4+, its main device's tranches) or the v3 modifier events
++    pyrovision_dmabuf_modifiers::compositor_modifiers_t dmabuf_modifiers;
+ 
+   private:
+     void add_interface(wl_registry *registry, std::uint32_t id, const char *interface, std::uint32_t version);
+     void del_interface(wl_registry *registry, uint32_t id);
+ 
++    void dmabuf_format(zwp_linux_dmabuf_v1 *, std::uint32_t format) {}
++    void dmabuf_modifier(zwp_linux_dmabuf_v1 *, std::uint32_t format, std::uint32_t modifier_hi, std::uint32_t modifier_lo);
++    void feedback_done(zwp_linux_dmabuf_feedback_v1 *);
++    void feedback_format_table(zwp_linux_dmabuf_feedback_v1 *, std::int32_t fd, std::uint32_t size);
++    void feedback_main_device(zwp_linux_dmabuf_feedback_v1 *, wl_array *device);
++    void feedback_tranche_done(zwp_linux_dmabuf_feedback_v1 *) {}
++    void feedback_tranche_target_device(zwp_linux_dmabuf_feedback_v1 *, wl_array *device);
++    void feedback_tranche_formats(zwp_linux_dmabuf_feedback_v1 *, wl_array *indices);
++    void feedback_tranche_flags(zwp_linux_dmabuf_feedback_v1 *, std::uint32_t flags) {}
++    void unmap_format_table();
++
++    bool want_dmabuf_modifiers {false};
++    zwp_linux_dmabuf_feedback_v1 *dmabuf_feedback {nullptr};
++    const pyrovision_dmabuf_modifiers::format_table_entry_t *format_table {nullptr};
++    std::size_t format_table_bytes {0};
++    bool have_main_device {false};
++    dev_t feedback_main_device_id {};
++    bool tranche_on_main_device {false};
++    pyrovision_dmabuf_modifiers::compositor_modifiers_t feedback_pending;
++    zwp_linux_dmabuf_v1_listener dmabuf_listener {};
++    zwp_linux_dmabuf_feedback_v1_listener feedback_listener {};
++
+     std::bitset<MAX_INTERFACES> interface;
+     wl_registry_listener listener;
+   };
+diff --git a/src/platform/linux/wlgrab.cpp b/src/platform/linux/wlgrab.cpp
+index 85352d9..fc92f33 100644
+--- a/src/platform/linux/wlgrab.cpp
++++ b/src/platform/linux/wlgrab.cpp
+@@ -53,7 +53,7 @@ namespace wl {
+         return -1;
+       }
+ 
+-      interface.listen(display.registry());
++      interface.listen(display.registry(), true);
+ 
+       display.roundtrip();
+ 
+@@ -155,7 +155,7 @@ namespace wl {
+       auto to = std::chrono::steady_clock::now() + timeout;
+ 
+       // Dispatch events until we get a new frame or the timeout expires
+-      dmabuf.listen(interface.screencopy_manager, interface.dmabuf_interface, output, cursor);
++      dmabuf.listen(interface.screencopy_manager, interface.dmabuf_interface, output, cursor, &interface.dmabuf_modifiers);
+       do {
+         auto remaining_time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(to - std::chrono::steady_clock::now());
+         if (remaining_time_ms.count() < 0 || !display.dispatch(remaining_time_ms)) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index f149d56..b3fd969 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -940,6 +940,7 @@ sunshine_register_component(NAME test_component_pyrovision_output_mode TEST_SOUR
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/video_policy.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json)
+ sunshine_register_component(NAME test_component_pyrovision_probe_cache TEST_SOURCE unit/test_pyrovision_probe_cache.cpp)
++sunshine_register_component(NAME test_component_pyrovision_dmabuf_modifiers TEST_SOURCE unit/test_pyrovision_dmabuf_modifiers.cpp)
+ # A real hook child (sh) and waitid: Linux
+ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     sunshine_register_component(NAME test_component_pyrovision_session_hook TEST_SOURCE unit/test_pyrovision_session_hook.cpp
+diff --git a/tests/unit/test_pyrovision_dmabuf_modifiers.cpp b/tests/unit/test_pyrovision_dmabuf_modifiers.cpp
+new file mode 100644
+index 0000000..8600315
+--- /dev/null
++++ b/tests/unit/test_pyrovision_dmabuf_modifiers.cpp
+@@ -0,0 +1,413 @@
++/**
++ * @file tests/unit/test_pyrovision_dmabuf_modifiers.cpp
++ * @brief Patch 0039: the wlr capture's explicit-modifier allocation and PyroWave's import route.
++ */
++#include "src/platform/linux/pyrovision_dmabuf_modifiers.h"
++
++#include <cstdint>
++#include <gtest/gtest.h>
++#include <vector>
++
++namespace {
++  namespace mods = pyrovision_dmabuf_modifiers;
++  using mods::pyrowave_route;
++  using mods::pyrowave_route_e;
++
++  constexpr std::uint32_t xrgb8888 = 0x34325258;  // 'XR24'
++  constexpr std::uint32_t argb8888 = 0x34325241;  // 'AR24'
++  constexpr std::uint64_t linear = 0;
++  // Measured 2026-11-01 on the RX 9000-series GPU (Hyprland's default feedback, RADV, radeonsi)
++  constexpr std::uint64_t amd_gfx12_dcc = 0x0200000000082305ULL;
++  constexpr std::uint64_t amd_gfx12_tiled = 0x0200000000000305ULL;
++  // Hyprland on the RTX 30-series GPU (0001)
++  constexpr std::uint64_t nvidia_compressed = 0x0300000000e08014ULL;
++}  // namespace
++
++TEST(PyrovisionDmabufModifiers, AnImplicitCaptureOfAKnownFourccIsCopiedThroughEgl) {
++  // radeonsi's gbm_bo_create: DRM_FORMAT_MOD_INVALID. Before 0039 import() refused it outright
++  // ("capture format or explicit DMA-BUF modifier unsupported") and the stream ended.
++  EXPECT_EQ(pyrowave_route(true, true, mods::mod_invalid, false), pyrowave_route_e::copy_through_egl);
++  // Vulkan never lists DRM_FORMAT_MOD_INVALID; if it did, it would change nothing
++  EXPECT_EQ(pyrowave_route(true, true, mods::mod_invalid, true), pyrowave_route_e::copy_through_egl);
++}
++
++TEST(PyrovisionDmabufModifiers, AnUnknownFourccOrAMissingFdStillReachesImportsError) {
++  // import() reports these precisely; the copy can't help
++  EXPECT_EQ(pyrowave_route(false, true, mods::mod_invalid, false), pyrowave_route_e::import_direct);
++  EXPECT_EQ(pyrowave_route(false, true, amd_gfx12_dcc, false), pyrowave_route_e::import_direct);
++  EXPECT_EQ(pyrowave_route(false, false, amd_gfx12_dcc, true), pyrowave_route_e::import_direct);
++  EXPECT_EQ(pyrowave_route(true, false, mods::mod_invalid, false), pyrowave_route_e::import_direct);
++}
++
++TEST(PyrovisionDmabufModifiers, AnExplicitModifierIsRoutedAsBefore) {
++  // 0001's rule, unchanged: Vulkan imports what it lists, the rest is copied (NVIDIA's
++  // compressed block-linear capture), whatever the fd
++  for (const bool has_fd : {true, false}) {
++    EXPECT_EQ(pyrowave_route(true, has_fd, amd_gfx12_dcc, true), pyrowave_route_e::import_direct);
++    EXPECT_EQ(pyrowave_route(true, has_fd, linear, true), pyrowave_route_e::import_direct);
++    EXPECT_EQ(pyrowave_route(true, has_fd, nvidia_compressed, false), pyrowave_route_e::copy_through_egl);
++  }
++}
++
++TEST(PyrovisionDmabufModifiers, TheRingsFirstBufferDecidesInThisOrder) {
++  using mods::first_buffer_choice;
++  using mods::ring_choice_e;
++  // A buffer that already has a modifier (NVIDIA) keeps gbm_bo_create, as before 0039, whatever
++  // the history or the candidates
++  for (const bool allowed : {true, false}) {
++    EXPECT_EQ(first_buffer_choice(nvidia_compressed, allowed, 9), ring_choice_e::implicit);
++    EXPECT_EQ(first_buffer_choice(linear, allowed, 0), ring_choice_e::implicit);
++  }
++  // No modifier: the history first, then the candidates
++  EXPECT_EQ(first_buffer_choice(mods::mod_invalid, false, 9), ring_choice_e::implicit_backing_off);
++  EXPECT_EQ(first_buffer_choice(mods::mod_invalid, true, 0), ring_choice_e::implicit_no_candidates);
++  EXPECT_EQ(first_buffer_choice(mods::mod_invalid, true, 9), ring_choice_e::try_explicit);
++}
++
++TEST(PyrovisionDmabufModifiers, TheCompositorsTranchesGiveThatFourccsExplicitModifiersInOrder) {
++  const mods::format_table_entry_t table[] = {
++    {argb8888, 0, amd_gfx12_dcc},
++    {xrgb8888, 0, amd_gfx12_dcc},
++    {xrgb8888, 0, amd_gfx12_tiled},
++    {xrgb8888, 0, linear},
++    {xrgb8888, 0, mods::mod_invalid},
++  };
++  mods::compositor_modifiers_t modifiers;
++  EXPECT_TRUE(modifiers.empty());
++  const std::uint16_t first[] = {1, 0, 4, 99};  // 99: out of range, ignored
++  modifiers.add_tranche(table, 5, first, 4);
++  const std::uint16_t second[] = {2, 1, 3};  // 1 again: kept once
++  modifiers.add_tranche(table, 5, second, 3);
++  EXPECT_FALSE(modifiers.empty());
++  // DRM_FORMAT_MOD_INVALID only says the compositor also takes implicit buffers: never a candidate
++  EXPECT_EQ(modifiers.explicit_for(xrgb8888), (std::vector<std::uint64_t> {amd_gfx12_dcc, amd_gfx12_tiled, linear}));
++  EXPECT_EQ(modifiers.explicit_for(argb8888), (std::vector<std::uint64_t> {amd_gfx12_dcc}));
++  EXPECT_TRUE(modifiers.explicit_for(0x30335241 /* 'AR30' */).empty());
++
++  // A compositor that only takes implicit buffers names no candidate
++  mods::compositor_modifiers_t implicit_only;
++  implicit_only.add(xrgb8888, mods::mod_invalid);
++  EXPECT_TRUE(implicit_only.explicit_for(xrgb8888).empty());
++
++  modifiers.clear();
++  EXPECT_TRUE(modifiers.empty());
++  modifiers.add_tranche(nullptr, 5, first, 4);  // no table mapped
++  EXPECT_TRUE(modifiers.empty());
++}
++
++namespace {
++  using history_clock = mods::explicit_history_t::clock;
++  using mods::evidence_e;
++  const auto t0 = history_clock::time_point {} + std::chrono::hours {1};
++  constexpr std::uint64_t buffer_a = 1001, buffer_b = 1002, lingering = 999;
++
++  /// A new explicit ring with two buffers
++  void new_ring(mods::explicit_history_t &history) {
++    history.note_allocated(xrgb8888, amd_gfx12_dcc);
++    history.note_buffer(xrgb8888, buffer_a);
++    history.note_buffer(xrgb8888, buffer_b);
++  }
++
++  /// A ring that delivered frames and was imported
++  void proved_ring(mods::explicit_history_t &history) {
++    new_ring(history);
++    history.note_frames(xrgb8888);
++    history.note_imported(xrgb8888, amd_gfx12_dcc, buffer_a);
++  }
++}  // namespace
++
++TEST(PyrovisionDmabufModifiers, EvidenceCountsOncePerRingAndNeverWorkedGivesUpAfterThree) {
++  // A compositor that rejects explicit buffers: each refusal reinitializes the capture, so
++  // without the process-wide history it would loop forever
++  mods::explicit_history_t history;
++  EXPECT_TRUE(history.allowed(xrgb8888, t0));
++  for (int ring = 0; ring < 2; ++ring) {
++    new_ring(history);
++    const auto first = history.note_failed(xrgb8888, evidence_e::may_give_up, t0);
++    EXPECT_EQ(first.kind, mods::verdict_t::none);
++    EXPECT_TRUE(first.counted);
++    // More evidence against the same ring (an encoder's import loop): counted once
++    for (int i = 0; i < 10; ++i) {
++      EXPECT_FALSE(history.note_rejected(xrgb8888, amd_gfx12_dcc, buffer_b, t0).counted);
++    }
++    EXPECT_TRUE(history.allowed(xrgb8888, t0));
++  }
++  new_ring(history);
++  EXPECT_EQ(history.note_rejected(xrgb8888, amd_gfx12_dcc, buffer_a, t0).kind, mods::verdict_t::given_up);
++  EXPECT_FALSE(history.allowed(xrgb8888, t0));
++  EXPECT_FALSE(history.allowed(xrgb8888, t0 + std::chrono::hours {24}));  // until the engine restarts
++  EXPECT_TRUE(history.allowed(argb8888, t0));  // per fourcc
++}
++
++TEST(PyrovisionDmabufModifiers, TeardownResizeAndShortStreamsNeverCount) {
++  // dmabuf_t::destroy_ring reports nothing: a ring that ends (a stream under 2 s, a reconnect,
++  // a display switch, a resize, a second client's reinit) is only a new note_allocated
++  mods::explicit_history_t history;
++  for (int ring = 0; ring < 100; ++ring) {
++    new_ring(history);
++  }
++  EXPECT_TRUE(history.allowed(xrgb8888, t0));
++  // ... and doesn't reset evidence either: three real failures in a row still give up
++  new_ring(history);
++  history.note_failed(xrgb8888, evidence_e::may_give_up, t0);
++  for (int ring = 0; ring < 5; ++ring) {
++    new_ring(history);  // short streams in between
++  }
++  history.note_failed(xrgb8888, evidence_e::may_give_up, t0);
++  new_ring(history);
++  EXPECT_EQ(history.note_failed(xrgb8888, evidence_e::may_give_up, t0).kind, mods::verdict_t::given_up);
++}
++
++TEST(PyrovisionDmabufModifiers, OnlyTheCurrentRingsOwnBuffersCanBeRejected) {
++  mods::explicit_history_t history;
++  // No explicit ring yet (NVIDIA, or KMS/PipeWire captures through the same EGL import)
++  for (int i = 0; i < 5; ++i) {
++    EXPECT_FALSE(history.note_rejected(xrgb8888, nvidia_compressed, buffer_a, t0).counted);
++  }
++  for (int ring = 0; ring < 5; ++ring) {
++    new_ring(history);
++    EXPECT_FALSE(history.note_rejected(xrgb8888, mods::mod_invalid, buffer_a, t0).counted);  // implicit
++    EXPECT_FALSE(history.note_rejected(xrgb8888, amd_gfx12_tiled, buffer_a, t0).counted);  // another modifier
++    EXPECT_FALSE(history.note_rejected(argb8888, amd_gfx12_dcc, buffer_a, t0).counted);  // another fourcc
++    // The same modifier, but a lingering session's buffer from an earlier ring
++    EXPECT_FALSE(history.note_rejected(xrgb8888, amd_gfx12_dcc, lingering, t0).counted);
++    EXPECT_FALSE(history.note_rejected(xrgb8888, amd_gfx12_dcc, 0, t0).counted);  // fstat failed
++  }
++  EXPECT_TRUE(history.allowed(xrgb8888, t0));
++  // Once the ring proved itself its buffers import fine: a later rejection is something else
++  for (int ring = 0; ring < 5; ++ring) {
++    proved_ring(history);
++    EXPECT_FALSE(history.note_rejected(xrgb8888, amd_gfx12_dcc, buffer_b, t0).counted);
++  }
++  // A refusal or failed allocation still counts after a proof
++  proved_ring(history);
++  EXPECT_TRUE(history.note_failed(xrgb8888, evidence_e::may_give_up, t0).counted);
++}
++
++TEST(PyrovisionDmabufModifiers, ARingProvesItselfOnlyWithFramesAndAnImportAndNothingAgainstIt) {
++  mods::explicit_history_t history;
++  // Frames alone (the compositor copies, but no consumer took a buffer yet) prove nothing
++  for (int ring = 0; ring < 2; ++ring) {
++    new_ring(history);
++    EXPECT_FALSE(history.note_frames(xrgb8888));
++    history.note_failed(xrgb8888, evidence_e::may_give_up, t0);
++  }
++  // A ring a consumer rejected (counted) can't prove itself afterwards, and a late import of
++  // another session's buffer doesn't help either
++  new_ring(history);
++  EXPECT_TRUE(history.note_rejected(xrgb8888, amd_gfx12_dcc, buffer_a, t0).counted);  // the third: never worked
++  EXPECT_FALSE(history.allowed(xrgb8888, t0));
++
++  // Either order completes the proof: frames then import, import then frames (PyroWave's first
++  // import more than 2 s after the ring started)
++  mods::explicit_history_t a, b;
++  for (auto *h : {&a, &b}) {
++    h->note_allocated(xrgb8888, amd_gfx12_dcc);
++    h->note_buffer(xrgb8888, buffer_a);
++  }
++  EXPECT_FALSE(a.note_frames(xrgb8888));
++  EXPECT_FALSE(a.note_imported(xrgb8888, amd_gfx12_dcc, lingering));
++  EXPECT_TRUE(a.note_imported(xrgb8888, amd_gfx12_dcc, buffer_a));
++  EXPECT_FALSE(b.note_imported(xrgb8888, amd_gfx12_dcc, buffer_a));
++  EXPECT_TRUE(b.note_frames(xrgb8888));
++  EXPECT_FALSE(b.note_imported(xrgb8888, amd_gfx12_dcc, buffer_a));  // once
++  // A rejection before the import counts, and then the proof never comes for that ring
++  mods::explicit_history_t c;
++  c.note_allocated(xrgb8888, amd_gfx12_dcc);
++  c.note_buffer(xrgb8888, buffer_a);
++  EXPECT_TRUE(c.note_rejected(xrgb8888, amd_gfx12_dcc, buffer_a, t0).counted);
++  EXPECT_FALSE(c.note_frames(xrgb8888));
++  EXPECT_FALSE(c.note_imported(xrgb8888, amd_gfx12_dcc, buffer_a));
++}
++
++TEST(PyrovisionDmabufModifiers, ScreencopyFailuresIntoNewExplicitRingsOnlyBackOff) {
++  // A compositor that takes explicit buffers but fails every copy into them (no refusal):
++  // without counting, reinit → new explicit ring → failed → reinit, forever. As evidence it
++  // only ever backs off, since an output going to sleep or changing mode looks the same
++  using namespace std::chrono;
++  mods::explicit_history_t history;
++  auto now = t0;
++  for (int cycle = 0; cycle < 4; ++cycle) {
++    mods::verdict_t verdict;
++    int rings = 0;
++    while (history.allowed(xrgb8888, now)) {
++      ASSERT_LT(++rings, 10) << "unbounded reinit loop";
++      new_ring(history);
++      verdict = history.note_failed(xrgb8888, evidence_e::backoff_only, now);
++    }
++    EXPECT_EQ(rings, 3);
++    EXPECT_EQ(verdict.kind, mods::verdict_t::backing_off);  // never given up
++    now += verdict.backoff;
++  }
++  EXPECT_TRUE(history.allowed(xrgb8888, now));
++  // Mixed with refusals: a backoff too
++  mods::explicit_history_t mixed;
++  mixed.note_allocated(argb8888, amd_gfx12_dcc);
++  mixed.note_failed(argb8888, evidence_e::may_give_up, t0);
++  mixed.note_allocated(argb8888, amd_gfx12_dcc);
++  mixed.note_failed(argb8888, evidence_e::backoff_only, t0);
++  mixed.note_allocated(argb8888, amd_gfx12_dcc);
++  EXPECT_EQ(mixed.note_failed(argb8888, evidence_e::may_give_up, t0).kind, mods::verdict_t::backing_off);
++}
++
++TEST(PyrovisionDmabufModifiers, AProvedRingClearsTheCountAndLaterFailuresBackOff) {
++  using namespace std::chrono;
++  mods::explicit_history_t history;
++  auto now = t0;
++  auto fail_rings = [&](int n) {
++    mods::verdict_t last;
++    for (int i = 0; i < n; ++i) {
++      new_ring(history);
++      last = history.note_failed(xrgb8888, evidence_e::may_give_up, now);
++    }
++    return last;
++  };
++  fail_rings(2);
++  proved_ring(history);
++  EXPECT_EQ(fail_rings(2).kind, mods::verdict_t::none);
++  EXPECT_TRUE(history.allowed(xrgb8888, now));
++  // Worked before: three in a row back off (30 s, 60 s, ... 10 min), never give up
++  auto verdict = fail_rings(1);
++  EXPECT_EQ(verdict.kind, mods::verdict_t::backing_off);
++  EXPECT_EQ(verdict.backoff, seconds {30});
++  EXPECT_FALSE(history.allowed(xrgb8888, now + seconds {29}));
++  EXPECT_TRUE(history.allowed(xrgb8888, now + seconds {30}));
++  now += seconds {30};
++  verdict = fail_rings(3);
++  EXPECT_EQ(verdict.backoff, seconds {60});
++  for (int i = 0; i < 10; ++i) {
++    now += minutes {10};
++    verdict = fail_rings(3);
++  }
++  EXPECT_EQ(verdict.kind, mods::verdict_t::backing_off);
++  EXPECT_EQ(verdict.backoff, minutes {10});
++  // A proved ring resets the backoff
++  now += minutes {10};
++  proved_ring(history);
++  EXPECT_EQ(fail_rings(3).backoff, seconds {30});
++}
++
++TEST(PyrovisionDmabufModifiers, AnImplicitRingReturnsToExplicitBuffersMidStream) {
++  using namespace std::chrono;
++  mods::explicit_history_t history;
++  proved_ring(history);
++  for (int i = 0; i < 3; ++i) {
++    new_ring(history);
++    history.note_failed(xrgb8888, evidence_e::may_give_up, t0);
++  }
++  // The next ring of the running stream decides implicit because of the backoff ...
++  const bool allowed_then = history.allowed(xrgb8888, t0 + seconds {1});
++  EXPECT_EQ(mods::first_buffer_choice(mods::mod_invalid, allowed_then, 9), mods::ring_choice_e::implicit_backing_off);
++  const bool retry = true;
++  const history_clock::time_point no_wait {};
++  int asked = 0;
++  auto allowed_at = [&](history_clock::time_point when) {
++    return [&, when] {
++      ++asked;
++      return history.allowed(xrgb8888, when);
++    };
++  };
++  // ... stays as long as the backoff lasts ...
++  EXPECT_FALSE(mods::end_implicit_ring(retry, t0 + seconds {29}, no_wait, allowed_at(t0 + seconds {29})));
++  // ... and ends at the first frame after it, so the next ring tries explicit buffers again
++  EXPECT_TRUE(mods::end_implicit_ring(retry, t0 + seconds {30}, no_wait, allowed_at(t0 + seconds {30})));
++  EXPECT_EQ(mods::first_buffer_choice(mods::mod_invalid, history.allowed(xrgb8888, t0 + seconds {30}), 9), mods::ring_choice_e::try_explicit);
++  EXPECT_EQ(asked, 2);
++  // A first explicit allocation that failed for memory (no evidence): retried after the first
++  // backoff's time, without asking the history before
++  const auto retry_at = t0 + mods::explicit_history_t::first_backoff;
++  EXPECT_FALSE(mods::end_implicit_ring(retry, t0 + seconds {10}, retry_at, allowed_at(t0 + seconds {10})));
++  EXPECT_EQ(asked, 2);
++  EXPECT_TRUE(mods::end_implicit_ring(retry, retry_at, retry_at, allowed_at(retry_at)));
++  // A ring that isn't meant to retry (explicit, NVIDIA, no candidates) never asks
++  EXPECT_FALSE(mods::end_implicit_ring(false, t0 + hours {1}, no_wait, allowed_at(t0)));
++  EXPECT_EQ(asked, 3);
++}
++
++TEST(PyrovisionDmabufModifiers, OnlyAnUnimportedRingWantsImportReports) {
++  // The import hot path (every frame of every stream) skips the fstat and the lock while no
++  // explicit ring waits for its first import
++  mods::explicit_history_t history;
++  EXPECT_FALSE(history.import_wanted());  // NVIDIA, implicit captures: never
++  history.note_allocated(xrgb8888, mods::mod_invalid);  // a failed first explicit allocation
++  EXPECT_FALSE(history.import_wanted());
++  new_ring(history);
++  EXPECT_TRUE(history.import_wanted());
++  EXPECT_FALSE(history.note_imported(xrgb8888, amd_gfx12_dcc, lingering));  // another buffer
++  EXPECT_TRUE(history.import_wanted());
++  history.note_imported(xrgb8888, amd_gfx12_dcc, buffer_b);
++  EXPECT_FALSE(history.import_wanted());  // imported: done
++  new_ring(history);
++  EXPECT_TRUE(history.import_wanted());
++  history.note_failed(xrgb8888, evidence_e::may_give_up, t0);
++  EXPECT_FALSE(history.import_wanted());  // counted: nothing more to learn from this ring
++  // Given up: no ring wants imports, and no implicit ring retries
++  mods::explicit_history_t refused;
++  for (int ring = 0; ring < 3; ++ring) {
++    refused.note_allocated(argb8888, amd_gfx12_dcc);
++    EXPECT_FALSE(refused.given_up(argb8888));
++    refused.note_failed(argb8888, evidence_e::may_give_up, t0);
++  }
++  EXPECT_TRUE(refused.given_up(argb8888));
++  refused.note_allocated(argb8888, amd_gfx12_dcc);
++  EXPECT_FALSE(refused.import_wanted());
++}
++
++TEST(PyrovisionDmabufModifiers, RetriesAfterFailuresWithoutEvidenceGrow) {
++  // Out of memory or an unusable buffer on every first explicit allocation: the ring retries
++  // after 30 s, 60 s, ... 10 min, not every 30 s forever
++  using namespace std::chrono;
++  history_clock::duration delay {};
++  std::vector<history_clock::duration> delays;
++  for (int i = 0; i < 7; ++i) {
++    delay = mods::next_retry_delay(delay);
++    delays.push_back(delay);
++  }
++  EXPECT_EQ(delays, (std::vector<history_clock::duration> {seconds {30}, seconds {60}, seconds {120}, seconds {240}, seconds {480}, minutes {10}, minutes {10}}));
++}
++
++TEST(PyrovisionDmabufModifiers, TheFrameHalfOfAProofIsSixtyFramesOverTwoSeconds) {
++  // The frame half of a ring's proof (the other half is a consumer's import): a ring that
++  // works for a frame and then ends hasn't proved anything, and ending it counts for nothing
++  using clock = mods::ring_proof_t::clock;
++  using namespace std::chrono;
++  const auto t0 = clock::time_point {} + hours {1};
++  mods::ring_proof_t proof;
++  EXPECT_FALSE(proof.proved());
++  for (int i = 0; i < 59; ++i) {
++    EXPECT_FALSE(proof.on_frame(t0 + milliseconds {50 * i}));  // 2.9 s, but 59 frames
++  }
++  EXPECT_FALSE(proof.proved());
++  EXPECT_TRUE(proof.on_frame(t0 + seconds {3}));  // the 60th frame
++  EXPECT_TRUE(proof.proved());
++  EXPECT_FALSE(proof.on_frame(t0 + seconds {4}));  // true only once
++
++  mods::ring_proof_t fast;  // 165 Hz: 60 frames in 0.36 s are not enough
++  for (int i = 0; i < 300; ++i) {
++    EXPECT_FALSE(fast.on_frame(t0 + milliseconds {6 * i}));
++  }
++  EXPECT_TRUE(fast.on_frame(t0 + seconds {2}));
++}
++
++TEST(PyrovisionDmabufModifiers, TheTestVariableTakesImplicitOrHexModifiersOnly) {
++  using mods::parse_test_modifiers;
++  EXPECT_EQ(parse_test_modifiers("implicit"), std::vector<std::uint64_t> {});
++  EXPECT_EQ(parse_test_modifiers("0x0200000000000305"), (std::vector<std::uint64_t> {amd_gfx12_tiled}));
++  EXPECT_EQ(parse_test_modifiers("0x0200000000082305, 200000000000305,0"), (std::vector<std::uint64_t> {amd_gfx12_dcc, amd_gfx12_tiled, linear}));
++  EXPECT_FALSE(parse_test_modifiers(nullptr));
++  EXPECT_FALSE(parse_test_modifiers("foo"));
++  EXPECT_FALSE(parse_test_modifiers("0x0200000000082305,foo"));
++  EXPECT_FALSE(parse_test_modifiers("0x"));
++  EXPECT_FALSE(parse_test_modifiers(" , "));
++  EXPECT_FALSE(parse_test_modifiers("0x10000000000000000"));  // more than 64 bits
++}
++
++TEST(PyrovisionDmabufModifiers, ClearingTheModifiersForgetsTheMainDevice) {
++  mods::compositor_modifiers_t modifiers;
++  EXPECT_FALSE(modifiers.main_device.has_value());
++  modifiers.main_device = 0xe280;  // 226:128
++  modifiers.add(xrgb8888, amd_gfx12_dcc);
++  modifiers.clear();
++  EXPECT_TRUE(modifiers.empty());
++  EXPECT_FALSE(modifiers.main_device.has_value());
++}
+-- 
+2.56.0
+

@@ -1,0 +1,634 @@
+From 954302036b0afe6f0092e331b66d148a5ba93955 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 03 Nov 2026 23:52:30 +0000
+Subject: [PATCH 53/53] engine: clients can stream after PIN pairing, and the
+ engine says Pyrovision
+
+The client-facing part of the owner's decisions of 2026-11-03, on every
+platform.
+
+- PIN pairing: a new client gets list, view, launch and all input
+  (controller, keyboard, mouse, touch, pen), 0x7001F00, instead of list
+  and view (0x3000000), which left it unable to start anything; clipboard,
+  file transfer and server commands stay for the web UI to grant. A
+  verified re-pair of a disabled client restores the same set, and the
+  Host's approval (registered_perm) uses it too. Existing clients keep
+  what they have.
+- A client's ServerCommand polls without "Run server commands" (the VRR
+  fork asks every ~3.5 s) are logged at info once per client per run,
+  then at debug.
+- Messages a client shows or a user reads say Pyrovision Engine or
+  nothing: the permission-denied status message ("Enable it on the host
+  in the Pyrovision Engine web UI under Client Management"), the 10 s
+  forced-shutdown line, the mDNS registration lines, the virtual gamepad
+  driver lines, "Open Pyrovision Engine (host:port)" in the tray, the
+  GameStream warnings, the Windows hand-run hint (the engine runs as the
+  PyrovisionEngine service), --help, the Linux stderr lines and the KWin
+  permission file.
+- Config paths: apps.json is no longer copied to <config>\apps.json
+  before the configured file_apps is read (a stray copy when file_apps
+  points elsewhere). On Windows a relative config file argument is made
+  absolute and the engine then works from its own folder, so assets\ is
+  found when it is started from another folder, as the service does.
+  vibeshine_state.json, the certificates and the session logs follow
+  their own options (vibeshine_file_state, pkey/cert, log_path's folder);
+  that is upstream's design and stays.
+
+Unchanged for upgrades: the virtual gamepad names on Linux (SDL GUIDs
+include the name), the Vibepollo DRM and private display names, state
+and pipe identifiers.
+
+Tests: PyrovisionPairingPerm.PinPairingDefaultIsLaunchAndAllInput,
+regression_client_facing_text (source checks: the messages, the quiet
+denial logged once per client, the default permission), the tray
+shutdown fixture's menu text.
+
+---
+ src/config.cpp                          | 29 ++++++++---
+ src/crypto.h                            |  4 +-
+ src/display_device.cpp                  |  2 +-
+ src/logging.cpp                         |  2 +-
+ src/main.cpp                            | 18 +++----
+ src/nvhttp.cpp                          | 21 ++++++--
+ src/platform/linux/kwingrab.cpp         |  6 +--
+ src/platform/windows/input.cpp          | 10 ++--
+ src/platform/windows/misc.cpp           |  2 +-
+ src/platform/windows/publish.cpp        |  8 +--
+ src/platform/windows/vhf_gamepad.cpp    | 14 +++---
+ src/pyrovision_pairing.cpp              | 10 ++--
+ src/system_tray.cpp                     |  6 +--
+ tests/CMakeLists.txt                    |  3 ++
+ tests/unit/test_client_facing_text.py   | 66 +++++++++++++++++++++++++
+ tests/unit/test_pyrovision_pairing.cpp  | 14 ++++++
+ tests/unit/test_system_tray_shutdown.py |  2 +-
+ 17 files changed, 164 insertions(+), 53 deletions(-)
+ create mode 100644 tests/unit/test_client_facing_text.py
+
+diff --git a/src/config.cpp b/src/config.cpp
+index 43f2591..63c99bd 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -1737,12 +1737,9 @@ namespace config {
+ 
+   void apply_config(std::unordered_map<std::string, std::string> &&vars) {
+     reset_runtime_config_to_defaults();
+-#ifndef __ANDROID__
+-    // TODO: Android can possibly support this
+-    if (!fs::exists(stream.file_apps.c_str())) {
+-      fs::copy_file(SUNSHINE_ASSETS_DIR "/apps.json", stream.file_apps);
+-    }
+-#endif
++    // Pyrovision: no apps.json copy here. At this point file_apps is still the default path
++    // (<config>/apps.json), so a configured file_apps elsewhere still got a stray copy in the
++    // default folder; the copy after path_f(vars, "file_apps") below writes the configured one.
+ 
+     nv::normalize_split_encode_alias(vars);
+     log_config_settings(vars, true);
+@@ -2477,6 +2474,24 @@ namespace config {
+       }
+     }
+ 
++#ifdef _WIN32
++    // Pyrovision: assets\ (the web UI, shaders, the apps.json template) is relative to the
++    // working directory. The service starts the engine in its own folder; a hand run from
++    // another folder failed with "cannot copy file ... [assets/apps.json]". Resolve a relative
++    // config file argument first, then work from the exe's folder (appdata() is <exe>\config).
++    {
++      std::error_code path_error;
++      const auto absolute_config = fs::absolute(fs::path {sunshine.config_file}, path_error);
++      if (!path_error) {
++        sunshine.config_file = absolute_config.string();
++      }
++      const auto exe_directory = platf::appdata().parent_path();
++      if (!exe_directory.empty() && fs::exists(exe_directory / SUNSHINE_ASSETS_DIR, path_error)) {
++        fs::current_path(exe_directory, path_error);
++      }
++    }
++#endif
++
+     bool config_loaded = false;
+     try {
+       // Create appdata folder if it does not exist
+@@ -2522,7 +2537,7 @@ namespace config {
+     // so that service instance will do the work instead.
+ 
+     if (!config_loaded && !shortcut_launch) {
+-      BOOST_LOG(fatal) << "To relaunch Apollo successfully, use the shortcut in the Start Menu. Do not run sunshine.exe manually."sv;
++      BOOST_LOG(fatal) << "Pyrovision Engine runs as the PyrovisionEngine service: start it from the Start Menu shortcut or the Pyrovision Host, not by running sunshine.exe by hand."sv;
+       std::this_thread::sleep_for(10s);
+ #else
+     if (!config_loaded) {
+diff --git a/src/crypto.h b/src/crypto.h
+index b259ad3..10a2c7d 100644
+--- a/src/crypto.h
++++ b/src/crypto.h
+@@ -71,7 +71,9 @@ namespace crypto {
+     _allow_view = view | launch,  // If no view permission is granted, disconnect the device upon permission update
+     _all_actions = list | view | launch,
+ 
+-    _default = view | list,  // Default permissions for new clients
++    // Pyrovision: a PIN-paired client can stream (list, view, launch) and send all input;
++    // clipboard, file transfer and server commands stay for the web UI to grant.
++    _default = _all_inputs | _all_actions,  // Default permissions for new clients
+     _no = 0,  // No permissions are granted
+     _all = _all_inputs | _all_opeiations | _all_actions,  // All current permissions
+   };
+diff --git a/src/display_device.cpp b/src/display_device.cpp
+index 37276c7..8d246a2 100644
+--- a/src/display_device.cpp
++++ b/src/display_device.cpp
+@@ -379,7 +379,7 @@ namespace display_device {
+       using hdr_option_e = config::video_t::dd_t::hdr_option_e;
+ 
+       if (rtsp_stream::rtx_hdr_enabled(video_config)) {
+-        BOOST_LOG(info) << "RTX HDR: enabled for this app; forcing the source display to SDR so Vibepollo does not enable host HDR.";
++        BOOST_LOG(info) << "RTX HDR: enabled for this app; forcing the source display to SDR so the host does not enable HDR.";
+         return HdrState::Disabled;
+       }
+ 
+diff --git a/src/logging.cpp b/src/logging.cpp
+index 275061c..a98b91c 100644
+--- a/src/logging.cpp
++++ b/src/logging.cpp
+@@ -805,7 +805,7 @@ namespace logging {
+       << "    --creds username password | set user credentials for the Web manager"sv << std::endl
+       << "    --pairing-recovery inspect INPUT | inspect copied pairing state without starting the host"sv << std::endl
+       << "    --pairing-recovery prepare INPUT --expect-snapshot TOKEN --keep UUID [...] --output NEW_DIRECTORY"sv << std::endl
+-      << "    --version                 | print the version of Vibepollo"sv << std::endl
++      << "    --version                 | print the version of Pyrovision Engine"sv << std::endl
+       << std::endl
+       << "    flags"sv << std::endl
+       << "        -0 | Read PIN from stdin"sv << std::endl
+diff --git a/src/main.cpp b/src/main.cpp
+index 70d1758..4a7e2cd 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -197,7 +197,7 @@ namespace {
+         // can be blocked by the shutdown path that this watchdog protects.
+         std::_Exit(lifetime::desired_exit_code);
+       }
+-      BOOST_LOG(fatal) << deadline.count() << " seconds passed, yet Vibepollo's still running: Forcing shutdown"sv;
++      BOOST_LOG(fatal) << deadline.count() << " seconds passed, yet Pyrovision Engine is still running: forcing shutdown"sv;
+       lifetime::debug_trap();
+     }
+ 
+@@ -276,7 +276,7 @@ int main(int argc, char *argv[]) {
+ #ifdef __linux__
+   #ifdef SUNSHINE_BUILD_STEAMOS
+   if (platf::linux_cli::command(argc, argv)) {
+-    std::fputs("Vibepollo: native Linux maintenance commands are unavailable in the SteamOS user bundle.\n", stderr);
++    std::fputs("Pyrovision Engine: native Linux maintenance commands are unavailable in the SteamOS user bundle.\n", stderr);
+     return 2;
+   }
+   #else
+@@ -289,7 +289,7 @@ int main(int argc, char *argv[]) {
+   #endif
+   if (!platf::linux_security::sanitize_startup_capabilities()) {
+     const int error_number = errno ? errno : EPERM;
+-    std::fprintf(stderr, "Vibepollo: failed to sanitize Linux startup capabilities: %s\n",
++    std::fprintf(stderr, "Pyrovision Engine: failed to sanitize Linux startup capabilities: %s\n",
+                  std::strerror(error_number));
+     return 1;
+   }
+@@ -301,7 +301,7 @@ int main(int argc, char *argv[]) {
+   sigaddset(&termination_signal_set, SIGINT);
+   sigaddset(&termination_signal_set, SIGTERM);
+   if (const int error_number = pthread_sigmask(SIG_BLOCK, &termination_signal_set, nullptr); error_number != 0) {
+-    std::fprintf(stderr, "Vibepollo: failed to block termination signals: %s\n", std::strerror(error_number));
++    std::fprintf(stderr, "Pyrovision Engine: failed to block termination signals: %s\n", std::strerror(error_number));
+     return 1;
+   }
+   const char *machine_host_environment = std::getenv("VIBEPOLLO_MACHINE_HOST");
+@@ -330,7 +330,7 @@ int main(int argc, char *argv[]) {
+     std::filesystem::current_path(bundle_executable.parent_path().parent_path(), bundle_error);
+   }
+   if (bundle_error) {
+-    std::fprintf(stderr, "Vibepollo: cannot resolve SteamOS bundle: %s\n", bundle_error.message().c_str());
++    std::fprintf(stderr, "Pyrovision Engine: cannot resolve SteamOS bundle: %s\n", bundle_error.message().c_str());
+     return 1;
+   }
+ #endif
+@@ -406,7 +406,7 @@ int main(int argc, char *argv[]) {
+                   << ", display_version=" << windows_version.display_version
+                   << ", build=" << windows_version.current_build;
+   if (windows_version.build_number.has_value() && *windows_version.build_number < 22000) {
+-    BOOST_LOG(warning) << "Windows 10 detected; HDR will not work on the Vibepollo Virtual Display.";
++    BOOST_LOG(warning) << "Windows 10 detected; HDR will not work on the virtual display.";
+   }
+ #endif
+   if (version_compare::is_prerelease_channel(PROJECT_VERSION)) {
+@@ -993,7 +993,7 @@ int main(int argc, char *argv[]) {
+     BOOST_LOG(fatal) << "HTTP interface failed to initialize"sv;
+ 
+ #ifdef _WIN32
+-    BOOST_LOG(fatal) << "To relaunch Apollo successfully, use the shortcut in the Start Menu. Do not run sunshine.exe manually."sv;
++    BOOST_LOG(fatal) << "Pyrovision Engine runs as the PyrovisionEngine service: start it from the Start Menu shortcut or the Pyrovision Host, not by running sunshine.exe by hand."sv;
+     std::this_thread::sleep_for(10s);
+ #endif
+ 
+@@ -1053,8 +1053,8 @@ int main(int argc, char *argv[]) {
+ #ifdef _WIN32
+   // If we're using the default port and GameStream is enabled, warn the user
+   if (config::sunshine.port == 47989 && is_gamestream_enabled()) {
+-    BOOST_LOG(fatal) << "GameStream is still enabled in GeForce Experience! This *will* cause streaming problems with Apollo!"sv;
+-    BOOST_LOG(fatal) << "Disable GameStream on the SHIELD tab in GeForce Experience or change the Port setting on the Advanced tab in the Apollo Web UI."sv;
++    BOOST_LOG(fatal) << "GameStream is still enabled in GeForce Experience! This *will* cause streaming problems with Pyrovision Engine!"sv;
++    BOOST_LOG(fatal) << "Disable GameStream on the SHIELD tab in GeForce Experience or change the Port setting on the Advanced tab in the Pyrovision Engine web UI."sv;
+   }
+ #endif
+ 
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index af7dc7f..ef5cc10 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -3482,11 +3482,24 @@ namespace nvhttp {
+       return !!(client_perm(verified_client) & perm);
+     }
+ 
+-    // `quiet` keeps high-frequency background polls (e.g. ServerCommand) at debug level
+-    // so a client that legitimately lacks the permission doesn't flood the log.
++    // Pyrovision: whether this is the first quiet denial of `action` for this client in this
++    // run (an unrecognized certificate counts as one client).
++    bool first_quiet_denial(std::string_view action, const verified_client_t &verified_client) {
++      static std::mutex seen_mutex;
++      static std::unordered_set<std::string> seen;
++      std::string key {action};
++      key += '\n';
++      key += verified_client ? verified_client->uuid : std::string {};
++      std::lock_guard<std::mutex> lock {seen_mutex};
++      return seen.insert(std::move(key)).second;
++    }
++
++    // `quiet` is for high-frequency background polls (e.g. ServerCommand, every ~3.5 s from the
++    // VRR fork): the first denial per client per run is logged at info, the rest at debug, so a
++    // client that legitimately lacks the permission doesn't flood the log.
+     inline void log_permission_denied(std::string_view action, std::string_view perm_label, const verified_client_t &verified_client, bool quiet = false) {
+       const auto perm = client_perm(verified_client);
+-      auto &log_target = quiet ? debug : warning;
++      auto &log_target = !quiet ? warning : first_quiet_denial(action, verified_client) ? info : debug;
+       if (verified_client) {
+         BOOST_LOG(log_target) << "Permission " << action << " denied for client [" << verified_client->name << "]: it lacks the \"" << perm_label
+                               << "\" permission (current permission mask 0x" << std::hex << (uint32_t) perm << std::dec
+@@ -3506,7 +3519,7 @@ namespace nvhttp {
+       msg.reserve(160);
+       msg += "Permission denied: this device lacks the \"";
+       msg += perm_label;
+-      msg += "\" permission. Enable it on the host in the Vibepollo Web UI under Client Management.";
++      msg += "\" permission. Enable it on the host in the Pyrovision Engine web UI under Client Management.";
+       return msg;
+     }
+ 
+diff --git a/src/platform/linux/kwingrab.cpp b/src/platform/linux/kwingrab.cpp
+index 3fa0bea..e071a7d 100644
+--- a/src/platform/linux/kwingrab.cpp
++++ b/src/platform/linux/kwingrab.cpp
+@@ -128,7 +128,7 @@ namespace kwin {
+                      << "X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1" << std::endl
+                      << "Type=Application" << std::endl
+                      << "Name="sv << PROJECT_FQDN << "-kwin-wayland-permission" << std::endl
+-                     << "Comment=Apollo KWin screencast permission" << std::endl
++                     << "Comment=Pyrovision Engine KWin screencast permission" << std::endl
+                      << "NoDisplay=true" << std::endl;
+           filestream.close();
+           // Give KWin time to catch up to the new desktop file
+@@ -412,10 +412,10 @@ namespace kwin {
+         if (screencast_permission_helper_t::is_newly_initialized()) {
+           BOOST_LOG(error) << "[kwingrab] zkde_screencast_unstable_v1 not found in registry. "sv
+                               "A new permission desktop file was automatically created but might now have been recognized yet. "sv
+-                              "Try restarting Apollo or set KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 to fully disable permission checks."sv;
++                              "Try restarting Pyrovision Engine or set KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 to fully disable permission checks."sv;
+         } else {
+           BOOST_LOG(error) << "[kwingrab] zkde_screencast_unstable_v1 not found in registry. Check permission desktop file "sv
+-                              "for Apollo or set KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 to fully disable permission checks."sv;
++                              "for Pyrovision Engine or set KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 to fully disable permission checks."sv;
+         }
+         return -1;
+       }
+diff --git a/src/platform/windows/input.cpp b/src/platform/windows/input.cpp
+index 002dcbd..b7b1893 100644
+--- a/src/platform/windows/input.cpp
++++ b/src/platform/windows/input.cpp
+@@ -245,7 +245,7 @@ namespace platf {
+         // present, ViGEmBus is simply not in use, and warning about it sends people chasing a
+         // dependency they no longer need.
+         if (vhf_gamepad_available) {
+-          BOOST_LOG(info) << "ViGEmBus is not installed; the Vibepollo virtual gamepad driver is available."sv;
++          BOOST_LOG(info) << "ViGEmBus is not installed; the virtual gamepad driver is available."sv;
+         } else {
+           BOOST_LOG(warning) << "ViGEmBus is not installed or running; gamepad emulation will be unavailable until installed."sv;
+         }
+@@ -1323,7 +1323,7 @@ namespace platf {
+       const auto desired = vhf_desired_profile(metadata);
+ 
+       if (vhf_available) {
+-        BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will use the Vibepollo virtual gamepad driver"sv
++        BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will use the virtual gamepad driver"sv
+                         << (automatic_vhf_fallback ? " (automatic fallback)"sv : ""sv);
+ 
+         if (raw->vhf->alloc(id, feedback_queue, desired) == 0) {
+@@ -1333,7 +1333,7 @@ namespace platf {
+       }
+ 
+       if (automatic_vhf_fallback) {
+-        BOOST_LOG(error) << "Gamepad " << id.globalIndex << " could not be created on the Vibepollo virtual gamepad driver"sv;
++        BOOST_LOG(error) << "Gamepad " << id.globalIndex << " could not be created on the virtual gamepad driver"sv;
+         return -1;
+       }
+ 
+@@ -1341,12 +1341,12 @@ namespace platf {
+       // ViGEmBus. Otherwise a failed Switch Pro allocation makes the client override appear to
+       // win even though the user selected a specific VHF profile.
+       if (desired != vhf_profile_e::automatic) {
+-        BOOST_LOG(error) << "Gamepad " << id.globalIndex << " could not create the requested Vibepollo controller profile; refusing to substitute another profile"sv;
++        BOOST_LOG(error) << "Gamepad " << id.globalIndex << " could not create the requested controller profile; refusing to substitute another profile"sv;
+         return -1;
+       }
+ 
+       // The generic VHF option is allowed to fall back when the driver cannot create a device.
+-      BOOST_LOG(error) << "Gamepad " << id.globalIndex << " could not be created on the Vibepollo virtual gamepad driver; falling back to ViGEmBus"sv;
++      BOOST_LOG(error) << "Gamepad " << id.globalIndex << " could not be created on the virtual gamepad driver; falling back to ViGEmBus"sv;
+     }
+ 
+     if (!raw->vigem) {
+diff --git a/src/platform/windows/misc.cpp b/src/platform/windows/misc.cpp
+index 0f18c30..438e3df 100644
+--- a/src/platform/windows/misc.cpp
++++ b/src/platform/windows/misc.cpp
+@@ -2440,7 +2440,7 @@ namespace platf {
+       }
+       return utf_utils::to_utf8(hostname);
+     }};
+-    return services::host_name_or(provider, "Apollo");
++    return services::host_name_or(provider, "Pyrovision");
+   }
+ 
+   namespace {
+diff --git a/src/platform/windows/publish.cpp b/src/platform/windows/publish.cpp
+index daa3a5c..8fb95ec 100644
+--- a/src/platform/windows/publish.cpp
++++ b/src/platform/windows/publish.cpp
+@@ -174,21 +174,21 @@ namespace platf::publish {
+     mdns_registration_t():
+         existing_instance(nullptr) {
+       if (service(true, existing_instance)) {
+-        BOOST_LOG(error) << "Unable to register Apollo mDNS service"sv;
++        BOOST_LOG(error) << "Unable to register the mDNS service"sv;
+         return;
+       }
+ 
+-      BOOST_LOG(info) << "Registered Apollo mDNS service"sv;
++      BOOST_LOG(info) << "Registered the mDNS service"sv;
+     }
+ 
+     ~mdns_registration_t() override {
+       if (existing_instance) {
+         if (service(false, existing_instance)) {
+-          BOOST_LOG(error) << "Unable to unregister Apollo mDNS service"sv;
++          BOOST_LOG(error) << "Unable to unregister the mDNS service"sv;
+           return;
+         }
+ 
+-        BOOST_LOG(info) << "Unregistered Apollo mDNS service"sv;
++        BOOST_LOG(info) << "Unregistered the mDNS service"sv;
+       }
+     }
+ 
+diff --git a/src/platform/windows/vhf_gamepad.cpp b/src/platform/windows/vhf_gamepad.cpp
+index 4d2abb7..e6cc58e 100644
+--- a/src/platform/windows/vhf_gamepad.cpp
++++ b/src/platform/windows/vhf_gamepad.cpp
+@@ -397,14 +397,14 @@ namespace platf {
+     lvg::client probe_client;
+     const DWORD status = probe_client.connect();
+     if (status != ERROR_SUCCESS) {
+-      BOOST_LOG(info) << "Vibepollo virtual gamepad driver is not available ["sv
++      BOOST_LOG(info) << "The virtual gamepad driver is not available ["sv
+                       << util::hex(status).to_string_view() << ']';
+       return false;
+     }
+ 
+     lvg::profile profile {};
+     if (!select_profile(probe_client, vhf_profile_e::automatic, profile)) {
+-      BOOST_LOG(warning) << "Vibepollo virtual gamepad driver does not expose a usable gamepad profile"sv;
++      BOOST_LOG(warning) << "The virtual gamepad driver does not expose a usable gamepad profile"sv;
+       return false;
+     }
+ 
+@@ -425,7 +425,7 @@ namespace platf {
+       }
+     }
+ 
+-    BOOST_LOG(info) << "Vibepollo virtual gamepad driver is available (up to "sv
++    BOOST_LOG(info) << "The virtual gamepad driver is available (up to "sv
+                     << probe_client.maximum_controllers() << " controllers; offers "sv
+                     << offered << ')';
+     impl->driver_available = true;
+@@ -456,16 +456,16 @@ namespace platf {
+     if (!impl->client.connected()) {
+       const DWORD connect_status = impl->client.connect();
+       if (connect_status != ERROR_SUCCESS) {
+-        BOOST_LOG(error) << "Couldn't connect to the Vibepollo virtual gamepad driver ["sv
++        BOOST_LOG(error) << "Couldn't connect to the virtual gamepad driver ["sv
+                          << util::hex(connect_status).to_string_view() << ']';
+         return -1;
+       }
+-      BOOST_LOG(debug) << "Connected to the Vibepollo virtual gamepad driver"sv;
++      BOOST_LOG(debug) << "Connected to the virtual gamepad driver"sv;
+     }
+ 
+     lvg::profile profile {};
+     if (!select_profile(impl->client, desired, profile)) {
+-      BOOST_LOG(error) << "Vibepollo virtual gamepad driver does not offer the requested gamepad profile"sv;
++      BOOST_LOG(error) << "The virtual gamepad driver does not offer the requested gamepad profile"sv;
+       if (impl->active_count.load(std::memory_order_acquire) == 0) {
+         impl->client.close();
+       }
+@@ -534,7 +534,7 @@ namespace platf {
+     dualsense_audio::set_slot(nr, false);
+     slot.reset();
+     if (impl->active_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+-      BOOST_LOG(debug) << "Disconnecting from the Vibepollo virtual gamepad driver"sv;
++      BOOST_LOG(debug) << "Disconnecting from the virtual gamepad driver"sv;
+       impl->client.close();
+     }
+   }
+diff --git a/src/pyrovision_pairing.cpp b/src/pyrovision_pairing.cpp
+index 7074617..3e1cead 100644
+--- a/src/pyrovision_pairing.cpp
++++ b/src/pyrovision_pairing.cpp
+@@ -73,13 +73,11 @@ namespace pyrovision_pairing {
+ 
+   crypto::PERM registered_perm(const bool first_client, const std::optional<crypto::PERM> existing) {
+     // The user approved this TV in the Pyrovision Host, so it must be able to stream: list,
+-    // view and launch apps and send input. PIN pairing's `_default` (list + view) would leave a
+-    // second TV unable to start or control anything. Clipboard, file transfer and server
+-    // commands stay for the first client (`_all`, as upstream) or the web UI to grant.
++    // view and launch apps and send input, the same set PIN pairing gives (`PERM::_default`,
++    // 0053). Clipboard, file transfer and server commands stay for the first client (`_all`,
++    // as upstream) or the web UI to grant.
+     // An existing record keeps what it has and gains the streaming set; nothing is lowered.
+-    constexpr auto streaming = static_cast<crypto::PERM>(
+-      static_cast<uint32_t>(crypto::PERM::_all_inputs) | static_cast<uint32_t>(crypto::PERM::_all_actions)
+-    );
++    constexpr auto streaming = crypto::PERM::_default;
+     if (existing) {
+       return static_cast<crypto::PERM>(static_cast<uint32_t>(*existing) | static_cast<uint32_t>(streaming));
+     }
+diff --git a/src/system_tray.cpp b/src/system_tray.cpp
+index 600f63c..1de2a96 100644
+--- a/src/system_tray.cpp
++++ b/src/system_tray.cpp
+@@ -140,7 +140,7 @@ namespace system_tray {
+     .menu =
+       (struct tray_menu[]) {
+         // todo - use boost/locale to translate menu strings
+-        {.text = "Open Vibepollo", .cb = tray_open_ui_cb},
++        {.text = "Open Pyrovision Engine", .cb = tray_open_ui_cb},
+         {.text = "-"},
+         // { .text = "-" },
+         // { .text = "Donate",
+@@ -679,7 +679,7 @@ namespace system_tray {
+       started = tray_worker.start([]() {
+         tray_set_log_callback(&tray_log_bridge);
+         // Only the worker that owns startup may change the live tray menu.
+-        static const std::string title = utf8ToAcp("Open Apollo (" + config::nvhttp.sunshine_name + ":" + std::to_string(net::map_port(confighttp::PORT_HTTPS)) + ")");
++        static const std::string title = utf8ToAcp("Open Pyrovision Engine (" + config::nvhttp.sunshine_name + ":" + std::to_string(net::map_port(confighttp::PORT_HTTPS)) + ")");
+         tray.menu[0].text = title.c_str();
+         if (config::sunshine.hide_tray_controls) {
+           tray.menu[1].text = nullptr;
+@@ -710,7 +710,7 @@ namespace system_tray {
+       return 1;
+     }
+ 
+-    static const std::string title_str = "Open Apollo (" + config::nvhttp.sunshine_name + ":" + std::to_string(net::map_port(confighttp::PORT_HTTPS)) + ")";
++    static const std::string title_str = "Open Pyrovision Engine (" + config::nvhttp.sunshine_name + ":" + std::to_string(net::map_port(confighttp::PORT_HTTPS)) + ")";
+     tray.menu[0].text = title_str.c_str();
+ 
+     if (config::sunshine.hide_tray_controls) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 89fa09e..25290da 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1413,6 +1413,9 @@ endif()
+ if(Python3_Interpreter_FOUND)
+     add_test(NAME regression_windows_installer_policy
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_windows_installer_policy.py")
++    # Pyrovision (0053): what the engine tells clients and users, and quiet permission denials.
++    add_test(NAME regression_client_facing_text
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_client_facing_text.py")
+ endif()
+ if(Python3_Interpreter_FOUND AND SUNSHINE_TEST_GXX)
+     add_test(NAME regression_windows_color_profile
+diff --git a/tests/unit/test_client_facing_text.py b/tests/unit/test_client_facing_text.py
+new file mode 100644
+index 0000000..abb30c7
+--- /dev/null
++++ b/tests/unit/test_client_facing_text.py
+@@ -0,0 +1,66 @@
++#!/usr/bin/env python3
++"""Pyrovision (0053): what the engine tells clients and users names Pyrovision, not upstream.
++
++Source checks on every OS: the messages a client shows verbatim or a user reads in the log,
++console, tray or desktop say Pyrovision Engine (or nothing), and a client's ServerCommand
++polls without the permission are logged at info once per client per run, then at debug.
++"""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def strings(text):
++    """String literals, comments left out."""
++    text = re.sub(r"//[^\n]*|/\*.*?\*/", " ", text, flags=re.DOTALL)
++    return re.findall(r'"((?:\\.|[^"\\])*)"', text)
++
++
++# Files whose user-visible strings were upstream-branded, and the names they may no longer use.
++CHECKED = {
++    "src/nvhttp.cpp": r"Vibepollo Web UI|Apollo Web UI",
++    "src/main.cpp": r"Apollo|Vibepollo's|Vibepollo:|Vibepollo Virtual Display",
++    "src/config.cpp": r"relaunch Apollo",
++    "src/logging.cpp": r"version of Vibepollo",
++    "src/platform/windows/publish.cpp": r"Apollo",
++    "src/platform/windows/vhf_gamepad.cpp": r"Vibepollo",
++    "src/platform/windows/input.cpp": r"Vibepollo",
++    "src/system_tray.cpp": r"Open (Apollo|Vibepollo)",
++    "src/display_device.cpp": r"Vibepollo",
++    "src/platform/linux/kwingrab.cpp": r"Apollo",
++}
++for rel, banned in CHECKED.items():
++    for literal in strings(read(rel)):
++        if re.search(banned, literal):
++            failures.append(f"{rel}: {literal!r}")
++
++nvhttp = read("src/nvhttp.cpp")
++check = re.search(r"inline std::string permission_denied_status_message\(.*?\n    \}\n", nvhttp, re.S)
++if not check or "Pyrovision Engine web UI" not in check.group(0):
++    failures.append("the client's permission message must name the Pyrovision Engine web UI")
++
++log = re.search(r"inline void log_permission_denied\(.*?\n    \}\n", nvhttp, re.S)
++if not log or not re.search(r"!quiet \? warning : first_quiet_denial\(action, verified_client\) \? info : debug", log.group(0)):
++    failures.append("quiet denials: info for the first per client and action, then debug")
++first = re.search(r"bool first_quiet_denial\(.*?\n    \}\n", nvhttp, re.S)
++if not first or "verified_client->uuid" not in first.group(0) or ".insert(" not in first.group(0):
++    failures.append("first_quiet_denial must remember each client (uuid) and action once")
++if 'log_permission_denied("Get ServerCommand"sv, "Run server commands"sv, verified_client, true)' not in nvhttp:
++    failures.append("ServerCommand denials must stay quiet")
++
++crypto = read("src/crypto.h")
++if "_default = _all_inputs | _all_actions," not in crypto:
++    failures.append("PIN pairing's default permission must be all input and actions")
++
++if failures:
++    print("\n".join(failures))
++    sys.exit(1)
++print("Client-facing text and quiet denials: all checks passed")
+diff --git a/tests/unit/test_pyrovision_pairing.cpp b/tests/unit/test_pyrovision_pairing.cpp
+index 2789cd5..25ce3e0 100644
+--- a/tests/unit/test_pyrovision_pairing.cpp
++++ b/tests/unit/test_pyrovision_pairing.cpp
+@@ -82,6 +82,20 @@ TEST(PyrovisionPairingPerm, HostApprovedClientsCanStream) {
+   EXPECT_EQ(pp::registered_perm(false, std::nullopt), streaming_perm());
+ }
+ 
++// 0053 (owner decision 2026-11-03): a PIN-paired client gets launch and all input, the same
++// set the Host gives; never clipboard, file transfer or server commands.
++TEST(PyrovisionPairingPerm, PinPairingDefaultIsLaunchAndAllInput) {
++  EXPECT_EQ(PERM::_default, streaming_perm());
++  for (const auto perm : {PERM::list, PERM::view, PERM::launch, PERM::input_controller, PERM::input_kbd,
++                          PERM::input_mouse, PERM::input_touch, PERM::input_pen}) {
++    EXPECT_TRUE(!!(PERM::_default & perm)) << static_cast<uint32_t>(perm);
++  }
++  for (const auto perm : {PERM::clipboard_set, PERM::clipboard_read, PERM::file_upload, PERM::file_dwnload, PERM::server_cmd}) {
++    EXPECT_FALSE(!!(PERM::_default & perm)) << static_cast<uint32_t>(perm);
++  }
++  EXPECT_EQ(static_cast<uint32_t>(PERM::_default), 0x7001F00u);
++}
++
+ TEST(PyrovisionPairingPerm, ExistingRecordsAreNeverLowered) {
+   EXPECT_EQ(pp::registered_perm(false, PERM::_all), PERM::_all);
+   EXPECT_EQ(pp::registered_perm(true, PERM::_all), PERM::_all);
+diff --git a/tests/unit/test_system_tray_shutdown.py b/tests/unit/test_system_tray_shutdown.py
+index 4996390..57a4567 100644
+--- a/tests/unit/test_system_tray_shutdown.py
++++ b/tests/unit/test_system_tray_shutdown.py
+@@ -224,7 +224,7 @@ int main() {
+   reset(true, true);
+   assert(system_tray::init_tray_threaded() == 0);
+   assert(system_tray::init_tray_threaded() == 1);
+-  assert(std::string(system_tray::tray.menu[0].text) == "Open Apollo (fixture:47990)");
++  assert(std::string(system_tray::tray.menu[0].text) == "Open Pyrovision Engine (fixture:47990)");
+   system_tray::end_tray_threaded();
+   system_tray::end_tray_threaded();
+   assert(exit_calls == 1 && !system_tray::tray_initialized);
+-- 
+2.56.0
+

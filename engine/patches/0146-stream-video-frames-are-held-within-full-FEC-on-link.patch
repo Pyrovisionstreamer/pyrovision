@@ -1,0 +1,1597 @@
+From 4e9d9f1dbfb230a104b17bac84f926c17cb75555 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 23:18:35 +0000
+Subject: [PATCH 146/147] stream, video: frames are held within full FEC on
+ links not proven clean
+
+Pyrovision (Phase 1, N2; owner decision 2026-11-09: cap only on links not proven
+clean). A frame has at most four FEC blocks (two bits in the video header), each
+at most one Reed-Solomon code of 255 packets, so at P % a block holds
+255 x 100 / (100 + P) data packets. Upstream sent a frame needing more blocks
+with no parity at all ("Skipping FEC for abnormally large encoded frame"): at
+1392-byte packets and 20 % any frame over about 1.17 MB. FFmpeg's VA-API
+encoders keep a second of bitrate as their rate-control buffer, and radeonsi's
+keyframes were 1.7 MB at 1080p 40-85 Mbps and 2.7-4.3 MB at 4K (0043's
+measurements); 0042/0043 cap that buffer only on an announced link with video
+over a third of the pace, so a TV on gigabit or Wi-Fi and every client that
+announces nothing got parity-less keyframes. A 1236-packet keyframe without
+parity arrives whole 29 % of the time at 0.1 % loss and practically never at
+1 %, and each lost one is followed by another keyframe request.
+
+src/pyrovision_fec_cap.h:
+
+- Proven clean (link_t, per session, under the report tracker's lock): the
+  client announced FEC reports (ML_FF_FEC_STATUS), and for 2 minutes and at
+  least 300 000 video packets in a row no block was given up or lost whole, no
+  frame dropped, no report refused, no keyframe or reference-invalidation request
+  came, the PC's own socket refused no frame, and over the last 2 minutes no more
+  than one packet in 100 000 was lost (packets rebuilt from parity count as lost;
+  the allowance is the window's, so a long clean streak saves none up). Any of
+  those ends it at once and the 2 minutes and 300 000 packets start again. A new
+  link is not proven; a client without reports never is.
+- The cap: every H.264/HEVC/AV1 session shares a state with its video config
+  (encoder_cap_t: the client's packet payload and the frame header, the
+  session's FEC percentage, which the sender stores with every frame, and
+  whether frames are held now). The full-FEC frame follows the percentage
+  (1 166 840 bytes at 1392-byte packets and 20 %, 1 271 416 at 10 %, 1 078 776
+  at 30 %). The avcodec open path holds the rate-control buffer to 85 % of it
+  while the link isn't proven (radeonsi's keyframes come out a few percent over a
+  capped buffer: 491 KB at a 469 KB cap in 0043), never raising a smaller buffer
+  and never below two average frames (at 60 fps two frames are larger above about
+  238 Mbps at 20 %, 220 at 30 %: they win), after 0043's paced-link cap so the
+  smaller wins; 0043's keyframe buffer, the paced link's "frames will queue"
+  warning and pacing_max_bitrate_kbps's admission count the session's percentage
+  too. Whatever ends the clean record (a keyframe or invalidation request, a
+  report of a lost block or frame or of loss past the allowance, a refused report
+  or frame) sets the cap at once on the thread that sees it (end_clean,
+  after_report), before the keyframe the same loss asks for reaches the encoder,
+  and logs the reason once; the sender takes it off, under the same lock, once
+  the link is proven. FFmpeg VA-API follows a change live with 0048's HRD rewrite
+  from the next picture, without a keyframe (set_fec_frame_cap; set_bitrate keeps
+  the rule), and again when the percentage has moved 10 points; when it can't yet
+  (no rate control seen) it is asked again with the next frame. FFmpeg NVENC and
+  software encoders hold one frame of buffer already and native NVENC its own
+  one-frame VBV, so nothing changes for them; a rebuilt encoder opens with the
+  session's current state. Both encode loops (async and shared-capture) follow
+  the state after they take a requested keyframe, before it is encoded.
+  Windows AMF (MaxAUSize, re-encoding an oversize scene cut as a keyframe) is
+  left to the Windows AMD track; PyroWave budgets its own intra frames and only
+  its critical block carries parity, so it gets no flag.
+- What still doesn't fit (an overshoot, a keyframe on a proven link, a cap at its
+  floor) keeps the largest percentage that fits four blocks instead of none
+  (fitting_percent; e.g. 900 packets get 13 % instead of 0), and none only past
+  4 x 252 data packets. Such frames are counted (frames_reduced_parity,
+  frames_without_parity) and logged the 1st, 2nd, 4th... time.
+- TEST ONLY: PYROVISION_TEST_FEC_CAP=off leaves every encoder's buffer alone,
+  logs a TEST ONLY warning per session and shows frame_cap false.
+
+GET /api/stats sessions[].fec gains link_clean, frame_cap, frames_reduced_parity
+and frames_without_parity; the 5 s timings line ends, for H.264/HEVC/AV1, with
+"link proven clean" or "link not proven clean" and the interval's frames past
+full FEC. The transitions are logged ("FEC frame cap: ... the link is proven
+clean ..." / "... is no longer proven clean ...", and the encoder's
+"FEC frame cap: rate-control buffer N kbit ...").
+
+The idea of holding frames within full four-block FEC and of keeping the parity
+that fits is Rubylight's (rust/core/src/packet.rs fec_whole_payload_limit and
+conventional_fec, rust/core/src/network_pacing.rs; RamazanKara, GPL-3.0); the
+code here is written anew.
+
+Tests: test_component_pyrovision_fec_cap (block sizes against the sender's
+split for every percentage, the TV's full-FEC frame, the largest percentage
+that fits, the buffer held to 85 % but at least two frames and never raised,
+proven clean only with reports, the time and the packets, ended by a lost block,
+a bad event or loss past the allowance, counted again, an allowance that a long
+streak doesn't save up, the shared state following the percentage and the test
+switch, and the review's case: a keyframe request on a proven link caps the
+keyframe it asks for);
+test_component_pyrovision_avcodec_rate (the live VA-API buffer follows the FEC
+cap as the open path does, with the paced-link cap the smaller);
+test_component_pyrovision_stream_timings (the line's end); the video pacing
+integration test compiles the changed splitter and admission (its demand bound
+still covers the packets it makes); regression_fec_cap_wiring (the shared state,
+the record and its events capping before the keyframe is raised, the sender
+taking it off under the lock, the splitter, the open path at the session's
+percentage, the live VA-API path with its retry, both loops, the admission and
+warning, the API and the test switch).
+
+Review round 1 (2026-11-09): the cap set where the record ends, not with the
+sender's next frame (a proven link's recovery keyframe went out at the encoder's
+own 1.7 MB with no parity); the cap and 0043's buffer at the session's
+percentage; a failed live change retried; the allowance windowed; the test
+switch logged and shown; 238 Mbps, not 280.
+Review round 2: the async encode loop follows the cap after it takes a requested
+keyframe (a request raised in between was encoded uncapped); no live re-size
+for a percentage change while uncapped and unpaced (it rewrote the same
+buffer); the video pacing integration test's standalone mode finds the cap
+header.
+---
+ src/confighttp_pyrovision.cpp                 |  13 +-
+ src/pyrovision_avcodec_rate.cpp               |  11 +
+ src/pyrovision_avcodec_rate.h                 |   9 +-
+ src/pyrovision_fec_cap.h                      | 241 ++++++++++++++++++
+ src/pyrovision_stream_timings.h               |  22 +-
+ src/stream.cpp                                | 156 +++++++++++-
+ src/stream.h                                  |   7 +
+ src/video.cpp                                 | 111 +++++++-
+ src/video.h                                   |  26 ++
+ tests/CMakeLists.txt                          |   4 +
+ tests/unit/test_pyrovision_avcodec_rate.cpp   |  24 ++
+ tests/unit/test_pyrovision_fec_cap.cpp        | 223 ++++++++++++++++
+ tests/unit/test_pyrovision_fec_cap_wiring.py  | 154 +++++++++++
+ tests/unit/test_pyrovision_stream_timings.cpp |  21 ++
+ .../unit/test_video_pacing_integration.cpp.in |   6 +-
+ tests/unit/test_video_pacing_integration.py   |   3 +
+ 16 files changed, 1017 insertions(+), 14 deletions(-)
+ create mode 100644 src/pyrovision_fec_cap.h
+ create mode 100644 tests/unit/test_pyrovision_fec_cap.cpp
+ create mode 100644 tests/unit/test_pyrovision_fec_cap_wiring.py
+
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index 7e7fc6a..6e88c94 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -249,7 +249,11 @@ namespace confighttp {
+    *          frames that needed FEC and of those recovered, dropped (`frames_unrecoverable`) or,
+    *          on PyroWave, shown with holes (`frames_with_holes`), data packets missing and
+    *          rebuilt, parity packets lost, and reports rejected, repeated or `unplaced` (the
+-   *          sender's record of its recent blocks couldn't say whose counts they carry); and
++   *          sender's record of its recent blocks couldn't say whose counts they carry), whether
++   *          the link is proven clean (`link_clean`) and frames are held within full FEC
++   *          (`frame_cap`, H.264, HEVC and AV1 until it is), and the frames too large for their
++   *          percentage in four blocks, sent with less parity (`frames_reduced_parity`) or none
++   *          (`frames_without_parity`); and
+    *          `send_refusals`: frames the PC's own socket refused, the keyframes the sender asked
+    *          for at once, and the frames it left out before them.
+    * @param response The HTTP response object.
+@@ -285,6 +289,13 @@ namespace confighttp {
+           {"frames_left_out", info.refusal_frames_left_out},
+         }},
+       });
++      // Pyrovision (pyrovision_fec_cap.h): the link proven clean, frames held within full FEC,
++      // frames past it sent with less parity than asked or none
++      auto &fec = output_tree["sessions"].back()["fec"];
++      fec["link_clean"] = info.fec_link_clean;
++      fec["frame_cap"] = info.fec_frame_capped;
++      fec["frames_reduced_parity"] = info.frames_reduced_parity;
++      fec["frames_without_parity"] = info.frames_without_parity;
+     }
+     output_tree["encoder"] = video::active_encoder_name();
+     send_response(response, output_tree);
+diff --git a/src/pyrovision_avcodec_rate.cpp b/src/pyrovision_avcodec_rate.cpp
+index f33eb09..c732b31 100644
+--- a/src/pyrovision_avcodec_rate.cpp
++++ b/src/pyrovision_avcodec_rate.cpp
+@@ -4,6 +4,7 @@
+  */
+ // local includes
+ #include "pyrovision_avcodec_rate.h"
++#include "pyrovision_fec_cap.h"
+ #include "pyrovision_link_pacing.h"
+ 
+ namespace pyrovision_avcodec_rate {
+@@ -64,6 +65,16 @@ namespace pyrovision_avcodec_rate {
+         buffer = capped;
+       }
+     }
++    if (rule.fec_frame_bytes) {
++      // video.cpp's FEC frame cap after it (pyrovision_fec_cap.h)
++      const std::int64_t current = buffer > 0             ? buffer :
++                                   fields.rc_max_rate > 0 ? fields.rc_max_rate :
++                                                            fields.bit_rate;
++      const auto capped = pyrovision_fec_cap::capped_buffer_bits(current, rule.fec_frame_bytes, fields.bit_rate, rule.fps);
++      if (capped < current) {
++        buffer = capped;
++      }
++    }
+     // FFmpeg vaapi_encode_init_rate_control: rc_buffer_size, else rc_max_rate, else bit_rate
+     if (buffer > 0) {
+       return buffer;
+diff --git a/src/pyrovision_avcodec_rate.h b/src/pyrovision_avcodec_rate.h
+index 2c000ed..4226f78 100644
+--- a/src/pyrovision_avcodec_rate.h
++++ b/src/pyrovision_avcodec_rate.h
+@@ -13,6 +13,7 @@
+ #pragma once
+ 
+ // standard includes
++#include <cstddef>
+ #include <cstdint>
+ #include <string_view>
+ #include <vector>
+@@ -68,12 +69,16 @@ namespace pyrovision_avcodec_rate {
+     int fps = 60;  ///< config.framerate, as link pacing uses it
+     int fec_percentage = 20;  ///< config::stream.fec_percentage
+     bool keyframe_cap_off = false;  ///< PYROVISION_TEST_KEYFRAME_CAP=off
++    /// Pyrovision (pyrovision_fec_cap.h): the full-FEC frame the buffer holds frames within while
++    /// the link isn't proven clean; 0 = none
++    std::size_t fec_frame_bytes = 0;
+   };
+ 
+   /**
+    * @brief The VA-API HRD buffer (bits) an encoder opened with these fields would get: the
+-   *        device's one-frame buffer or none, capped for a paced link as the open path does,
+-   *        then FFmpeg's own choice (rc_buffer_size, else rc_max_rate, else bit_rate).
++   *        device's one-frame buffer or none, capped for a paced link and for the FEC frame cap
++   *        as the open path does, then FFmpeg's own choice (rc_buffer_size, else rc_max_rate,
++   *        else bit_rate).
+    */
+   std::int64_t va_hrd_buffer_bits(const fields_t &fields, const va_buffer_rule_t &rule);
+ 
+diff --git a/src/pyrovision_fec_cap.h b/src/pyrovision_fec_cap.h
+new file mode 100644
+index 0000000..aaefc1d
+--- /dev/null
++++ b/src/pyrovision_fec_cap.h
+@@ -0,0 +1,241 @@
++/**
++ * @file src/pyrovision_fec_cap.h
++ * @brief Pyrovision: frames held within full FEC on links not proven clean.
++ *
++ * A frame has at most four FEC blocks (two bits in the video header), each at most one
++ * Reed-Solomon code of 255 packets, so at a percentage P a block holds 255 x 100 / (100 + P) data
++ * packets (stream.cpp). Upstream sent a frame that needs more blocks with no parity at all; at
++ * 1392-byte packets and 20 % that is any frame over about 1.17 MB, which FFmpeg's VA-API encoders
++ * reach with every keyframe at 1080p 40 Mbps (one second of rate-control buffer: 1.7 MB). A
++ * keyframe of 1236 packets without parity arrives whole only 29 % of the time at 0.1 % loss.
++ *
++ * - **Proven clean** (link_t): the client announced FEC reports, and for clean_after and at
++ *   least clean_packets video packets in a row no block was given up or lost whole, the client
++ *   asked for no keyframe or reference invalidation, no report was refused, the PC's own socket
++ *   refused no frame, and over the last clean_after no more than one packet in
++ *   packets_per_allowed_loss was reported lost (packets rebuilt from parity count as lost). Any of
++ *   those ends it at once; the time and the packets start again. A new link is not proven.
++ * - **The cap:** while a link is not proven clean, an encoder whose rate-control buffer is larger
++ *   is held to cap_share_percent of the full-FEC frame (at the session's percentage), but never
++ *   below min_cap_frames average frames (cap_buffer_bits); once proven, the encoder's own buffer
++ *   comes back. Whatever ends the clean record sets the cap at once (end_clean, after_report),
++ *   before the keyframe the same loss asks for is encoded. FFmpeg's VA-API encoders change it
++ *   live (the HRD rewrite of 0048); the others hold one frame of buffer already (FFmpeg NVENC,
++ *   native NVENC, software) or have their own limits (AMF on Windows, PyroWave's frame budget).
++ * - **What still doesn't fit** (an encoder overshoot, a keyframe on a proven link, a cap at its
++ *   floor): the frame keeps the largest percentage that fits in four blocks
++ *   (fitting_percent), not none; past 4 x 252 data packets there is no room for parity.
++ *
++ * TEST ONLY: PYROVISION_TEST_FEC_CAP=off leaves every encoder's buffer alone (A/B checks); the
++ * link state and the parity that fits are unchanged.
++ */
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++
++namespace pyrovision_fec_cap {
++  using clock = std::chrono::steady_clock;
++  using namespace std::chrono_literals;
++
++  /// Two bits of block count in the video header
++  inline constexpr std::size_t max_blocks = 4;
++  /// One Reed-Solomon code (GF(2^8)): data plus parity of a block
++  inline constexpr std::size_t max_block_packets = 255;
++
++  /// Data packets one block holds at @p percent (stream.cpp: 255 x 100 / (100 + percent))
++  inline std::size_t block_data_packets(const int percent) {
++    return max_block_packets * 100 / std::size_t(100 + std::max(percent, 0));
++  }
++
++  /// The most data packets a frame can have and keep @p percent in four blocks
++  inline std::size_t full_fec_packets(const int percent) {
++    return max_blocks * block_data_packets(percent);
++  }
++
++  /**
++   * The largest encoded frame (bytes) that keeps @p percent FEC: four blocks of data packets of
++   * @p payload_bytes each (the packet size less the video packet header), less the
++   * @p frame_header_bytes the first packet also carries
++   */
++  inline std::size_t full_fec_frame_bytes(const std::size_t payload_bytes, const int percent, const std::size_t frame_header_bytes) {
++    const auto bytes = full_fec_packets(percent) * payload_bytes;
++    return bytes > frame_header_bytes ? bytes - frame_header_bytes : 0;
++  }
++
++  /// The percentage a frame of @p data_packets gets in at most four blocks: @p percent when it
++  /// fits, else the largest that does, 0 when none does (over 4 x 252)
++  inline int fitting_percent(const std::size_t data_packets, const int percent) {
++    for (int p = std::max(percent, 0); p > 0; --p) {
++      if (data_packets <= full_fec_packets(p)) {
++        return p;
++      }
++    }
++    return 0;
++  }
++
++  /// Share of the full-FEC frame the rate-control buffer is held to: radeonsi's keyframes come
++  /// out a few percent over a capped buffer (0043: 491 KB at a 469 KB cap)
++  inline constexpr int cap_share_percent = 85;
++  /// The buffer never goes under this many average frames (Rubylight's rule: at very high
++  /// bitrates two frames exceed the full-FEC frame and the encoder keeps them)
++  inline constexpr int min_cap_frames = 2;
++
++  /// The rate-control buffer (bits) that holds frames within @p full_fec_bytes
++  inline std::int64_t cap_buffer_bits(const std::size_t full_fec_bytes, const std::int64_t bitrate_bps, const int fps) {
++    const auto cap = std::int64_t(full_fec_bytes) * 8 * cap_share_percent / 100;
++    const auto floor = fps > 0 && bitrate_bps > 0 ? bitrate_bps * min_cap_frames / fps : 0;
++    return std::max(cap, floor);
++  }
++
++  /// An encoder's rate-control buffer of @p current_bits under the cap: never raised; unchanged
++  /// when @p full_fec_bytes is 0 (no cap) or the buffer is unknown (0)
++  inline std::int64_t capped_buffer_bits(const std::int64_t current_bits, const std::size_t full_fec_bytes, const std::int64_t bitrate_bps, const int fps) {
++    if (full_fec_bytes == 0 || current_bits <= 0) {
++      return current_bits;
++    }
++    return std::min(current_bits, cap_buffer_bits(full_fec_bytes, bitrate_bps, fps));
++  }
++
++  /// What a stream session tells its encoder, shared by every copy of its video config: the
++  /// sizes its full-FEC frame follows, the session's FEC percentage now, and whether frames are
++  /// held within that frame now
++  struct encoder_cap_t {
++    std::size_t payload_bytes = 0;  ///< frame bytes per packet (packet size less the video header)
++    std::size_t header_bytes = 0;  ///< the frame header in the first packet
++    bool test_off = false;  ///< PYROVISION_TEST_FEC_CAP=off: no encoder is ever capped (test only)
++    std::atomic<bool> capped {true};  ///< the link isn't proven clean
++    std::atomic<int> percent {20};  ///< the FEC percentage of the session's last frame
++
++    /// The full-FEC frame (bytes) at the session's percentage now
++    std::size_t full_fec_bytes() const {
++      return full_fec_frame_bytes(payload_bytes, percent.load(std::memory_order_relaxed), header_bytes);
++    }
++
++    /// Frames are held within full FEC now (the link isn't proven clean, and no test switch)
++    bool holding() const {
++      return !test_off && capped.load(std::memory_order_acquire);
++    }
++  };
++
++  /// The test variable that leaves every encoder's buffer alone
++  inline constexpr const char *test_env = "PYROVISION_TEST_FEC_CAP";
++
++  /// A link counts as proven clean after this long...
++  inline constexpr clock::duration clean_after = 2min;
++  /// ...and at least this many video packets sent...
++  inline constexpr std::uint64_t clean_packets = 300000;
++  /// ...and over the last clean_after at most one packet in this many was reported lost
++  inline constexpr std::uint64_t packets_per_allowed_loss = 100000;
++
++  /// Whether a session's link is proven clean (see the file's comment)
++  class link_t {
++  public:
++    /// The loss allowance is counted over this many buckets of this long: clean_after
++    static constexpr clock::duration window_bucket = 10s;
++    static constexpr std::size_t window_buckets = std::size_t(clean_after / window_bucket);
++
++    /// @p reports: the client announced FEC reports (ML_FF_FEC_STATUS); without them a link
++    /// never counts as clean, because no report can mean no loss or no reporting
++    void start(const clock::time_point now, const bool reports) {
++      reports_ = reports;
++      origin_ = now;
++      restart(now);
++    }
++
++    /// The sender sent @p packets video packets (data and parity)
++    void sent(const clock::time_point now, const std::uint64_t packets) {
++      sent_ += packets;
++      bucket_at(now).sent += packets;
++    }
++
++    /// A report showed @p lost packets lost; @p block_lost: its block was given up or never
++    /// arrived. Over the last clean_after, more than one packet in packets_per_allowed_loss
++    /// lost ends the record.
++    void reported(const clock::time_point now, const std::uint64_t lost, const bool block_lost) {
++      bucket_at(now).lost += lost;
++      std::uint64_t window_sent = 0;
++      std::uint64_t window_lost = 0;
++      for (const auto &b : window_) {
++        if (b.index >= 0 && b.index + std::int64_t(window_buckets) > current_) {
++          window_sent += b.sent;
++          window_lost += b.lost;
++        }
++      }
++      if (block_lost || window_lost > window_sent / packets_per_allowed_loss) {
++        restart(now);
++      }
++    }
++
++    /// Anything else that says the link lost a frame: a keyframe or reference-invalidation
++    /// request, a refused report, a frame the PC's own socket refused
++    void bad(const clock::time_point now) {
++      restart(now);
++    }
++
++    bool clean(const clock::time_point now) const {
++      return reports_ && now - since_ >= clean_after && sent_ >= clean_packets;
++    }
++
++    bool reports() const {
++      return reports_;
++    }
++
++    /// When the current streak began
++    clock::time_point since() const {
++      return since_;
++    }
++
++  private:
++    struct bucket_t {
++      std::int64_t index = -1;
++      std::uint64_t sent = 0;
++      std::uint64_t lost = 0;
++    };
++
++    bucket_t &bucket_at(const clock::time_point now) {
++      const auto index = now <= origin_ ? 0 : std::int64_t((now - origin_) / window_bucket);
++      current_ = std::max(current_, index);
++      auto &b = window_[std::size_t(current_ % std::int64_t(window_buckets))];
++      if (b.index != current_) {
++        b = {current_, 0, 0};
++      }
++      return b;
++    }
++
++    void restart(const clock::time_point now) {
++      since_ = now;
++      sent_ = 0;
++      window_ = {};
++    }
++
++    bool reports_ = false;
++    clock::time_point origin_ {};
++    clock::time_point since_ {};
++    std::uint64_t sent_ = 0;  ///< packets sent since the streak began
++    std::int64_t current_ = 0;
++    std::array<bucket_t, window_buckets> window_ {};
++  };
++
++  /**
++   * Something says the link lost a frame (a keyframe or reference-invalidation request, a refused
++   * report, a frame the PC's socket refused): the clean record ends, and the encoder holds frames
++   * within full FEC again from its next picture, before the keyframe the same loss asks for is
++   * encoded. @return true when this turned the cap on (to log it once).
++   */
++  inline bool end_clean(link_t &link, encoder_cap_t *cap, const clock::time_point now) {
++    link.bad(now);
++    return cap && !cap->capped.exchange(true, std::memory_order_acq_rel);
++  }
++
++  /// A report's loss: as link_t::reported, and the cap on at once when that ended the record.
++  /// @return true when this turned the cap on.
++  inline bool after_report(link_t &link, encoder_cap_t *cap, const clock::time_point now, const std::uint64_t lost, const bool block_lost) {
++    link.reported(now, lost, block_lost);
++    return cap && !link.clean(now) && !cap->capped.exchange(true, std::memory_order_acq_rel);
++  }
++}  // namespace pyrovision_fec_cap
+diff --git a/src/pyrovision_stream_timings.h b/src/pyrovision_stream_timings.h
+index 5fb117a..2c0c76c 100644
+--- a/src/pyrovision_stream_timings.h
++++ b/src/pyrovision_stream_timings.h
+@@ -10,7 +10,8 @@
+  *   Stream timings: "Living Room" 192.168.1.50, HEVC 1920x1080@60 20000 kbps: 59.9 fps
+  *   (59.9 new), 21.3 Mbit/s; ms p50/p95 host 4.1/6.3, encode 3.2/4.8, queue 0.1/0.4, send
+  *   0.9/2.1; last 5 s: client asked IDR 0, RFI 0; refused 0 (keyframes 0, left out 0); FEC
+- *   blocks rebuilt 2, unrecoverable 0, lost whole 0; frames lost 0
++ *   blocks rebuilt 2, unrecoverable 0, lost whole 0; frames lost 0; link not proven clean, frames
++ *   past full FEC 0 (0 without parity)
+  *
+  * (one line). fps counts the frames sent and, in brackets, those with a new picture (the rest
+  * repeat a static one); Mbit/s is what the socket took, FEC and headers included. The stage
+@@ -22,7 +23,10 @@
+  * FEC reports (0140): blocks it rebuilt, gave up on (unrecoverable) and never got (lost whole),
+  * and the frames it dropped (on PyroWave "frames with holes N, lost N": a frame with a given-up
+  * block is shown with the lost detail blank; a frame with holes later found dropped is counted
+- * again under lost, in the interval it was found). Nothing secret: the client's name and address only.
++ * again under lost, in the interval it was found). On H.264, HEVC and AV1 it ends with whether the
++ * link is proven clean (pyrovision_fec_cap.h: until it is, the encoder holds frames within full
++ * FEC) and the interval's frames too large for their percentage in four FEC blocks, sent with the
++ * largest that fits or without parity. Nothing secret: the client's name and address only.
+  */
+ #pragma once
+ 
+@@ -87,6 +91,9 @@ namespace pyrovision_stream_timings {
+     /// Frames ever counted with holes (only grows: a frame later found dropped stays in it and
+     /// shows again under lost)
+     std::uint64_t fec_frames_with_holes = 0;
++    /// Frames past full FEC sent with less parity than asked, and with none (pyrovision_fec_cap.h)
++    std::uint64_t fec_frames_reduced = 0;
++    std::uint64_t fec_frames_without = 0;
+ 
+     counters_t since(const counters_t &before) const {
+       const auto d = [](std::uint64_t now, std::uint64_t then) {
+@@ -104,6 +111,8 @@ namespace pyrovision_stream_timings {
+         d(fec_blocks_lost, before.fec_blocks_lost),
+         d(fec_frames_unrecoverable, before.fec_frames_unrecoverable),
+         d(fec_frames_with_holes, before.fec_frames_with_holes),
++        d(fec_frames_reduced, before.fec_frames_reduced),
++        d(fec_frames_without, before.fec_frames_without),
+       };
+     }
+   };
+@@ -118,6 +127,9 @@ namespace pyrovision_stream_timings {
+     int height = 0;
+     int fps = 0;
+     int bitrate_kbps = 0;
++    /// H.264, HEVC and AV1: frames are held within full FEC until the link proves clean
++    bool fec_frame_cap = false;
++    bool link_clean = false;  ///< the link is proven clean now
+   };
+ 
+   /// The code point of the well-formed UTF-8 sequence at @p at (RFC 3629: no overlong forms,
+@@ -273,6 +285,12 @@ namespace pyrovision_stream_timings {
+         std::snprintf(buffer, sizeof(buffer), "lost %llu", (unsigned long long) delta.fec_frames_unrecoverable);
+       }
+       out += buffer;
++      if (stream.fec_frame_cap) {
++        std::snprintf(buffer, sizeof(buffer), "; link %s, frames past full FEC %llu (%llu without parity)",
++                      stream.link_clean ? "proven clean" : "not proven clean",
++                      (unsigned long long) (delta.fec_frames_reduced + delta.fec_frames_without), (unsigned long long) delta.fec_frames_without);
++        out += buffer;
++      }
+ 
+       begin_ = now;
+       before_ = counters;
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 85ec7a1..99867f0 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -60,6 +60,7 @@ extern "C" {
+ #include "pyrovision_control_timeout.h"
+ #include "pyrovision_control_wake.h"
+ #include "pyrovision_decoder_nudge.h"
++#include "pyrovision_fec_cap.h"
+ #include "pyrovision_fec_sent.h"
+ #include "pyrovision_fec_status.h"
+ #include "pyrovision_idr_limiter.h"
+@@ -813,6 +814,10 @@ namespace stream {
+       std::atomic<std::uint64_t> refused_frames {0};
+       std::atomic<std::uint64_t> refusal_keyframes {0};
+       std::atomic<std::uint64_t> refusal_frames_left_out {0};
++      /// Pyrovision (pyrovision_fec_cap.h): frames too large for their percentage in four FEC
++      /// blocks, sent with the largest that fits, or with none (over 4 x 252 data packets)
++      std::atomic<std::uint64_t> frames_reduced_parity {0};
++      std::atomic<std::uint64_t> frames_without_parity {0};
+       std::atomic<std::uint16_t> last_encode_latency_us10 {0};  // in 1/10 ms units
+       std::atomic<std::int64_t> last_frame_index {0};
+       std::chrono::steady_clock::time_point start_time {std::chrono::steady_clock::now()};
+@@ -833,6 +838,9 @@ namespace stream {
+     /// Pyrovision: the blocks the sender sent recently, under the same lock, which place each
+     /// report exactly (pyrovision_fec_sent.h)
+     pyrovision_fec_sent::log_t fec_sent;
++    /// Pyrovision, under the same lock: whether the link is proven clean; until it is, frames
++    /// are held within full FEC (pyrovision_fec_cap.h)
++    pyrovision_fec_cap::link_t fec_link;
+     /// Pyrovision, control thread only: the first malformed report was logged
+     bool fec_status_rejection_logged = false;
+ 
+@@ -937,7 +945,11 @@ namespace stream {
+       bitrate_override > 0 ? bitrate_override : config.monitor.bitrate,
+       fps <= 4000 ? int(fps) : 4001,
+       block - sizeof(video_packet_raw_t), block + prefix, sizeof(video_short_frame_header_t),
+-      pyro ? std::max(config::stream.pyrowave_critical_fec_percentage, pyrowave::policy::MAX_DETAIL_FEC_PERCENTAGE) : config::stream.fec_percentage,
++      // Pyrovision: the FEC percentage the session's frames carry now (its last frame's,
++      // pyrovision_fec_cap.h), the configured one before it has one
++      pyro                                ? std::max(config::stream.pyrowave_critical_fec_percentage, pyrowave::policy::MAX_DETAIL_FEC_PERCENTAGE) :
++      config.monitor.pyrovision_fec_cap ? config.monitor.pyrovision_fec_cap->percent.load(std::memory_order_relaxed) :
++                                          config::stream.fec_percentage,
+       std::max(config.minRequiredFecPackets, pyro ? 2 : 0), pyro,
+     });
+   }
+@@ -1077,7 +1089,11 @@ namespace stream {
+       {
+         std::lock_guard lg {session->fec_status_mutex};
+         info.fec_status = session->fec_status.counters();
++        info.fec_link_clean = session->fec_link.clean(now);
+       }
++      info.fec_frame_capped = session->config.monitor.pyrovision_fec_cap && session->config.monitor.pyrovision_fec_cap->holding();
++      info.frames_reduced_parity = session->stats.frames_reduced_parity.load(std::memory_order_relaxed);
++      info.frames_without_parity = session->stats.frames_without_parity.load(std::memory_order_relaxed);
+       info.encode_latency_ms = session->stats.last_encode_latency_us10.load(std::memory_order_relaxed) / 10.0;
+       info.last_frame_index = session->stats.last_frame_index.load(std::memory_order_relaxed);
+       info.uptime_seconds = std::chrono::duration<double>(now - session->stats.start_time).count();
+@@ -1683,6 +1699,17 @@ namespace stream {
+     return 0;
+   }
+ 
++  /**
++   * Pyrovision (pyrovision_fec_cap.h): the link's clean record ended for @p why and that turned
++   * the encoder's FEC frame cap back on (the caller saw end_clean or after_report say so; the
++   * encoder applies the cap from its next picture, before the keyframe the loss asks for)
++   */
++  static void log_fec_cap_back_on(session_t &session, const std::string_view why) {
++    const auto &fec_cap = session.config.monitor.pyrovision_fec_cap;
++    BOOST_LOG(info) << "FEC frame cap: "sv << session.video.peer.address() << " is no longer proven clean ("sv << why
++                    << "); frames are held within full FEC ("sv << (fec_cap ? fec_cap->full_fec_bytes() / 1000 : 0) << " KB) again"sv;
++  }
++
+   void controlBroadcastThread(control_server_t *server) {
+     on_control_thread = true;  // Pyrovision: request_stop doesn't wake this thread from itself
+     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
+@@ -1759,13 +1786,29 @@ namespace stream {
+     server->map(pyrovision_fec_status::packet_type, [&](session_t *session, const std::string_view &payload) {
+       pyrovision_fec_status::error_e error = pyrovision_fec_status::error_e::none;
+       pyrovision_fec_status::result_e result;
++      bool cap_back_on = false;
+       {
+         std::lock_guard lg {session->fec_status_mutex};
+         // PyroWave shows a frame with a given-up block, the lost detail zero-filled
+         session->fec_status.set_pyrowave(session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT);
+         // Placed by what the sender sent: whose counts these are is exact while the block is
+         // in the log (pyrovision_fec_sent.h)
+-        result = session->fec_status.add(payload, &error, &session->fec_sent);
++        pyrovision_fec_status::effect_t effect;
++        result = session->fec_status.add(payload, &error, &session->fec_sent, &effect);
++        const auto now = std::chrono::steady_clock::now();
++        // The link's clean record (pyrovision_fec_cap.h): a refused report may hide a loss; a
++        // block given up or lost, or a dropped frame, ends it; rebuilt packets count as lost.
++        // Ending it sets the encoder's cap at once, before the keyframe the loss asks for.
++        auto *const fec_cap = session->config.monitor.pyrovision_fec_cap.get();
++        if (result == pyrovision_fec_status::result_e::rejected || effect.frame_dropped) {
++          cap_back_on = pyrovision_fec_cap::end_clean(session->fec_link, fec_cap, now);
++        } else if (effect.kind != pyrovision_fec_status::effect_t::kind_e::none) {
++          cap_back_on = pyrovision_fec_cap::after_report(session->fec_link, fec_cap, now, effect.lost,
++                                                         effect.kind != pyrovision_fec_status::effect_t::kind_e::recovered);
++        }
++      }
++      if (cap_back_on) {
++        log_fec_cap_back_on(*session, "the client lost a frame or block, or more than 1 packet in 100000"sv);
+       }
+       if (result != pyrovision_fec_status::result_e::rejected) {
+         BOOST_LOG(verbose) << "type [FEC status] "sv << (result == pyrovision_fec_status::result_e::duplicate ? "repeated"sv : "counted"sv);
+@@ -1786,6 +1829,17 @@ namespace stream {
+       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
+ 
+       saturating_add_relaxed(session->stats.idr_requests, 1u);
++      bool cap_back_on = false;
++      {
++        // Pyrovision (pyrovision_fec_cap.h): a keyframe request ends the link's clean record, and
++        // the encoder's cap is on again before it encodes the keyframe
++        std::lock_guard lg {session->fec_status_mutex};
++        cap_back_on = pyrovision_fec_cap::end_clean(session->fec_link, session->config.monitor.pyrovision_fec_cap.get(),
++                                                    std::chrono::steady_clock::now());
++      }
++      if (cap_back_on) {
++        log_fec_cap_back_on(*session, "the client asked for a keyframe"sv);
++      }
+       // Every PyroWave frame is intra-coded; the next frame already recovers.
+       if (session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT) {
+         return;
+@@ -1822,6 +1876,16 @@ namespace stream {
+       }
+ 
+       saturating_add_relaxed(session->stats.invalidate_ref_count, 1u);
++      bool cap_back_on = false;
++      {
++        // Pyrovision (pyrovision_fec_cap.h): so does a reference invalidation
++        std::lock_guard lg {session->fec_status_mutex};
++        cap_back_on = pyrovision_fec_cap::end_clean(session->fec_link, session->config.monitor.pyrovision_fec_cap.get(),
++                                                    std::chrono::steady_clock::now());
++      }
++      if (cap_back_on) {
++        log_fec_cap_back_on(*session, "the client invalidated reference frames"sv);
++      }
+ 
+       BOOST_LOG(debug)
+         << "type [IDX_INVALIDATE_REF_FRAMES]"sv << std::endl
+@@ -2427,6 +2491,8 @@ namespace stream {
+     counters.fec_blocks_lost = fec.blocks_lost;
+     counters.fec_frames_unrecoverable = fec.frames_unrecoverable;
+     counters.fec_frames_with_holes = fec.frames_with_holes_seen;  // grows only: exact per interval
++    counters.fec_frames_reduced = session.stats.frames_reduced_parity.load(std::memory_order_relaxed);
++    counters.fec_frames_without = session.stats.frames_without_parity.load(std::memory_order_relaxed);
+     return counters;
+   }
+ 
+@@ -2446,6 +2512,10 @@ namespace stream {
+     stream.height = session.config.monitor.height;
+     stream.fps = session.stream_fps;
+     stream.bitrate_kbps = session.pyro_bitrate_kbps.load(std::memory_order_relaxed);
++    if (const auto &fec_cap = session.config.monitor.pyrovision_fec_cap) {
++      stream.fec_frame_cap = true;
++      stream.link_clean = !fec_cap->capped.load(std::memory_order_relaxed);
++    }
+     return stream;
+   }
+ 
+@@ -2796,6 +2866,29 @@ namespace stream {
+       const bool pyrowave_session = session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;
+       auto fecPercentage = pyrowave_session ? 0 : config::stream.fec_percentage;
+ 
++      // Pyrovision (pyrovision_fec_cap.h): the encoder holds frames within full FEC (at the
++      // session's percentage, which the sender tells it here) until the link proves clean; the
++      // cap comes off here, under the lock the events that put it back on take
++      if (const auto &fec_cap = session->config.monitor.pyrovision_fec_cap) {
++        fec_cap->percent.store(fecPercentage, std::memory_order_relaxed);
++        const auto now = std::chrono::steady_clock::now();
++        bool proven = false;
++        std::chrono::steady_clock::time_point clean_since;
++        {
++          std::lock_guard lg {session->fec_status_mutex};
++          if (session->fec_link.clean(now) && fec_cap->capped.load(std::memory_order_relaxed)) {
++            fec_cap->capped.store(false, std::memory_order_release);
++            proven = true;
++            clean_since = session->fec_link.since();
++          }
++        }
++        if (proven) {
++          BOOST_LOG(info) << "FEC frame cap: "sv << session->video.peer.address() << " has lost nothing for "sv
++                          << std::chrono::duration_cast<std::chrono::seconds>(now - clean_since).count()
++                          << " s; the link is proven clean and keyframes may use the encoder's own buffer"sv;
++        }
++      }
++
+       // Insert space for packet headers
+       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
+       auto payload_blocksize = blocksize - sizeof(video_packet_raw_t);
+@@ -2817,6 +2910,16 @@ namespace stream {
+       std::array<std::string_view, MAX_FEC_BLOCKS> fec_blocks;
+       std::array<int, MAX_FEC_BLOCKS> fec_block_percentages {};
+       std::size_t fec_blocks_needed = 0;
++      // Pyrovision (pyrovision_fec_cap.h): a frame too large for its percentage in four blocks,
++      // counted and logged (the 1st, 2nd, 4th, 8th... time)
++      const auto past_full_fec = [&session](const std::size_t data_shards, const int asked, const int given) {
++        auto &counter = given > 0 ? session->stats.frames_reduced_parity : session->stats.frames_without_parity;
++        const auto seen = counter.fetch_add(1, std::memory_order_relaxed) + 1;
++        if ((seen & (seen - 1)) == 0) {
++          BOOST_LOG(warning) << "FEC: a frame of "sv << data_shards << " packets doesn't fit four blocks at "sv << asked << "%; sent with "sv
++                             << given << "% ("sv << seen << (given > 0 ? " with less parity" : " without parity") << " so far)"sv;
++        }
++      };
+       // The client asks for at least 2 parity shards; PyroWave's critical block always has them.
+       const std::size_t min_parity_shards = pyrowave_session ?
+                                               std::max<std::size_t>(2, std::size_t(std::max(session->config.minRequiredFecPackets, 0))) :
+@@ -2873,10 +2976,21 @@ namespace stream {
+ 
+         // If the number of FEC blocks needed exceeds the protocol limit, turn off FEC for this frame.
+         // For normal FEC percentages, this should only happen for enormous frames (over 800 packets at 20%).
++        // Pyrovision (pyrovision_fec_cap.h): keep the largest percentage that fits in four
++        // blocks instead (up to 4 x 252 data packets); none only past that. The encoder holds
++        // frames within full FEC until the link proves clean, so this is an overshoot, a
++        // keyframe on a proven link, or a cap at its floor of two average frames.
+         if (fec_blocks_needed > MAX_FEC_BLOCKS) {
+-          BOOST_LOG(warning) << "Skipping FEC for abnormally large encoded frame (needed "sv << fec_blocks_needed << " FEC blocks)"sv;
+-          fecPercentage = 0;
+-          fec_blocks_needed = MAX_FEC_BLOCKS;
++          const int asked = fecPercentage;
++          const std::size_t data_shards = (payload.size() + blocksize - 1) / blocksize;
++          fecPercentage = pyrovision_fec_cap::fitting_percent(data_shards, fecPercentage);
++          if (fecPercentage > 0) {
++            max_data_shards_per_fec_block = (DATA_SHARDS_MAX * 100) / (100 + fecPercentage);
++            max_data_per_fec_block = max_data_shards_per_fec_block * blocksize;
++            fec_blocks_needed = (payload.size() + (max_data_per_fec_block - 1)) / max_data_per_fec_block;
++          }
++          past_full_fec(data_shards, asked, fecPercentage);
++          fec_blocks_needed = std::min<std::size_t>(fec_blocks_needed, MAX_FEC_BLOCKS);
+         }
+ 
+         // Align individual FEC blocks to blocksize
+@@ -3031,7 +3145,7 @@ namespace stream {
+           }
+           // A runtime bitrate (GET /bitrate) above the pace makes frames queue: say so once per value
+           const auto encoder_kbps = session->config.monitor.bitrate;
+-          const auto needed_kbps = pyrovision_link_pacing::video_payload_kbps(encoder_kbps, config::stream.fec_percentage);
++          const auto needed_kbps = pyrovision_link_pacing::video_payload_kbps(encoder_kbps, fecPercentage);
+           if (needed_kbps > std::uint64_t(pacing_ceiling) && wire_timeline_state.warned_link_bitrate != encoder_kbps) {
+             wire_timeline_state.warned_link_bitrate = encoder_kbps;
+             BOOST_LOG(warning) << "Link pacing: encoder bitrate "sv << encoder_kbps << " kbps needs about "sv << needed_kbps
+@@ -3158,6 +3272,7 @@ namespace stream {
+             sent_block.blocks = (std::uint8_t) fec_blocks_needed;
+             std::lock_guard lg {session->fec_status_mutex};
+             session->fec_sent.add(sent_block);
++            session->fec_link.sent(std::chrono::steady_clock::now(), shards.size());
+           }
+ 
+           auto peer_address = session->video.peer.address();
+@@ -3547,6 +3662,16 @@ namespace stream {
+           ++failed_video_frames;
+           const auto now = std::chrono::steady_clock::now();
+           session->stats.refused_frames.fetch_add(1, std::memory_order_relaxed);
++          bool cap_back_on = false;
++          {
++            // Pyrovision (pyrovision_fec_cap.h): the client lost this frame; the link's clean
++            // record ends with it, and the keyframe asked below is capped
++            std::lock_guard lg {session->fec_status_mutex};
++            cap_back_on = pyrovision_fec_cap::end_clean(session->fec_link, session->config.monitor.pyrovision_fec_cap.get(), now);
++          }
++          if (cap_back_on) {
++            log_fec_cap_back_on(*session, "the PC's socket refused a frame"sv);
++          }
+           // Pyrovision (pyrovision_send_refusal.h): the client can't decode this frame or the
+           // ones after it until a keyframe; ask for one now instead of waiting for its request
+           std::string_view recovery = "the client can rebuild it"sv;
+@@ -4996,6 +5121,25 @@ namespace stream {
+       session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+       session->video.bitrate_events = mail->event<int>(mail::dynamic_bitrate);
+       session->video.lowseq = 0;
++
++      // Pyrovision (pyrovision_fec_cap.h): H.264/HEVC/AV1 frames are held within full FEC (at the
++      // configured percentage) until the link proves clean, which needs the client's FEC
++      // reports; the encoder follows the flag the sender flips. PyroWave budgets its own frames.
++      session->fec_link.start(std::chrono::steady_clock::now(), (config.mlFeatureFlags & ML_FF_FEC_STATUS) != 0);
++      if (config.monitor.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT &&
++          config.packetsize > int(sizeof(video_packet_raw_t) - MAX_RTP_HEADER_SIZE)) {
++        auto cap = std::make_shared<pyrovision_fec_cap::encoder_cap_t>();
++        cap->payload_bytes = std::size_t(config.packetsize) + MAX_RTP_HEADER_SIZE - sizeof(video_packet_raw_t);
++        cap->header_bytes = sizeof(video_short_frame_header_t);
++        cap->percent.store(config::stream.fec_percentage, std::memory_order_relaxed);
++        const char *test_cap = std::getenv(pyrovision_fec_cap::test_env);
++        cap->test_off = test_cap && std::string_view {test_cap} == "off";
++        if (cap->test_off) {
++          BOOST_LOG(warning) << "FEC frame cap: TEST ONLY "sv << pyrovision_fec_cap::test_env
++                             << "=off: encoders keep their own rate-control buffers, frames past full FEC go out with less parity"sv;
++        }
++        session->config.monitor.pyrovision_fec_cap = std::move(cap);
++      }
+       session->video.ping_payload = launch_session.av_ping_payload;
+       if (config.encryptionFlagsEnabled & SS_ENC_VIDEO) {
+         BOOST_LOG(info) << "Video encryption enabled"sv;
+diff --git a/src/stream.h b/src/stream.h
+index b21c910..250ed0b 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -188,6 +188,13 @@ namespace stream {
+     std::int64_t client_reported_losses;
+     /// Pyrovision: the client's FEC reports (0x5502) since the session started
+     pyrovision_fec_status::counters_t fec_status;
++    /// Pyrovision (pyrovision_fec_cap.h): the link is proven clean; frames are held within full
++    /// FEC now (H.264, HEVC and AV1 until it is); frames too large for their percentage in four
++    /// blocks, sent with the largest that fits or without parity
++    bool fec_link_clean = false;
++    bool fec_frame_capped = false;
++    std::uint64_t frames_reduced_parity = 0;
++    std::uint64_t frames_without_parity = 0;
+     /// Pyrovision: frames the PC's socket refused, keyframes the sender asked for them at once,
+     /// and frames it left out before those keyframes (pyrovision_send_refusal.h)
+     std::uint64_t refused_frames;
+diff --git a/src/video.cpp b/src/video.cpp
+index 3da290e..5de26d8 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -1165,6 +1165,53 @@ namespace video {
+     OWNER_THREAD_TEARDOWN = 1 << 13,  ///< Conversion resources require their current graphics context during destruction
+   };
+ 
++  /**
++   * Pyrovision (pyrovision_fec_cap.h): the full-FEC frame an encoder for @p config holds frames
++   * within now: the session's at its current FEC percentage, while its link isn't proven clean;
++   * 0 when proven, for a session without one (PyroWave), or with PYROVISION_TEST_FEC_CAP=off
++   * (test only).
++   */
++  static std::size_t fec_frame_cap_bytes(const config_t &config) {
++    return config.pyrovision_fec_cap && config.pyrovision_fec_cap->holding() ? config.pyrovision_fec_cap->full_fec_bytes() : 0;
++  }
++
++  /// Pyrovision: the session's FEC percentage now (its last frame's), for the encoder's buffers
++  static int session_fec_percent(const config_t &config) {
++    return config.pyrovision_fec_cap ? config.pyrovision_fec_cap->percent.load(std::memory_order_relaxed) : config::stream.fec_percentage;
++  }
++
++  /// Pyrovision: the FEC percentage moves this far before a live encoder's buffers are sized again
++  /// for it (about a tenth of the full-FEC frame and of 0043's keyframe buffer; each change
++  /// rewrites the rate control)
++  inline constexpr int fec_cap_percent_step = 10;
++
++  /// Pyrovision (pyrovision_fec_cap.h): a live encoder follows its session's FEC frame cap when
++  /// the link becomes proven clean or stops being so, or the percentage moves a step; one that
++  /// can't yet is asked again with the next frame
++  static void follow_fec_frame_cap(const config_t &config, encode_session_t &session) {
++    if (!config.pyrovision_fec_cap) {
++      return;
++    }
++    const auto wanted = fec_frame_cap_bytes(config);
++    const auto percent = session_fec_percent(config);
++    if ((wanted != 0) == (session.fec_frame_cap_bytes != 0)) {
++      // The same state: the buffers depend on the percentage only while capped or paced (0043)
++      const bool sized_by_percent = wanted != 0 || config.pyrovision_peer_link_bps != 0;
++      if (!sized_by_percent || std::abs(percent - session.fec_frame_cap_percent) < fec_cap_percent_step) {
++        return;
++      }
++    }
++    const auto result = session.set_fec_frame_cap(wanted, percent);
++    if (result == encode_session_t::fec_cap_e::later) {
++      return;
++    }
++    session.fec_frame_cap_bytes = wanted;
++    session.fec_frame_cap_percent = percent;
++    if (result == encode_session_t::fec_cap_e::unsupported) {
++      BOOST_LOG(debug) << "FEC frame cap: "sv << (wanted ? "on" : "off") << " at "sv << percent << "%; the encoder keeps its own limits until it is rebuilt"sv;
++    }
++  }
++
+   /// Write rate-control fields (pyrovision_avcodec_rate::fields_for) into an encoder context.
+   static void apply_avcodec_rate(AVCodecContext *ctx, const pyrovision_avcodec_rate::fields_t &fields) {
+     ctx->rc_max_rate = fields.rc_max_rate;
+@@ -1327,6 +1374,41 @@ namespace video {
+       return true;
+     }
+ 
++    /**
++     * @brief Pyrovision (pyrovision_fec_cap.h): FFmpeg VA-API holds frames within full FEC, or
++     *        gets its own buffer back, from the next picture, without a keyframe (the HRD rewrite
++     *        of set_bitrate, at the current bitrate). The others answer false: their buffer is
++     *        one frame already (FFmpeg NVENC, software), and a rebuild applies the cap anyway.
++     */
++    fec_cap_e set_fec_frame_cap(std::size_t full_fec_bytes, int fec_percent) override {
++#if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
++      if (va_rate.display && avcodec_ctx && avcodec_ctx->codec && pyrovision_avcodec_rate::is_vaapi(avcodec_ctx->codec->name) &&
++          avcodec_ctx->rc_max_rate > 0) {
++        auto rule = va_rule;
++        rule.fec_frame_bytes = full_fec_bytes;
++        rule.fec_percentage = fec_percent;
++        // fields_for put the bitrate in rc_max_rate exactly (kbps x 1000)
++        const auto fields = pyrovision_avcodec_rate::fields_for(int(avcodec_ctx->rc_max_rate / 1000), rate_shape);
++        const auto hrd_bits = pyrovision_avcodec_rate::va_hrd_buffer_bits(fields, rule);
++        const pyrovision_vaapi_rate::target_t target {
++          static_cast<std::uint32_t>(fields.rc_max_rate > 0 ? fields.rc_max_rate : fields.bit_rate),
++          static_cast<std::uint32_t>(std::clamp<std::int64_t>(hrd_bits, 0, UINT32_MAX)),
++        };
++        if (!pyrovision_vaapi_rate::set_target(va_rate.display, target)) {
++          return fec_cap_e::later;  // no rate control seen yet: the open path's buffer stays until it is
++        }
++        va_rule = rule;
++        BOOST_LOG(info) << "FEC frame cap: VA-API rate-control buffer "sv << target.hrd_buffer_bits / 1000 << " kbit from the next picture ("sv
++                        << (full_fec_bytes ? "frames held within full FEC" : "the link is proven clean: the encoder's own buffer")
++                        << ", FEC "sv << fec_percent << "%)"sv;
++        return fec_cap_e::applied;
++      }
++#endif
++      (void) full_fec_bytes;
++      (void) fec_percent;
++      return fec_cap_e::unsupported;
++    }
++
+     void set_hdr_metadata(const SS_HDR_METADATA &metadata) override {
+       if (!device || !device->frame) {
+         return;
+@@ -4621,7 +4703,8 @@ namespace video {
+       va_rule.framerate_den = ctx->framerate.den;
+       va_rule.link_bps = config.pyrovision_peer_link_bps;
+       va_rule.fps = config.framerate;
+-      va_rule.fec_percentage = config::stream.fec_percentage;
++      // Pyrovision: the session's FEC percentage now, for 0043's keyframe buffer and the FEC cap
++      va_rule.fec_percentage = session_fec_percent(config);
+ 
+       // Pyrovision link pacing (0042): on a paced link a keyframe must leave within a few frame
+       // intervals, or the frames behind it queue for hundreds of ms. Cap the rate-control
+@@ -4638,7 +4721,7 @@ namespace video {
+                                      ctx->rc_max_rate > 0    ? ctx->rc_max_rate :
+                                                                ctx->bit_rate;
+         const auto capped = pyrovision_link_pacing::paced_buffer_bits(
+-          config.pyrovision_peer_link_bps, config.framerate, config::stream.fec_percentage, ctx->bit_rate, current);
++          config.pyrovision_peer_link_bps, config.framerate, va_rule.fec_percentage, ctx->bit_rate, current);
+         if (capped < current) {
+           ctx->rc_buffer_size = static_cast<int>(capped);
+           BOOST_LOG(info) << "Link pacing: rate-control buffer "sv << capped / 1000 << " kbit (was "sv << current / 1000
+@@ -4647,6 +4730,23 @@ namespace video {
+         }
+       }
+ 
++      // Pyrovision (pyrovision_fec_cap.h): until the link proves clean, frames keep full FEC: the
++      // rate-control buffer is held to 85 % of the full-FEC frame (never raised, at least two
++      // average frames). FFmpeg's VA-API default is a second of bitrate (1.7 MB keyframes at
++      // 1080p 40 Mbps, sent with no parity past four blocks)
++      va_rule.fec_frame_bytes = fec_frame_cap_bytes(config);
++      if (va_rule.fec_frame_bytes) {
++        const std::int64_t current = ctx->rc_buffer_size > 0 ? ctx->rc_buffer_size :
++                                     ctx->rc_max_rate > 0    ? ctx->rc_max_rate :
++                                                               ctx->bit_rate;
++        const auto capped = pyrovision_fec_cap::capped_buffer_bits(current, va_rule.fec_frame_bytes, ctx->bit_rate, config.framerate);
++        if (capped < current) {
++          ctx->rc_buffer_size = static_cast<int>(capped);
++          BOOST_LOG(info) << "FEC frame cap: rate-control buffer "sv << capped / 1000 << " kbit (was "sv << current / 1000
++                          << "), so frames keep full FEC ("sv << va_rule.fec_frame_bytes / 1000 << " KB) until the link proves clean"sv;
++        }
++      }
++
+       auto status = avcodec_open2(ctx.get(), codec, &options);
+       if (status) {
+         char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
+@@ -4745,6 +4845,8 @@ namespace video {
+       config.videoFormat <= 1 ? (1 - (int) video_format[encoder_t::VUI_PARAMETERS]) * (1 + config.videoFormat) : 0
+     );
+     session->rate_shape = rate_shape;
++    session->fec_frame_cap_bytes = va_rule.fec_frame_bytes;
++    session->fec_frame_cap_percent = va_rule.fec_percentage;
+ #if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
+     // FFmpeg VA-API: watch this session's display for live bitrate changes. vaapi.cpp opens a
+     // display per encoder; its AVVAAPIDeviceContext starts with the VADisplay.
+@@ -5767,6 +5869,9 @@ namespace video {
+       if (requested_idr_frame) {
+         session->request_idr_frame();
+       }
++      // Pyrovision: the link proven clean, or no longer (pyrovision_fec_cap.h), after the requests
++      // above: a keyframe asked for because of a loss is encoded with the cap that loss put on
++      follow_fec_frame_cap(config, *session);
+ 
+       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+       std::optional<std::chrono::steady_clock::time_point> capture_timestamp;
+@@ -6407,6 +6512,8 @@ namespace video {
+               }
+             }
+           }
++          // Pyrovision: the link proven clean, or no longer (pyrovision_fec_cap.h)
++          follow_fec_frame_cap(ctx->config, *pos->session);
+ 
+           std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+           std::optional<std::chrono::steady_clock::time_point> capture_timestamp;
+diff --git a/src/video.h b/src/video.h
+index 2e95304..2c697d1 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -7,6 +7,7 @@
+ // local includes
+ #include "input.h"
+ #include "platform/common.h"
++#include "pyrovision_fec_cap.h"
+ #include "pyrowave_policy.h"
+ #include "video_policy.h"
+ #include "video_capture_source.h"
+@@ -16,6 +17,7 @@
+ // standard includes
+ #include <array>
+ #include <atomic>
++#include <memory>
+ #include <optional>
+ #include <string>
+ 
+@@ -98,6 +100,9 @@ namespace video {
+     // Pyrovision: the client asked for decoder nudges and may get them (pyrovision_decoder_nudge.h):
+     // after each new picture, the same image again as a near-empty P-frame. Native NVENC only.
+     bool decoder_nudge = false;
++    // Pyrovision (pyrovision_fec_cap.h): frames held within full FEC while the link isn't proven
++    // clean; the stream session's sender flips it, the encoder follows. None for PyroWave.
++    std::shared_ptr<pyrovision_fec_cap::encoder_cap_t> pyrovision_fec_cap;
+   };
+ 
+   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);
+@@ -308,6 +313,27 @@ namespace video {
+      */
+     virtual void set_hdr_metadata(const SS_HDR_METADATA &) {
+     }
++
++    /// Pyrovision (pyrovision_fec_cap.h): what set_fec_frame_cap did
++    enum class fec_cap_e {
++      applied,  ///< the live encoder takes it from its next picture
++      unsupported,  ///< this encoder keeps its own limits (one frame of buffer for NVENC and software)
++      later,  ///< it can't yet (no rate control seen): ask again with the next frame
++    };
++
++    /**
++     * @brief Pyrovision (pyrovision_fec_cap.h): hold the live encoder's rate-control buffer so
++     *        frames keep full FEC (@p full_fec_bytes), or give it its own buffer back (0), and
++     *        size its paced-link keyframe buffer (0043) for @p fec_percent.
++     */
++    virtual fec_cap_e set_fec_frame_cap(std::size_t full_fec_bytes, int fec_percent) {
++      return fec_cap_e::unsupported;
++    }
++
++    /// Pyrovision: the full-FEC frame the encoder holds frames within now (0: its own buffer),
++    /// and the FEC percentage its buffers were sized for
++    std::size_t fec_frame_cap_bytes = 0;
++    int fec_frame_cap_percent = 0;
+   };
+ 
+   // encoders
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 5018b68..1cb24a3 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -953,6 +953,7 @@ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOUR
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_idr_limiter TEST_SOURCE unit/test_pyrovision_idr_limiter.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_fec_status TEST_SOURCE unit/test_pyrovision_fec_status.cpp)
++sunshine_register_component(NAME test_component_pyrovision_fec_cap TEST_SOURCE unit/test_pyrovision_fec_cap.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_send_refusal TEST_SOURCE unit/test_pyrovision_send_refusal.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_stream_timings TEST_SOURCE unit/test_pyrovision_stream_timings.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
+@@ -1430,6 +1431,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: the client's FEC report (0x5502) is counted and shown in /api/stats
+     add_test(NAME regression_fec_status_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_fec_status_wiring.py")
++    # Pyrovision: frames held within full FEC on links not proven clean
++    add_test(NAME regression_fec_cap_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_fec_cap_wiring.py")
+     # Pyrovision: a keyframe at once when the PC's own socket refuses a frame
+     add_test(NAME regression_send_refusal_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_send_refusal_wiring.py")
+diff --git a/tests/unit/test_pyrovision_avcodec_rate.cpp b/tests/unit/test_pyrovision_avcodec_rate.cpp
+index 7eb4e6b..c97d1da 100644
+--- a/tests/unit/test_pyrovision_avcodec_rate.cpp
++++ b/tests/unit/test_pyrovision_avcodec_rate.cpp
+@@ -108,6 +108,30 @@ TEST(PyrovisionAvcodecRate, VaapiBufferIsCappedOnAPacedLinkAsAtOpen) {
+   EXPECT_EQ(rate::va_hrd_buffer_bits(rate::fields_for(30988, vaapi_shape), off), 30'988'000);
+ }
+ 
++TEST(PyrovisionAvcodecRate, VaapiBufferHoldsFramesWithinFullFecUntilTheLinkIsClean) {
++  // pyrovision_fec_cap.h: 1392-byte packets at 20 %: 848 x 1376 - 8 bytes, held to 85 %, never
++  // below two frames; a live change (set_fec_frame_cap, set_bitrate) sizes it as the open path
++  const std::size_t full = 848u * 1376u - 8u;
++  const std::int64_t cap = std::int64_t(full) * 8 * 85 / 100;
++  const rate::va_buffer_rule_t capped {.fps = 60, .fec_frame_bytes = full};
++  EXPECT_EQ(rate::va_hrd_buffer_bits(rate::fields_for(40000, vaapi_shape), capped), cap);
++  // Proven clean: FFmpeg's second
++  const rate::va_buffer_rule_t clean {.fps = 60};
++  EXPECT_EQ(rate::va_hrd_buffer_bits(rate::fields_for(40000, vaapi_shape), clean), 40'000'000);
++  // Never raises a one-frame buffer, nor goes below two frames
++  auto frame = capped;
++  frame.device_frame_vbv = true;
++  EXPECT_EQ(rate::va_hrd_buffer_bits(rate::fields_for(40000, vaapi_shape), frame), 40'000'000 / 60);
++  EXPECT_EQ(rate::va_hrd_buffer_bits(rate::fields_for(400000, vaapi_shape), capped), 400'000'000 * 2 / 60);
++  // On a paced link the smaller of the two
++  auto paced = capped;
++  paced.link_bps = 100'000'000;
++  paced.fec_percentage = 20;
++  EXPECT_EQ(rate::va_hrd_buffer_bits(rate::fields_for(30988, vaapi_shape), paced), 3'750'000);
++  paced.link_bps = 1'000'000'000;  // gigabit: the keyframe cap (37.5 Mbit) is larger
++  EXPECT_EQ(rate::va_hrd_buffer_bits(rate::fields_for(300000, vaapi_shape), paced), std::max<std::int64_t>(cap, 300'000'000 * 2 / 60));
++}
++
+ TEST(PyrovisionAvcodecRate, SeamlessCodecsFollowTheEncoder) {
+   using list = std::vector<std::string_view>;
+   EXPECT_EQ(rate::seamless_runtime_bitrate_codecs("vaapi", true), (list {"pyrowave", "h264", "hevc", "av1"}));
+diff --git a/tests/unit/test_pyrovision_fec_cap.cpp b/tests/unit/test_pyrovision_fec_cap.cpp
+new file mode 100644
+index 0000000..be2067c
+--- /dev/null
++++ b/tests/unit/test_pyrovision_fec_cap.cpp
+@@ -0,0 +1,223 @@
++/**
++ * @file tests/unit/test_pyrovision_fec_cap.cpp
++ * @brief Pyrovision: frames held within full FEC on links not proven clean.
++ */
++#include "src/pyrovision_fec_cap.h"
++
++#include <gtest/gtest.h>
++
++namespace {
++  using namespace pyrovision_fec_cap;
++  using namespace std::chrono_literals;
++
++  const clock::time_point t0 = clock::time_point {} + 1h;
++
++  /// stream.cpp's split: blocks of 255 x 100 / (100 + percent) data packets, a block count
++  /// from the payload as the sender divides it (its packets are whole blocksize steps)
++  std::size_t blocks_needed(std::size_t packets, int percent) {
++    const std::size_t max_data = (255 * 100) / (100 + percent);
++    return (packets + max_data - 1) / max_data;
++  }
++}  // namespace
++
++TEST(PyrovisionFecCap, BlocksHoldWhatTheSenderPutsInThem) {
++  EXPECT_EQ(block_data_packets(20), 212u);
++  EXPECT_EQ(block_data_packets(0), 255u);
++  EXPECT_EQ(block_data_packets(10), 231u);
++  EXPECT_EQ(block_data_packets(50), 170u);
++  EXPECT_EQ(full_fec_packets(20), 848u);
++  for (int percent = 0; percent <= 255; ++percent) {
++    // A block of that many data packets and its parity is one Reed-Solomon code
++    const auto data = block_data_packets(percent);
++    EXPECT_LE(data + (data * std::size_t(percent) + 99) / 100, 255u) << percent;
++    // The sender needs four blocks for the most, five for one more
++    EXPECT_EQ(blocks_needed(full_fec_packets(percent), percent), 4u) << percent;
++    EXPECT_EQ(blocks_needed(full_fec_packets(percent) + 1, percent), 5u) << percent;
++  }
++}
++
++TEST(PyrovisionFecCap, TheFullFecFrameAtTheTvsPacketSize) {
++  // 1392-byte packets: 1376 bytes of frame each; the 8-byte frame header rides in the first
++  EXPECT_EQ(full_fec_frame_bytes(1376, 20, 8), 848u * 1376u - 8u);  // about 1.17 MB
++  EXPECT_EQ(full_fec_frame_bytes(1008, 20, 8), 848u * 1008u - 8u);  // 1024-byte remote packets: 855 KB
++  EXPECT_EQ(full_fec_frame_bytes(1, 255, 1000), 0u);  // not even the header fits
++}
++
++TEST(PyrovisionFecCap, AFrameThatDoesntFitKeepsTheParityThatDoes) {
++  EXPECT_EQ(fitting_percent(848, 20), 20);
++  EXPECT_EQ(fitting_percent(1, 20), 20);
++  EXPECT_EQ(fitting_percent(849, 20), 19);
++  EXPECT_EQ(fitting_percent(900, 20), 13);  // 4 x 225
++  EXPECT_EQ(fitting_percent(1008, 20), 1);  // 4 x 252
++  EXPECT_EQ(fitting_percent(1009, 20), 0);  // no room for parity
++  EXPECT_EQ(fitting_percent(4000, 20), 0);
++  EXPECT_EQ(fitting_percent(100, 0), 0);
++  for (std::size_t packets = 1; packets <= 1100; ++packets) {
++    const int percent = fitting_percent(packets, 50);
++    if (percent > 0) {
++      EXPECT_LE(blocks_needed(packets, percent), 4u) << packets;
++      if (percent < 50) {
++        EXPECT_GT(blocks_needed(packets, percent + 1), 4u) << packets;  // the largest that fits
++      }
++    }
++  }
++}
++
++TEST(PyrovisionFecCap, TheBufferIsHeldBelowTheFullFecFrameButNotBelowTwoFrames) {
++  const std::size_t full = full_fec_frame_bytes(1376, 20, 8);
++  const auto cap = cap_buffer_bits(full, 40'000'000, 60);
++  EXPECT_EQ(cap, std::int64_t(full) * 8 * 85 / 100);  // about 7.9 Mbit
++  // FFmpeg VA-API's one second at 40 Mbps comes down to it; a smaller buffer stays
++  EXPECT_EQ(capped_buffer_bits(40'000'000, full, 40'000'000, 60), cap);
++  EXPECT_EQ(capped_buffer_bits(666'666, full, 40'000'000, 60), 666'666);
++  // At 400 Mbps and 60 fps two frames are larger than the cap: they win
++  EXPECT_EQ(capped_buffer_bits(400'000'000, full, 400'000'000, 60), 400'000'000 * 2 / 60);
++  // No cap, or an unknown buffer: unchanged
++  EXPECT_EQ(capped_buffer_bits(40'000'000, 0, 40'000'000, 60), 40'000'000);
++  EXPECT_EQ(capped_buffer_bits(0, full, 40'000'000, 60), 0);
++}
++
++TEST(PyrovisionFecCap, ANewLinkIsNotProvenClean) {
++  link_t link;
++  link.start(t0, true);
++  EXPECT_FALSE(link.clean(t0));
++  link.sent(t0, clean_packets);
++  EXPECT_FALSE(link.clean(t0 + clean_after - 1ms));  // the packets, not yet the time
++  EXPECT_TRUE(link.clean(t0 + clean_after));
++  // A client that never announced reports never proves anything
++  link_t silent;
++  silent.start(t0, false);
++  silent.sent(t0, clean_packets * 10);
++  EXPECT_FALSE(silent.clean(t0 + 1h));
++  EXPECT_FALSE(silent.reports());
++}
++
++TEST(PyrovisionFecCap, TimeAloneIsNotEnough) {
++  link_t link;
++  link.start(t0, true);
++  link.sent(t0, clean_packets - 1);
++  EXPECT_FALSE(link.clean(t0 + 1h));
++  link.sent(t0 + 1h, 1);
++  EXPECT_TRUE(link.clean(t0 + 1h));
++}
++
++TEST(PyrovisionFecCap, AnyFrameOrBlockLostEndsItAndTheCountStartsAgain) {
++  link_t link;
++  link.start(t0, true);
++  link.sent(t0, clean_packets);
++  ASSERT_TRUE(link.clean(t0 + clean_after));
++  // A block given up or never arrived
++  link.reported(t0 + clean_after, 3, true);
++  EXPECT_FALSE(link.clean(t0 + clean_after));
++  EXPECT_EQ(link.since(), t0 + clean_after);
++  link.sent(t0 + clean_after, clean_packets);
++  EXPECT_FALSE(link.clean(t0 + 2 * clean_after - 1ms));
++  EXPECT_TRUE(link.clean(t0 + 2 * clean_after));
++  // A keyframe request, a refused report or frame
++  link.bad(t0 + 2 * clean_after);
++  EXPECT_FALSE(link.clean(t0 + 3 * clean_after));
++  link.sent(t0 + 3 * clean_after, clean_packets);
++  EXPECT_TRUE(link.clean(t0 + 3 * clean_after));
++}
++
++TEST(PyrovisionFecCap, RebuiltPacketsCountAgainstOneInAHundredThousandOverTwoMinutes) {
++  link_t link;
++  link.start(t0, true);
++  // A rebuilt block's lost packet before any allowance: the record starts again
++  link.sent(t0, 50'000);
++  link.reported(t0 + 1s, 1, false);
++  EXPECT_EQ(link.since(), t0 + 1s);
++  // 250 000 packets in, two lost: within the allowance
++  link.sent(t0 + 1s, 250'000);
++  link.reported(t0 + 2s, 1, false);
++  link.reported(t0 + 3s, 1, false);
++  EXPECT_EQ(link.since(), t0 + 1s);
++  link.sent(t0 + 3s, 50'000);
++  EXPECT_TRUE(link.clean(t0 + 1s + clean_after));
++  // A third and a fourth within the same two minutes: over 3 in 300 000
++  link.reported(t0 + 1s + clean_after - 10s, 2, false);
++  EXPECT_FALSE(link.clean(t0 + 1s + clean_after));
++  EXPECT_EQ(link.since(), t0 + 1s + clean_after - 10s);
++}
++
++TEST(PyrovisionFecCap, ALongCleanStreakDoesntSaveUpAllowance) {
++  // An hour clean at 3000 packets a second: 10.8 million packets. The allowance is the last two
++  // minutes' (360 000 packets: 3), not the streak's (108)
++  link_t link;
++  link.start(t0, true);
++  auto now = t0;
++  for (int s = 0; s < 3600; ++s) {
++    link.sent(now, 3000);
++    now += 1s;
++  }
++  ASSERT_TRUE(link.clean(now));
++  const auto since = link.since();
++  link.reported(now, 3, false);
++  EXPECT_EQ(link.since(), since);  // 3 in the last 360 000: allowed
++  link.reported(now, 2, false);
++  EXPECT_FALSE(link.clean(now));  // 5: not
++  EXPECT_EQ(link.since(), now);
++  // Old loss leaves the window: three lost a minute apart over a clean hour never add up
++  link_t slow;
++  slow.start(t0, true);
++  now = t0;
++  for (int s = 0; s < 3600; ++s) {
++    slow.sent(now, 3000);
++    if (s % 150 == 149) {
++      slow.reported(now, 3, false);
++    }
++    now += 1s;
++  }
++  EXPECT_TRUE(slow.clean(now));
++}
++
++TEST(PyrovisionFecCap, TheSharedStateStartsCappedAndFollowsThePercentage) {
++  encoder_cap_t cap;
++  EXPECT_TRUE(cap.capped.load());
++  EXPECT_TRUE(cap.holding());
++  cap.payload_bytes = 1376;
++  cap.header_bytes = 8;
++  cap.percent = 20;
++  EXPECT_EQ(cap.full_fec_bytes(), 848u * 1376u - 8u);
++  cap.percent = 30;
++  EXPECT_EQ(cap.full_fec_bytes(), 4u * 196u * 1376u - 8u);  // smaller blocks: a smaller frame
++  cap.percent = 10;
++  EXPECT_EQ(cap.full_fec_bytes(), 4u * 231u * 1376u - 8u);
++  // The test switch: never held, whatever the link
++  cap.test_off = true;
++  EXPECT_FALSE(cap.holding());
++}
++
++TEST(PyrovisionFecCap, ALossOnAProvenLinkCapsTheKeyframeItAsksFor) {
++  // The review's case: on a proven-clean link the cap is off; a keyframe request (or a report
++  // of a lost block, a refused report or frame) must put it back before that keyframe is
++  // encoded, not with the sender's next frame
++  link_t link;
++  encoder_cap_t cap;
++  link.start(t0, true);
++  link.sent(t0, clean_packets);
++  ASSERT_TRUE(link.clean(t0 + clean_after));
++  cap.capped = false;  // the sender took it off
++  EXPECT_TRUE(end_clean(link, &cap, t0 + clean_after + 1s));  // turned on: say so once
++  EXPECT_TRUE(cap.capped.load());
++  EXPECT_FALSE(link.clean(t0 + clean_after + 1s));
++  EXPECT_FALSE(end_clean(link, &cap, t0 + clean_after + 2s));  // already on
++  // A report: a given-up block ends it; a rebuilt packet within the allowance doesn't
++  link_t proven;
++  proven.start(t0, true);
++  for (int second = 0; second < 120; ++second) {
++    proven.sent(t0 + second * 1s, clean_packets / 120);
++  }
++  ASSERT_TRUE(proven.clean(t0 + clean_after));
++  cap.capped = false;
++  EXPECT_FALSE(after_report(proven, &cap, t0 + clean_after, 1, false));
++  EXPECT_FALSE(cap.capped.load());
++  EXPECT_TRUE(after_report(proven, &cap, t0 + clean_after, 4, true));
++  EXPECT_TRUE(cap.capped.load());
++  // No cap (PyroWave): the record still ends
++  link_t pyro;
++  pyro.start(t0, true);
++  pyro.sent(t0, clean_packets);
++  EXPECT_FALSE(end_clean(pyro, nullptr, t0 + clean_after));
++  EXPECT_FALSE(pyro.clean(t0 + clean_after));
++}
+diff --git a/tests/unit/test_pyrovision_fec_cap_wiring.py b/tests/unit/test_pyrovision_fec_cap_wiring.py
+new file mode 100644
+index 0000000..0e1d282
+--- /dev/null
++++ b/tests/unit/test_pyrovision_fec_cap_wiring.py
+@@ -0,0 +1,154 @@
++#!/usr/bin/env python3
++"""Pyrovision: frames held within full FEC on links not proven clean (pyrovision_fec_cap.h).
++
++Source checks (the sender, the control stream and the encoder loops are not built into a unit
++test):
++- stream.cpp gives every H.264/HEVC/AV1 session a shared cap flag sized at the configured
++  percentage and the client's packet size, and a link record that needs the client's FEC reports;
++  the record ends on every report of a lost frame or block, a refused report, a keyframe or
++  reference-invalidation request and a frame the PC's socket refused; the sender counts what it
++  sends and flips the flag before planning a frame's blocks.
++- A frame past four blocks keeps the largest percentage that fits (none only past that), counted.
++- video.cpp caps the avcodec rate-control buffer at open from the flag (after the paced-link
++  cap), FFmpeg VA-API follows it live through the HRD rewrite, and both encode loops follow it.
++- /api/stats and the 5 s line show it.
++"""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++stream = read("src/stream.cpp")
++alloc = body(stream, "std::shared_ptr<session_t> alloc(", "return session;")
++check("session->fec_link.start(std::chrono::steady_clock::now(), (config.mlFeatureFlags & ML_FF_FEC_STATUS) != 0);" in alloc,
++      "stream.cpp: a session's link record starts with it and needs the client's FEC reports")
++cap = body(alloc, "if (config.monitor.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT &&", "session->config.monitor.pyrovision_fec_cap = std::move(cap);")
++check("std::make_shared<pyrovision_fec_cap::encoder_cap_t>()" in cap, "stream.cpp: H.264/HEVC/AV1 sessions get a shared cap flag, PyroWave none")
++check("cap->payload_bytes = std::size_t(config.packetsize) + MAX_RTP_HEADER_SIZE - sizeof(video_packet_raw_t);" in cap
++      and "cap->header_bytes = sizeof(video_short_frame_header_t);" in cap
++      and "cap->percent.store(config::stream.fec_percentage, std::memory_order_relaxed);" in cap,
++      "stream.cpp: the full-FEC frame follows the client's packets less their headers, the frame header and the session's percentage")
++check("cap->test_off = test_cap && std::string_view {test_cap} == \"off\";" in cap and "BOOST_LOG(warning) << \"FEC frame cap: TEST ONLY \"sv" in cap,
++      "stream.cpp: PYROVISION_TEST_FEC_CAP=off is read once per session and logged as TEST ONLY")
++
++control = body(stream, "void controlBroadcastThread(control_server_t *server) {", "// This thread handles latency-sensitive control messages")
++handler = body(control, "server->map(pyrovision_fec_status::packet_type,", "server->map(packetTypes[")
++check("result = session->fec_status.add(payload, &error, &session->fec_sent, &effect);" in handler, "stream.cpp: the handler gets each report's meaning")
++check("cap_back_on = pyrovision_fec_cap::end_clean(session->fec_link, fec_cap, now);" in handler
++      and "result == pyrovision_fec_status::result_e::rejected || effect.frame_dropped" in handler,
++      "stream.cpp: a refused report or a dropped frame ends the link's clean record and caps at once")
++check("cap_back_on = pyrovision_fec_cap::after_report(session->fec_link, fec_cap, now, effect.lost," in handler,
++      "stream.cpp: reported loss counts against the link, a block given up or lost ends it, and caps at once")
++# 0146 review M3: the cap is on before the keyframe the request asks for is raised to the encoder
++idr = body(control, "server->map(packetTypes[IDX_REQUEST_IDR_FRAME]", "server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES]")
++check("pyrovision_fec_cap::end_clean(session->fec_link, session->config.monitor.pyrovision_fec_cap.get()," in idr
++      and 0 <= idr.find("pyrovision_fec_cap::end_clean") < idr.find("BITSTREAM_FORMAT") < idr.find("session->video.idr_events->raise(true);"),
++      "stream.cpp: every keyframe request ends the link's clean record and caps the encoder before the keyframe is raised")
++rfi = body(control, "server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES]", "server->map(packetTypes[IDX_INPUT_DATA]")
++check("pyrovision_fec_cap::end_clean(session->fec_link, session->config.monitor.pyrovision_fec_cap.get()," in rfi
++      and 0 <= rfi.find("pyrovision_fec_cap::end_clean") < rfi.find("invalidate_ref_frames_events->raise("),
++      "stream.cpp: every reference invalidation ends it, before it reaches the encoder")
++
++sender = body(stream, "void videoSendThread(", "void audioBroadcastThread(")
++refusal = body(sender, "session->stats.refused_frames.fetch_add(1, std::memory_order_relaxed);", "std::string_view recovery = ")
++check("cap_back_on = pyrovision_fec_cap::end_clean(session->fec_link, session->config.monitor.pyrovision_fec_cap.get(), now);" in refusal,
++      "stream.cpp: a frame the PC's socket refused ends the link's clean record and caps the keyframe asked for it")
++off = body(sender, "if (const auto &fec_cap = session->config.monitor.pyrovision_fec_cap) {", "// Insert space for packet headers")
++check("fec_cap->percent.store(fecPercentage, std::memory_order_relaxed);" in off, "stream.cpp: the sender tells the encoder the session's percentage")
++check(re.search(r"std::lock_guard lg \{session->fec_status_mutex\};\s*if \(session->fec_link\.clean\(now\) && fec_cap->capped\.load\(std::memory_order_relaxed\)\) \{\s*fec_cap->capped\.store\(false, std::memory_order_release\);", off)
++      and sender.find("fec_cap->capped.store(false") < sender.find("constexpr auto MAX_FEC_BLOCKS"),
++      "stream.cpp: the sender takes the cap off a proven link under the lock the events take, before planning a frame's blocks")
++check("needed_kbps = pyrovision_link_pacing::video_payload_kbps(encoder_kbps, fecPercentage);" in sender,
++      "stream.cpp: the paced link's warning counts the session's FEC percentage")
++reservation = body(stream, "static video_pacing_reservation_t pacing_reservation_for_config(", "static bool pacing_admits_locked(")
++check("config.monitor.pyrovision_fec_cap ? config.monitor.pyrovision_fec_cap->percent.load(std::memory_order_relaxed) :" in reservation,
++      "stream.cpp: admission reserves for each session's percentage now")
++logged = body(sender, "pyrovision_fec_sent::block_t sent_block;", "platf::send_batch(batch_info)")
++check("session->fec_link.sent(std::chrono::steady_clock::now(), shards.size());" in logged, "stream.cpp: every packet sent counts toward the clean record")
++split = body(sender, "if (fec_blocks_needed > MAX_FEC_BLOCKS) {", "// Align individual FEC blocks to blocksize")
++check("fecPercentage = pyrovision_fec_cap::fitting_percent(data_shards, fecPercentage);" in split
++      and "const std::size_t data_shards = (payload.size() + blocksize - 1) / blocksize;" in split,
++      "stream.cpp: a frame past four blocks keeps the largest percentage that fits")
++check("fecPercentage = 0;" not in split, "stream.cpp: no frame loses all its parity while some fits")
++counted = body(sender, "const auto past_full_fec = [&session]", "};")
++check("past_full_fec(data_shards, asked, fecPercentage);" in split and "session->stats.frames_reduced_parity" in counted
++      and "session->stats.frames_without_parity" in counted, "stream.cpp: such frames are counted")
++harness = read("tests/unit/test_video_pacing_integration.cpp.in")
++check("const auto past_full_fec = [](size_t, int, int) {};" in harness and '#include "src/pyrovision_fec_cap.h"' in harness,
++      "test_video_pacing_integration.cpp.in: the extracted splitter compiles (and its demand bound is checked) with the cap")
++check("fec_blocks_needed = std::min<std::size_t>(fec_blocks_needed, MAX_FEC_BLOCKS);" in split, "stream.cpp: never more than four blocks")
++
++video = read("src/video.cpp")
++open_path = body(video, "va_rule.keyframe_cap_off = keyframe_cap_off;", "auto status = avcodec_open2(ctx.get(), codec, &options);")
++check("va_rule.fec_frame_bytes = fec_frame_cap_bytes(config);" in open_path and "pyrovision_fec_cap::capped_buffer_bits(" in open_path,
++      "video.cpp: the open path caps the rate-control buffer from the session's flag")
++check(open_path.find("Link pacing: rate-control buffer") < open_path.find("va_rule.fec_frame_bytes = fec_frame_cap_bytes(config);"),
++      "video.cpp: after the paced-link cap, so the smaller wins")
++check("session->fec_frame_cap_bytes = va_rule.fec_frame_bytes;" in video, "video.cpp: the session knows what it was opened with")
++helper = body(video, "static std::size_t fec_frame_cap_bytes(const config_t &config) {", "static void apply_avcodec_rate(")
++check("config.pyrovision_fec_cap->holding() ? config.pyrovision_fec_cap->full_fec_bytes() : 0" in helper,
++      "video.cpp: the flag and the test switch, the full-FEC frame at the session's percentage")
++check("va_rule.fec_percentage = session_fec_percent(config);" in open_path or "va_rule.fec_percentage = session_fec_percent(config);" in video,
++      "video.cpp: 0043's keyframe buffer counts the session's percentage")
++follow = body(video, "static void follow_fec_frame_cap(const config_t &config, encode_session_t &session) {", "static void apply_avcodec_rate(")
++check("if (result == encode_session_t::fec_cap_e::later) {\n      return;\n    }" in follow
++      and follow.find("fec_cap_e::later") < follow.find("session.fec_frame_cap_bytes = wanted;"),
++      "video.cpp: a cap the encoder can't take yet is asked again with the next frame, not recorded")
++override = body(video, "fec_cap_e set_fec_frame_cap(std::size_t full_fec_bytes, int fec_percent) override {", "void set_hdr_metadata(")
++check("rule.fec_frame_bytes = full_fec_bytes;" in override and "rule.fec_percentage = fec_percent;" in override
++      and "pyrovision_vaapi_rate::set_target(va_rate.display, target)" in override and "return fec_cap_e::later;" in override
++      and "va_rule = rule;" in override, "video.cpp: FFmpeg VA-API follows the flag live through the HRD rewrite, and keeps it for set_bitrate")
++check(video.count("follow_fec_frame_cap(") == 3, "video.cpp: both encode loops (async and sync) follow the flag")
++check("follow_fec_frame_cap(ctx->config, *pos->session);" in video and "follow_fec_frame_cap(config, *session);" in video,
++      "video.cpp: each with its own session's config")
++# review round 2: both loops take a requested keyframe before following, so it is encoded with the
++# cap the same loss put on
++async_at = video.find("follow_fec_frame_cap(config, *session);")
++async_loop = video[video.rfind("bool requested_idr_frame", 0, async_at):async_at]
++check("idr_events->pop();" in async_loop and "session->request_idr_frame();" in async_loop,
++      "video.cpp: the async loop follows the cap after it takes the keyframe and invalidation requests")
++sync_at = video.find("follow_fec_frame_cap(ctx->config, *pos->session);")
++sync_loop = video[video.rfind("if (ctx->idr_events->peek()) {", 0, sync_at):sync_at]
++check("pos->session->request_idr_frame();" in sync_loop, "video.cpp: so does the shared-capture loop")
++check("const bool sized_by_percent = wanted != 0 || config.pyrovision_peer_link_bps != 0;" in follow,
++      "video.cpp: a percentage change re-sizes a live encoder only while capped or paced")
++
++rate = read("src/pyrovision_avcodec_rate.cpp")
++check("pyrovision_fec_cap::capped_buffer_bits(current, rule.fec_frame_bytes, fields.bit_rate, rule.fps)" in rate,
++      "pyrovision_avcodec_rate.cpp: the live HRD buffer follows the open path's FEC cap")
++
++api = read("src/confighttp_pyrovision.cpp")
++stats = body(api, "void getStats(", "void getPendingPairings(")
++for key in ("link_clean", "frame_cap", "frames_reduced_parity", "frames_without_parity"):
++    check(f'fec["{key}"] = info.' in stats, f"confighttp_pyrovision.cpp: /api/stats gives fec.{key}")
++check("info.fec_frame_capped = session->config.monitor.pyrovision_fec_cap && session->config.monitor.pyrovision_fec_cap->holding();" in stream,
++      "stream.cpp: /api/stats says the cap is off when the test switch has it off")
++check("std::shared_ptr<pyrovision_fec_cap::encoder_cap_t> pyrovision_fec_cap; } monitor;" in harness,
++      "test_video_pacing_integration.cpp.in: the extracted admission compiles with the session's percentage")
++identity = body(stream, "static pyrovision_stream_timings::stream_t stream_timing_identity(", "return stream;")
++check("stream.fec_frame_cap = true;" in identity and "stream.link_clean = !fec_cap->capped.load(" in identity,
++      "stream.cpp: the 5 s line says whether the link is proven clean")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+diff --git a/tests/unit/test_pyrovision_stream_timings.cpp b/tests/unit/test_pyrovision_stream_timings.cpp
+index 46d35c0..b7387f6 100644
+--- a/tests/unit/test_pyrovision_stream_timings.cpp
++++ b/tests/unit/test_pyrovision_stream_timings.cpp
+@@ -262,3 +262,24 @@ TEST(PyrovisionStreamTimings, NoAddressYet) {
+   const auto line = window.line(t0 + 5s, stream, {});
+   EXPECT_EQ(line.rfind("Stream timings: \"Living Room\" (no address), HEVC", 0), 0u) << line;
+ }
++
++TEST(PyrovisionStreamTimings, TheLinkAndFramesPastFullFecEndTheLine) {
++  // H.264, HEVC and AV1 (pyrovision_fec_cap.h): whether the link is proven clean, and the
++  // interval's frames too large for their percentage in four FEC blocks
++  window_t window;
++  window.start(t0, {});
++  auto stream = living_room();
++  stream.fec_frame_cap = true;
++  counters_t after;
++  after.fec_frames_reduced = 2;
++  after.fec_frames_without = 1;
++  const auto line = window.line(t0 + 5s, stream, after);
++  EXPECT_TRUE(line.ends_with("frames lost 0; link not proven clean, frames past full FEC 3 (1 without parity)")) << line;
++  stream.link_clean = true;
++  const auto next = window.line(t0 + 10s, stream, after);
++  EXPECT_TRUE(next.ends_with("frames lost 0; link proven clean, frames past full FEC 0 (0 without parity)")) << next;
++  // PyroWave budgets its own frames: nothing about it
++  stream.pyrowave = true;
++  stream.fec_frame_cap = false;
++  EXPECT_EQ(window.line(t0 + 15s, stream, after).find("full FEC"), std::string::npos);
++}
+diff --git a/tests/unit/test_video_pacing_integration.cpp.in b/tests/unit/test_video_pacing_integration.cpp.in
+index 1596a80..bdb9f02 100644
+--- a/tests/unit/test_video_pacing_integration.cpp.in
++++ b/tests/unit/test_video_pacing_integration.cpp.in
+@@ -1,4 +1,5 @@
+ #include "stream_protocol.h"
++#include "src/pyrovision_fec_cap.h"
+ #include <gtest/gtest.h>
+ #include <algorithm>
+ #include <array>
+@@ -35,7 +36,8 @@ namespace config {
+ struct config_t {
+   struct { int bitrate = 150000, client_requested_bitrate = 150000, videoFormat = 1,
+                framerate = 120, encodingFramerate = 120000, framerateX100 = 12000;
+-           bool input_only = false; } monitor;
++           bool input_only = false;
++           std::shared_ptr<pyrovision_fec_cap::encoder_cap_t> pyrovision_fec_cap; } monitor;
+   int packetsize = 1392, encryptionFlagsEnabled = 0, minRequiredFecPackets = 2;
+ };
+ struct Event { std::vector<int> raised; void raise(int value) { raised.push_back(value); } };
+@@ -281,6 +283,8 @@ size_t frame_packets(size_t image_bytes, int packet_size, int percentage, int mi
+   size_t fec_blocks_needed = 0;
+   std::array<std::string_view, MAX_FEC_BLOCKS> fec_blocks {};
+   std::array<int, MAX_FEC_BLOCKS> fec_block_percentages {};
++  // Pyrovision (pyrovision_fec_cap.h): the sender counts and logs a frame past four blocks
++  const auto past_full_fec = [](size_t, int, int) {};
+ @SPLITTER@
+   size_t count = 0;
+   for (size_t i = 0; i != fec_blocks_needed; ++i) count += fec_packets(fec_blocks[i], blocksize, fec_block_percentages[i], minimum);
+diff --git a/tests/unit/test_video_pacing_integration.py b/tests/unit/test_video_pacing_integration.py
+index a97b75e..1945242 100644
+--- a/tests/unit/test_video_pacing_integration.py
++++ b/tests/unit/test_video_pacing_integration.py
+@@ -93,6 +93,9 @@ with tempfile.TemporaryDirectory(prefix='video-pacing-') as temporary:
+     cpp = output / 'video_pacing_integration.cpp'
+     cpp.write_text(program)
+     (output / 'stream_protocol.h').write_text(read('src/stream_protocol.h'))
++    # Pyrovision (0146): the fixture includes "src/pyrovision_fec_cap.h"; standalone, from here
++    (output / 'src').mkdir(exist_ok=True)
++    (output / 'src' / 'pyrovision_fec_cap.h').write_text(read('src/pyrovision_fec_cap.h'))
+     protocol = output / 'stream_protocol.cpp'
+     protocol.write_text(read('src/stream_protocol.cpp'))
+     if args.generate_only:
+-- 
+2.56.0
+

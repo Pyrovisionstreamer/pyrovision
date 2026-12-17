@@ -1,0 +1,112 @@
+From 6aa9402c00aa25167d1729858231ce83c3d6fdf0 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 17:20:18 +0000
+Subject: [PATCH] frame limiter: Linux doesn't try to start a limiter helper
+ that isn't installed
+
+Every stream start on Linux (the first RTSP session, WebRTC, the Steam handoff) reconciled the
+global Proton stream policy: it scanned PATH for mangohud and spawned Vibepollo's helper
+(/usr/libexec/vibeshine/vibepollo-steam-launch, or vibepollo-session-exec for the machine
+host). The Pyrovision package installs neither (its PKGBUILD keeps only the engine binary and
+its assets from Vibepollo's install), so each start paid a failed spawn on the connect path and
+logged "Global Linux limiter: Failed to execute child process ...", and with no lease every
+later start and stop tried again.
+
+start() now asks once per process whether the helper it would run is executable (access X_OK,
+cached) and, when it isn't, returns before the PATH scan and the spawn; it says so once, at info
+level. With the helper installed nothing changes. Installing it while the engine runs takes an
+engine restart.
+
+Each helper path is one constant (machine_host_helper, session_helper), used by the check and by
+the spawn; test_machine_service_contract.py pins the constants in place of the literal it
+required and checks that the check and the spawn use them.
+
+Not done: skipping the spawn when "nothing would use it" (no limiter, no Wayland HDR
+compatibility, no DualSense compatibility). The helper sets the Proton color-mode environment
+for external launches even with no limiter ("a global SDR policy still needs the hook",
+vibepollo-steam-launch.cpp), and proton_dualsense_compatibility defaults on, so there is no
+such case to skip. The helper's 15 s READY wait on the calling thread is unchanged (it is only
+reached with the helper installed).
+
+---
+ src/platform/linux/frame_limiter.cpp          | 30 +++++++++++++++++--
+ .../linux/test_machine_service_contract.py    |  9 +++++-
+ 2 files changed, 36 insertions(+), 3 deletions(-)
+
+diff --git a/src/platform/linux/frame_limiter.cpp b/src/platform/linux/frame_limiter.cpp
+index 703ef36..99cd4e2 100644
+--- a/src/platform/linux/frame_limiter.cpp
++++ b/src/platform/linux/frame_limiter.cpp
+@@ -63,10 +63,36 @@ namespace platf {
+       }
+     }
+ 
++    // The helpers start() spawns (Vibepollo's): the machine host's broker, or the session's own.
++    // Pyrovision: one constant each, for helper_installed() and the spawn
++    constexpr const char *machine_host_helper = "/usr/libexec/vibeshine/vibepollo-session-exec";
++    constexpr const char *session_helper = "/usr/libexec/vibeshine/vibepollo-steam-launch";
++
++    /**
++     * Pyrovision: whether the helper start() spawns is installed, asked once per process. The
++     * Pyrovision package installs no /usr/libexec/vibeshine helper, so every stream start used to
++     * scan PATH for mangohud, fail to spawn it and log a warning, and every later stream start
++     * and stop tried again. Installing the helper takes an engine restart.
++     */
++    bool helper_installed() {
++      static const bool installed = [] {
++        const char *helper = std::getenv("VIBEPOLLO_MACHINE_HOST") ? machine_host_helper : session_helper;
++        if (access(helper, X_OK) == 0) {
++          return true;
++        }
++        BOOST_LOG(info) << "Global Linux limiter off: " << helper << " is not installed (the Pyrovision package installs no limiter helper).";
++        return false;
++      }();
++      return installed;
++    }
++
+     std::unique_ptr<limiter_lease> start(
+       const mangohud::launch_policy_t &policy,
+       const proton_launch_environment_t environment
+     ) {
++      if (!helper_installed()) {
++        return {};
++      }
+       const bool proton = mangohud::proton_provider_selected(config::frame_limiter.provider);
+       gchar *mangohud_path = g_find_program_in_path("mangohud");
+       const bool available = mangohud_path != nullptr;
+@@ -89,9 +115,9 @@ namespace platf {
+       auto result = std::make_unique<limiter_lease>();
+       GError *error = nullptr;
+       if (std::getenv("VIBEPOLLO_MACHINE_HOST")) {
+-        result->process = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE, &error, "/usr/libexec/vibeshine/vibepollo-session-exec", "global-limiter", provider, limit.c_str(), preset, graph, method, color_mode_name(environment.color_mode), environment.wayland_hdr_compatibility ? "1" : "0", config::input.proton_dualsense_compatibility ? "1" : "0", nullptr);
++        result->process = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE, &error, machine_host_helper, "global-limiter", provider, limit.c_str(), preset, graph, method, color_mode_name(environment.color_mode), environment.wayland_hdr_compatibility ? "1" : "0", config::input.proton_dualsense_compatibility ? "1" : "0", nullptr);
+       } else {
+-        result->process = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE, &error, "/usr/libexec/vibeshine/vibepollo-steam-launch", "--global", provider, limit.c_str(), preset, graph, method, "0", "0", color_mode_name(environment.color_mode), environment.wayland_hdr_compatibility ? "1" : "0", config::input.proton_dualsense_compatibility ? "1" : "0", nullptr);
++        result->process = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE, &error, session_helper, "--global", provider, limit.c_str(), preset, graph, method, "0", "0", color_mode_name(environment.color_mode), environment.wayland_hdr_compatibility ? "1" : "0", config::input.proton_dualsense_compatibility ? "1" : "0", nullptr);
+       }
+       if (!result->process) {
+         BOOST_LOG(warning) << "Global Linux limiter: " << (error ? error->message : "helper unavailable");
+diff --git a/tests/unit/platform/linux/test_machine_service_contract.py b/tests/unit/platform/linux/test_machine_service_contract.py
+index f1c209a..e6c20df 100644
+--- a/tests/unit/platform/linux/test_machine_service_contract.py
++++ b/tests/unit/platform/linux/test_machine_service_contract.py
+@@ -356,8 +356,15 @@ for variable in ("VIBEPOLLO_MACHINE_HOST", "VIBEPOLLO_SESSION_ROLE"):
+ for variable in ("VIBESHINE_MACHINE_HOST", "VIBESHINE_SESSION_ROLE"):
+     forbid(provider_scan_protocol, variable, "provider scan source-only environment")
+ require(frame_limiter, 'std::getenv("VIBEPOLLO_MACHINE_HOST")', "machine-host global limiter routing")
+-require(frame_limiter, '"/usr/libexec/vibeshine/vibepollo-session-exec", "global-limiter"',
++require(frame_limiter, 'machine_host_helper = "/usr/libexec/vibeshine/vibepollo-session-exec";',
+         "machine-host global limiter broker")
++require(frame_limiter, '&error, machine_host_helper, "global-limiter"', "machine-host global limiter broker")
++# Pyrovision (0186): the helper checked for is the helper spawned
++require(frame_limiter, 'std::getenv("VIBEPOLLO_MACHINE_HOST") ? machine_host_helper : session_helper',
++        "global limiter helper check")
++require(frame_limiter, '&error, session_helper, "--global"', "global limiter helper check")
++if frame_limiter.count("/usr/libexec/vibeshine/vibepollo-") != 2:
++    raise AssertionError("global limiter helper paths are written once each")
+ forbid(frame_limiter, "VIBESHINE_MACHINE_HOST", "global limiter source-only environment")
+ require(host, '"VIBEPOLLO_SESSION_TYPE=wayland"', "managed Wayland session type")
+ require(wayland_hdr_policy, 'std::getenv("VIBEPOLLO_SESSION_TYPE")', "managed Wayland HDR policy")
+-- 
+2.56.0
+

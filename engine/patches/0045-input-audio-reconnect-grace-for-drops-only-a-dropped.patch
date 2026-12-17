@@ -1,0 +1,452 @@
+From 1d475c3d4451daa622873a434f56fb6a45c70f8e Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 02 Nov 2026 03:26:45 +0000
+Subject: [PATCH] input, audio: reconnect grace for drops only, a dropped
+ session hands over, crash-safe sink
+
+Pyrovision. Review of 0044 and owner decisions (2026-11-01).
+
+- Audio grace only for unexpected ends (owner): a session ended on purpose (the client's
+  quit or End stream, the Host's Quit, /cancel, /api/clients/disconnect) gives the desk its
+  output back at once (audio::pyrovision_session_ending(true) before the teardown); a ping
+  timeout or a session replaced by its own client's reconnect keeps the 15 s retention. The
+  grace generation is bumped before the retention (an older timer can't take it), and the
+  restore (a session command) runs on its own thread, not the input worker.
+- A reconnect within a network drop (M2): the old session lived until its ping timeout
+  (about 10 s), so the new one found nothing parked and got new pads. start() now ends any
+  running session of the same paired client first: its input is reset and the input worker
+  waited for (input::reset_and_wait, up to 1 s), so its devices are parked and the new
+  session adopts them; the old session is marked dropped and stopped.
+- Crash-safe sink (M4): when the stream sink becomes the default, the desk's sink is written
+  to <appdata>/pyrovision_desk_sink (removed when restored). At startup, a default sink that
+  is one of the engine's (sink-sunshine-*) is restored to it (else config audio sink).
+- On a reclaim within the grace (L5), the stream sets the default again when the user changed
+  it meanwhile (it is no longer ours).
+- Pads (L1-L3): adopted pads the client doesn't announce or use within 15 s are freed; on
+  park a DualShock/DualSense's touchpad fingers are lifted and its motion sensors set at rest;
+  the feedback rebind runs on the input worker.
+- The grace keys on the paired client's uuid (launch_session.client_uuid, L4); a client
+  without one gets no grace (unique_id is not used).
+
+Loopback (test instance, pvclient PVCLIENT_GAMEPAD=1): session 1 killed with -9 (no
+teardown), session 2 of the same client 2 s later: "reconnected while its last session
+waited for its ping timeout: ending that one and handing its devices over", the same pad
+input681 in session 2, nothing left 20 s after it ended. The 0044 run again: reused within
+the grace (input684), new after it (input687), freed after each grace. The audio paths are
+not exercised by the loopback (the test instance doesn't move the desk's default sink).
+Unit tests unchanged and passing.
+
+---
+ src/audio.cpp  | 92 ++++++++++++++++++++++++++++++++++++++++++++++++--
+ src/audio.h    | 13 +++++++
+ src/input.cpp  | 59 +++++++++++++++++++++++++++++++-
+ src/input.h    |  5 +++
+ src/main.cpp   |  3 ++
+ src/stream.cpp | 36 +++++++++++++++++++-
+ 6 files changed, 204 insertions(+), 4 deletions(-)
+
+diff --git a/src/audio.cpp b/src/audio.cpp
+index d0406ec..98c0bbc 100644
+--- a/src/audio.cpp
++++ b/src/audio.cpp
+@@ -3,6 +3,9 @@
+  * @brief Definitions for audio capture and encoding.
+  */
+ #include <algorithm>
++#include <atomic>
++#include <filesystem>
++#include <fstream>
+ #include <mutex>
+ #include <thread>
+ 
+@@ -42,10 +45,39 @@ namespace audio {
+ 
+   lifecycle::state_t<retained_audio_t> audio_state;
+ 
++#ifdef __linux__
++  /// 0045: the last session to end was ended on purpose (no grace for its audio)
++  static std::atomic_bool last_end_expected {false};
++
++  /// 0045: where the desk's output is kept while the stream sink is the default (crash recovery)
++  static std::filesystem::path desk_sink_file() {
++    return platf::appdata() / "pyrovision_desk_sink";
++  }
++
++  static void save_desk_sink(const std::string &sink) {
++    if (sink.empty() || sink.rfind("sink-sunshine", 0) == 0) {
++      return;
++    }
++    std::error_code ec;
++    std::filesystem::create_directories(desk_sink_file().parent_path(), ec);
++    std::ofstream out {desk_sink_file(), std::ios::trunc};
++    out << sink << '\n';
++  }
++
++  static void forget_desk_sink() {
++    std::error_code ec;
++    std::filesystem::remove(desk_sink_file(), ec);
++  }
++
++#endif
++
+   void restore_audio_control(audio_ctx_t &ctx) {
+     if (!ctx.restore_sink || !ctx.control) {
+       return;
+     }
++#ifdef __linux__
++    forget_desk_sink();
++#endif
+ 
+     const std::string &sink = ctx.sink.host.empty() ? config::audio.sink : ctx.sink.host;
+     if (!sink.empty()) {
+@@ -83,6 +115,14 @@ namespace audio {
+ #endif
+ 
+   bool retain_audio_control(audio_ctx_t &ctx) {
++#ifdef __linux__
++    // 0045: ended on purpose: the desk's output comes back now, no grace
++    if (last_end_expected.exchange(false)) {
++      return false;
++    }
++    // 0045 (L6): a newer generation before the retention, so an older timer can't take it
++    const auto generation = audio_grace.next();
++#endif
+     if (lifecycle::final_owner_release_action(
+           ctx.restore_sink,
+           proc::proc.current_app_id() > 0,
+@@ -98,9 +138,11 @@ namespace audio {
+     };
+     if (audio_state.retain(value, proc::proc.current_app_id() > 0)) {
+ #ifdef __linux__
+-      const auto generation = audio_grace.next();
++      // the restore runs a session command: off the input worker (the timer only starts it)
+       task_pool.pushDelayed([generation]() {
+-        restore_after_grace(generation);
++        std::thread([generation]() {
++          restore_after_grace(generation);
++        }).detach();
+       },
+                             pyrovision_input_grace::grace);
+ #endif
+@@ -133,7 +175,15 @@ namespace audio {
+     // The retained control is still assigned to the streaming sink. Mark the
+     // handoff as already assigned so reconnect does not write the default roles
+     // again before opening its microphone.
++#ifdef __linux__
++    // 0045: unless the default was changed meanwhile (the user picked their speakers during
++    // the grace): then this stream sets it again
++    auto current = ctx.control ? ctx.control->sink_info() : std::nullopt;
++    const bool still_ours = current && current->host.rfind("sink-sunshine", 0) == 0;
++    ctx.sink_flag->store(still_ours, std::memory_order_release);
++#else
+     ctx.sink_flag->store(true, std::memory_order_release);
++#endif
+     return true;
+   }
+ 
+@@ -333,6 +383,9 @@ namespace audio {
+         // If the selected sink is different than the current one, change sinks.
+         ref->restore_sink = ref->sink.host != sink;
+         if (ref->restore_sink) {
++#ifdef __linux__
++          save_desk_sink(ref->sink.host);  // 0045: recovered at the next start after a crash
++#endif
+           if (control->set_sink(sink)) {
+             return;
+           }
+@@ -440,6 +493,41 @@ namespace audio {
+ #endif
+   }
+ 
++  void pyrovision_session_ending(bool expected) {
++#ifdef __linux__
++    last_end_expected.store(expected);
++#endif
++  }
++
++  void pyrovision_restore_stale_sink() {
++#ifdef __linux__
++    auto control = platf::audio_control();
++    if (!control) {
++      return;
++    }
++    auto info = control->sink_info();
++    if (!info || info->host.rfind("sink-sunshine", 0) != 0) {
++      forget_desk_sink();
++      return;
++    }
++    std::string target;
++    {
++      std::ifstream in {desk_sink_file()};
++      std::getline(in, target);
++    }
++    if (target.empty()) {
++      target = config::audio.sink;
++    }
++    BOOST_LOG(warning) << "The desk's default output is still the stream's ["sv << info->host
++                       << "] (the engine ended mid-stream): restoring ["sv << target << "]"sv;
++    if (!target.empty()) {
++      control->restore_sink(target);
++    }
++    control->reset_default_device(target);
++    forget_desk_sink();
++#endif
++  }
++
+   void app_started() {
+ #if defined(_WIN32) || defined(__linux__)
+     audio_state.app_started();
+diff --git a/src/audio.h b/src/audio.h
+index 9f208b4..e4cf49d 100644
+--- a/src/audio.h
++++ b/src/audio.h
+@@ -99,6 +99,19 @@ namespace audio {
+   /** @brief Mark a newly assigned app as resumable for future disconnects. */
+   void app_started();
+ 
++  /**
++   * Pyrovision (0045): a session is ending; @p expected when the user ended it (a quit, the
++   * Host's Quit, /cancel), false for a drop. The desk's audio comes back at once after an
++   * expected end; a drop keeps the stream sink for the reconnect grace.
++   */
++  void pyrovision_session_ending(bool expected);
++
++  /**
++   * Pyrovision (0045): at startup, a desk left on one of the engine's virtual sinks (the engine
++   * crashed mid-stream) gets the output it had before back.
++   */
++  void pyrovision_restore_stale_sink();
++
+   /** @brief Publish a capture's acquisition of shared audio ownership. */
+   void audio_owner_acquired();
+ 
+diff --git a/src/input.cpp b/src/input.cpp
+index b05ad33..b73f508 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -13,6 +13,7 @@ extern "C" {
+ #include <bitset>
+ #include <chrono>
+ #include <cmath>
++#include <future>
+ #include <list>
+ #include <optional>
+ #include <string>
+@@ -179,6 +180,8 @@ namespace input {
+     // controller keeps the parked device
+     std::uint8_t type = 0;
+     std::uint16_t capabilities = 0;
++    // Pyrovision (0045): an adopted device the client hasn't used (no arrival, no state) yet
++    bool adopted_unused = false;
+ 
+     // When emulating the HOME button, we may need to artificially release the back button.
+     // Afterwards, the gamepad state on sunshine won't match the state on Moonlight.
+@@ -1092,6 +1095,7 @@ namespace input {
+         BOOST_LOG(info) << "Controller "sv << (int) packet->controllerNumber << " is another kind now: new device"sv;
+         reset_gamepad(existing);
+       } else {
++        existing.adopted_unused = false;
+         BOOST_LOG(debug) << "ControllerNumber already allocated ["sv << packet->controllerNumber << ']';
+         return;
+       }
+@@ -1376,6 +1380,7 @@ namespace input {
+     }
+ 
+     auto &gamepad = input->gamepads[packet->controllerNumber];
++    gamepad.adopted_unused = false;
+ 
+     // If this is an event for a new gamepad, create the gamepad now. Ideally, the client would
+     // send a controller arrival instead of this but it's still supported for legacy clients.
+@@ -1991,6 +1996,13 @@ namespace input {
+           gamepad.back_timeout_id = nullptr;
+         }
+         platf::gamepad_update(platf_input, gamepad.id, platf::gamepad_state_t {});
++        // 0045: a DualShock/DualSense's touchpad fingers lifted, its motion sensors at rest
++        const platf::gamepad_id_t pad_id {gamepad.id, static_cast<std::uint8_t>(i)};
++        for (std::uint32_t finger : {0u, 1u}) {
++          platf::gamepad_touch(platf_input, {pad_id, LI_TOUCH_EVENT_UP, finger, 0.0f, 0.0f, 0.0f});
++        }
++        platf::gamepad_motion(platf_input, {pad_id, LI_MOTION_TYPE_ACCEL, 0.0f, 9.80665f, 0.0f});
++        platf::gamepad_motion(platf_input, {pad_id, LI_MOTION_TYPE_GYRO, 0.0f, 0.0f, 0.0f});
+         platf::rebind_gamepad_feedback(platf_input, gamepad.id, nullptr);
+         parked_pads.push_back({static_cast<int>(i), gamepad.id, gamepad.type, gamepad.capabilities});
+         gamepad.id = -1;  // the parking owns it now
+@@ -2089,6 +2101,22 @@ namespace input {
+     });
+   }
+ 
++  void reset_and_wait(std::shared_ptr<input_t> &input, std::chrono::milliseconds timeout) {
++    if (!input) {
++      return;
++    }
++    reset(input);
++    // the input worker runs one task at a time: once this one runs, reset's (pushed before it) ran
++    auto done = std::make_shared<std::promise<void>>();
++    auto future = done->get_future();
++    task_pool.push([done]() {
++      done->set_value();
++    });
++    if (future.wait_for(timeout) != std::future_status::ready) {
++      BOOST_LOG(warning) << "Input worker busy: the old session's devices may not be handed over"sv;
++    }
++  }
++
+   class deinit_t: public platf::deinit_t {
+   public:
+     ~deinit_t() override {
+@@ -2142,10 +2170,39 @@ namespace input {
+         gamepad.id = pad.id;
+         gamepad.type = pad.type;
+         gamepad.capabilities = pad.capabilities;
+-        platf::rebind_gamepad_feedback(platf_input, pad.id, input->feedback_queue);
++        gamepad.adopted_unused = true;
+       }
+       BOOST_LOG(info) << "Client "sv << client_uuid << " reconnected within the grace: reusing its "sv << parked->pads.size()
+                       << " gamepad(s) and touch/pen devices"sv;
++      // 0045: feedback re-pointed on the input worker (where the pads are driven), before any
++      // of this session's packets; a pad the client doesn't announce or use again within the
++      // grace (it reconnected with fewer controllers) is freed then
++      task_pool.push([input]() {
++        for (auto &gamepad : input->gamepads) {
++          if (gamepad.id >= 0 && gamepad.adopted_unused) {
++            platf::rebind_gamepad_feedback(platf_input, gamepad.id, input->feedback_queue);
++          }
++        }
++      });
++      task_pool.pushDelayed([weak = std::weak_ptr<input_t>(input)]() {
++        auto input = weak.lock();
++        if (!input) {
++          return;
++        }
++        {
++          std::lock_guard<std::mutex> lg(input->input_queue_lock);
++          if (input->input_closed) {
++            return;
++          }
++        }
++        for (auto &gamepad : input->gamepads) {
++          if (gamepad.id >= 0 && gamepad.adopted_unused) {
++            BOOST_LOG(info) << "Adopted gamepad "sv << gamepad.id << " not used again: removing it"sv;
++            reset_gamepad(gamepad);
++          }
++        }
++      },
++                            pyrovision_input_grace::grace);
+     }
+ 
+     // Workaround to ensure new frames will be captured when a client connects
+diff --git a/src/input.h b/src/input.h
+index f88a873..a7c55f1 100644
+--- a/src/input.h
++++ b/src/input.h
+@@ -25,6 +25,11 @@ namespace input {
+    * @details Safe to call repeatedly. Allocate a new context before accepting a new session's input.
+    */
+   void reset(std::shared_ptr<input_t> &input);
++  /**
++   * Pyrovision (0045): reset() and wait (up to @p timeout) until the input worker has released
++   * (or parked) the client's devices, so a new session of the same client can adopt them.
++   */
++  void reset_and_wait(std::shared_ptr<input_t> &input, std::chrono::milliseconds timeout);
+   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, const crypto::PERM &permission);
+ 
+ #ifdef SUNSHINE_TESTS
+diff --git a/src/main.cpp b/src/main.cpp
+index 5d1acb8..e609b05 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -23,6 +23,7 @@
+ #include "confighttp.h"
+ #include "entry_handler.h"
+ #include "globals.h"
++#include "audio.h"
+ #include "host_stats.h"
+ #include "httpcommon.h"
+ #include "logging.h"
+@@ -799,6 +800,8 @@ int main(int argc, char *argv[]) {
+ 
+   reed_solomon_init();
+   auto input_deinit_guard = input::init();
++  // Pyrovision (0045): a desk left on the stream's virtual sink by a crash gets its output back
++  audio::pyrovision_restore_stale_sink();
+ 
+   if (input::probe_gamepads()) {
+     BOOST_LOG(warning) << "No gamepad input is available"sv;
+diff --git a/src/stream.cpp b/src/stream.cpp
+index a40e7b9..cb98a02 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -644,6 +644,11 @@ namespace stream {
+     bool input_only {};
+     bool audio_disabled {};
+     std::atomic_bool client_disconnected {false};
++    /// Pyrovision (0045): the paired client's uuid (empty: none, no reconnect grace)
++    std::string pyro_client_uuid;
++    /// Pyrovision (0045): ended by a ping timeout or replaced by its own reconnect (a network
++    /// drop), not by a quit: the audio grace applies
++    std::atomic_bool pyro_dropped {false};
+ 
+     safe::mail_t mail;
+ 
+@@ -1993,6 +1998,7 @@ namespace stream {
+               }
+             }
+             session->client_disconnected.store(true, std::memory_order_release);
++            session->pyro_dropped.store(true, std::memory_order_release);  // 0045: a network drop
+             session::stop(*session);
+           }
+ 
+@@ -4032,6 +4038,10 @@ namespace stream {
+         }
+       });
+ 
++      // Pyrovision (0045): the desk's audio comes back at once when the stream was ended on
++      // purpose (a quit, End stream, the Host's Quit, /cancel); only a drop keeps the grace
++      audio::pyrovision_session_ending(!session.pyro_dropped.load(std::memory_order_acquire));
++
+       // Release input before any potentially hung capture joins.
+       input::reset(session.input);
+ 
+@@ -4213,7 +4223,30 @@ namespace stream {
+     }
+ 
+     int start(session_t &session, const std::string &addr_string) {
+-      session.input = input::alloc(session.mail, session.config.gcpersist, session.device_uuid);
++      // Pyrovision (0045): the same client reconnecting while its old session still waits for
++      // its ping timeout (a network drop): end the old one and hand its devices over now
++      if (!session.pyro_client_uuid.empty()) {
++        if (auto ref = broadcast.ref()) {
++          std::vector<std::pair<session_t *, std::shared_ptr<input::input_t>>> older;
++          {
++            auto lg = ref->control_server._sessions.lock();
++            for (auto *other : *ref->control_server._sessions) {
++              if (other && other != &session && other->pyro_client_uuid == session.pyro_client_uuid &&
++                  other->state.load(std::memory_order_acquire) == session::state_e::RUNNING) {
++                older.emplace_back(other, other->input);
++              }
++            }
++          }
++          for (auto &[other, other_input] : older) {
++            BOOST_LOG(info) << "Client "sv << session.pyro_client_uuid << " reconnected while its last session waited for "
++                            << "its ping timeout: ending that one and handing its devices over"sv;
++            other->pyro_dropped.store(true, std::memory_order_release);
++            input::reset_and_wait(other_input, std::chrono::milliseconds(1000));
++            session::stop(*other);
++          }
++        }
++      }
++      session.input = input::alloc(session.mail, session.config.gcpersist, session.pyro_client_uuid);
+ 
+       session.broadcast_ref = broadcast.ref();
+       if (!session.broadcast_ref) {
+@@ -4465,6 +4498,7 @@ namespace stream {
+       session->display_power_guard = launch_session.display_power_guard;
+       session->device_name = launch_session.device_name;
+       session->device_uuid = !launch_session.client_uuid.empty() ? launch_session.client_uuid : launch_session.unique_id;
++      session->pyro_client_uuid = launch_session.client_uuid;
+       // Fresh history identifier per stream so each start/stop cycle produces
+       // a distinct row in the session_history database.
+       session->history_uuid = uuid_util::uuid_t::generate().string();
+-- 
+2.56.0
+

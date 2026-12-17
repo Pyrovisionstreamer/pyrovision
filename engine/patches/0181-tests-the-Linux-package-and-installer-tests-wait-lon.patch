@@ -1,0 +1,570 @@
+From fa3b0489c5ad65b8ce88a7a2e48323ce5e3d43ff Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 11:55:12 +0000
+Subject: [PATCH] tests: the Linux package and installer tests wait long enough
+ on a slow, busy machine
+
+Test only. The 20 package/installer fixture tests run the real packaging shell callbacks, which
+fork thousands of processes and poll with real `sleep 0.1` passes (a post_upgrade has about
+4.5 s of them), under Python hang guards of 2-20 s and ctest timeouts of 240 s (600 s for
+transaction_recovery). On a 4-CPU CI job running 8 tests at once (Pyrovision run 1145,
+a 4-CPU runner) a single post_upgrade took over 15 s and the guards fired (postconfigure,
+installer_fuse_bootstrap), and package_removal passed ctest's 240 s (56 s on a 20-CPU runner).
+On 2 CPUs at 8 at once, installer_fuse_bootstrap fails the same way locally.
+
+Every hang guard in these tests is four times longer: subprocess, communicate, wait and join
+timeouts, the polling deadlines (one inside host_stop's mock systemctl), and
+transaction_recovery's four loop-counted waits for 'ready' (about 2 s, now 8 s). ctest allows
+600 s (1200 s for transaction_recovery). The unrelated bystander processes that host_stop and
+installer_compat check survive (sleep 60 and 30) now sleep 300 s, so they outlive the longer
+guards; both are killed in their finally blocks. None of these values is something a test
+asserts about: each only turns a hang into a failure, and no test expects a timeout. What the
+tests check is unchanged.
+
+---
+ tests/CMakeLists.txt                          |  5 +--
+ .../fixtures/package-idle-mask-faults.py      |  2 +-
+ .../linux/fixtures/package-idle-mask-retry.py |  2 +-
+ .../linux/fixtures/package-mask-retry.py      |  2 +-
+ .../platform/linux/test_installer_compat.py   | 28 ++++++++--------
+ .../linux/test_installer_fuse_bootstrap.py    | 10 +++---
+ .../linux/test_package_cgroup_absence.py      |  8 ++---
+ .../linux/test_package_fuse_identity.py       | 10 +++---
+ .../platform/linux/test_package_host_scope.py |  2 +-
+ .../platform/linux/test_package_host_stop.py  | 12 +++----
+ .../linux/test_package_mask_ownership.py      |  2 +-
+ .../linux/test_package_postconfigure.py       |  2 +-
+ .../linux/test_package_quiesce_diagnostics.py |  2 +-
+ .../test_package_transaction_recovery.py      | 32 +++++++++----------
+ 14 files changed, 60 insertions(+), 59 deletions(-)
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 218a38b..e23427e 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1243,12 +1243,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SUNSHINE_TEST_ENABLE_COMPONENT)
+                     COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
+                         "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_${package_fixture}.py"
+                         "${SUNSHINE_TEST_REPOSITORY_ROOT}" "vibepollo")
++                # Fork-heavy against fixed waits: a 4-CPU CI job at -j8 took removal past 240 s
+                 set_tests_properties("test_component_linux_${package_fixture}"
+-                    PROPERTIES LABELS "component" TIMEOUT 240)
++                    PROPERTIES LABELS "component" TIMEOUT 600)
+             endforeach()
+             # Recovery exercises real subprocess publication/crash checkpoints.
+             set_tests_properties(test_component_linux_package_transaction_recovery
+-                PROPERTIES TIMEOUT 600)
++                PROPERTIES TIMEOUT 1200)
+             add_test(NAME test_component_linux_profile_upgrade
+                 COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
+                     "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_profile_upgrade.py"
+diff --git a/tests/unit/platform/linux/fixtures/package-idle-mask-faults.py b/tests/unit/platform/linux/fixtures/package-idle-mask-faults.py
+index 5db617c..2b30205 100644
+--- a/tests/unit/platform/linux/fixtures/package-idle-mask-faults.py
++++ b/tests/unit/platform/linux/fixtures/package-idle-mask-faults.py
+@@ -115,7 +115,7 @@ case "$scenario" in
+   *) [ ! -e "$stage/transaction/$unit.owned" ] && [ ! -L "$stage/transaction/$unit.owned" ] || exit 104 ;;
+ esac
+ '''
+-   r=subprocess.run(['bash','-c',code],env=dict(os.environ,stage=tmp,unit=unit,scenario=scenario),capture_output=True,text=True,timeout=10)
++   r=subprocess.run(['bash','-c',code],env=dict(os.environ,stage=tmp,unit=unit,scenario=scenario),capture_output=True,text=True,timeout=40)
+    assert r.returncode==0,(unit,scenario,r.returncode,r.stderr)
+    print('PASS',unit,scenario,flush=True);count+=1
+ print(BRAND, 'PASS',count,'actual Arch reconcile fault cases; private only')
+diff --git a/tests/unit/platform/linux/fixtures/package-idle-mask-retry.py b/tests/unit/platform/linux/fixtures/package-idle-mask-retry.py
+index 9d512f2..d0b9019 100644
+--- a/tests/unit/platform/linux/fixtures/package-idle-mask-retry.py
++++ b/tests/unit/platform/linux/fixtures/package-idle-mask-retry.py
+@@ -175,7 +175,7 @@ done
+ [ ! -e "$product_host_upgrade_dropin" ] || exit 129
+ printf 'PASS external mask preserved, deferred postinstall succeeded: %s\\n' "$external_unit"
+ '''
+-      result=subprocess.run(['bash','-c',body],env=dict(os.environ,stage=tmp,external_unit=unit,cut=cut),text=True,capture_output=True,timeout=15)
++      result=subprocess.run(['bash','-c',body],env=dict(os.environ,stage=tmp,external_unit=unit,cut=cut),text=True,capture_output=True,timeout=60)
+       if result.returncode:
+         line=f'{brand} {tip} {unit} {cut}: FAIL {result.returncode} {result.stderr.strip()}'
+         print(line,flush=True); failures.append(line); continue
+diff --git a/tests/unit/platform/linux/fixtures/package-mask-retry.py b/tests/unit/platform/linux/fixtures/package-mask-retry.py
+index 6adbbd5..96bf6c0 100644
+--- a/tests/unit/platform/linux/fixtures/package-mask-retry.py
++++ b/tests/unit/platform/linux/fixtures/package-mask-retry.py
+@@ -142,7 +142,7 @@ do_install_prelogin || exit 104
+ [ ! -d "$stage/transaction" ] || exit 107
+ printf 'PASS external mask preserved, deferred postinstall succeeded: %s\\n' "$external_unit"
+ '''
+-      result=subprocess.run(['bash','-c',body],env=dict(os.environ,stage=tmp,external_unit=unit),text=True,capture_output=True,timeout=15)
++      result=subprocess.run(['bash','-c',body],env=dict(os.environ,stage=tmp,external_unit=unit),text=True,capture_output=True,timeout=60)
+       if result.returncode:raise SystemExit(f'{brand} {unit}: FAIL {result.returncode}\n{result.stderr}\n{result.stdout}')
+       line=f'{brand} {unit}: {result.stdout.strip()}'
+       print(line,flush=True);results.append(line)
+diff --git a/tests/unit/platform/linux/test_installer_compat.py b/tests/unit/platform/linux/test_installer_compat.py
+index 4416374..aaaf600 100644
+--- a/tests/unit/platform/linux/test_installer_compat.py
++++ b/tests/unit/platform/linux/test_installer_compat.py
+@@ -248,7 +248,7 @@ for cancel_signal, expected_status, tty in [(signal.SIGTERM, 143, False), (signa
+         if tty: os.close(slave)
+ 
+         def await_file(name):
+-            deadline = time.monotonic() + 5
++            deadline = time.monotonic() + 20
+             while not (fixture / name).exists():
+                 assert time.monotonic() < deadline, f"timeout awaiting {name}"
+                 assert process.poll() is None, process.returncode
+@@ -262,14 +262,14 @@ for cancel_signal, expected_status, tty in [(signal.SIGTERM, 143, False), (signa
+             await_file("cancel.ack")
+             assert not (fixture / "recovered").exists(), "recovery ran before package child exit"
+             (fixture / "release").touch()
+-            stdout, stderr = process.communicate(timeout=5)
++            stdout, stderr = process.communicate(timeout=20)
+             assert process.returncode == expected_status, (process.returncode, stdout, stderr)
+             assert (fixture / "recovered").read_text() == 'reaped\n'
+             assert "recovery could not prove" not in stderr, stderr
+         finally:
+             if process.poll() is None:
+                 (fixture / "release").touch()
+-                process.communicate(timeout=5)
++                process.communicate(timeout=20)
+             if tty: os.close(master)
+ print(f"{brand}: outer installer TERM, tty INT, and HUP signal only its owned child, wait for exit/reap, then recover")
+ 
+@@ -310,7 +310,7 @@ for identity_case in ('changed-start', 'different-parent', 'missing-pidfd'):
+             f'{brand}_package_recover_failed_transaction() {{\n' +
+             '  [ ! -e "/proc/$(cat "$CANCEL_FIXTURE/child.pid")" ] || return 77\n' +
+             '  : > "$CANCEL_FIXTURE/recovered"\n}\n')
+-        outsider = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
++        outsider = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])
+         outsider_start = pathlib.Path(f'/proc/{outsider.pid}/stat').read_text().rpartition(') ')[2].split()[19]
+         replacement = ''
+         if identity_case == 'changed-start':
+@@ -341,7 +341,7 @@ exit "$status"
+ '''
+         process = subprocess.Popen(['bash', '-c', body], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+         try:
+-            deadline = time.monotonic() + 5
++            deadline = time.monotonic() + 20
+             while not (fixture / 'attempted').exists() or not (fixture / 'child.pid').exists():
+                 assert time.monotonic() < deadline and process.poll() is None, identity_case
+                 time.sleep(.01)
+@@ -349,7 +349,7 @@ exit "$status"
+             assert not (fixture / 'unexpected-signal').exists(), identity_case
+             assert not (fixture / 'recovered').exists(), 'uncertain signal released barriers before child exit'
+             (fixture / 'release').touch()
+-            stdout, stderr = process.communicate(timeout=5)
++            stdout, stderr = process.communicate(timeout=20)
+             assert process.returncode == 143, (identity_case, process.returncode, stdout, stderr)
+             assert (fixture / 'recovered').exists(), identity_case
+             assert 'could not safely signal' in stderr, stderr
+@@ -357,10 +357,10 @@ exit "$status"
+         finally:
+             if process.poll() is None:
+                 (fixture / 'release').touch()
+-                process.communicate(timeout=5)
++                process.communicate(timeout=20)
+             if outsider.poll() is None:
+                 outsider.terminate()
+-            outsider.wait(timeout=5)
++            outsider.wait(timeout=20)
+ print(f'{brand}: stale start-time, outsider PPid, and missing pidfd reject signals, preserve sibling, wait/reap before recovery')
+ 
+ # Pacman v7.0.0 primary source installs soft interruption for INT/HUP only.
+@@ -402,7 +402,7 @@ exit "$status"
+ '''
+     process = subprocess.Popen(['bash', '-c', body], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+     try:
+-        deadline = time.monotonic() + 5
++        deadline = time.monotonic() + 20
+         while not (fixture / 'mutating').exists():
+             assert time.monotonic() < deadline and process.poll() is None
+             time.sleep(.01)
+@@ -413,7 +413,7 @@ exit "$status"
+         assert pathlib.Path('/proc/' + (fixture / 'scriptlet.pid').read_text()).exists()
+         assert not (fixture / 'recovered').exists(), 'recovery overtook the outgoing scriptlet'
+         (fixture / 'release').touch()
+-        stdout, stderr = process.communicate(timeout=5)
++        stdout, stderr = process.communicate(timeout=20)
+         assert process.returncode == 143, (process.returncode, stdout, stderr)
+         assert (fixture / 'scriptlet-health').read_text() == 'complete'
+         assert (fixture / 'package-health').read_text() == 'complete'
+@@ -421,7 +421,7 @@ exit "$status"
+     finally:
+         if process.poll() is None:
+             (fixture / 'release').touch()
+-            process.communicate(timeout=5)
++            process.communicate(timeout=20)
+ print(f'{brand}: installer TERM is deferred while Pacman/scriptlet complete and reap; health proof precedes recovery')
+ 
+ # Real PTY line-discipline Ctrl-C targets the installer's foreground group.
+@@ -482,7 +482,7 @@ exit "$status"
+         process = subprocess.Popen(['bash', '-c', body], stdin=slave, stdout=slave, stderr=slave, preexec_fn=controlling_tty)
+         os.close(slave)
+         try:
+-            deadline = time.monotonic() + 5
++            deadline = time.monotonic() + 20
+             while not (fixture / 'mutating').exists() or not (fixture / 'recorded.pid').exists():
+                 assert time.monotonic() < deadline and process.poll() is None, phase
+                 time.sleep(.01)
+@@ -495,11 +495,11 @@ exit "$status"
+             assert not (fixture / 'unexpected-signal').exists(), 'tty signal bypassed cancellation deferral'
+             assert not (fixture / 'recovered').exists(), 'recovery overtook native client/mutator'
+             (fixture / 'release').touch()
+-            assert process.wait(timeout=5) == 130, phase
++            assert process.wait(timeout=20) == 130, phase
+             assert (fixture / 'recovered').exists()
+         finally:
+             if process.poll() is None:
+                 (fixture / 'release').touch()
+-                process.wait(timeout=5)
++                process.wait(timeout=20)
+             os.close(master)
+ print(f'{brand}: real foreground PTY Ctrl-C isolates native same-PID client and pre-lock/outgoing mutator until completion/reap/recovery')
+diff --git a/tests/unit/platform/linux/test_installer_fuse_bootstrap.py b/tests/unit/platform/linux/test_installer_fuse_bootstrap.py
+index 620d091..682bcff 100644
+--- a/tests/unit/platform/linux/test_installer_fuse_bootstrap.py
++++ b/tests/unit/platform/linux/test_installer_fuse_bootstrap.py
+@@ -36,7 +36,7 @@ def run(body, **environment):
+     code = f'source {shlex.quote(str(ROOT / "scripts/linux_install.sh"))}\n' + body
+     environment = dict(os.environ, **environment)
+     if COMMANDS is not None: environment['PATH'] = str(COMMANDS) + ':' + environment['PATH']
+-    return subprocess.run(['bash', '-c', code], env=environment, capture_output=True, text=True, timeout=20)
++    return subprocess.run(['bash', '-c', code], env=environment, capture_output=True, text=True, timeout=80)
+ 
+ 
+ count = 0
+@@ -194,7 +194,7 @@ printf '\\n{BRAND}_quiesce_or_abort() {{ touch %s; }}\\n' {shlex.quote(str(enter
+             old_function = re.search(r'^' + BRAND + r'_package_unmanaged_host_absent\(\) \{\n.*?^\}', old.decode(), re.M | re.S).group()
+             old_proof = old_function.split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
+             old_proof = old_proof.replace('pathlib.Path("/proc")', f'pathlib.Path({str(base / "proc")!r})')
+-            baseline = subprocess.run([sys.executable, '-I', '-', snapshot, 'unrelated-fuse', str(base / 'proc'), str(identity.st_dev)], input=fault.prelude('/usr/bin/' + BRAND) + '\n' + old_proof, capture_output=True, text=True, timeout=5)
++            baseline = subprocess.run([sys.executable, '-I', '-', snapshot, 'unrelated-fuse', str(base / 'proc'), str(identity.st_dev)], input=fault.prelude('/usr/bin/' + BRAND) + '\n' + old_proof, capture_output=True, text=True, timeout=20)
+             assert baseline.returncode != 0 and 'fixture FUSE getattr denial' in baseline.stderr
+         code = source.replace('0:0:', f'{os.getuid()}:{os.getgid()}:')
+         code = code.replace(f'/run/{BRAND}', str(base / 'runtime')).replace('/run/vibeshine/', str(base / 'runtime') + '/').replace('/run/systemd/system', str(base / 'systemd'))
+@@ -281,7 +281,7 @@ stage_upgrade_guard {shlex.quote(str(modeled))} {shlex.quote(str(outgoing))}
+         else:
+             replacement.write_bytes(b'new package payload')
+             operation = 'post_upgrade'
+-        result = subprocess.run(['bash', '-c', 'source "$1"; ' + operation, 'fixture', str(base / 'workdir/arch-package-hooks')], env=dict(os.environ, **environment), capture_output=True, text=True, timeout=15)
++        result = subprocess.run(['bash', '-c', 'source "$1"; ' + operation, 'fixture', str(base / 'workdir/arch-package-hooks')], env=dict(os.environ, **environment), capture_output=True, text=True, timeout=60)
+         assert result.returncode == 0 and 'not found' not in result.stderr, (case, result.stdout, result.stderr)
+         if case != 'failed-transaction':
+             assert (base / 'events').read_text().splitlines() == ['secure', 'configure']
+@@ -293,10 +293,10 @@ stage_upgrade_guard {shlex.quote(str(modeled))} {shlex.quote(str(outgoing))}
+         assert outgoing.read_bytes() == old
+         if case == 'failed-transaction':
+             environment[BRAND.upper() + '_PACKAGE_RUN_ID'] = '2' * 32
+-            result = subprocess.run([str(base / 'workdir/preflight')], env=dict(os.environ, **environment), capture_output=True, text=True, timeout=15)
++            result = subprocess.run([str(base / 'workdir/preflight')], env=dict(os.environ, **environment), capture_output=True, text=True, timeout=60)
+             assert result.returncode == 0, result.stderr
+             replacement.write_bytes(b'retry package payload')
+-            result = subprocess.run(['bash', '-c', 'source "$1"; post_upgrade', 'fixture', str(base / 'workdir/arch-package-hooks')], env=dict(os.environ, **environment), capture_output=True, text=True, timeout=15)
++            result = subprocess.run(['bash', '-c', 'source "$1"; post_upgrade', 'fixture', str(base / 'workdir/arch-package-hooks')], env=dict(os.environ, **environment), capture_output=True, text=True, timeout=60)
+             assert result.returncode == 0, result.stderr
+             assert (base / 'events').read_text().splitlines() == ['secure', 'configure']
+             assert not (base / 'runtime-package-transaction').exists()
+diff --git a/tests/unit/platform/linux/test_package_cgroup_absence.py b/tests/unit/platform/linux/test_package_cgroup_absence.py
+index e5f8da2..8022b35 100644
+--- a/tests/unit/platform/linux/test_package_cgroup_absence.py
++++ b/tests/unit/platform/linux/test_package_cgroup_absence.py
+@@ -80,14 +80,14 @@ exec(compile(program, '<production cgroup absence proof>', 'exec'))
+         for group, fault, expected in cases:
+             tested = code.replace('/usr/bin/python3', shlex.quote(str(wrapper))) if fault else code
+             result = subprocess.run([shell, '-c', tested + '\n' + name + ' "$1"\n', '-', group],
+-                                    env=dict(os.environ, CGROUP_FAULT=fault), capture_output=True, text=True, timeout=10)
++                                    env=dict(os.environ, CGROUP_FAULT=fault), capture_output=True, text=True, timeout=40)
+             assert (result.returncode == 0) == expected, (path, name, group, fault, result.returncode, result.stderr)
+             assert 'Traceback' not in result.stderr, (path, result.stderr)
+             count += 1
+         # Missing trusted Python or a timed-out lookup cannot prove absence.
+         for tested in (code.replace('/usr/bin/python3', str(stage / 'missing-python')),
+                        'timeout() { return 124; }\n' + code):
+-            result = subprocess.run([shell, '-c', tested + '\n' + name + ' /timeout-missing\n'], capture_output=True, text=True, timeout=10)
++            result = subprocess.run([shell, '-c', tested + '\n' + name + ' /timeout-missing\n'], capture_output=True, text=True, timeout=40)
+             assert result.returncode != 0, (path, result.stderr)
+             count += 1
+         denied.chmod(0)
+@@ -98,14 +98,14 @@ exec(compile(program, '<production cgroup absence proof>', 'exec'))
+                     raise AssertionError('private ancestor did not deny inspection')
+                 except PermissionError as error:
+                     assert error.errno == errno.EACCES
+-            result = subprocess.run([shell, '-c', code + '\n' + name + ' /denied/worker.scope\n'], capture_output=True, text=True, timeout=10)
++            result = subprocess.run([shell, '-c', code + '\n' + name + ' /denied/worker.scope\n'], capture_output=True, text=True, timeout=40)
+             assert result.returncode != 0, (path, 'inaccessible or populated cgroup accepted', result.stderr)
+             count += 1
+             if index == 0 and os.geteuid() != 0:
+                 old = gzip.decompress((ROOT / f'tests/unit/platform/linux/fixtures/package-2.0.2-fuse/{BRAND}.install.gz').read_bytes()).decode()
+                 old_helper = re.search(r'^' + BRAND + r'_cgroup_is_quiescent\(\) \{\n.*?^\}', old, re.M | re.S).group()
+                 old_helper = old_helper.replace('/sys/fs/cgroup', str(base))
+-                result = subprocess.run(['bash', '-c', old_helper + '\n' + BRAND + '_cgroup_is_quiescent /denied/worker.scope\n'], capture_output=True, text=True, timeout=10)
++                result = subprocess.run(['bash', '-c', old_helper + '\n' + BRAND + '_cgroup_is_quiescent /denied/worker.scope\n'], capture_output=True, text=True, timeout=40)
+                 assert result.returncode == 0, ('immutable old hook did not reproduce false absence', result.stderr)
+         finally:
+             denied.chmod(0o700)
+diff --git a/tests/unit/platform/linux/test_package_fuse_identity.py b/tests/unit/platform/linux/test_package_fuse_identity.py
+index c7f605a..7019a95 100644
+--- a/tests/unit/platform/linux/test_package_fuse_identity.py
++++ b/tests/unit/platform/linux/test_package_fuse_identity.py
+@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix=BRAND + '-fuse-identity-') as tmp:
+                 entry.unlink()
+             entry.symlink_to('/proc/' + str(os.getpid()))
+             code = PRELUDE + '\n' + program.replace('pathlib.Path("/proc")', 'pathlib.Path(' + repr(str(proc)) + ')')
+-            result = subprocess.run([sys.executable, '-I', '-', snapshot, case, str(proc), str(identity.st_dev)], input=code, capture_output=True, text=True, timeout=5)
++            result = subprocess.run([sys.executable, '-I', '-', snapshot, case, str(proc), str(identity.st_dev)], input=code, capture_output=True, text=True, timeout=20)
+             assert (result.returncode == 0) == (case == 'unrelated-fuse'), (label, case, result.returncode, result.stderr)
+             assert 'Traceback' not in result.stderr, (label, case, result.stderr)
+             if case == 'pid-reuse':
+@@ -65,13 +65,13 @@ with tempfile.TemporaryDirectory(prefix=BRAND + '-fuse-identity-') as tmp:
+         entry.symlink_to('/proc/' + str(os.getpid()))
+         # Excluding one proven unrelated mount must not finish the whole scan.
+         (proc / '200').symlink_to('/proc/' + str(os.getpid()))
+-        result = subprocess.run([sys.executable, '-I', '-', snapshot, 'unrelated-fuse', str(proc), str(identity.st_dev)], input=code, capture_output=True, text=True, timeout=5)
++        result = subprocess.run([sys.executable, '-I', '-', snapshot, 'unrelated-fuse', str(proc), str(identity.st_dev)], input=code, capture_output=True, text=True, timeout=20)
+         assert result.returncode != 0 and 'PID 200' in result.stderr, (label, result.stderr)
+         (proc / '200').unlink()
+         count += 1
+         # Empty capture still cannot bless an exact deleted package executable.
+         for case, expected in (('unrelated-fuse', 0), ('deleted-path', 1)):
+-            result = subprocess.run([sys.executable, '-I', '-', '[]', case, str(proc), str(identity.st_dev)], input=code, capture_output=True, text=True, timeout=5)
++            result = subprocess.run([sys.executable, '-I', '-', '[]', case, str(proc), str(identity.st_dev)], input=code, capture_output=True, text=True, timeout=20)
+             assert (result.returncode == 0) == (expected == 0), (label, case, result.stderr)
+             count += 1
+ print(f'{BRAND}: {count} pinned FUSE identity cases across {len(programs)} package proofs passed; EACCES alone never proves absence')
+@@ -136,7 +136,7 @@ product_package_recover_failed_transaction || exit 90
+ [ ! -e "$stage/fence" ] && [ ! -e "$stage/transaction" ] || exit 91
+ [ ! -L "$stage/systemd/product.service" ] && [ ! -L "$stage/systemd/product-session-exec.socket" ] || exit 92
+ '''.replace('CONTROL_SOCKET', 'vibeshine-vkms-control.socket').replace('product', BRAND)
+-        result = subprocess.run(['bash', '-c', code + shell], env=dict(os.environ, stage=tmp, old_device=str(identity.st_dev)), capture_output=True, text=True, timeout=15)
++        result = subprocess.run(['bash', '-c', code + shell], env=dict(os.environ, stage=tmp, old_device=str(identity.st_dev)), capture_output=True, text=True, timeout=60)
+         assert result.returncode == 0, (hook, result.returncode, result.stderr)
+         assert sentinel.read_bytes() == b'pairing and administrator policy must survive\n'
+         assert admin.is_symlink() and admin.lstat().st_ino == original_admin
+@@ -164,7 +164,7 @@ proof=valid
+ CALLBACK || exit 95
+ '''.replace('product', BRAND).replace('CALLBACK', name)
+         events = Path(tmp) / 'events'
+-        result = subprocess.run(['bash', '-c', code], env=dict(os.environ, events=str(events)), capture_output=True, text=True, timeout=5)
++        result = subprocess.run(['bash', '-c', code], env=dict(os.environ, events=str(events)), capture_output=True, text=True, timeout=20)
+         assert result.returncode == 0, (name, result.returncode, result.stderr)
+         assert 'not found' not in result.stderr, result.stderr
+         assert events.read_text().splitlines() == ['quiesce', 'quiesce', 'secure', 'configure']
+diff --git a/tests/unit/platform/linux/test_package_host_scope.py b/tests/unit/platform/linux/test_package_host_scope.py
+index 22a0b69..a02d1ad 100644
+--- a/tests/unit/platform/linux/test_package_host_scope.py
++++ b/tests/unit/platform/linux/test_package_host_scope.py
+@@ -119,5 +119,5 @@ with tempfile.TemporaryDirectory(prefix=f'{brand}-host-scope-') as temporary:
+         for child in (host, sibling):
+             if child.poll() is None:
+                 child.terminate()
+-            child.wait(timeout=3)
++            child.wait(timeout=12)
+ print(f'PASS: {brand} exact executable inode scope proof; legacy/deleted hosts block without signals, unrelated and recycled-PID inode survive')
+diff --git a/tests/unit/platform/linux/test_package_host_stop.py b/tests/unit/platform/linux/test_package_host_stop.py
+index 388cee3..bde201c 100644
+--- a/tests/unit/platform/linux/test_package_host_stop.py
++++ b/tests/unit/platform/linux/test_package_host_stop.py
+@@ -157,9 +157,9 @@ signal.signal(signal.SIGTERM, term)
+ while True: time.sleep(0.05)
+ """
+         host = subprocess.Popen([sys.executable, '-c', host_code, temporary], start_new_session=True)
+-        sibling = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
++        sibling = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'], start_new_session=True)
+         try:
+-            deadline = time.monotonic() + 5
++            deadline = time.monotonic() + 20
+             while not (fixture / 'ready').exists():
+                 assert time.monotonic() < deadline, 'private host did not start'
+                 time.sleep(0.01)
+@@ -190,7 +190,7 @@ try:
+         assert (root / 'backup').exists(), 'force signal preceded backup'
+         with (root / 'events').open('a') as output: output.write('fixture-kill\n')
+         signal.pidfd_send_signal(fd, signal.SIGKILL)
+-        deadline = time.monotonic() + 3
++        deadline = time.monotonic() + 12
+         while not (root / 'reaped').exists():
+             assert time.monotonic() < deadline, 'fixture child did not reap'
+             time.sleep(0.01)
+@@ -222,9 +222,9 @@ vibepollo_package_backup_for_force() {
+ vibepollo_stop_exact_unit vibepollo.service
+ """
+             script = definitions(root / 'packaging/linux/Arch/vibepollo.install', 0) + mock
+-            result = subprocess.run(['bash', '-c', script], env={'PATH': temporary + ':/usr/bin:/bin', 'fixture': temporary, 'VIBEPOLLO_PACKAGE_FORCE': '1'}, capture_output=True, text=True, timeout=10)
++            result = subprocess.run(['bash', '-c', script], env={'PATH': temporary + ':/usr/bin:/bin', 'fixture': temporary, 'VIBEPOLLO_PACKAGE_FORCE': '1'}, capture_output=True, text=True, timeout=40)
+             assert result.returncode == 0, result.stderr
+-            reaper.join(timeout=3)
++            reaper.join(timeout=12)
+             assert host.returncode == -signal.SIGKILL, host.returncode
+             assert sibling.poll() is None, 'unrelated private sibling was signalled'
+             events = (fixture / 'events').read_text().splitlines()
+@@ -234,7 +234,7 @@ vibepollo_stop_exact_unit vibepollo.service
+             for child in (host, sibling):
+                 if child.poll() is None:
+                     child.kill()
+-                child.wait(timeout=3)
++                child.wait(timeout=12)
+     print('PASS: private TERM-resistant host force/reap; unrelated sibling survives')
+ 
+ 
+diff --git a/tests/unit/platform/linux/test_package_mask_ownership.py b/tests/unit/platform/linux/test_package_mask_ownership.py
+index 526e08c..1b493d9 100644
+--- a/tests/unit/platform/linux/test_package_mask_ownership.py
++++ b/tests/unit/platform/linux/test_package_mask_ownership.py
+@@ -117,7 +117,7 @@ case "$scenario" in
+     [ ! -e "$owned" ] && [ ! -L "$owned" ] || exit 116 ;;
+ esac
+ '''
+-                    result = subprocess.run([shell, '-c', body], env=dict(os.environ, stage=temp, unit=unit, scenario=scenario), capture_output=True, text=True, timeout=10)
++                    result = subprocess.run([shell, '-c', body], env=dict(os.environ, stage=temp, unit=unit, scenario=scenario), capture_output=True, text=True, timeout=40)
+                     assert result.returncode == 0, (relative, index, shell, unit, scenario, result.returncode, result.stderr)
+                     assert not list(transaction.glob('.mask.*')), (relative, scenario, 'staging leak')
+                     count += 1
+diff --git a/tests/unit/platform/linux/test_package_postconfigure.py b/tests/unit/platform/linux/test_package_postconfigure.py
+index d4698c6..2216a4f 100644
+--- a/tests/unit/platform/linux/test_package_postconfigure.py
++++ b/tests/unit/platform/linux/test_package_postconfigure.py
+@@ -60,7 +60,7 @@ def main():
+                     if context=='DEB':script+='vibepollo_machine_configured='+('1' if scenario in ('start-failure','afterstart-proof','afterstart-failed-stop') else '0')+'\n'
+                     elif scenario in ('start-failure','afterstart-proof','afterstart-failed-stop'): machine.write_text('#!/bin/sh\nexit 0\n')
+                     script+=tail
+-                    result=subprocess.run([shell,'-c',script],env=dict(os.environ,fixture=tmp,scenario=scenario),capture_output=True,text=True,timeout=20)
++                    result=subprocess.run([shell,'-c',script],env=dict(os.environ,fixture=tmp,scenario=scenario),capture_output=True,text=True,timeout=80)
+                     failed=scenario in ('failed-proof','start-failure','afterstart-proof','afterstart-failed-stop')
+                     assert (result.returncode != 0) == failed,(context,shell,scenario,result.returncode,result.stderr)
+                     assert 'not found' not in result.stderr,(context,shell,scenario,result.stderr)
+diff --git a/tests/unit/platform/linux/test_package_quiesce_diagnostics.py b/tests/unit/platform/linux/test_package_quiesce_diagnostics.py
+index 8dbd2f7..3439bd3 100644
+--- a/tests/unit/platform/linux/test_package_quiesce_diagnostics.py
++++ b/tests/unit/platform/linux/test_package_quiesce_diagnostics.py
+@@ -50,7 +50,7 @@ product_unit_is_quiescent() { if [ "$1" = product-session-controller.service ];
+         else:
+             code += f'\n{BRAND}_{failed}() {{ [ "$controller_checked" = 1 ] || return 99; return 1; }}\n'
+         code += f'\n{name}\nstatus=$?\nprintf \'status=%s checked=%s step=%s\\n\' "$status" "$controller_checked" "${{{BRAND}_quiesce_step}}"\n'
+-        result = subprocess.run(['bash', '-c', code], capture_output=True, text=True, timeout=5)
++        result = subprocess.run(['bash', '-c', code], capture_output=True, text=True, timeout=20)
+         assert result.returncode == 0 and 'unexpected manager' not in result.stderr, result.stderr
+         return result.stdout
+ 
+diff --git a/tests/unit/platform/linux/test_package_transaction_recovery.py b/tests/unit/platform/linux/test_package_transaction_recovery.py
+index d02e9f9..83dedf7 100644
+--- a/tests/unit/platform/linux/test_package_transaction_recovery.py
++++ b/tests/unit/platform/linux/test_package_transaction_recovery.py
+@@ -152,7 +152,7 @@ QUIESCE() {
+             shell = "bash" if "/Arch/" in hook else (shutil.which("dash") or "sh")
+             if signal_name:
+                 proc = subprocess.Popen([shell, "-c", code], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+-                for _ in range(100):
++                for _ in range(400):
+                     if (stage / "ready").exists():
+                         break
+                     if proc.poll() is not None:
+@@ -160,10 +160,10 @@ QUIESCE() {
+                     time.sleep(.02)
+                 self.assertTrue((stage / "ready").exists())
+                 os.killpg(proc.pid, signal_name)
+-                out, err = proc.communicate(timeout=5)
++                out, err = proc.communicate(timeout=20)
+                 status = proc.returncode
+             else:
+-                result = subprocess.run([shell, "-c", code], env=env, capture_output=True, text=True, timeout=5)
++                result = subprocess.run([shell, "-c", code], env=env, capture_output=True, text=True, timeout=20)
+                 out, err, status = result.stdout, result.stderr, result.returncode
+             return dict(handoff_mode=(handoff.stat().st_mode & 0o777) if handoff.exists() else None, handoff_same=handoff.exists() and handoff.stat().st_ino == original_handoff, status=status, output=out + err, fence=(stage / "fence").exists(), own_mask=(systemd / "vibepollo.service").is_symlink(), admin_preserved=admin.is_symlink() and admin.lstat().st_ino == original_admin, transaction=(stage / "transaction").exists(), records=[(x.name, oct(x.stat().st_mode & 0o777), x.read_text()) for x in (stage / "transaction").glob("*")] if (stage / "transaction").exists() else [], freezer=controller.read_text().strip(), actions=(stage / "actions").read_text() if (stage / "actions").exists() else "", legacy=(systemd / "vibepollo-session-restore@.service").is_symlink())
+ 
+@@ -277,7 +277,7 @@ timeout() { shift 2; "$@"; }
+ vibepollo_unit_is_quiescent() { [ "$quiet" = 1 ]; }
+ vibepollo_activate_host_upgrade_fence
+ '''
+-                    result = subprocess.run([shell, "-c", code], env=dict(os.environ, quiet=str(quiet)), capture_output=True, text=True, timeout=5)
++                    result = subprocess.run([shell, "-c", code], env=dict(os.environ, quiet=str(quiet)), capture_output=True, text=True, timeout=20)
+                     self.assertEqual(result.returncode == 0, quiet == 1, result.stderr)
+ 
+     def test_failed_transactions_restore_only_the_original_handoff_inode(self):
+@@ -333,7 +333,7 @@ vibepollo_host_is_stable_or_quiescent() { return 0; }
+                     sentinel.write_bytes(b"must remain unchanged")
+                     code = self.record_fixture_code(hook, stage)
+                     env = dict(os.environ, stage=str(stage))
+-                    initial = subprocess.run(["bash", "-c", code + "\nvibepollo_package_begin\n"], env=env, capture_output=True, text=True, timeout=5)
++                    initial = subprocess.run(["bash", "-c", code + "\nvibepollo_package_begin\n"], env=env, capture_output=True, text=True, timeout=20)
+                     self.assertEqual(initial.returncode, 0, initial.stderr)
+                     record_dir = stage / "transaction"
+                     original = {x.name: x.read_bytes() for x in record_dir.glob("*") if not x.name.startswith(".record.")}
+@@ -361,7 +361,7 @@ stat() {
+   command stat "$@"
+ }
+ """
+-                    result = subprocess.run(["bash", "-c", code + "\nvibepollo_package_begin\n"], env=env, capture_output=True, text=True, timeout=5)
++                    result = subprocess.run(["bash", "-c", code + "\nvibepollo_package_begin\n"], env=env, capture_output=True, text=True, timeout=20)
+                     if kind in ("empty", "partial", "mask-empty", "mask-symlink", "mask-linked"):
+                         self.assertEqual(result.returncode, 0, result.stderr)
+                         self.assertFalse(stale.exists())
+@@ -410,20 +410,20 @@ vibepollo_package_mask vibepollo.service
+                     env = dict(os.environ, stage=str(stage), point=point)
+                     proc = subprocess.Popen(['bash', '-c', writer], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+                     try:
+-                        for _ in range(200):
++                        for _ in range(800):
+                             if (stage / 'ready').exists() or proc.poll() is not None:
+                                 break
+                             time.sleep(.01)
+                         self.assertTrue((stage / 'ready').exists())
+                         self.assertEqual(len(list((stage / 'transaction').glob('.mask.*'))), 1)
+-                        blocked = subprocess.run(['bash', '-c', code + '\nvibepollo_package_begin\n'], env=env, capture_output=True, text=True, timeout=5)
++                        blocked = subprocess.run(['bash', '-c', code + '\nvibepollo_package_begin\n'], env=env, capture_output=True, text=True, timeout=20)
+                         self.assertNotEqual(blocked.returncode, 0)
+                     finally:
+                         if proc.poll() is None:
+                             os.killpg(proc.pid, signal.SIGKILL)
+-                        proc.communicate(timeout=5)
++                        proc.communicate(timeout=20)
+                     retry = code + '\nvibepollo_package_begin && vibepollo_package_mask vibepollo.service && vibepollo_package_restore_barriers && vibepollo_package_forget\n'
+-                    result = subprocess.run(['bash', '-c', retry], env=env, capture_output=True, text=True, timeout=5)
++                    result = subprocess.run(['bash', '-c', retry], env=env, capture_output=True, text=True, timeout=20)
+                     self.assertEqual(result.returncode, 0, result.stderr)
+                     self.assertFalse((stage / 'systemd/vibepollo.service').is_symlink())
+                     self.assertFalse((stage / 'transaction').exists())
+@@ -452,7 +452,7 @@ vibepollo_package_write_record phase late
+ """
+                     env = dict(os.environ, stage=str(stage))
+                     proc = subprocess.Popen(["bash", "-c", writer], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+-                    for _ in range(200):
++                    for _ in range(800):
+                         if (stage / "ready").exists() or proc.poll() is not None:
+                             break
+                         time.sleep(.01)
+@@ -465,14 +465,14 @@ vibepollo_package_write_record phase late
+                         self.assertEqual(temporary[0].read_bytes(), b"" if point == "empty" else b"late\n")
+                         # A live publisher (including its inherited fd 8) owns
+                         # the transaction; another invocation cannot clear it.
+-                        blocked = subprocess.run(["bash", "-c", code + "\nvibepollo_package_begin\n"], env=env, capture_output=True, text=True, timeout=5)
++                        blocked = subprocess.run(["bash", "-c", code + "\nvibepollo_package_begin\n"], env=env, capture_output=True, text=True, timeout=20)
+                         self.assertNotEqual(blocked.returncode, 0)
+                         self.assertTrue(temporary[0].exists())
+                     finally:
+                         if proc.poll() is None:
+                             os.killpg(proc.pid, signal.SIGKILL)
+-                        proc.communicate(timeout=5)
+-                    result = subprocess.run(["bash", "-c", code + "\nvibepollo_package_begin\n"], env=env, capture_output=True, text=True, timeout=5)
++                        proc.communicate(timeout=20)
++                    result = subprocess.run(["bash", "-c", code + "\nvibepollo_package_begin\n"], env=env, capture_output=True, text=True, timeout=20)
+                     self.assertEqual(result.returncode, 0, result.stderr)
+                     self.assertEqual(list(record_dir.glob(".record.*")), [])
+                     retried = {x.name: x.read_bytes() for x in record_dir.glob("*") if not x.name.startswith(".record.")}
+@@ -620,7 +620,7 @@ vibepollo_package_forget
+                     env=dict(os.environ,stage=tmp,point=point)
+                     proc=subprocess.Popen(["bash","-c",writer],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+                     try:
+-                        for _ in range(200):
++                        for _ in range(800):
+                             if (stage / "ready").exists() or proc.poll() is not None:break
+                             time.sleep(.01)
+                         self.assertTrue((stage / "ready").exists())
+@@ -628,7 +628,7 @@ vibepollo_package_forget
+                         self.assertTrue((stage / "transaction.retired").is_dir())
+                     finally:
+                         if proc.poll() is None:os.killpg(proc.pid,signal.SIGKILL)
+-                        proc.communicate(timeout=5)
++                        proc.communicate(timeout=20)
+                     result=subprocess.run([shutil.which("dash") or "sh","-c",code+"\nvibepollo_package_begin"],env=env,capture_output=True,text=True)
+                     self.assertEqual(result.returncode,0,result.stderr)
+                     self.assertFalse((stage / "transaction.retired").exists())
+-- 
+2.56.0
+

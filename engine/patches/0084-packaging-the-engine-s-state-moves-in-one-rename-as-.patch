@@ -1,0 +1,518 @@
+From daff13b4165c074674bb026eac2adec34e0a1731 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 18:13:37 +0000
+Subject: [PATCH] packaging: the engine's state moves in one rename, as on
+ Linux
+
+Design change (coordinator, after the Linux half's review): no copy, compare
+and commit. move-engine-state.ps1 renames <old>\config to <new>\config with
+[System.IO.Directory]::Move (MoveFile: same volume, never a copy), after
+InstallFiles, once the earlier product is removed and before the service
+starts. If the rename fails (a file in use, another drive) the install fails
+with the reason and Windows Installer rolls the upgrade back; the rollback
+renames the folder back, keyed by the transaction's own record (id first).
+A new config with a certificate wins and the old is left alone; a new one
+without is set aside and restored by a rollback; neither: nothing moves.
+engine.conf is written beside sunshine.conf (paths under the old folder
+pointed at the new one), so a rollback only deletes it. The protected list
+of config\ and credentials\ is applied again after the rename: a rename
+keeps the folder's own list, which r24 left inheriting. The emptied old
+engine folder goes (recreated by a rollback). apps.json isn't rewritten: a
+cover path under the old folder just shows no picture.
+
+Gone with the copy: the hash compare, config-moved-old, its 14-day removal in
+main.cpp, .pyrovision-moved-from, and "Remove settings"' RemoveMovedState
+step and its custom actions. The way back to r24 is renaming the folder back
+(in the script's header and the docs).
+
+Policy test follows (one rename, recorded around it, protected after it,
+renamed back by the rollback, nothing kept aside).
+---
+ packaging/windows/wix/custom_actions.wxs      |   2 -
+ .../windows/wix/patch_custom_actions.wxs      |   2 -
+ src/main.cpp                                  |  36 ---
+ .../misc/migration/move-engine-state.ps1      | 230 +++++++-----------
+ .../windows/misc/migration/pyrovision-app.ps1 |  20 +-
+ tests/unit/test_windows_installer_policy.py   |  16 +-
+ 6 files changed, 101 insertions(+), 205 deletions(-)
+
+diff --git a/packaging/windows/wix/custom_actions.wxs b/packaging/windows/wix/custom_actions.wxs
+index da96894..0222a59 100644
+--- a/packaging/windows/wix/custom_actions.wxs
++++ b/packaging/windows/wix/custom_actions.wxs
+@@ -187,8 +187,6 @@
+     <!-- As the user (Impersonate="yes"): their own files, never SYSTEM following a link they
+          made. The script also refuses when that user isn't the one signed in at the console. -->
+     <CustomAction Id="PvAppRemoveUserData" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="ignore" Impersonate="yes" />
+-    <CustomAction Id="PvAppRemoveMovedState" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="ignore" Impersonate="no" />
+-    <CustomAction Id="SetPvAppRemoveMovedState" Property="PvAppRemoveMovedState" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\pyrovision-app.ps1&quot; -Action RemoveMovedState -InstallRoot &quot;[INSTALL_ROOT].&quot;'/>
+     <CustomAction Id="SetPvAppInstall" Property="PvAppInstall" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\pyrovision-app.ps1&quot; -Action Install -InstallRoot &quot;[INSTALL_ROOT].&quot;'/>
+     <CustomAction Id="SetPvAppUninstall" Property="PvAppUninstall" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\pyrovision-app.ps1&quot; -Action Uninstall -InstallRoot &quot;[INSTALL_ROOT].&quot;'/>
+     <CustomAction Id="SetPvAppRemoveUserData" Property="PvAppRemoveUserData" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\pyrovision-app.ps1&quot; -Action RemoveUserData -InstallRoot &quot;[INSTALL_ROOT].&quot;'/>
+diff --git a/packaging/windows/wix/patch_custom_actions.wxs b/packaging/windows/wix/patch_custom_actions.wxs
+index 1b5d1cf..cb891f4 100644
+--- a/packaging/windows/wix/patch_custom_actions.wxs
++++ b/packaging/windows/wix/patch_custom_actions.wxs
+@@ -227,8 +227,6 @@
+       <Custom Action="PvAppUninstall" After="SetPvAppUninstall">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+       <Custom Action="SetPvAppRemoveUserData" After="PvAppUninstall">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND FACTORYRESET = "1"</Custom>
+       <Custom Action="PvAppRemoveUserData" After="SetPvAppRemoveUserData">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND FACTORYRESET = "1"</Custom>
+-      <Custom Action="SetPvAppRemoveMovedState" After="PvAppRemoveUserData">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND FACTORYRESET = "1"</Custom>
+-      <Custom Action="PvAppRemoveMovedState" After="SetPvAppRemoveMovedState">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND FACTORYRESET = "1"</Custom>
+       <!-- After MSI has removed its tracked files, remove the install root only if it is empty. -->
+       <Custom Action="SetCleanupEmptyInstallRoot" After="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+       <Custom Action="CleanupEmptyInstallRoot" After="SetCleanupEmptyInstallRoot">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+diff --git a/src/main.cpp b/src/main.cpp
+index 163d512..10527ef 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -375,42 +375,6 @@ int main(int argc, char *argv[]) {
+     state_move_note = state.detail;
+   }
+ #endif
+-#ifdef _WIN32
+-  // Pyrovision: the engine's folder before 0.2.0, which the installer's move kept as
+-  // config-moved-old (move-engine-state.ps1), goes at the first start 14 or more days after
+-  // the move, and only while its certificate is the one in use, as on Linux. Never through a
+-  // link or junction.
+-  {
+-    std::error_code ec;
+-    const auto config_dir = platf::appdata();
+-    const auto marker = config_dir / ".pyrovision-moved-from";
+-    std::ifstream marker_file {marker};
+-    std::string from;
+-    if (marker_file && std::getline(marker_file, from)) {
+-      while (!from.empty() && (from.back() == '\r' || from.back() == ' ')) {
+-        from.pop_back();
+-      }
+-      if (from.size() >= 3 && static_cast<unsigned char>(from[0]) == 0xEF) {
+-        from.erase(0, 3);  // a UTF-8 byte order mark
+-      }
+-      const auto aside = std::filesystem::path {from} / "config-moved-old";
+-      const auto read_all = [](const std::filesystem::path &p) {
+-        std::ifstream in {p, std::ios::binary};
+-        return std::string {std::istreambuf_iterator<char> {in}, std::istreambuf_iterator<char> {}};
+-      };
+-      const auto moved_at = std::filesystem::last_write_time(marker, ec);
+-      const bool old_enough = !ec && std::filesystem::file_time_type::clock::now() - moved_at >= std::chrono::hours {14 * 24};
+-      const auto status = std::filesystem::symlink_status(aside, ec);
+-      const auto cert = read_all(config_dir / "credentials" / "cacert.pem");
+-      if (old_enough && !ec && status.type() == std::filesystem::file_type::directory &&
+-          (GetFileAttributesW(aside.wstring().c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+-          !cert.empty() && read_all(aside / "credentials" / "cacert.pem") == cert) {
+-        std::filesystem::remove_all(aside, ec);
+-        std::filesystem::remove(std::filesystem::path {from}, ec);  // only when empty
+-      }
+-    }
+-  }
+-#endif
+ 
+   // parse config file
+   if (const auto parsed = config::parse(argc, argv)) {
+diff --git a/src_assets/windows/misc/migration/move-engine-state.ps1 b/src_assets/windows/misc/migration/move-engine-state.ps1
+index d1cf366..7b615a2 100644
+--- a/src_assets/windows/misc/migration/move-engine-state.ps1
++++ b/src_assets/windows/misc/migration/move-engine-state.ps1
+@@ -1,36 +1,39 @@
+ <#
+ Pyrovision: moves the engine's state to the one install's folder without ever making a new
+-identity (the Windows side of the Linux state move, engine patch 0061, with the same rules).
++identity.
+ 
+ The engine keeps its state in <its folder>\config: the GameStream certificate and uniqueid every
+ paired device trusts (credentials\, sunshine_state.json, vibeshine_state.json), the pairings and
+ the settings. Before 0.2.0 that was C:\Program Files\Pyrovision\Engine\config (or a custom
+ folder); since 0.2.0 the engine is pyrovision-engine.exe in C:\Program Files\Pyrovision and reads
+ config\engine.conf. A start on an empty folder makes a new identity and every device has to pair
+-again, so:
++again, so the folder moves whole, in one rename, as the Linux move does since its review:
+ 
+-- The MSI runs this as SYSTEM after InstallFiles and before the service starts (deferred,
+-  Return="check"): any error fails the install, Windows Installer rolls the whole upgrade back
+-  and the earlier version comes back with its folder untouched. What this run did is written,
+-  step by step, to <new>\config.move-transaction (outside config\): -Action Rollback undoes
+-  exactly that and nothing else, and -Action Commit (the transaction's commit action) deletes
+-  it. So a later failed upgrade, with no move of its own, never touches the live folder.
+-- Nothing about the old folder changes until the new one is complete: copy to config.moving,
+-  compare every file (SHA-256), rename sunshine.conf to engine.conf and point paths under the
+-  old folder at the new one, in the copy only; rename config.moving to config; only then rename
+-  the old folder to config-moved-old (the way back, kept until a full uninstall with "Remove
+-  settings and pairings").
+-- Which folder holds the identity: a new config with a certificate wins and the old one is
+-  left alone (logged, never merged). A new config without one is set aside as
+-  config.no-certificate.<time> and the old one moves in.
+-- Same folder (a custom install folder kept): only sunshine.conf is copied to engine.conf; the
+-  old file stays, unused.
+-- The copy gets the protected access list of config\ (Protect-ConfigFolder) before anything is
+-  copied in, and credentials\ is closed to SYSTEM and Administrators, as the engine does.
++- The MSI runs this as SYSTEM after InstallFiles, once the earlier product is removed
++  (RemoveExistingProducts runs right after InstallInitialize), and before the service starts
++  (deferred, Return="check"). The move is one rename of <old>\config to <new>\config
++  ([System.IO.Directory]::Move: MoveFile, same volume only, never a copy). If it fails (a file
++  in use, another volume), the install fails with the reason and Windows Installer rolls the
++  whole upgrade back: the earlier version comes back with its folder where it was.
++- What this run did is written to <new>\config.move-transaction (outside config\), its first line
++  this transaction's id (ProductCode.Date.Time). -Action Rollback undoes exactly that, renaming
++  the folder back, and only for a record of its own transaction; -Action Commit (the commit
++  action) deletes it. A record of another transaction is never replayed.
++- Which folder holds the identity: a new config with a certificate wins and the old one is left
++  alone (logged, never merged). A new one without a certificate is set aside as
++  config.no-certificate.<time> and the old one moves in. Neither: nothing moves (a fresh start).
++- The config file: engine.conf is written next to sunshine.conf (a copy with paths under the old
++  folder pointed at the new one); sunshine.conf stays, unused, so a rollback has nothing to undo
++  in it but deleting engine.conf. Same folder (r24 in a custom folder kept) or no earlier
++  engine: only that copy.
++- A rename keeps the folder's own list, which an earlier version left inheriting from its
++  parent: the protected list of config\ and credentials\ is applied again after the move.
++
++The way back to r24: stop the service, uninstall 0.2.0 keeping settings, rename
++C:\Program Files\Pyrovision\config to C:\Program Files\Pyrovision\Engine\config, install r24.
+ 
+ Usage (the MSI passes the folders; the old one comes from the earlier install's Apps entry):
+-  move-engine-state.ps1 -Action Move -OldRoot <folder> -NewRoot <folder>
+-  move-engine-state.ps1 -Action Rollback -OldRoot <folder> -NewRoot <folder>
++  move-engine-state.ps1 -Action Move|Rollback|Commit -OldRoot <folder> -NewRoot <folder> -Transaction <id>
+ #>
+ param(
+     [ValidateSet('Move', 'Rollback', 'Commit')]
+@@ -39,8 +42,6 @@ param(
+     [string]$OldRoot = '',
+     [Parameter(Mandatory = $true)]
+     [string]$NewRoot,
+-    # This transaction's id (the MSI: ProductCode.Date.Time): a record of another transaction
+-    # (one whose commit didn't run) is never replayed
+     [string]$Transaction = ''
+ )
+ 
+@@ -65,56 +66,49 @@ function Test-HasIdentity([string]$ConfigDir) {
+     return $false
+ }
+ 
+-# The protected access list of config\ (consolidation plan section 5): explicit and not inherited,
+-# so a custom install folder that grants its users Modify can't open the engine's settings to
+-# them. SYSTEM and Administrators: full control; Users: read (the app reads the engine's log and
+-# its key file, which the engine itself limits further). SIDs, so it works in every language.
++# The protected access list of config\ (consolidation plan section 5): explicit and not inherited.
++# SYSTEM and Administrators: full control; Users: read (the app reads the engine's log and its key
++# file, which the engine itself limits further). credentials\: SYSTEM and Administrators only.
++# SIDs, so it works in every language.
+ function Protect-ConfigFolder([string]$ConfigDir) {
+-    $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+-    & $icacls $ConfigDir '/inheritance:r' '/grant:r' '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-32-545:(OI)(CI)(RX)' | Out-Null
++    $icacls = Join-Path ([Environment]::SystemDirectory) 'icacls.exe'
++    & $icacls $ConfigDir '/inheritance:r' '/grant:r' '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-32-545:(OI)(CI)(RX)' '/Q' | Out-Null
+     if ($LASTEXITCODE -ne 0) { throw "icacls couldn't protect $ConfigDir (exit code $LASTEXITCODE)" }
+     $credentials = Join-Path $ConfigDir 'credentials'
+     if (Test-Path -LiteralPath $credentials -PathType Container) {
+-        & $icacls $credentials '/inheritance:r' '/grant:r' '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' | Out-Null
++        & $icacls $credentials '/inheritance:r' '/grant:r' '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' '/Q' | Out-Null
+         if ($LASTEXITCODE -ne 0) { throw "icacls couldn't close $credentials (exit code $LASTEXITCODE)" }
+     }
+ }
+ 
+-function Get-FileHashes([string]$Root) {
+-    $map = @{}
+-    foreach ($f in Get-ChildItem -LiteralPath $Root -Recurse -Force -File) {
+-        $rel = $f.FullName.Substring($Root.Length).TrimStart('\')
+-        $map[$rel.ToLowerInvariant()] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+-    }
+-    return $map
+-}
+-
+-# Paths under the old folder follow it, in a text file's raw form and JSON's escaped form.
+-function Update-PathsInFile([string]$Path, [string]$From, [string]$To) {
+-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
++# engine.conf from sunshine.conf, paths under the old folder pointed at the new one (raw and
++# JSON-escaped), the old default log name following the config's. sunshine.conf is left as it was.
++function Write-EngineConf([string]$ConfigDir, [string]$From, [string]$To) {
++    $oldConf = Join-Path $ConfigDir 'sunshine.conf'
++    $newConf = Join-Path $ConfigDir 'engine.conf'
++    if (-not (Test-Path -LiteralPath $oldConf -PathType Leaf) -or (Test-Path -LiteralPath $newConf)) { return $false }
+     $utf8 = New-Object System.Text.UTF8Encoding($false)
+-    $text = [System.IO.File]::ReadAllText($Path, $utf8)
+-    $updated = $text
+-    foreach ($pair in @(@($From, $To), @($From.Replace('\', '\\'), $To.Replace('\', '\\')))) {
+-        $updated = [System.Text.RegularExpressions.Regex]::Replace(
+-            $updated,
+-            [System.Text.RegularExpressions.Regex]::Escape($pair[0]) + '(?=[\\"/\r\n]|$)',
+-            $pair[1].Replace('$', '$$'),
+-            [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+-    }
+-    if (-not [string]::Equals($updated, $text, [System.StringComparison]::Ordinal)) {
+-        [System.IO.File]::WriteAllText($Path, $updated, $utf8)
+-        Write-Step "paths under $From now under $To in $Path"
++    $text = [System.IO.File]::ReadAllText($oldConf, $utf8)
++    if ($From -and $To -and $From -ine $To) {
++        foreach ($pair in @(@($From, $To), @($From.Replace('\', '\\'), $To.Replace('\', '\\')))) {
++            $text = [System.Text.RegularExpressions.Regex]::Replace(
++                $text,
++                [System.Text.RegularExpressions.Regex]::Escape($pair[0]) + '(?=[\\"/\r\n]|$)',
++                $pair[1].Replace('$', '$$'),
++                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
++        }
+     }
++    $text = [System.Text.RegularExpressions.Regex]::Replace($text,
++        '(?im)^(\s*log_path\s*=\s*)' + [System.Text.RegularExpressions.Regex]::Escape((Join-Path $ConfigDir 'sunshine.log')) + '\s*$',
++        '${1}' + (Join-Path $ConfigDir 'engine.log').Replace('$', '$$'))
++    [System.IO.File]::WriteAllText($newConf, $text, $utf8)
++    return $true
+ }
+ 
+ $new = Get-FullFolder $NewRoot
+ $old = Get-FullFolder $OldRoot
+ if (-not $new) { throw "no install folder" }
+ $newConfig = Join-Path $new 'config'
+-$moving = Join-Path $new 'config.moving'
+-$marker = Join-Path $newConfig '.pyrovision-moved-from'
+-
+ $transaction = Join-Path $new 'config.move-transaction'
+ 
+ function Add-Step([string]$Line) {
+@@ -139,121 +133,79 @@ if ($Action -eq 'Rollback') {
+         $k, $v = $line -split '=', 2
+         if ($k) { $steps[$k.Trim()] = $v }
+     }
+-    if (Test-Path -LiteralPath $moving) { Remove-Item -LiteralPath $moving -Recurse -Force }
+-    if ($steps['oldrenamed'] -and $steps['from']) {
+-        $aside = Join-Path $steps['from'] 'config-moved-old'
+-        if ((Test-Path -LiteralPath $aside) -and -not (Test-Path -LiteralPath (Join-Path $steps['from'] 'config'))) {
+-            Rename-Item -LiteralPath $aside -NewName 'config'
+-            Write-Step "$($steps['from'])\config is back"
+-        }
++    if ($steps['confcopy'] -and (Test-Path -LiteralPath (Join-Path $newConfig 'engine.conf'))) {
++        Remove-Item -LiteralPath (Join-Path $newConfig 'engine.conf') -Force
+     }
+-    if ($steps['created'] -and (Test-Path -LiteralPath $newConfig)) {
+-        Remove-Item -LiteralPath $newConfig -Recurse -Force
+-        Write-Step "removed the copy in $newConfig"
++    if ($steps['moved'] -and $steps['from']) {
++        $back = Join-Path $steps['from'] 'config'
++        if ((Test-Path -LiteralPath $newConfig) -and -not (Test-Path -LiteralPath $back)) {
++            New-Item -ItemType Directory -Force -Path $steps['from'] | Out-Null
++            [System.IO.Directory]::Move($newConfig, $back)
++            Write-Step "$back is back"
++        }
+     }
+     if ($steps['setaside'] -and -not (Test-Path -LiteralPath $newConfig)) {
+         Rename-Item -LiteralPath (Join-Path $new $steps['setaside']) -NewName 'config'
+         Write-Step "$newConfig is back"
+     }
+-    if ($steps['confcopy'] -and (Test-Path -LiteralPath (Join-Path $newConfig 'engine.conf'))) {
+-        Remove-Item -LiteralPath (Join-Path $newConfig 'engine.conf') -Force
+-    }
+     Remove-Item -LiteralPath $transaction -Force
+     exit 0
+ }
+ 
+-# A record left by an earlier transaction (its commit didn't run) is stale: this one starts its own
++# Move. A record left by an earlier transaction (its commit didn't run) is stale: this one starts its own
+ Remove-Item -LiteralPath $transaction -Force -ErrorAction SilentlyContinue
+ if (-not $Transaction) { throw 'no transaction id' }
+ Add-Step "txn=$Transaction"
+ 
+-# Same folder, or no earlier engine: the config file's new name only
+-if (-not $old -or [string]::Equals($old, $new, [System.StringComparison]::OrdinalIgnoreCase) -or
+-    -not (Test-Path -LiteralPath (Join-Path $old 'config') -PathType Container)) {
++$oldConfig = if ($old) { Join-Path $old 'config' } else { '' }
++$sameFolder = $old -and [string]::Equals($old, $new, [System.StringComparison]::OrdinalIgnoreCase)
++if (-not $old -or $sameFolder -or -not (Test-Path -LiteralPath $oldConfig -PathType Container)) {
++    # Same folder, or no earlier engine: the config file's new name only
+     if (Test-Path -LiteralPath $newConfig -PathType Container) {
+-        $oldConf = Join-Path $newConfig 'sunshine.conf'
+-        $newConf = Join-Path $newConfig 'engine.conf'
+-        if ((Test-Path -LiteralPath $oldConf -PathType Leaf) -and -not (Test-Path -LiteralPath $newConf)) {
++        if (Write-EngineConf $newConfig '' '') {
+             Add-Step 'confcopy=1'
+-            Copy-Item -LiteralPath $oldConf -Destination $newConf
+-            if ((Get-FileHash -LiteralPath $oldConf).Hash -ne (Get-FileHash -LiteralPath $newConf).Hash) {
+-                Remove-Item -LiteralPath $newConf -Force
+-                throw "the copy of $oldConf differs"
+-            }
+-            Write-Step "copied $oldConf to engine.conf"
++            Write-Step "wrote engine.conf from sunshine.conf in $newConfig"
+         }
+         Protect-ConfigFolder $newConfig
+     }
+     exit 0
+ }
+ 
+-$oldConfig = Join-Path $old 'config'
+ if (Test-Path -LiteralPath $newConfig -PathType Container) {
+     if (Test-HasIdentity $newConfig) {
+         Write-Step "$newConfig already holds an identity: it stays in use, and $oldConfig is left as it is"
+         Protect-ConfigFolder $newConfig
+         exit 0
+     }
+-    if (Test-HasIdentity $oldConfig) {
+-        $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+-        Add-Step "setaside=config.no-certificate.$stamp"
+-        Rename-Item -LiteralPath $newConfig -NewName "config.no-certificate.$stamp"
+-        Write-Step "set $newConfig aside (no certificate) as config.no-certificate.$stamp"
+-    } else {
++    if (-not (Test-HasIdentity $oldConfig)) {
+         Write-Step "neither folder holds an identity: $newConfig stays"
+         Protect-ConfigFolder $newConfig
+         exit 0
+     }
++    $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
++    Add-Step "setaside=config.no-certificate.$stamp"
++    Rename-Item -LiteralPath $newConfig -NewName "config.no-certificate.$stamp"
++    Write-Step "set $newConfig aside (no certificate) as config.no-certificate.$stamp"
+ }
+ 
+-# Copy, compare, rewrite the copy, then put it in place
+-if (Test-Path -LiteralPath $moving) { Remove-Item -LiteralPath $moving -Recurse -Force }
+-New-Item -ItemType Directory -Path $moving | Out-Null
+-Protect-ConfigFolder $moving
+-# Every entry, hidden ones too, by literal path (no wildcard reading of the names)
+-Get-ChildItem -LiteralPath $oldConfig -Force | Copy-Item -Destination $moving -Recurse -Force
+-Protect-ConfigFolder $moving
+-$want = Get-FileHashes $oldConfig
+-$have = Get-FileHashes $moving
+-foreach ($k in $want.Keys) {
+-    if ($have[$k] -ne $want[$k]) { throw "the copy of $k differs or is missing" }
+-}
+-if ($have.Count -ne $want.Count) { throw "the copy has $($have.Count) files, the old folder $($want.Count)" }
+-Write-Step "copied $($want.Count) files from $oldConfig, every one the same"
+-
+-$oldConf = Join-Path $moving 'sunshine.conf'
+-$newConf = Join-Path $moving 'engine.conf'
+-if ((Test-Path -LiteralPath $oldConf -PathType Leaf) -and -not (Test-Path -LiteralPath $newConf)) {
+-    Rename-Item -LiteralPath $oldConf -NewName 'engine.conf'
+-}
+-Update-PathsInFile $newConf $old $new
+-Update-PathsInFile (Join-Path $moving 'apps.json') $old $new
+-# A log path the product wrote: the old default log name follows the config's
+-$utf8 = New-Object System.Text.UTF8Encoding($false)
+-if (Test-Path -LiteralPath $newConf -PathType Leaf) {
+-    $text = [System.IO.File]::ReadAllText($newConf, $utf8)
+-    $updated = [System.Text.RegularExpressions.Regex]::Replace($text,
+-        '(?im)^(\s*log_path\s*=\s*)' + [System.Text.RegularExpressions.Regex]::Escape((Join-Path $new 'config\sunshine.log')) + '\s*$',
+-        '${1}' + (Join-Path $new 'config\engine.log').Replace('$', '$$'))
+-    if (-not [string]::Equals($updated, $text, [System.StringComparison]::Ordinal)) {
+-        [System.IO.File]::WriteAllText($newConf, $updated, $utf8)
+-    }
+-}
+-
+-# For the 14-day removal (the engine) and "Remove settings and pairings" only; never read by a
+-# rollback
+-Set-Content -LiteralPath (Join-Path $moving '.pyrovision-moved-from') -Value $old -Encoding UTF8
++# The move: one rename, never a copy
+ Add-Step "from=$old"
+-Add-Step 'created=1'
+-Rename-Item -LiteralPath $moving -NewName 'config'
+-Write-Step "$newConfig is in place"
+-Add-Step 'oldrenamed=1'
+-Rename-Item -LiteralPath $oldConfig -NewName 'config-moved-old'
+-# The way back keeps the engine's key closed (SYSTEM and Administrators), whatever happened to it
+-$oldCredentials = Join-Path $old 'config-moved-old\credentials'
+-if (Test-Path -LiteralPath $oldCredentials -PathType Container) {
+-    & (Join-Path ([Environment]::SystemDirectory) 'icacls.exe') $oldCredentials '/inheritance:r' '/grant:r' '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' '/T' '/Q' | Out-Null
+-    if ($LASTEXITCODE -ne 0) { throw "icacls couldn't close $oldCredentials (exit code $LASTEXITCODE)" }
++try {
++    [System.IO.Directory]::Move($oldConfig, $newConfig)
++} catch {
++    throw ("Pyrovision couldn't move its settings and pairings from $oldConfig to $newConfig, so nothing " +
++        "was changed: $($_.Exception.Message) Close any program using that folder and run the setup again. " +
++        "(Both folders must be on the same drive.)")
++}
++Add-Step 'moved=1'
++Write-Step "moved $oldConfig to $newConfig"
++# The earlier engine's folder, now empty (its product is removed), goes; only when empty
++if (-not (Get-ChildItem -LiteralPath $old -Force -ErrorAction SilentlyContinue)) {
++    Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
++}
++Protect-ConfigFolder $newConfig
++if (Write-EngineConf $newConfig $old $new) {
++    Add-Step 'confcopy=1'
++    Write-Step 'wrote engine.conf from sunshine.conf'
+ }
+-Write-Step "the old folder waits as $(Join-Path $old 'config-moved-old')"
+ exit 0
+diff --git a/src_assets/windows/misc/migration/pyrovision-app.ps1 b/src_assets/windows/misc/migration/pyrovision-app.ps1
+index 5946cc8..4b5bd47 100644
+--- a/src_assets/windows/misc/migration/pyrovision-app.ps1
++++ b/src_assets/windows/misc/migration/pyrovision-app.ps1
+@@ -17,12 +17,9 @@ Pyrovision: the app's part of the one install (what the separate Host's NSIS hoo
+                      signed in at the console, so an administrator who typed a password into the
+                      prompt never has their own data removed instead. Links and junctions are
+                      never followed, at any level.
+-  -Action RemoveMovedState
+-                     FACTORYRESET=1, as SYSTEM: the engine's pre-0.2.0 folder that the move kept
+-                     (config-moved-old), never through a link or junction.
+ #>
+ param(
+-    [ValidateSet('Install', 'Uninstall', 'RemoveUserData', 'RemoveMovedState')]
++    [ValidateSet('Install', 'Uninstall', 'RemoveUserData')]
+     [string]$Action = 'Install',
+     [Parameter(Mandatory = $true)]
+     [string]$InstallRoot
+@@ -179,21 +176,6 @@ function Test-NoLinkAbove([string]$Path) {
+     return $true
+ }
+ 
+-if ($Action -eq 'RemoveMovedState') {
+-    $movedFrom = Join-Path (Join-Path $env:ProgramFiles 'Pyrovision') 'Engine'
+-    $marker = Join-Path $root 'config\.pyrovision-moved-from'
+-    if (Test-Path -LiteralPath $marker -PathType Leaf) {
+-        $movedFrom = (Get-Content -LiteralPath $marker -TotalCount 1).Trim()
+-    }
+-    $aside = Join-Path $movedFrom 'config-moved-old'
+-    if ((Test-Path -LiteralPath $aside -PathType Container) -and (Test-NoLinkAbove $aside)) {
+-        Remove-WithoutLinks $movedFrom $aside
+-        Remove-Item -LiteralPath $movedFrom -Force -ErrorAction SilentlyContinue  # only when empty
+-        Write-Step "removed $aside"
+-    }
+-    exit 0
+-}
+-
+ # RemoveUserData, as the user: their own app files (store.rs, host_apps.rs, hostlog.rs,
+ # session_log.rs, vdisplay.rs, host_vdisplay.rs, host_update_check.rs, report.rs, crash.rs) and
+ # the WebView's folders (Tauri: the identifier). Folders go only when nothing else is left.
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index ae26ab7..3e757c7 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -710,9 +710,13 @@ def one_install():
+           and "/inheritance:e" not in migrations.split("Repair-ConfigAclInheritance")[1].split("$configFiles")[0],
+           "config\\ gets a protected access list, not the parent's")
+     move = read("src_assets", "windows", "misc", "migration", "move-engine-state.ps1")
+-    check("Get-FileHashes $oldConfig" in move and "Rename-Item -LiteralPath $moving -NewName 'config'" in move
+-          and move.index("Rename-Item -LiteralPath $moving -NewName 'config'") < move.index("Rename-Item -LiteralPath $oldConfig -NewName 'config-moved-old'"),
+-          "the move compares every file, and the old folder changes only after the new one is in place")
++    body = move.split("# The move: one rename, never a copy")[1] if "# The move: one rename, never a copy" in move else ""
++    check("[System.IO.Directory]::Move($oldConfig, $newConfig)" in body and "Copy-Item" not in move
++          and "Get-FileHash" not in move and "config-moved-old" not in move,
++          "the move is one rename of the folder, never a copy")
++    check(body.index("Add-Step \"from=$old\"") < body.index("[System.IO.Directory]::Move") < body.index("Add-Step 'moved=1'")
++          < body.index("Protect-ConfigFolder $newConfig"), "recorded around the rename, protected again after it")
++    check("[System.IO.Directory]::Move($newConfig, $back)" in move, "the rollback renames it back")
+     storage = read("src", "state_storage.cpp")
+     check("PROTECTED_DACL_SECURITY_INFORMATION" in storage and "protect_engine_config_directory(dir)" in storage,
+           "the engine keeps its config folder's protected access list at each start")
+@@ -731,8 +735,6 @@ def one_install_review():
+           and "if ($Action -eq 'Commit')" in move, "the rollback acts only on this transaction's own record")
+     check(re.search(r'Id="PvMoveEngineStateCommit" [^>]*Execute="commit"', custom) is not None
+           and 'Action="PvMoveEngineStateCommit"' in patch, "a commit action clears the move's record")
+-    check("Copy-Item -Path (Join-Path $oldConfig" not in move and "Get-ChildItem -LiteralPath $oldConfig -Force | Copy-Item" in move,
+-          "the copy takes names literally, hidden files too")
+     reset = custom.split('Id="SetResetAcls"')[1].split("/>")[0]
+     check(re.search(r'Id="ResetAcls" [^>]*Return="check"', custom) is not None and "/inheritance:r" in reset
+           and "/reset" not in reset and "/T" not in reset and 'Action="SetResetAcls" After="CreateFolders"' in patch,
+@@ -743,11 +745,11 @@ def one_install_review():
+           "only in Program Files\\Pyrovision, in both sequences")
+     check('-Transaction &quot;[PvMoveTxn]&quot;' in custom and custom.count('-Transaction &quot;[PvMoveTxn]&quot;') == 3
+           and "Test-OwnRecord" in move, "the move's record is this transaction's alone")
+-    check("config-moved-old\\credentials" in move, "the way back keeps the key closed")
++    check(".pyrovision-moved-from" not in move and "config-moved-old" not in read("src", "main.cpp"), "nothing is kept aside, so nothing to clean up later")
+     check('selectedPath = NormalizeInstallPath(InstallerRunner.DefaultInstallDirectory);' in cs and "PreserveCliInstallDirectory" not in cs
+           and "INSTALL_ROOT isn't accepted" in cs, "the setup has no folder choice and passes none on")
+     check(re.search(r'Id="PvAppRemoveUserData" [^>]*Impersonate="yes"', custom) is not None, "the user's data is removed as the user")
+-    check("function Remove-WithoutLinks" in app and "HKEY_USERS" not in app.split("RemoveUserData, as the user")[1],
++    check("function Remove-WithoutLinks" in app and "HKEY_USERS" not in app.split("RemoveUserData, as the user")[1] and "RemoveMovedState" not in app,
+           "no link is followed, and no other account's folders are read")
+     check("GetFolderPath('ProgramFiles')" in app, "the 0.1.x uninstaller runs only from Program Files")
+     check('Property="PVNEWERINSTALLED"' in template and 'PVALLOWDOWNGRADE = "1"' in template, "a downgrade must be asked for")
+-- 
+2.56.0
+

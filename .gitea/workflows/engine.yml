@@ -1,0 +1,1116 @@
+# Pyrovision Arch packages: build the split package pyrovision (engine/packaging/arch):
+# pyrovision: the engine (pinned Vibepollo commit + engine/patches, with CUDA for the
+# distribution GPU list, its unit tests) and the app (native). Checks
+# both against their size budgets, licence files and the root auto-installer's rules
+# (with its tamper tests), uploads the packages and the engine binary. Release builds
+# (tags) are .gitea/workflows/release.yml.
+#
+# Jobs (docs/ci.md, "Job graph"): in parallel,
+# build (the engine and its unit tests, with makepkg _ci_part=engine and _run_unit_tests=build)
+# and host (the Host's release binary, _ci_part=host). The engine's build tree goes up as an
+# artifact and test runs ctest from it. build and test link the image's OpenSSL 4
+# (_openssl=system); the package links OpenSSL 3 (the PKGBUILD's default _openssl=3, Arch's
+# openssl-3 in the image), so it starts on a system that still has OpenSSL 3. So package (after
+# host, beside build) compiles the engine and its unit tests a second time, against OpenSSL 3,
+# puts the engine together with the Host binary (makepkg --repackage), checks the package,
+# uploads it, and then runs the unit tests from its own build tree: OpenSSL 4 (test) and
+# OpenSSL 3 (package), the one the package links. package, gpu and x11-smoke run only when the
+# changes job (scripts/ci/changed-paths.py) finds a file of theirs in the branch, and on every
+# nightly and Run workflow run (docs/ci.md, "What runs when"); the patterns are at the job.
+# done is the one check to require: it fails unless every job above passed or was left out by
+# changes on purpose. gpu (after build)
+# runs the PyroWave GPU test on the GPU runner while the repository variable PV_GPU_LABEL is
+# set; it reports its own status, and done doesn't wait for it. pv-ci and the sweep bot show
+# it as advisory and don't wait for it either (ADVISORY_CHECKS in both). x11-smoke (after build)
+# runs the engine on Xvfb with the container's config on the same runner, under the same rules.
+#
+# Runner label: archlinux; build and package take PV_FAST_LABEL when it is set, gpu runs on
+# PV_GPU_LABEL (see docs/ci.md). The build needs no GPU: CUDA compiles without one.
+# Needs about 15 GB of disk; RAM use scales with BUILD_JOBS (up to about 2.5 GB per job).
+# Runs in the prebuilt image localhost/pyrovision-engine-ci (ci/engine-image), which exists
+# only on the runners' Docker hosts where it was built, with a ccache, cargo and npm cache on
+# the volume pyrovision-engine-ccache (one per runner). The repository variable
+# CCACHE_REMOTE_STORAGE (or the secret of that name, when it carries a password) adds a shared
+# compiler cache (ci/cache, docs/ci.md "Shared compile cache"). Release builds install their
+# packages fresh and use no cache.
+name: engine
+
+on:
+  push:
+    # agent/*: work branches the coordinating agent pushes for a check before merging. Not main:
+    # a commit reaches main by a fast-forward to a branch head CI already passed, and the nightly
+    # below is the net for one that didn't (docs/ci.md, "What runs when")
+    branches: ['agent/**']
+    paths:
+      - 'engine/**'
+      - '!engine/README.md'
+      - 'host/app/**'
+      - '!host/app/README.md'
+      - 'VERSION'
+      - '.gitea/workflows/engine.yml'
+      - 'scripts/ci/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'engine/**'
+      - '!engine/README.md'
+      - 'host/app/**'
+      - '!host/app/README.md'
+      - 'VERSION'
+      - '.gitea/workflows/engine.yml'
+      - 'scripts/ci/**'
+  # The nightly full run of main (schedule runs on the default branch only), every job; the
+  # same time in every workflow
+  schedule:
+    - cron: '17 6 * * *'
+  # "Run workflow" on the Actions page, on any branch: every job, the optional ones too
+  workflow_dispatch:
+
+# A newer push to the same branch cancels this workflow's older queued or running run:
+# only the latest commit's result matters; per event, so a Run workflow on a branch doesn't cancel
+# its push run (their checks have different names: "(push)", "(workflow_dispatch)")
+# The job token reads the code and nothing else (docs/ci.md, "Actions token")
+permissions:
+  contents: read
+
+# A Run workflow run is never cancelled by another (the sweep bot's Run workflow on main after a
+# merge must not cancel the owner's, which may be making the package): a group of its own
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && format('{0}-{1}-workflow_dispatch-{2}', github.workflow, github.ref, github.run_id) || format('{0}-{1}-{2}', github.workflow, github.ref, github.event_name) }}
+  cancel-in-progress: true
+
+env:
+  # CUDA architectures (engine/scripts/build.sh): `dist` is 75;86;89;120 plus PTX, what
+  # releases ship. A list such as '86' builds for one GPU only.
+  CUDA_ARCHITECTURES: dist
+  # Size budgets of the packages (MB = 1,000,000 bytes; the debug package isn't counted)
+  PACKAGE_BUDGET_MB: '35'
+  # Where makepkg builds the engine (the PKGBUILD's $srcdir/pyrovision/engine)
+  ENGINE_SRC: engine/packaging/arch/src/pyrovision/engine
+
+jobs:
+  # Which optional jobs this run needs (docs/ci.md, "What runs when"): package, gpu and x11-smoke
+  # run when the branch (every commit since it left main, not only this push's) changes a file
+  # below, on the nightly and on Run workflow; with no base to compare with, every one runs.
+  # build, test and host don't wait for it. Each list is what that job builds or reads beyond
+  # what build and test already cover:
+  # - package: the Arch package's sources and recipe (engine/packaging/arch, the auto-installer,
+  #   the container files its tests read), the build scripts makepkg runs, the pinned engine,
+  #   the version, the scripts its steps run, engine patches named for packaging, OpenSSL, TLS
+  #   or crypto, and (--touching) every patch, edited anywhere, that patches what package
+  #   alone checks: the TLS code (nvhttp, crypto, httpcommon, confighttp, the pairing, any file
+  #   named for ssl, tls or crypto: package is the only per-change OpenSSL 3 build and test
+  #   run) or the build and install rules (CMakeLists.txt, *.cmake, cmake/: the auto-installer's
+  #   file list), read from the patch's own diff --git, +++ and --- lines, or whose added or
+  #   removed lines use the OpenSSL or asio TLS API anywhere. The Host's licence files and icons the
+  #   package installs. Not engine/NOTICE: every engine patch adds its line there, and the
+  #   licence check only asks that it is there and names Vibepollo. Not other engine patches
+  #   or Host code (the package's size budget): the nightly builds those
+  # - gpu: the PyroWave and Vulkan code it tests (patches named so), the pinned engine and the
+  #   PKGBUILD (its _skip_tests and build options), the build scripts
+  # - x11-smoke: as gpu, plus the encoder and capture code it probes (NVENC, X11, video, the
+  #   encoder probe's "linux" patches are too many to name: the nightly covers them), its
+  #   scripts and the container's engine.conf
+  # Every list has this file: a change to a job's steps runs that job. engine/UPSTREAM and the
+  # PKGBUILD don't count when the branch only bumps their release= and pkgrel= lines (every
+  # engine patch does: the versions check asks for it).
+  changes:
+    runs-on: ${{ vars.PV_LIGHT_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    outputs:
+      package: ${{ steps.paths.outputs.package }}
+      gpu: ${{ steps.paths.outputs.gpu }}
+      x11: ${{ steps.paths.outputs.x11 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # the branch's commits since it left origin/main
+      - name: Files this branch changes
+        id: paths
+        shell: bash
+        run: |
+          python3 scripts/ci/changed-paths.py --base "${{ github.event.pull_request.base.sha || github.event.before }}" \
+            --bump-only 'engine/UPSTREAM=release=[0-9]+$' --bump-only 'engine/packaging/arch/PKGBUILD=pkgrel=[0-9]+$' \
+            --out package \
+              'engine/packaging/arch/**' 'engine/packaging/installer/**' 'engine/packaging/container/**' \
+              'engine/scripts/**' '!engine/scripts/loopback/**' 'engine/UPSTREAM' 'VERSION' \
+              'engine/patches/*-packaging-*' 'engine/patches/*-crypto-*' \
+              'engine/patches/*OpenSSL*' 'engine/patches/*openssl*' 'engine/patches/*TLS*' 'engine/patches/*-tls-*' \
+              'scripts/ci/build-jobs.sh' 'scripts/ci/check-engine-package.py' 'scripts/ci/check-licences.sh' \
+              'scripts/ci/check-package-openssl.py' 'scripts/ci/check-size.sh' 'scripts/ci/engine-ctest.sh' \
+              'scripts/ci/test-engine-container.py' 'scripts/ci/test-installer.py' 'scripts/ci/test-jobs.sh' \
+              'scripts/ci/test-pyrovision-sidecar.py' 'scripts/ci/with-xvfb.sh' \
+              'LICENSE' 'host/app/LICENSE' 'host/app/NOTICE' 'host/app/THIRD-PARTY-NOTICES' \
+              'host/app/src-tauri/icons/**' \
+              '.gitea/workflows/engine.yml' \
+            --touching package 'engine/patches/*.patch' \
+              '(?m)^(?:diff --git a/|\+\+\+ b/|--- a/)(?i:src/(?:nvhttp|crypto|httpcommon|confighttp|pyrovision_pairing)|\S*(?:ssl|tls|crypto)|\S*CMakeLists\.txt|\S*\.cmake\b|cmake/)|^[+-].*(?:SSL_|EVP_|X509|BIO_|PEM_|RAND_|HMAC\(|asio::ssl|ssl::context|<openssl/)' \
+            --out gpu \
+              'engine/patches/*-pyrowave-*' 'engine/patches/*-vulkan-*' 'engine/patches/*Vulkan*' \
+              'engine/packaging/arch/PKGBUILD' 'engine/UPSTREAM' 'engine/scripts/**' '!engine/scripts/loopback/**' \
+              '.gitea/workflows/engine.yml' \
+            --out x11 \
+              'engine/patches/*-pyrowave-*' 'engine/patches/*-vulkan-*' 'engine/patches/*Vulkan*' \
+              'engine/patches/*NVENC*' 'engine/patches/*nvenc*' 'engine/patches/*X11*' 'engine/patches/*x11*' \
+              'engine/patches/*-video-*' \
+              'engine/packaging/arch/PKGBUILD' 'engine/packaging/container/engine.conf' 'engine/UPSTREAM' \
+              'engine/scripts/**' '!engine/scripts/loopback/**' 'scripts/ci/engine-x11-smoke.sh' 'scripts/ci/with-xvfb.sh' 'scripts/ci/free-port.py' \
+              '.gitea/workflows/engine.yml'
+  # The engine and its unit tests against the image's OpenSSL 4 (_openssl=system), with makepkg's
+  # own flags; the tests are built and listed (ctest -N), the test job runs them. Listed only,
+  # they compile without LTO (engine/scripts/tests-without-lto.cmake); the engine keeps it. The
+  # package job compiles the engine again against OpenSSL 3: this binary is not the packaged one
+  build:
+    # PV_FAST_LABEL: the fast runners' label (pv-fast) for the link-heavy jobs (docs/ci.md,
+    # "The fast-runner switch"); unset, archlinux as before
+    runs-on: ${{ vars.PV_FAST_LABEL || 'archlinux' }}
+    container:
+      # The packages below come preinstalled: ci/engine-image/unraid-stack.yaml, same tag
+      image: localhost/pyrovision-engine-ci:2026.11.12
+      # Kept between jobs; the runner allows only this volume (valid_volumes)
+      volumes:
+        - pyrovision-engine-ccache:/ccache
+    timeout-minutes: 120
+    env:
+      # Compiler cache for the C, C++ and CUDA compiles (CMake's launcher variables, read by
+      # engine/scripts/build.sh's configure)
+      CCACHE_DIR: /ccache/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 16G
+      CCACHE_COMPILERCHECK: content
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CMAKE_CUDA_COMPILER_LAUNCHER: ccache
+      # One line per compile: the build step lists the files ccache missed
+      CCACHE_STATSLOG: /tmp/ccache-stats.log
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The image has git, node (JavaScript actions run inside this container) and every
+      # build dependency; this only logs which image built the packages
+      - name: Build image
+        run: cat /etc/pyrovision-engine-ci
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Samples this job's anonymous memory until its last step (scripts/ci/job-memory.sh)
+      - name: Memory sampler
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/job-memory.sh" start || true
+
+      # makepkg refuses to run as root
+      - name: Prepare the build user
+        run: |
+          useradd -m builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          mkdir -p "$CCACHE_DIR"
+          find /ccache/ccache -ignore_readdir_race ! -user builder -exec chown -h builder: {} +
+          # Compile jobs for the memory this job may use, 2.5 GB each (scripts/ci/build-jobs.sh)
+          echo "BUILD_JOBS=$(bash scripts/ci/build-jobs.sh)" >> "$GITHUB_ENV"
+          # LTO link processes per link: the job's CPUs, at most 8 (scripts/ci/test-jobs.sh);
+          # -flto=auto alone would start one per online CPU (32 on the Ubuntu runner)
+          echo "PV_LTO_JOBS=$(bash scripts/ci/test-jobs.sh 8)" >> "$GITHUB_ENV"
+          git config --system --add safe.directory '*'
+          # The PKGBUILD builds the repo it sits in; give makepkg a branch at the checked-out commit
+          git branch -f ci-build HEAD
+          echo "PYROVISION_SOURCE=git+file://$GITHUB_WORKSPACE#branch=ci-build" >> "$GITHUB_ENV"
+
+      - name: Fetch sources and apply patches (makepkg --nobuild)
+        working-directory: engine/packaging/arch
+        run: runuser -u builder -- env PYROVISION_SOURCE="$PYROVISION_SOURCE" _ci_part=engine _openssl=system makepkg --nobuild --noconfirm
+
+      # Boost and nlohmann_json, which cmake downloads, and nasm's tarball (SHA-256 checked).
+      # Not what build-ffmpeg.sh builds (ffmpeg-hw: FFmpeg, and nasm when it builds one): a cached build
+      # can't stand in for one made from the checked-out sources
+      - name: Cache cmake dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            engine/packaging/arch/src/pyrovision/engine/work/build/_deps
+            !engine/packaging/arch/src/pyrovision/engine/work/build/_deps/ffmpeg-hw
+          # v3: FFmpeg built without software encoders (v2 held the prebuilt's archive)
+          key: engine-deps-v3-${{ hashFiles('engine/UPSTREAM') }}
+
+      # build() and check() for the engine only; --noarchive: package() runs in the package job
+      - name: Build the engine and its unit tests (makepkg --noextract)
+        working-directory: engine/packaging/arch
+        env:
+          # Optional shared cache (ccache's HTTP/WebDAV storage) on top of the local one; empty:
+          # off. In this step only (it may carry a password)
+          CCACHE_REMOTE_STORAGE: ${{ secrets.CCACHE_REMOTE_STORAGE || vars.CCACHE_REMOTE_STORAGE }}
+        run: |
+          [[ -z $CCACHE_REMOTE_STORAGE ]] && echo "Shared compiler cache: off" \
+            || echo "Shared compiler cache: on (${CCACHE_REMOTE_STORAGE%%://*}://...)"
+          source /etc/profile  # cuda's PATH
+          chown -R builder: src
+          runuser -u builder -- ccache --zero-stats
+          runuser -u builder -- env PYROVISION_SOURCE="$PYROVISION_SOURCE" \
+            CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS" PV_LTO_JOBS="$PV_LTO_JOBS" _run_unit_tests=build _ci_part=engine _openssl=system \
+            _cuda_architectures="$CUDA_ARCHITECTURES" makepkg --noextract --noarchive --noconfirm
+          # Hits and misses of this build (the first run after an image or compiler change misses)
+          runuser -u builder -- ccache --show-stats
+          echo "Compiles ccache missed:"
+          awk '/^# / {f = substr($0, 3)} $0 == "cache_miss" {print "  " f}' /tmp/ccache-stats.log | sort | sed -n '1,60p'  # sed reads everything: head would SIGPIPE sort under pipefail on a cold cache
+
+      - name: Show the version and the CUDA code in the binary
+        run: |
+          # --version on its own reads no config and writes no log. As the build user: the
+          # engine's startup capability check refuses root with the container's capabilities
+          runuser -u builder -- "$ENGINE_SRC/work/build/vibepollo" --version
+          # The list, then a check that it has the distribution list's code (`dist`,
+          # engine/scripts/build.sh): native code (SASS) for sm_75, sm_86, sm_89 and sm_120, and
+          # compute_120 PTX, which cuobjdump names sm_120.ptx. Its lines read
+          # "ELF file    4: vibepollo.4.sm_120.cubin" and "PTX file    1: vibepollo.1.sm_120.ptx".
+          # Another CUDA_ARCHITECTURES list is printed only. The list decides, not cuobjdump's
+          # exit status (never checked before: the line ended in || true); an empty one fails
+          list=$(/opt/cuda/bin/cuobjdump --list-elf --list-ptx "$ENGINE_SRC/work/build/vibepollo" 2>&1) || true
+          echo "$list"
+          if [[ $CUDA_ARCHITECTURES == dist ]]; then
+            missing=
+            for want in 'ELF sm_75.cubin' 'ELF sm_86.cubin' 'ELF sm_89.cubin' 'ELF sm_120.cubin' 'PTX sm_120.ptx'; do
+              grep -Eq "^${want%% *} file +[0-9]+: .*\.${want#* }\$" <<<"$list" || missing+=" ${want#* } (${want%% *})"
+            done
+            [[ -z $missing ]] || { echo "::error::the engine lacks CUDA code of the dist list:$missing"; exit 1; }
+            echo "CUDA code: sm_75, sm_86, sm_89 and sm_120 SASS, compute_120 PTX (the dist list)"
+          else
+            echo "::notice::CUDA_ARCHITECTURES=$CUDA_ARCHITECTURES, not dist: the CUDA code is not checked"
+          fi
+
+      # The build tree without object files: the test programs and ctest's files for the test
+      # job (the package job compiles its own engine, against OpenSSL 3). In a tar, which keeps
+      # modes and links (the upload action doesn't), at the same path in every job
+      - name: Pack the build tree
+        run: |
+          mkdir -p ci-out
+          start=$SECONDS
+          tar -C "$ENGINE_SRC/work" --exclude='*.o' --exclude='*.o.d' -cf - build \
+            | zstd -T0 -3 -q -o ci-out/engine-build.tar.zst
+          echo "Build tree: $(du -sh --exclude='*.o' "$ENGINE_SRC/work/build" | cut -f1) without objects," \
+            "$(du -h ci-out/engine-build.tar.zst | cut -f1) packed in $((SECONDS - start)) s"
+
+      - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+        with:
+          name: engine-build-tree
+          path: ci-out/engine-build.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+
+      # memory.peak, oom_kill, anon and the sampled anon maximum of this job, also when it failed;
+      # never fails it (scripts/ci/job-memory.sh, docs/ci.md "Job memory")
+      - name: Memory of this job
+        if: always()
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/job-memory.sh" report || true
+
+  # The Host's release binary for the package, as the PKGBUILD's build() makes it (makepkg
+  # _ci_part=host), in parallel with the engine
+  host:
+    runs-on: archlinux
+    container:
+      image: localhost/pyrovision-engine-ci:2026.11.12
+      volumes:
+        - pyrovision-engine-ccache:/ccache
+    timeout-minutes: 60
+    env:
+      CARGO_HOME: /ccache/cargo
+      npm_config_cache: /ccache/npm
+      # The Host's cargo build directory (PKGBUILD): unchanged crates aren't recompiled
+      PYROVISION_CARGO_TARGET_DIR: /ccache/host-target
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Samples this job's anonymous memory until its last step (scripts/ci/job-memory.sh)
+      - name: Memory sampler
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/job-memory.sh" start || true
+
+      - name: Prepare the build user
+        run: |
+          useradd -m builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          mkdir -p "$CARGO_HOME" "$npm_config_cache" "$PYROVISION_CARGO_TARGET_DIR"
+          # Only what isn't the build user's yet (the host build directory has many files)
+          find "$CARGO_HOME" "$npm_config_cache" "$PYROVISION_CARGO_TARGET_DIR" -ignore_readdir_race ! -user builder -exec chown -h builder: {} +
+          git config --system --add safe.directory '*'
+          git branch -f ci-build HEAD
+          echo "PYROVISION_SOURCE=git+file://$GITHUB_WORKSPACE#branch=ci-build" >> "$GITHUB_ENV"
+
+      # One host job at a time on a runner, from makepkg's clone of the sources to the copy of
+      # the binary: they share the build directory, and cargo takes our crates as fresh by file
+      # times, so a job that cloned its sources before another job's build began, and built after
+      # it, would take that job's Host as its own (audit C4). flock -o: nothing makepkg starts gets
+      # the lock's descriptor; flock holds it until the copy is done. 45 minutes of waiting at
+      # most, so the error comes before the job's 60 minutes.
+      - name: Build the Host (makepkg _ci_part=host)
+        working-directory: engine/packaging/arch
+        run: |
+          rc=0
+          flock -o -E 75 -w 2700 /ccache/host-target.lock bash -euo pipefail -c '
+            runuser -u builder -- env PYROVISION_SOURCE="$PYROVISION_SOURCE" _ci_part=host \
+              makepkg --noconfirm --noarchive
+            mkdir -p "$GITHUB_WORKSPACE/ci-out"
+            cp "$PYROVISION_CARGO_TARGET_DIR/release/pyrovision-host" "$GITHUB_WORKSPACE/ci-out/"
+          ' || rc=$?
+          if (( rc == 75 )); then
+            echo "::error::another engine/host job on this runner held /ccache/host-target.lock for 45 minutes; run this job again"
+          fi
+          (( rc == 0 )) || exit "$rc"
+          ls -l "$GITHUB_WORKSPACE/ci-out"
+          # The binary carries the commit host/app/core/build.rs saw: git rev-parse --short=12 in
+          # makepkg's clone of ci-build, this job's checkout (a push's commit, a pull request's
+          # head). Another run's Host fails here instead of going into the package
+          want=$(git -C "$GITHUB_WORKSPACE" rev-parse ci-build)
+          if ! grep -qaF "${want:0:12}" "$GITHUB_WORKSPACE/ci-out/pyrovision-host"; then
+            echo "::error::pyrovision-host doesn't carry this run's commit ${want:0:12}: it was built from other sources"
+            exit 1
+          fi
+          echo "pyrovision-host carries this run's commit ${want:0:12}"
+
+      - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+        with:
+          name: engine-host-binary
+          path: ci-out/pyrovision-host
+          if-no-files-found: error
+          retention-days: 1
+
+      # memory.peak, oom_kill, anon and the sampled anon maximum of this job, also when it failed;
+      # never fails it (scripts/ci/job-memory.sh, docs/ci.md "Job memory")
+      - name: Memory of this job
+        if: always()
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/job-memory.sh" report || true
+
+  # Vibepollo's unit tests are ctest component tests; scripts/ci/engine-ctest.sh skips the ones
+  # the PKGBUILD skips (a GPU, a screenshot tool). The tray tests run against Xvfb, as in
+  # upstream's CI (docs/ci.md, "Job graph"), on a display of this job's own
+  # (scripts/ci/with-xvfb.sh: the jobs on a runner share its abstract sockets)
+  test:
+    needs: build
+    runs-on: archlinux
+    container:
+      image: localhost/pyrovision-engine-ci:2026.11.12
+      # Some TLS tests hold over a thousand sockets open; Docker's default soft limit is 1024
+      options: --ulimit nofile=65536:65536
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Samples this job's anonymous memory until its last step (scripts/ci/job-memory.sh)
+      - name: Memory sampler
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/job-memory.sh" start || true
+
+      # The source tree the tests were built from (some read files below it), then the build
+      # tree on top, at the path the build job had
+      - name: Sources and the build tree
+        run: |
+          useradd -m builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          git config --system --add safe.directory '*'
+          git branch -f ci-build HEAD
+          (cd engine/packaging/arch && runuser -u builder -- \
+            env PYROVISION_SOURCE="git+file://$GITHUB_WORKSPACE#branch=ci-build" _ci_part=engine _openssl=system makepkg --nobuild --noconfirm)
+
+      - uses: actions/download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59 # v3.1.0
+        with:
+          name: engine-build-tree
+          path: ci-in
+
+      - name: Unpack the build tree
+        run: |
+          start=$SECONDS
+          zstd -dc ci-in/engine-build.tar.zst | runuser -u builder -- tar -C "$ENGINE_SRC/work" -xf -
+          echo "Unpacked in $((SECONDS - start)) s"
+
+      # One job: the longest test (about 5 minutes) bounds the wall time; two shards took 3 and
+      # 6-9 minutes, so a second saved little. To shard, give the job a matrix with one entry
+      # per shard, K/N for K = 1..N, and pass K and N here (engine-ctest.sh K N)
+      # Tests at once: the CPUs this job may use, at most 8 (scripts/ci/test-jobs.sh). The tests
+      # use little memory, but the package tests are CPU-bound against fixed waits: 8 at once
+      # on a runner's 4-CPU job quota timed them out (run 1145; that runner was retired 2026-11-26)
+      # with-xvfb.sh: Xvfb on a free display, DISPLAY set for the tests (runuser keeps it); the
+      # step fails if the server doesn't come up
+      - name: Unit tests
+        run: |
+          jobs=$(scripts/ci/test-jobs.sh 8)
+          scripts/ci/with-xvfb.sh runuser -u builder -- env CTEST_PARALLEL_LEVEL="$jobs" \
+            scripts/ci/engine-ctest.sh "$ENGINE_SRC" 1 1
+
+      # SIGTERM while the engine waits on a portal that never answers (patch 0232), as on a GNOME
+      # or KDE PC whose share dialog nobody answers: it must exit by itself with status 0 within
+      # 8 s, before its shutdown watchdog (10 s) raises SIGTRAP and dumps core. No display or GPU:
+      # a private session bus and a stand-in portal (scripts/ci/engine-stop-test.sh)
+      - name: Engine stops on SIGTERM
+        run: |
+          install -d -o builder stop-test
+          timeout 300 runuser -u builder -- scripts/ci/engine-stop-test.sh "$ENGINE_SRC/work/build/vibepollo" stop-test
+
+      - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+        if: failure()
+        with:
+          name: engine-stop-test
+          path: |
+            stop-test/engine.log
+            stop-test/engine.out
+            stop-test/portal.log
+            stop-test/checks.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+      # The portal's saved restore token (patch 0235) on a stand-in portal that deletes a stored
+      # permission when a request names its token and stores it again only when Start succeeds, as
+      # xdg-desktop-portal: a restore asks nothing, SIGTERM during the restore keeps the permission,
+      # a stale token and a token whose monitors are gone ask once and save the new token, and the
+      # old token file stays until then; a start on GNOME's lock screen (patch 0240) waits for the
+      # unlock, restores a saved token without a dialog and asks in the RemoteDesktop session the
+      # restore uses (and a saved token refused at startup with no lock seen is asked for again,
+      # patch 0244); only a portal without RemoteDesktop falls back to a ScreenCast-only session
+      # (scripts/ci/engine-portal-token-test.sh)
+      - name: Engine keeps its portal token
+        run: |
+          install -d -o builder token-test
+          timeout 600 runuser -u builder -- scripts/ci/engine-portal-token-test.sh "$ENGINE_SRC/work/build/vibepollo" token-test
+
+      - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+        if: failure()
+        with:
+          name: engine-portal-token-test
+          path: token-test/
+          if-no-files-found: warn
+          retention-days: 7
+
+      # A first-ever engine stopped after it created its credentials but before its first pairing
+      # state (in its start-up probe, on a portal that never answers) must come up at the next
+      # start and save that state; a profile that lost its state must still be refused (patch
+      # 0239). Before 0239 the second start exited 0 and Restart=on-failure never brought it back
+      # (scripts/ci/engine-first-restart-test.sh)
+      - name: Engine comes up after a stopped first start
+        run: |
+          install -d -o builder first-restart-test
+          timeout 300 runuser -u builder -- scripts/ci/engine-first-restart-test.sh "$ENGINE_SRC/work/build/vibepollo" first-restart-test
+
+      - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+        if: failure()
+        with:
+          name: engine-first-restart-test
+          path: |
+            first-restart-test/engine-first.out
+            first-restart-test/engine-second.out
+            first-restart-test/engine-lost.out
+            first-restart-test/portal.log
+            first-restart-test/checks.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+      # An engine whose port another program holds (nvhttp's HTTPS or HTTP, the configuration
+      # server's, RTSP's) must stop by itself with exit code 69 and a line naming the port, so
+      # Restart=on-failure starts it again; with nothing held it must run and stop with 0 (patch
+      # 0243). Before 0243 it exited 0 and the unit left it stopped
+      # (scripts/ci/engine-bind-exit-test.sh)
+      - name: Engine exits non-zero when a port is taken
+        run: |
+          install -d -o builder bind-exit-test
+          timeout 600 runuser -u builder -- scripts/ci/engine-bind-exit-test.sh "$ENGINE_SRC/work/build/vibepollo" bind-exit-test
+
+      - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+        if: failure()
+        with:
+          name: engine-bind-exit-test
+          path: |
+            bind-exit-test/engine-*.out
+            bind-exit-test/portal-*.log
+            bind-exit-test/holder-*.log
+            bind-exit-test/run.txt
+            bind-exit-test/checks.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+      # memory.peak, oom_kill, anon and the sampled anon maximum of this job, also when it failed;
+      # never fails it (scripts/ci/job-memory.sh, docs/ci.md "Job memory")
+      - name: Memory of this job
+        if: always()
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/job-memory.sh" report || true
+
+  # The PyroWave Linux GPU test, which test skips (the PKGBUILD's _skip_tests), on the NVIDIA card
+  # of the GPU runner (ci/act_runner/ubuntu-gpu-stack.yaml; the runner's options give the job
+  # the card, a workflow can't). Only while the repository variable PV_GPU_LABEL is set (to
+  # gpu); skipped otherwise; the fallback label only keeps the job dispatchable. Not in done's
+  # needs: it reports its own status and never holds the gate, so a GPU runner that is down
+  # can't stall a run (docs/ci.md, "The GPU runner")
+  gpu:
+    needs: [build, changes]
+    if: vars.PV_GPU_LABEL != '' && needs.changes.outputs.gpu == 'true'
+    runs-on: ${{ vars.PV_GPU_LABEL || 'ubuntu-latest' }}
+    container:
+      image: localhost/pyrovision-engine-ci:2026.11.12
+    timeout-minutes: 30
+    env:
+      # NVIDIA's Vulkan driver only: a CPU Vulkan device (lavapipe) can never stand in for the
+      # GPU. The toolkit mounts the host's /usr/share/vulkan/icd.d/nvidia_icd.json at this path
+      # (its containerPath in the host's /var/run/cdi/nvidia.yaml); VULKAN_ICD in
+      # ci/ubuntu-gpu/host-setup.sh is the same path: change the two together
+      VK_DRIVER_FILES: /etc/vulkan/icd.d/nvidia_icd.json
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # On this runner a missing GPU is an error, not a skip. nvidia-smi and NVIDIA's libraries
+      # come from the host (ci/ubuntu-gpu/README.md)
+      - name: GPU probe
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          gpus=$(nvidia-smi -L 2>&1) \
+            || fail "nvidia-smi failed: $gpus. After a driver update the host needs a reboot; while it is down, clear PV_GPU_LABEL"
+          echo "$gpus"
+          [[ $gpus == *'GPU 0:'* ]] || fail "nvidia-smi lists no GPU"
+          nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+          ls -l /dev/dri || true
+          # A warning only: the PyroWave test runs without an argument and never opens the render
+          # node (the Vulkan DRM node lookup test, patch 0205, then checks only its instance)
+          compgen -G '/dev/dri/renderD*' >/dev/null \
+            || echo "::warning::no render node in /dev/dri: the host's CDI spec lacks it (on the host: sudo pv-gpu-host toolkit, ci/ubuntu-gpu/README.md)"
+          if [[ ! -s $VK_DRIVER_FILES ]]; then
+            ls -l /etc/vulkan/icd.d /usr/share/vulkan/icd.d || true
+            fail "no NVIDIA Vulkan ICD at $VK_DRIVER_FILES (the listing above has the ICD files the container holds)"
+          fi
+          echo "Vulkan ICD: $VK_DRIVER_FILES"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The build tree only, at the path the build job had: the test reads no source file
+      - name: The build user
+        run: |
+          useradd -m builder
+          install -d -o builder "$ENGINE_SRC/work"
+
+      - uses: actions/download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59 # v3.1.0
+        with:
+          name: engine-build-tree
+          path: ci-in
+
+      - name: Unpack the build tree
+        run: |
+          start=$SECONDS
+          zstd -dc ci-in/engine-build.tar.zst | runuser -u builder -- tar -C "$ENGINE_SRC/work" -xf -
+          echo "Unpacked in $((SECONDS - start)) s"
+
+      # The binary itself, not through ctest, where an exit 77 (no Vulkan device) counts as
+      # skipped. PyroWave is linked in statically; it needs the image's libvulkan and libgbm.
+      # Passes on exit 0 with both final lines: the encode/decode cases (96: 12 configurations x 4
+      # variants x 2 boundaries; upstream) and the noise frames within their budget (8, patch
+      # 0121). On exit 77 it runs the test again with the Vulkan loader's messages, to show why
+      # there is no device
+      - name: PyroWave Linux GPU test
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          test=$ENGINE_SRC/work/build/tests/test_pyrowave_linux_gpu
+          [[ -x $test ]] || fail "no $test in the build tree"
+          if ldd "$test" | grep 'not found'; then fail "test_pyrowave_linux_gpu is missing libraries"; fi
+          rc=0
+          timeout 600 runuser -u builder -- env HOME=/home/builder VK_DRIVER_FILES="$VK_DRIVER_FILES" \
+            "$test" 2>&1 | tee gpu-test.log || rc=${PIPESTATUS[0]}
+          if (( rc == 77 )); then
+            echo "The test again, with the Vulkan loader's messages (VK_LOADER_DEBUG=error,warn,driver; the last 100 lines):"
+            timeout 120 runuser -u builder -- env HOME=/home/builder VK_DRIVER_FILES="$VK_DRIVER_FILES" \
+              VK_LOADER_DEBUG=error,warn,driver "$test" 2>&1 | tail -n 100 || true
+            fail "the test skipped (exit 77: no usable Vulkan device); on this runner that is a failure"
+          fi
+          (( rc == 0 )) || fail "test_pyrowave_linux_gpu failed (exit $rc)"
+          grep -Eq '^[1-9][0-9]* Linux GPU encode/decode cases passed$' gpu-test.log \
+            || fail "no 'Linux GPU encode/decode cases passed' line"
+          grep -Eq '^[1-9][0-9]* Linux GPU noise frames within their budget$' gpu-test.log \
+            || fail "no 'Linux GPU noise frames within their budget' line (patch 0121)"
+          grep -Eq '^[1-9][0-9]* Linux GPU RAM frames as the per-frame upload$' gpu-test.log \
+            || fail "no 'Linux GPU RAM frames as the per-frame upload' line (patch 0199)"
+
+      # Advisory (patch 0199): a 1920x1080 capture in RAM encoded at 60 frames a second for 60 s
+      # by three sessions in turn, a second each so they share the card's clocks: the upload as
+      # before 0199 (a new image a frame), the session's buffer and image copied on the compute
+      # queue (as shipped), and copied on the transfer queue (tests only); the encode's stages
+      # per 10 s and arm, and nvidia-smi's clocks every second
+      - name: "Advisory: PyroWave RAM upload timing"
+        continue-on-error: true
+        run: |
+          test=$ENGINE_SRC/work/build/tests/test_pyrowave_linux_gpu
+          nvidia-smi --query-gpu=timestamp,pstate,clocks.gr,clocks.mem,utilization.gpu,power.draw --format=csv -l 1 > ram-bench-clocks.csv 2>&1 &
+          smi=$!
+          rc=0
+          timeout 300 runuser -u builder -- env HOME=/home/builder VK_DRIVER_FILES="$VK_DRIVER_FILES" \
+            PYROWAVE_RAM_BENCH_SECONDS=60 "$test" > ram-bench.log 2>&1 || rc=$?
+          kill "$smi" 2>/dev/null || true
+          grep -E '^ram bench' ram-bench.log | head -n 18
+          echo "exit $rc; clocks (pstate, MHz graphics/memory) seen: $(cut -d, -f2-4 ram-bench-clocks.csv | sort | uniq -c | sort -rn | head -n 4 | tr -s ' \n' ' ')"
+
+      # Patch 0205: the Vulkan encoder's DRM node lookup. Required: the lookup's instance, with
+      # the engine's instance extensions, is created (VK_SUCCESS; before 0205 it failed on every
+      # machine). Then every node in /dev/dri is matched to the Vulkan device that reports it,
+      # through the engine's own lookup. The NVIDIA card in this container lists
+      # VK_EXT_physical_device_drm but reports no node (run 3022), so "no node matched" is a
+      # warning, not a failure; a wrong match still fails. After the advisory bench, so that one
+      # runs whatever this step finds
+      - name: Vulkan DRM node lookup test
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          test=$ENGINE_SRC/work/build/tests/test_vulkan_drm_node_gpu
+          [[ -x $test ]] || fail "no $test in the build tree"
+          rc=0
+          timeout 120 runuser -u builder -- env HOME=/home/builder VK_DRIVER_FILES="$VK_DRIVER_FILES" \
+            "$test" 2>&1 | tee vulkan-drm-node.log || rc=${PIPESTATUS[0]}
+          (( rc != 77 )) || fail "the test skipped (exit 77: no Vulkan loader, driver or device); on this runner that is a failure"
+          (( rc == 0 )) || fail "test_vulkan_drm_node_gpu failed (exit $rc)"
+          grep -Fxq "vkCreateInstance with the engine's instance extensions: VK_SUCCESS" vulkan-drm-node.log \
+            || fail "no 'vkCreateInstance with the engine's instance extensions: VK_SUCCESS' line (patch 0205)"
+          if ! grep -Eq '^[1-9][0-9]* DRM nodes matched to their Vulkan device$' vulkan-drm-node.log; then
+            grep -q '^No DRM node matched to a Vulkan device' vulkan-drm-node.log \
+              || fail "neither 'DRM nodes matched to their Vulkan device' nor 'No DRM node matched to a Vulkan device' (patch 0205)"
+            echo "::warning::no Vulkan device here reports its DRM node: the instance was checked, the node match was not (patch 0205)"
+          fi
+
+      - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+        if: always()
+        with:
+          name: gpu-ram-bench
+          path: |
+            gpu-test.log
+            vulkan-drm-node.log
+            ram-bench.log
+            ram-bench-clocks.csv
+          if-no-files-found: warn
+          retention-days: 7
+
+  # The build tree's engine with the container's config (engine/packaging/container/engine.conf:
+  # x11 capture, nvenc_legacy, PyroWave) on an Xvfb screen of 1920x1080, on the GPU runner's
+  # card: scripts/ci/engine-x11-smoke.sh checks in engine.log that the X11 capture, the start-up
+  # probe's NVENC encoder and the PyroWave probe came up, and that the control file's key opens
+  # the API, which lists the Desktop app. Like gpu: only while PV_GPU_LABEL is set, and not in
+  # done's needs (docs/ci.md, "The x11 smoke test")
+  x11-smoke:
+    needs: [build, changes]
+    if: vars.PV_GPU_LABEL != '' && needs.changes.outputs.x11 == 'true'
+    runs-on: ${{ vars.PV_GPU_LABEL || 'ubuntu-latest' }}
+    container:
+      image: localhost/pyrovision-engine-ci:2026.11.12
+    timeout-minutes: 30
+    env:
+      # As in the gpu job
+      VK_DRIVER_FILES: /etc/vulkan/icd.d/nvidia_icd.json
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: GPU probe
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          gpus=$(nvidia-smi -L 2>&1) \
+            || fail "nvidia-smi failed: $gpus. After a driver update the host needs a reboot; while it is down, clear PV_GPU_LABEL"
+          echo "$gpus"
+          [[ $gpus == *'GPU 0:'* ]] || fail "nvidia-smi lists no GPU"
+          nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+          [[ -s $VK_DRIVER_FILES ]] || fail "no NVIDIA Vulkan ICD at $VK_DRIVER_FILES"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # As in the gpu job: the build tree at the path the build job had
+      - name: The build user
+        run: |
+          useradd -m builder
+          install -d -o builder "$ENGINE_SRC/work" x11-smoke
+
+      - uses: actions/download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59 # v3.1.0
+        with:
+          name: engine-build-tree
+          path: ci-in
+
+      - name: Unpack the build tree
+        run: |
+          start=$SECONDS
+          zstd -dc ci-in/engine-build.tar.zst | runuser -u builder -- tar -C "$ENGINE_SRC/work" -xf -
+          echo "Unpacked in $((SECONDS - start)) s"
+
+      # Xvfb and the engine as the build user; the script prints each line it found
+      - name: Engine on X11
+        run: |
+          timeout 300 runuser -u builder -- env XVFB_SCREEN=1920x1080x24 VK_DRIVER_FILES="$VK_DRIVER_FILES" \
+            scripts/ci/with-xvfb.sh scripts/ci/engine-x11-smoke.sh "$ENGINE_SRC/work/build/vibepollo" x11-smoke 1920x1080
+
+      # One step per check, from the script's x11-smoke/checks.txt, so the run's step list
+      # (readable without signing in) says which one failed
+      - name: "Check: engine still running"
+        if: always()
+        run: grep -qx 'ok running' x11-smoke/checks.txt
+      - name: "Check: X11 capture"
+        if: always()
+        run: grep -qx 'ok x11' x11-smoke/checks.txt
+      - name: "Check: X11 capture at 1920x1080"
+        if: always()
+        run: grep -qx 'ok size' x11-smoke/checks.txt
+      - name: "Check: NVENC encoder found"
+        if: always()
+        run: grep -qx 'ok nvenc' x11-smoke/checks.txt
+      - name: "Check: PyroWave probe passed"
+        if: always()
+        run: grep -qx 'ok pyrowave' x11-smoke/checks.txt
+      - name: "Check: control file with a key and a port"
+        if: always()
+        run: grep -qx 'ok control' x11-smoke/checks.txt
+      - name: "Check: the API lists Desktop"
+        if: always()
+        run: grep -qx 'ok api' x11-smoke/checks.txt
+
+      # Advisory (patch 0199): a PyroWave 1920x1080@60 stream of the Xvfb screen to pvclient for
+      # 45 s per arm, the upload of a capture in RAM as before 0199 (a new image a frame,
+      # PYROVISION_TEST_PYROWAVE_RAM_UPLOAD=per-frame), then as now (the copy on the compute
+      # queue), then the copy on the transfer queue (=transfer); prints the engine's Stream
+      # timings of each and nvidia-smi's clocks every second into x11-stream-*/clocks.csv.
+      # pvclient is built from engine/scripts/loopback in the checkout's engine/work
+      - name: "Advisory: PyroWave X11 stream timings, per-frame upload, kept, kept on the transfer queue"
+        continue-on-error: true
+        run: |
+          install -d -o builder engine/work
+          for arm in per-frame kept transfer; do
+            echo "== $arm"
+            install -d -o builder "x11-stream-$arm"
+            nvidia-smi --query-gpu=timestamp,pstate,clocks.gr,clocks.mem,utilization.gpu,power.draw --format=csv -l 1 > "x11-stream-$arm/clocks.csv" 2>&1 &
+            smi=$!
+            upload=; [[ $arm == kept ]] || upload=$arm
+            rc=0
+            timeout 420 runuser -u builder -- env XVFB_SCREEN=1920x1080x24 VK_DRIVER_FILES="$VK_DRIVER_FILES" \
+              PYROVISION_TEST_PYROWAVE_RAM_UPLOAD="$upload" X11_SMOKE_STREAM_SECS=45 \
+              scripts/ci/with-xvfb.sh scripts/ci/engine-x11-smoke.sh "$ENGINE_SRC/work/build/vibepollo" "x11-stream-$arm" 1920x1080 \
+              > "x11-stream-$arm/smoke.txt" 2>&1 || rc=$?
+            kill "$smi" 2>/dev/null || true
+            sed -n '/^Stream timings:/,$p' "x11-stream-$arm/smoke.txt" | head -n 5
+            echo "smoke exit $rc; clocks (pstate, MHz graphics/memory) seen: $(cut -d, -f2-4 "x11-stream-$arm/clocks.csv" | sort | uniq -c | sort -rn | head -n 4 | tr -s ' \n' ' ')"
+          done
+
+      - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+        if: always()
+        with:
+          name: x11-smoke-engine-log
+          path: |
+            x11-smoke/engine.log
+            x11-smoke/engine.out
+            x11-smoke/checks.txt
+            x11-smoke/sockets.txt
+            x11-stream-*/smoke.txt
+            x11-stream-*/stream.txt
+            x11-stream-*/stream-timings.txt
+            x11-stream-*/engine-timing.trace
+            x11-stream-*/clocks.csv
+            x11-stream-*/engine.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  # The package: the engine and its unit tests compiled again, against OpenSSL 3 (the PKGBUILD's
+  # default _openssl=3: Arch's openssl-3 in the image, /usr/include/openssl-3 and
+  # /usr/lib/openssl-3), with the build job's flags and _run_unit_tests=build (the tests built
+  # without LTO and listed, as there; the engine keeps LTO), then makepkg --repackage with the
+  # host job's binary, the checks as before, and last the unit tests from this build tree: the
+  # OpenSSL 4 run is the test job's, this is the OpenSSL 3 one, against the engine that is
+  # packaged. Only after host, whose binary it packages, and not after build: none of its
+  # compiles shares a ccache entry with build's but the third-party libraries' (every test
+  # object and the engine's own sources have openssl-3 on their include path), and starting
+  # when host ends (about 6 minutes) instead of when build ends (6 to 11 on the fast runners)
+  # shortens the run. A compile error then fails both build and package (docs/ci.md, "Job
+  # graph"). In one job, not a second test job: that would add a 626 MB upload of the tree, a
+  # job's set-up and a queue round to the same 6 minutes of tests
+  package:
+    needs: [host, changes]
+    # Only when the changes job finds a file of its list, and on the nightly and Run workflow
+    if: needs.changes.outputs.package == 'true'
+    # As in the build job
+    runs-on: ${{ vars.PV_FAST_LABEL || 'archlinux' }}
+    container:
+      image: localhost/pyrovision-engine-ci:2026.11.12
+      # As in the test job: some TLS tests hold over a thousand sockets open
+      options: --ulimit nofile=65536:65536
+      volumes:
+        - pyrovision-engine-ccache:/ccache
+    timeout-minutes: 120
+    env:
+      PYROVISION_CARGO_TARGET_DIR: ${{ github.workspace }}/host-target
+      # As in the build job
+      CCACHE_DIR: /ccache/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 16G
+      CCACHE_COMPILERCHECK: content
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CMAKE_CUDA_COMPILER_LAUNCHER: ccache
+      # One line per compile, this job's only: build may compile beside it on the same volume, and
+      # ccache's own counters there are shared (audit C7), so this job neither zeroes nor prints them
+      CCACHE_STATSLOG: /tmp/ccache-stats.log
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Build image
+        run: |
+          cat /etc/pyrovision-engine-ci
+          # The OpenSSL 3 the package links: openssl-3 (python and rust depend on it), beside
+          # the image's OpenSSL 4. Not in the stack files' list by name
+          pacman -Q openssl openssl-3
+          ls -l /usr/lib/openssl-3/libssl.so /usr/lib/openssl-3/libcrypto.so /usr/include/openssl-3/openssl/opensslv.h
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Samples this job's anonymous memory until its last step (scripts/ci/job-memory.sh)
+      - name: Memory sampler
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/job-memory.sh" start || true
+
+      - name: Sources
+        run: |
+          useradd -m builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          mkdir -p "$CCACHE_DIR"
+          find /ccache/ccache -ignore_readdir_race ! -user builder -exec chown -h builder: {} +
+          echo "BUILD_JOBS=$(bash scripts/ci/build-jobs.sh)" >> "$GITHUB_ENV"
+          # LTO link processes per link: the job's CPUs, at most 8 (scripts/ci/test-jobs.sh);
+          # -flto=auto alone would start one per online CPU (32 on the Ubuntu runner)
+          echo "PV_LTO_JOBS=$(bash scripts/ci/test-jobs.sh 8)" >> "$GITHUB_ENV"
+          git config --system --add safe.directory '*'
+          git branch -f ci-build HEAD
+          echo "PYROVISION_SOURCE=git+file://$GITHUB_WORKSPACE#branch=ci-build" >> "$GITHUB_ENV"
+          (cd engine/packaging/arch && runuser -u builder -- \
+            env PYROVISION_SOURCE="git+file://$GITHUB_WORKSPACE#branch=ci-build" _ci_part=engine makepkg --nobuild --noconfirm)
+
+      - name: Cache cmake dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            engine/packaging/arch/src/pyrovision/engine/work/build/_deps
+            !engine/packaging/arch/src/pyrovision/engine/work/build/_deps/ffmpeg-hw
+          key: engine-deps-v3-${{ hashFiles('engine/UPSTREAM') }}
+
+      # build() and check() for the engine only, against OpenSSL 3, with the unit tests built and
+      # listed; check() fails unless the binary links libssl.so.3 and libcrypto.so.3 and no
+      # compile (the tests' included) read OpenSSL 4's headers
+      - name: Build the engine and its unit tests against OpenSSL 3 (makepkg --noextract)
+        id: engine
+        working-directory: engine/packaging/arch
+        env:
+          CCACHE_REMOTE_STORAGE: ${{ secrets.CCACHE_REMOTE_STORAGE || vars.CCACHE_REMOTE_STORAGE }}
+        run: |
+          source /etc/profile  # cuda's PATH
+          chown -R builder: src
+          runuser -u builder -- env PYROVISION_SOURCE="$PYROVISION_SOURCE" \
+            CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS" PV_LTO_JOBS="$PV_LTO_JOBS" _run_unit_tests=build _ci_part=engine \
+            _cuda_architectures="$CUDA_ARCHITECTURES" makepkg --noextract --noarchive --noconfirm
+          # This job's hits and misses (the first run on a runner, and after an image or compiler
+          # change, misses the ~450 test objects once: their OpenSSL 3 include path differs from build's)
+          awk '/^# / {n++} $0 == "cache_miss" {m++} END {printf "ccache, this job: %d compiles, %d missed\n", n, m}' /tmp/ccache-stats.log
+          echo "Compiles ccache missed:"
+          awk '/^# / {f = substr($0, 3)} $0 == "cache_miss" {print "  " f}' /tmp/ccache-stats.log | sort | sed -n '1,60p'  # sed reads everything: head would SIGPIPE sort under pipefail
+
+      - uses: actions/download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59 # v3.1.0
+        with:
+          name: engine-host-binary
+          path: ci-in
+
+      - name: Package (makepkg --repackage)
+        working-directory: engine/packaging/arch
+        run: |
+          install -D -m755 -o builder "$GITHUB_WORKSPACE/ci-in/pyrovision-host" "$PYROVISION_CARGO_TARGET_DIR/release/pyrovision-host"
+          chown -R builder: "$PYROVISION_CARGO_TARGET_DIR"
+          # check()'s Host test (the host job built it): the binary carries its UI
+          grep -qa '/assets/index-' "$PYROVISION_CARGO_TARGET_DIR/release/pyrovision-host" \
+            || { echo "::error::pyrovision-host has no embedded UI"; exit 1; }
+          # _run_unit_tests as in the build step: the package's .PKGINFO lists the tests'
+          # makedepends (boost, jq), as release builds' does
+          runuser -u builder -- env PYROVISION_SOURCE="$PYROVISION_SOURCE" _run_unit_tests=build \
+            PYROVISION_CARGO_TARGET_DIR="$PYROVISION_CARGO_TARGET_DIR" makepkg --repackage --noconfirm
+          rm -f pyrovision-debug-*.pkg.tar.zst
+          ls -l -- *.pkg.tar.zst
+          # Exactly one package from here on
+          package=(pyrovision-[0-9]*.pkg.tar.zst)
+          (( ${#package[@]} == 1 )) \
+            || { echo "::error::expected one package, got: $(echo *.pkg.tar.zst)"; exit 1; }
+          echo "PACKAGE=engine/packaging/arch/${package[0]}" >> "$GITHUB_ENV"
+
+      # The packaged programs link OpenSSL 3 or none, with no RPATH/RUNPATH, and .PKGINFO
+      # depends on OpenSSL 3's sonames: never libssl.so.4 or libcrypto.so.4 (release 53, pkgrel
+      # 17 linked them and couldn't start on a system with OpenSSL 3 only)
+      - name: OpenSSL 3 in the package
+        run: python3 scripts/ci/check-package-openssl.py "$PACKAGE"
+
+      - name: Size budgets
+        run: |
+          scripts/ci/check-size.sh 'Package' "$PACKAGE_BUDGET_MB" "$PACKAGE"
+
+      - name: Licence files
+        run: |
+          status=0
+          scripts/ci/check-licences.sh engine "$PACKAGE" || status=1
+          scripts/ci/check-licences.sh host "$PACKAGE" || status=1
+          exit $status
+
+      # KWin's screen capture permission (PKGBUILD, package()): in the package, byte for byte the
+      # repo's file (linux-packages' install tests run desktop-file-validate on it)
+      - name: KWin permission file
+        run: |
+          bsdtar -xOf "$PACKAGE" usr/share/applications/io.github.Nonary.vibepollo.kwin.desktop \
+            | cmp - engine/packaging/arch/kwin-permission.desktop
+
+      # The default config (PKGBUILD, package()): byte for byte the repo's file, with no capture
+      # line, so the engine picks the desktop's own capture at each start (patch 0230; GNOME/KDE
+      # plan task P1.3). linux-packages' test-install.sh checks the deb and rpm the same way.
+      - name: engine.conf has no capture line
+        run: |
+          bsdtar -xOf "$PACKAGE" usr/share/pyrovision/engine.conf | cmp - engine/packaging/arch/engine.conf
+          out=$(bsdtar -xOf "$PACKAGE" usr/share/pyrovision/engine.conf | grep -nE '^[[:space:]]*capture[[:space:]]*=' || true)
+          if [ -n "$out" ]; then echo "engine.conf sets capture: $out"; exit 1; fi
+          echo "engine.conf has no capture line"
+
+      # Loads engine/packaging/installer/pyrovision-engine-install and runs its
+      # check_package() on the package: a new path or a changed .INSTALL/udev/modules
+      # file fails here, not in the user's auto-installer. The log names the pins to
+      # re-approve. Then its tamper tests, with this package as the clean one.
+      - name: Auto-installer would accept it
+        run: |
+          python3 scripts/ci/check-engine-package.py "$PACKAGE"
+          python3 scripts/ci/test-installer.py "$PACKAGE"
+
+      # engine/packaging/container (a prototype image, docs/design/engine-container.md) takes the
+      # engine from this package and nothing of the Host
+      - name: Container image takes the engine alone
+        run: python3 scripts/ci/test-engine-container.py "$PACKAGE"
+
+      # engine/packaging/container/pyrovision-sidecar (tester 2's one command beside steam-headless)
+      # with stand-in docker, udevadm and the rest: needs no package
+      - name: Sidecar script
+        run: python3 scripts/ci/test-pyrovision-sidecar.py
+
+      # The upload action refuses ':' in file names, and the package names carry the epoch
+      # (pyrovision-2:...), so the packages go up inside a tar under their own names
+      - name: Bundle the packages
+        run: |
+          mkdir -p ci-out
+          (cd engine/packaging/arch && tar -cf "$GITHUB_WORKSPACE/ci-out/pyrovision-packages.tar" -- *.pkg.tar.zst)
+          cp "$ENGINE_SRC/work/build/vibepollo" ci-out/
+          tar -tvf ci-out/pyrovision-packages.tar
+
+      - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+        with:
+          name: pyrovision-packages
+          path: ci-out/
+          if-no-files-found: error
+          retention-days: 30
+
+      # The unit tests against OpenSSL 3, from this job's build tree, as the test job runs them
+      # against OpenSSL 4 (scripts/ci/engine-ctest.sh: the same skip list and test count, as many
+      # at a time as test-jobs.sh says). Last, so the package is checked and uploaded first, and
+      # also when a package check failed: they need only the build step. First, that the test
+      # programs link OpenSSL 3 as the engine does (check() reads only the engine's NEEDED: a
+      # test linking ssl by name would get /usr/lib's libssl.so.4). At most 30 minutes (Unraid
+      # takes 12): a hung test mustn't hold this fast slot for the job's 120. PV_MIN_TESTS: fewer
+      # tests than the 293 of 2026-11-16 fails (an option that turned a test group off under
+      # OpenSSL 3); lower it with a change that removes tests
+      - name: Unit tests against OpenSSL 3
+        if: ${{ !cancelled() && steps.engine.outcome == 'success' }}
+        run: |
+          tests=$ENGINE_SRC/work/build/tests
+          # readelf's output into a variable first: grep leaving a pipe early can fail it (pipefail)
+          tls=$tests/test_component_tls_client_identity
+          [[ -f $tls ]] \
+            || { echo "::error::no $tls: the test that must link libssl.so.3 is gone or renamed"; exit 1; }
+          needed=$(readelf -d "$tls")
+          grep -F '[libssl.so.3]' <<<"$needed" >/dev/null \
+            || { echo "::error::test_component_tls_client_identity doesn't link libssl.so.3"; exit 1; }
+          # Every test program, those in subfolders too; a file readelf can't read is not a program
+          while IFS= read -r t; do
+            needed=$(readelf -d "$t" 2>/dev/null) || continue
+            if grep -E '\[lib(ssl|crypto)\.so\.4\]' <<<"$needed"; then
+              echo "::error::${t#"$tests"/} links OpenSSL 4"; exit 1
+            fi
+          done < <(find "$tests" -type f -perm -u+x -name 'test_*')
+          jobs=$(scripts/ci/test-jobs.sh 8)
+          rc=0
+          timeout -k 60 30m scripts/ci/with-xvfb.sh runuser -u builder -- \
+            env CTEST_PARALLEL_LEVEL="$jobs" PV_MIN_TESTS=293 \
+            scripts/ci/engine-ctest.sh "$ENGINE_SRC" 1 1 || rc=$?
+          (( rc != 124 && rc != 137 )) || echo "::error::the tests took more than 30 minutes and were stopped"
+          exit $rc
+
+      # memory.peak, oom_kill, anon and the sampled anon maximum of this job, also when it failed;
+      # never fails it (scripts/ci/job-memory.sh, docs/ci.md "Job memory")
+      - name: Memory of this job
+        if: always()
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/job-memory.sh" report || true
+
+  # The Windows engine and installer on a native Windows runner (label `windows`; its stack
+  # files are ci/windows/). Off until that runner exists and engine/scripts/build-windows.sh
+  # has run there by hand: then uncomment, and add windows to done's needs and RESULTS
+  # (docs/ci.md, "A Windows job").
+  # windows:
+  #   runs-on: windows
+  #   timeout-minutes: 180
+  #   defaults:
+  #     run:
+  #       shell: bash  # Git for Windows' bash, as build-windows.sh expects
+  #   steps:
+  #     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  #       with:
+  #         fetch-depth: 0
+  #     # In an MSYS2 UCRT64 shell with WiX 3.14 (the script's header). --host-dir: the Windows
+  #     # Host (pyrovision-host.exe with LICENSE, NOTICE, THIRD-PARTY-NOTICES.windows as
+  #     # THIRD-PARTY-NOTICES), built on the same runner first; --release-tag: what
+  #     # windows-build.txt records for a CI build
+  #     - name: Build the Windows engine and installer
+  #       run: engine/scripts/build-windows.sh --host-dir "$RUNNER_TEMP/host" --release-tag "ci-${GITHUB_SHA::12}" --tests
+  #     - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+  #       with:
+  #         name: pyrovision-windows
+  #         path: engine/work/windows-out/
+  #         if-no-files-found: error
+  #         retention-days: 30
+
+  # The check to require (branch protection, pv-ci, the coordinator): red unless every job
+  # above but gpu and x11-smoke passed, also when one was skipped or cancelled. The one
+  # exception: package skipped while changes passed and said package=false (left out on
+  # purpose). A package skipped for any other reason (changes failed, host failed, changes
+  # said true) stays red
+  done:
+    if: always()
+    needs: [changes, build, host, test, package]
+    runs-on: ${{ vars.PV_LIGHT_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: Every engine job passed
+        env:
+          RESULTS: >-
+            changes=${{ needs.changes.result }}
+            build=${{ needs.build.result }}
+            host=${{ needs.host.result }}
+            test=${{ needs.test.result }}
+            package=${{ needs.package.result }}
+          WANT_PACKAGE: ${{ needs.changes.outputs.package }}
+        run: |
+          status=0
+          for r in $RESULTS; do
+            if [[ $r == package=skipped && $WANT_PACKAGE == false && $RESULTS == changes=success* ]]; then
+              echo "$r (no packaging file changed: left out on purpose; the nightly runs it)"
+              continue
+            fi
+            echo "$r"
+            [[ ${r#*=} == success ]] || status=1
+          done
+          exit $status

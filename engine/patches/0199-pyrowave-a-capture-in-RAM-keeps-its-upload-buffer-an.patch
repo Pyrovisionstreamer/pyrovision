@@ -1,0 +1,502 @@
+From 92c0ba23ddbe5ecdb1c53898f9e9f123d14a3ece Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 14:55:41 +0000
+Subject: [PATCH] pyrowave: a capture in RAM keeps its upload buffer and image
+ for the session
+
+X11's capture in RAM got a new 8 MB image a frame (staging buffer, AsyncTransfer
+submission and semaphore, freed at the next frame). The pixels now go into a host
+buffer and an image the session keeps, copied by the encode's own command buffer;
+the RAM path's constant cursor and LUT images are made once. DMA-BUF captures are
+unchanged. PYROVISION_TEST_PYROWAVE_RAM_UPLOAD=per-frame (tests only) restores the
+old upload for before/after timings, and =transfer fills the kept image on the
+AsyncTransfer queue instead (config_t::ram_copy_on_transfer), to weigh the two
+copies; test_pyrowave_linux_gpu compares all three and has a 1080p60 timing mode
+(PYROWAVE_RAM_BENCH_SECONDS) that alternates them a second at a time.
+---
+ src/platform/linux/pyrowave_core.cpp   |  92 +++++++++-
+ src/platform/linux/pyrowave_core.h     |   8 +
+ src/platform/linux/pyrowave_encode.cpp |  12 ++
+ src/pyrovision_test_settings.h         |   3 +-
+ tests/test_pyrowave_linux_gpu.cpp      | 230 +++++++++++++++++++++++++
+ 5 files changed, 340 insertions(+), 5 deletions(-)
+
+diff --git a/src/platform/linux/pyrowave_core.cpp b/src/platform/linux/pyrowave_core.cpp
+index 64a8727..1d2d8dc 100644
+--- a/src/platform/linux/pyrowave_core.cpp
++++ b/src/platform/linux/pyrowave_core.cpp
+@@ -199,6 +199,10 @@ namespace pyrowave::linux_gpu {
+     std::string notice;
+     double blit_ms = 0;
+     timings_t timings;
++    // Pyrovision 0199: a capture in RAM (X11) is copied into this host buffer, then into this
++    // image by the encode's own command buffer; both live for the session (stage_ram())
++    Vulkan::BufferHandle ram_staging;
++    Vulkan::ImageHandle ram_image, ram_cursor, ram_gamma;
+ 
+     ~impl_t() {
+       if (initialized) {
+@@ -378,6 +382,65 @@ namespace pyrowave::linux_gpu {
+       return device.create_image(info, &data);
+     }
+ 
++    // Pyrovision 0199: upload() made a new image a frame, so a 1080p capture in RAM cost an
++    // 8 MB staging buffer and image allocated, an AsyncTransfer submission with its semaphore,
++    // and both freed again at the next frame (about 6 ms of CPU a frame on an RTX 30-series GPU). Here
++    // the pixels go into a host buffer and an image kept while the size stays; the copy into
++    // the image is recorded into the encode's command buffer (record_ram_copy()). The encode
++    // waits for its fence before it returns, so the next frame never overwrites a buffer the
++    // GPU still reads.
++    Vulkan::ImageHandle stage_ram(const source_t &s) {
++      const std::size_t size = std::size_t(s.stride) * (s.height - 1) + std::size_t(s.width) * 4;
++      if (!ram_staging || ram_staging->get_create_info().size < size) {
++        ram_staging.reset();
++        Vulkan::BufferCreateInfo info {};
++        info.size = size;
++        info.domain = Vulkan::BufferDomain::Host;
++        info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++        ram_staging = device.create_buffer(info);
++        if (!ram_staging) {
++          return {};
++        }
++      }
++      if (!ram_image || ram_image->get_width() != unsigned(s.width) || ram_image->get_height() != unsigned(s.height)) {
++        ram_image.reset();
++        auto info = Vulkan::ImageCreateInfo::immutable_2d_image(s.width, s.height, VK_FORMAT_B8G8R8A8_UNORM);
++        info.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++        info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++        if (config.ram_copy_on_transfer) {
++          info.misc |= Vulkan::IMAGE_MISC_CONCURRENT_QUEUE_ASYNC_TRANSFER_BIT | Vulkan::IMAGE_MISC_CONCURRENT_QUEUE_ASYNC_COMPUTE_BIT;
++        }
++        ram_image = device.create_image(info);
++        if (!ram_image) {
++          return {};
++        }
++      }
++      auto *mapped = device.map_host_buffer(*ram_staging, Vulkan::MEMORY_ACCESS_WRITE_BIT);
++      if (!mapped) {
++        return {};
++      }
++      std::memcpy(mapped, s.pixels, size);
++      device.unmap_host_buffer(*ram_staging, Vulkan::MEMORY_ACCESS_WRITE_BIT);
++      if (config.ram_copy_on_transfer) {
++        // Tests only (config_t::ram_copy_on_transfer): the copy on the AsyncTransfer queue
++        auto copy = device.request_command_buffer(Vulkan::CommandBuffer::Type::AsyncTransfer);
++        copy->image_barrier(*ram_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
++        copy->copy_buffer_to_image(*ram_image, *ram_staging, 0, {0, 0, 0}, {unsigned(s.width), unsigned(s.height), 1}, unsigned(s.stride / 4), 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
++        copy->image_barrier(*ram_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_NONE, 0);
++        Vulkan::Semaphore copied;
++        device.submit(copy, nullptr, 1, &copied);
++        device.add_wait_semaphore(Vulkan::CommandBuffer::Type::AsyncCompute, copied, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, true);
++      }
++      return ram_image;
++    }
++
++    void record_ram_copy(Vulkan::CommandBuffer &cmd, const source_t &s) {
++      // The previous frame's reads ended at its fence; the contents are replaced whole
++      cmd.image_barrier(*ram_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
++      cmd.copy_buffer_to_image(*ram_image, *ram_staging, 0, {0, 0, 0}, {unsigned(s.width), unsigned(s.height), 1}, unsigned(s.stride / 4), 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
++      cmd.image_barrier(*ram_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++    }
++
+     // Single-allocation modifiers Vulkan can import and sample for this format.
+     std::vector<VkDrmFormatModifierPropertiesEXT> modifiers_for(VkFormat format) {
+       VkDrmFormatModifierPropertiesListEXT mods {VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT};
+@@ -590,8 +653,13 @@ namespace pyrowave::linux_gpu {
+         return false;
+       }
+     }
++    // Pyrovision 0199: a capture in RAM goes through the session's buffer and image (stage_ram())
++    const bool ram_kept = !surface && !d.config.ram_upload_per_frame;
++    const bool ram_ok = s.pixels && s.stride >= s.width * 4 && s.stride % 4 == 0;
+     auto source = surface ? d.import(*surface, error) :
+-                              (s.pixels && s.stride >= s.width * 4 ? d.upload(s.pixels, s.width, s.height, s.stride, VK_FORMAT_B8G8R8A8_UNORM) : Vulkan::ImageHandle {});
++                  !ram_ok ? Vulkan::ImageHandle {} :
++                  ram_kept ? d.stage_ram(s) :
++                             d.upload(s.pixels, s.width, s.height, s.stride, VK_FORMAT_B8G8R8A8_UNORM);
+     if (!source) {
+       if (error.empty()) {
+         error = "no valid capture image";
+@@ -604,16 +672,30 @@ namespace pyrowave::linux_gpu {
+     }
+     d.timings.import_end = std::chrono::steady_clock::now();
+     const std::uint32_t transparent = 0;
+-    auto cursor = s.cursor ? d.upload(s.cursor, s.cursor_width, s.cursor_height, s.cursor_width * 4, VK_FORMAT_B8G8R8A8_UNORM) : d.upload(&transparent, 1, 1, 4, VK_FORMAT_B8G8R8A8_UNORM);
++    const bool own_lut = s.lut && !s.lut->empty();
+     std::vector<std::array<std::uint16_t, 4>> lut;
+-    if (s.lut && !s.lut->empty()) {
++    if (own_lut) {
+       for (auto &v : *s.lut) {
+         lut.push_back({v[0], v[1], v[2], 65535});
+       }
+     } else {
+       lut = {{{0, 0, 0, 65535}}, {{65535, 65535, 65535, 65535}}};
+     }
+-    auto gamma = d.upload(lut.data(), lut.size(), 1, lut.size() * 8, VK_FORMAT_R16G16B16A16_UNORM);
++    Vulkan::ImageHandle cursor, gamma;
++    if (ram_kept && !s.cursor && !own_lut) {
++      // Pyrovision 0199: the RAM path's constant cursor and LUT, made once (a DMA-BUF capture's as before)
++      if (!d.ram_cursor) {
++        d.ram_cursor = d.upload(&transparent, 1, 1, 4, VK_FORMAT_B8G8R8A8_UNORM);
++      }
++      if (!d.ram_gamma) {
++        d.ram_gamma = d.upload(lut.data(), lut.size(), 1, lut.size() * 8, VK_FORMAT_R16G16B16A16_UNORM);
++      }
++      cursor = d.ram_cursor;
++      gamma = d.ram_gamma;
++    } else {
++      cursor = s.cursor ? d.upload(s.cursor, s.cursor_width, s.cursor_height, s.cursor_width * 4, VK_FORMAT_B8G8R8A8_UNORM) : d.upload(&transparent, 1, 1, 4, VK_FORMAT_B8G8R8A8_UNORM);
++      gamma = d.upload(lut.data(), lut.size(), 1, lut.size() * 8, VK_FORMAT_R16G16B16A16_UNORM);
++    }
+     if (!cursor || !gamma) {
+       error = "cursor or gamma LUT upload failed";
+       return false;
+@@ -627,6 +709,8 @@ namespace pyrowave::linux_gpu {
+     auto cmd = d.device.request_command_buffer(Vulkan::CommandBuffer::Type::AsyncCompute);
+     if (s.surface) {
+       cmd->acquire_image_barrier(*source, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_QUEUE_FAMILY_FOREIGN_EXT);
++    } else if (ram_kept && !d.config.ram_copy_on_transfer) {
++      d.record_ram_copy(*cmd, s);
+     }
+     for (auto &plane : d.planes) {
+       cmd->image_barrier(*plane, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+diff --git a/src/platform/linux/pyrowave_core.h b/src/platform/linux/pyrowave_core.h
+index 0650712..609d19c 100644
+--- a/src/platform/linux/pyrowave_core.h
++++ b/src/platform/linux/pyrowave_core.h
+@@ -25,6 +25,14 @@ namespace pyrowave::linux_gpu {
+     /// VK_QUEUE_GLOBAL_PRIORITY_HIGH (and the EGL copy context at HIGH) when the driver allows,
+     /// else at the default priority.
+     bool high_priority = false;
++    /// Pyrovision 0199, tests only: a capture in RAM gets a new image a frame (its staging
++    /// buffer, transfer submission and semaphore), as before 0199, instead of the host buffer
++    /// and image the session keeps. For before/after measurements.
++    bool ram_upload_per_frame = false;
++    /// Pyrovision 0199, tests only: the session's image is filled on the AsyncTransfer queue,
++    /// the encode waiting on its semaphore, instead of by the encode's compute command buffer.
++    /// To weigh the two copies on one card (NVIDIA's copy engine against the compute queue).
++    bool ram_copy_on_transfer = false;
+   };
+ 
+   struct source_t {
+diff --git a/src/platform/linux/pyrowave_encode.cpp b/src/platform/linux/pyrowave_encode.cpp
+index e2ad1cb..3addf1a 100644
+--- a/src/platform/linux/pyrowave_encode.cpp
++++ b/src/platform/linux/pyrowave_encode.cpp
+@@ -13,8 +13,10 @@
+ #include "src/pyrowave_protocol.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
++#include <string_view>
+ 
+ namespace pyrowave::host {
+   namespace {
+@@ -116,6 +118,16 @@ namespace pyrowave::host {
+           }
+           // Pyrovision: a capture in RAM is uploaded, so any GPU can encode it
+           config.render_device_required = source.surface != nullptr;
++          // PYROVISION_TEST_PYROWAVE_RAM_UPLOAD=per-frame (test only): a capture in RAM uploaded
++          // as before patch 0199, for before/after timings in one build; =transfer: the kept
++          // image filled on the AsyncTransfer queue (config_t::ram_copy_on_transfer)
++          if (const char *upload = std::getenv("PYROVISION_TEST_PYROWAVE_RAM_UPLOAD"); !source.surface && upload && std::string_view(upload) == "per-frame") {
++            BOOST_LOG(warning) << "TEST ONLY (PYROVISION_TEST_PYROWAVE_RAM_UPLOAD): a new PyroWave upload image every frame";
++            config.ram_upload_per_frame = true;
++          } else if (!source.surface && upload && std::string_view(upload) == "transfer") {
++            BOOST_LOG(warning) << "TEST ONLY (PYROVISION_TEST_PYROWAVE_RAM_UPLOAD): the PyroWave upload image filled on the transfer queue";
++            config.ram_copy_on_transfer = true;
++          }
+           linux_gpu::set_out_of_memory_observer(record_out_of_memory);
+           // Pyrovision 0039: imports and rejections of the wlr capture's explicit buffers
+           linux_gpu::set_import_observer([](std::uint32_t fourcc, std::uint64_t modifier, int fd, bool ok, const char *what) {
+diff --git a/src/pyrovision_test_settings.h b/src/pyrovision_test_settings.h
+index 3ae15d0..2e89b72 100644
+--- a/src/pyrovision_test_settings.h
++++ b/src/pyrovision_test_settings.h
+@@ -25,7 +25,7 @@
+ 
+ namespace pyrovision_test_settings {
+   /// Every test setting the engine reads from its environment, with the patch that added it
+-  inline constexpr std::array<std::string_view, 10> names {{
++  inline constexpr std::array<std::string_view, 11> names {{
+     "PYROVISION_PEER_LINK_MBPS",  // 0002, 0040: stands in for a client's announced link
+     "PYROVISION_TIMING_TRACE",  // 0019: writes a per-frame timing trace to this file
+     "PYROVISION_TEST_VRAM_FREE_MB",  // 0027: replaces NVML's free graphics memory figure
+@@ -36,6 +36,7 @@ namespace pyrovision_test_settings {
+     "PYROVISION_TEST_REFUSE_FRAME_EVERY",  // 0141: refuses every nth frame at the socket
+     "PYROVISION_TEST_FEC_CAP",  // 0146: off leaves every encoder's buffer alone
+     "PYROVISION_TEST_WLR_CAPTURE",  // 0150: forces a wlr capture mode
++    "PYROVISION_TEST_PYROWAVE_RAM_UPLOAD",  // 0199: per-frame uploads a capture in RAM as before 0199, transfer copies it on the transfer queue
+   }};
+ 
+   /// The longest value reported; a longer one is cut there and ends in "..."
+diff --git a/tests/test_pyrowave_linux_gpu.cpp b/tests/test_pyrowave_linux_gpu.cpp
+index ea02555..5319fd5 100644
+--- a/tests/test_pyrowave_linux_gpu.cpp
++++ b/tests/test_pyrowave_linux_gpu.cpp
+@@ -1,14 +1,21 @@
+ /** Linux GPU integration test: real conversion, encoding, packetization and decoding. */
+ #include "src/platform/linux/pyrowave_core.h"
+ 
++#include <algorithm>
++#include <chrono>
+ #include <cmath>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <fcntl.h>
+ #include <gbm.h>
+ #include <iostream>
+ #include <linux/dma-buf.h>
++#include <memory>
+ #include <stdexcept>
++#include <string_view>
+ #include <sys/ioctl.h>
++#include <thread>
+ #include <unistd.h>
+ #include <vulkan/vulkan.h>
+ 
+@@ -100,8 +107,133 @@ struct dma_source_t {
+   }
+ };
+ 
++static pyrowave::linux_gpu::config_t bt709_limited(int width, int height) {
++  pyrowave::linux_gpu::config_t config;
++  config.width = width;
++  config.height = height;
++  const float kr = 0.2126f, kb = 0.0722f, kg = 1 - kr - kb;
++  const float ym = 219.0f / 255, ya = 16.0f / 255, cm = 224.0f / 255, ca = 128.0f / 255;
++  config.matrix = {kr * ym, kg * ym, kb * ym, ya, -0.5f * kr / (1 - kb) * cm, -0.5f * kg / (1 - kb) * cm, 0.5f * cm, ca, 0.5f * cm, -0.5f * kg / (1 - kr) * cm, -0.5f * kb / (1 - kr) * cm, ca};
++  return config;
++}
++
++// Pyrovision 0199, PYROWAVE_RAM_BENCH_SECONDS=<s> (CI's timing step, not ctest): a 1920x1080
++// capture in RAM encoded at 60 frames a second for s seconds by three sessions in turn, one
++// second each, so a card that changes its clocks over seconds runs every arm at the same
++// clocks: the upload as before 0199 (a new image a frame), the session's buffer and image
++// copied by the encode's compute queue (as shipped), and copied on the transfer queue (tests
++// only). Per 10 s and arm, the p50/p95 of encode() (call to return), before the upload
++// (next_frame_context()), the upload, the GPU (submit to fence), the upload to the fence (the
++// copy's GPU time in every arm), and the Mbit/s produced; the first 5 frames after each switch
++// are left out
++static int ram_bench(int seconds) {
++  using clock = std::chrono::steady_clock;
++  constexpr int width = 1920, height = 1080;
++  std::vector<std::vector<std::uint8_t>> frames(4, std::vector<std::uint8_t>(std::size_t(width) * height * 4));
++  std::uint32_t seed = 0x9e3779b9u;
++  for (std::size_t f = 0; f < frames.size(); ++f) {
++    // A gradient that moves, with a box of noise: some detail, as a desktop has
++    for (int y = 0; y < height; ++y) {
++      for (int x = 0; x < width; ++x) {
++        auto *p = &frames[f][(std::size_t(y) * width + x) * 4];
++        const bool box = x >= 600 && x < 1100 && y >= 300 && y < 700;
++        if (box) {
++          seed ^= seed << 13;
++          seed ^= seed >> 17;
++          seed ^= seed << 5;
++        }
++        p[0] = box ? std::uint8_t(seed >> 24) : std::uint8_t(x + f * 8);
++        p[1] = box ? std::uint8_t(seed >> 16) : std::uint8_t(y);
++        p[2] = std::uint8_t((x + y) / 16);
++        p[3] = 255;
++      }
++    }
++  }
++  auto percentile = [](std::vector<double> v, double q) {
++    std::sort(v.begin(), v.end());
++    return v.empty() ? 0.0 : v[std::min(v.size() - 1, std::size_t(v.size() * q))];
++  };
++  struct arm_t {
++    const char *name;
++    std::unique_ptr<pyrowave::linux_gpu::core_t> core;
++    std::vector<double> total, pre, upload, gpu, fence;
++    double bytes = 0;
++  };
++  std::vector<arm_t> arms;
++  for (const char *name : {"per-frame", "kept", "transfer"}) {
++    auto config = bt709_limited(width, height);
++    config.ram_upload_per_frame = std::string_view(name) == "per-frame";
++    config.ram_copy_on_transfer = std::string_view(name) == "transfer";
++    std::string error;
++    auto core = pyrowave::linux_gpu::core_t::create(config, error);
++    require(core != nullptr, error.c_str());
++    arms.push_back({name, std::move(core)});
++  }
++  const auto ms = [](clock::duration d) {
++    return std::chrono::duration<double, std::milli>(d).count();
++  };
++  auto report = [&](double at) {
++    for (auto &a : arms) {
++      std::printf("ram bench %-9s %3.0f s %4zu frames  encode %5.2f/%5.2f  before upload %5.2f/%5.2f  upload %5.2f/%5.2f  gpu %5.2f/%5.2f  upload to fence %5.2f/%5.2f ms (p50/p95)  %5.1f Mbit/s\n", a.name, at, a.total.size(), percentile(a.total, .5), percentile(a.total, .95), percentile(a.pre, .5), percentile(a.pre, .95), percentile(a.upload, .5), percentile(a.upload, .95), percentile(a.gpu, .5), percentile(a.gpu, .95), percentile(a.fence, .5), percentile(a.fence, .95), a.total.empty() ? 0.0 : a.bytes * 8 * 60 / a.total.size() / 1e6);
++      a.total.clear();
++      a.pre.clear();
++      a.upload.clear();
++      a.gpu.clear();
++      a.fence.clear();
++      a.bytes = 0;
++    }
++    std::fflush(stdout);
++  };
++  std::vector<std::uint8_t> bits;
++  std::vector<pyrowave::linux_gpu::packet_t> packets;
++  std::string error;
++  const auto start = clock::now();
++  auto next = start, window = start;
++  std::size_t current = 0, since_switch = 0;
++  for (std::size_t n = 0; clock::now() - start < std::chrono::seconds(seconds); ++n) {
++    std::this_thread::sleep_until(next);
++    next += std::chrono::microseconds(16667);
++    // One second of each arm in turn
++    const std::size_t arm = std::size_t(std::chrono::duration<double>(clock::now() - start).count()) % arms.size();
++    since_switch = arm == current ? since_switch + 1 : 0;
++    current = arm;
++    auto &a = arms[arm];
++    pyrowave::linux_gpu::source_t source;
++    source.pixels = frames[n % frames.size()].data();
++    source.width = width;
++    source.height = height;
++    source.stride = width * 4;
++    const auto called = clock::now();
++    require(a.core->encode(source, 310000, UINT32_MAX, bits, packets, error), error.c_str());
++    const auto done = clock::now();
++    if (since_switch >= 5) {
++      const auto &t = a.core->last_timings();
++      a.total.push_back(ms(done - called));
++      a.pre.push_back(ms(t.import_start - called));
++      a.upload.push_back(ms(t.import_end - t.import_start));
++      a.gpu.push_back(ms(t.gpu_done - t.submitted));
++      a.fence.push_back(ms(t.gpu_done - t.import_start));
++      a.bytes += bits.size();
++    }
++    if (done - window >= std::chrono::seconds(10)) {
++      window = done;
++      report(std::chrono::duration<double>(done - start).count());
++    }
++  }
++  if (std::any_of(arms.begin(), arms.end(), [](const arm_t &a) {
++        return !a.total.empty();
++      })) {
++    report(std::chrono::duration<double>(clock::now() - start).count());
++  }
++  std::cout << "ram bench done\n";
++  return 0;
++}
++
+ int main(int argc, char **argv) {
+   try {
++    if (const char *bench = std::getenv("PYROWAVE_RAM_BENCH_SECONDS")) {
++      return ram_bench(std::max(1, std::atoi(bench)));
++    }
+     // Direct libvulkan entry points must remain functions, not resolve to
+     // the statically linked codec's Volk function-pointer variables.
+     VkInstanceCreateInfo native_info {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+@@ -325,6 +457,104 @@ int main(int argc, char **argv) {
+       }
+     }
+     std::cout << budget_cases << " Linux GPU noise frames within their budget\n";
++
++    // Pyrovision (0199): a capture in RAM through the session's host buffer and image decodes
++    // to the same pixels as the per-frame upload, frame after frame: new content each frame
++    // (a stale image would repeat the last one), padded rows, and a size change and back
++    unsigned ram_frames = 0;
++    {
++      auto config = bt709_limited(320, 180);
++      std::string error;
++      auto kept = pyrowave::linux_gpu::core_t::create(config, error);
++      require(kept != nullptr, error.c_str());
++      config.ram_upload_per_frame = true;
++      auto fresh = pyrowave::linux_gpu::core_t::create(config, error);
++      require(fresh != nullptr, error.c_str());
++      config.ram_upload_per_frame = false;
++      config.ram_copy_on_transfer = true;
++      auto transfer = pyrowave::linux_gpu::core_t::create(config, error);
++      require(transfer != nullptr, error.c_str());
++      pyrowave_decoder decoder = nullptr;
++      pyrowave_decoder_create_info info {};
++      info.device = device;
++      info.width = 320;
++      info.height = 180;
++      info.chroma = PYROWAVE_CHROMA_SUBSAMPLING_420;
++      require(pyrowave_decoder_create(&info, &decoder) == PYROWAVE_SUCCESS, "decoder creation failed");
++
++      struct decoder_guard {
++        pyrowave_decoder d;
++
++        ~decoder_guard() {
++          pyrowave_decoder_destroy(d);
++        }
++      } dg {decoder};
++
++      auto decode = [&](pyrowave::linux_gpu::core_t &core, const pyrowave::linux_gpu::source_t &source) {
++        std::vector<std::uint8_t> bits;
++        std::vector<pyrowave::linux_gpu::packet_t> packets;
++        require(core.encode(source, 16384, UINT32_MAX, bits, packets, error), error.c_str());
++        pyrowave_decoder_clear(decoder);
++        for (auto &packet : packets) {
++          require(packet.offset + packet.size <= bits.size(), "packet outside bitstream");
++          require(pyrowave_decoder_push_packet(decoder, bits.data() + packet.offset, packet.size) == PYROWAVE_SUCCESS, "RAM packet rejected");
++        }
++        require(pyrowave_decoder_decode_is_ready(decoder, false), "encoded RAM frame is incomplete");
++        std::vector<std::uint8_t> planes(320 * 180 + 2 * 160 * 90);
++        pyrowave_cpu_buffer out {};
++        out.width = 320;
++        out.height = 180;
++        out.format = PYROWAVE_CPU_BUFFER_FORMAT_YUV420P;
++        std::size_t offset = 0;
++        for (int i = 0; i < 3; ++i) {
++          const unsigned w = i ? 160 : 320, h = i ? 90 : 180;
++          out.data[i] = planes.data() + offset;
++          out.row_stride_in_bytes[i] = w;
++          out.plane_size_in_bytes[i] = std::size_t(w) * h;
++          offset += std::size_t(w) * h;
++        }
++        require(pyrowave_decoder_decode_cpu_buffer_synchronous(decoder, &out) == PYROWAVE_SUCCESS, "RAM decode failed");
++        return planes;
++      };
++      struct frame_size_t {
++        int width, height, stride;
++      };
++      const frame_size_t sizes[] = {{320, 180, 320 * 4 + 64}, {320, 180, 320 * 4 + 64}, {320, 180, 320 * 4 + 64}, {256, 128, 256 * 4}, {320, 180, 320 * 4}, {320, 180, 320 * 4 + 64}};
++      std::uint32_t seed = 0x2545f491u;
++      std::vector<std::uint8_t> previous;
++      for (auto &size : sizes) {
++        std::vector<std::uint8_t> pixels(std::size_t(size.stride) * size.height, 0xee);
++        for (int y = 0; y < size.height; ++y) {
++          for (int x = 0; x < size.width * 4; ++x) {
++            seed ^= seed << 13;
++            seed ^= seed >> 17;
++            seed ^= seed << 5;
++            // Smooth with some noise, so a 16 KB frame keeps detail to compare
++            pixels[std::size_t(y) * size.stride + x] = std::uint8_t((x % 4 == 3) ? 255 : (x / 4 + y + (seed >> 29)));
++          }
++        }
++        pyrowave::linux_gpu::source_t source;
++        source.pixels = pixels.data();
++        source.width = size.width;
++        source.height = size.height;
++        source.stride = size.stride;
++        auto a = decode(*kept, source);
++        auto b = decode(*fresh, source);
++        if (a != b) {
++          std::size_t i = 0;
++          while (a[i] == b[i]) {
++            ++i;
++          }
++          std::cerr << "RAM frame " << ram_frames << " (" << size.width << "x" << size.height << ", stride " << size.stride << "): byte " << i << " is " << unsigned(a[i]) << " kept, " << unsigned(b[i]) << " per frame\n";
++          throw std::runtime_error("the kept RAM upload decodes otherwise than the per-frame upload");
++        }
++        require(decode(*transfer, source) == b, "the kept RAM upload copied on the transfer queue decodes otherwise than the per-frame upload");
++        require(a != previous, "a RAM frame decodes as the frame before it (stale upload image)");
++        previous = std::move(a);
++        ++ram_frames;
++      }
++    }
++    std::cout << ram_frames << " Linux GPU RAM frames as the per-frame upload\n";
+     return 0;
+   } catch (const std::exception &e) {
+     std::cerr << e.what() << '\n';
+-- 
+2.56.0
+

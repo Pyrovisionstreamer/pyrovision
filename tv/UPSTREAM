@@ -1,0 +1,178 @@
+Pyrovision TV is a fork of moonlight-android, vendored as plain files.
+
+Upstream:   https://github.com/moonlight-stream/moonlight-android
+Tag:        v12.2
+Commit:     b48494cb96bff23d8886c4775cc4f39a1075495d  (2026-09-12)
+
+Submodules (vendored as plain files, .git and .gitmodules removed):
+  app/src/main/jni/moonlight-core/moonlight-common-c
+    https://github.com/moonlight-stream/moonlight-common-c.git
+    e80a786afedeaccff63e839e68c8f3d8a057c13d  (master of 2026-11-02, vendored since 2026-11-09;
+    v12.2 pins 874ac9548f1bd6f095ef2b435c42cdde460e7821, 29 commits earlier, which the import
+    commit has). Every file outside src/ is e80a786's; src/ also carries PyroWave and the
+    Pyrovision changes, below.
+  app/src/main/jni/moonlight-core/moonlight-common-c/enet
+    https://github.com/cgutman/enet.git
+    aca87840b57f045a1f7f9299e4b1b9b8e2a5e2f1  (v1.3.15-118-gaca8784; e80a786's gitlink, unchanged)
+  app/src/main/jni/moonlight-core/moonlight-common-c/nanors
+    https://github.com/sleepybishop/nanors.git
+    a9b1636f9c98dbfdd0daeaf6982ccd24d1c30f29  (e80a786's gitlink, upstream 6d0f73e; was b1e3c22)
+
+The commit "Import moonlight-android v12.2" contains the unmodified upstream tree;
+every later commit under tv/ is a Pyrovision change (see NOTICE).
+
+moonlight-common-c LICENSE.txt: upstream 5a26329 (2026-09-26) appended a GPLv3 section 7
+additional permission, kept verbatim:
+  "App Store Distribution Exception. As additional permission under section 7, you are
+  allowed to distribute the software through an app store, even if that store has restrictive
+  terms and conditions that are incompatible with the GPL, provided that the source is also
+  available under the GPL with or without this permission through a channel without those
+  restrictive terms and conditions."
+It is granted by moonlight-common-c's authors for their code. Nonary's PyroWave commits and the
+Pyrovision changes below were made under plain GPL-3.0, and the rest of tv/ (moonlight-android
+v12.2, LICENSE.txt) has no such permission, so it does not by itself change how Pyrovision TV
+may be distributed.
+
+moonlight-common-c src/ since 2026-10-22 (PyroWave, docs/design/tv-pyrowave-plan.md step 1):
+  https://github.com/Nonary/moonlight-common-c.git  branch mac-pyrowave
+  9348def91b5bbe9f21ba5af4aa11fcadc85b5875  (GPL-3.0, Nonary)
+  13 commits on 874ac95 (12 files): PyroWave negotiation and SDP announcements
+  (pyrowaveFeatures, pyrowaveLinkMbps, pyrowavePaceMbps), partial-frame delivery
+  (BUFFER_TYPE_LOST / BUFFER_TYPE_RECORD_START, DECODE_UNIT.pyrowaveCriticalPackets), the host
+  bitstream id (LiGetHostPyroWaveBitstreamId), plus controller haptics. Every new path is gated
+  on a negotiated PyroWave format. Pyrovision leaves the haptics callback NULL (so no haptics
+  feature flag is sent), never sets pyrowaveCompression (the retired LZ4 mode) and never sets
+  LiSetVideoReassemblyDeadlineCallback (no VRR pacer).
+  2026-10-22 to 2026-11-08 it was vendored on 874ac95 (src/ only). Since 2026-11-09 the
+  commits are rebased onto e80a786 (cherry-picked in order):
+    dda8295  haptics; its "Adaptive triggers (unused)" sentinels in packetTypesGen3..7 are left
+             out (upstream 5d3c0ec adds the same entries). Its receive hook sits where it did,
+             ahead of the async-callback branch of upstream's reworked receive loop (in-place
+             decryption, jumbo messages), which still frees the packet at the end.
+    5ba64cd  the same haptics change without the sentinels, merged by d1e5034: empty on the new
+             base, dropped with the merge.
+    57def66 5862e83 927eba9 dafbfdb c41f01a 992c287 d6a11bc 3bbe8e8 9ab9949 9348def
+             applied unchanged except two conflicts:
+             - RtpVideoQueue.c reconstructFrame: upstream 62e0663 sends the speculative loss
+               report only with RFI, 5862e83 never with PyroWave: both conditions are kept.
+             - PlatformSockets.h, VideoStream.c: upstream 7bf16de gave recvUdpSocket
+               source-address out-parameters; c41f01a's recvUdpSocketWithTimeout is declared
+               next to it and its fallback recvUdpSocket call passes NULL, NULL.
+  git range-diff 874ac95..9348def e80a786..<rebased> shows no other difference.
+  Not taken: mac-pyrowave's 8 later commits (8f3de30..3f9c009, 2026-10-22 to 10-24: controller
+  speaker PCM, Steam Controller 2026 extensions), except 3f9c009's motion type and controller
+  number checks, taken 2026-11-09 (input bounds, below).
+  Upstream behaviour to know when reading TV logs (e80a786, with 41cedb8): the control stream
+  now intercepts the engine's unsequenced short-header ENet disconnect (enet_peer_disconnect_now,
+  10 bytes) from our peer (ControlStream.c:1035-1080), which the old 12-byte check never
+  matched. A termination message received before it is still handled first, but a disconnect
+  with no termination message now ends as -1 about 1.1 s later than before:
+  100 ms for pending receives, then up to 1 s for a retransmitted disconnect that an
+  unsequenced one never sends, then "Disconnect event timeout expired" (ControlStream.c:1329-1355).
+
+Pyrovision changes to moonlight-common-c src/ (the only ones; keep them when updating). The
+counters, nudge and link announcement were carried onto e80a786 on 2026-11-09 unchanged (tv
+commits 014356e, d7bda05, e9ffa6f, 8a3880d, 8f07029); the InputStream.c text change is new on
+e80a786 (2026-11-09):
+  2026-10-22, video network counters for auto bitrate (latency-measurement.md Wave 2):
+  Limelight.h RTP_VIDEO_STATS gains pvPacketCountReceived, pvPacketCountLost,
+  pvPacketCountDataUnrecovered and pvFrameCountUnseen (appended); RtpVideoQueue.c/.h count
+  them once per FEC block when the queue moves past it (accountRetiredBlock), and video now
+  also counts packetCountFecRecovered and packetCountFecFailed (upstream counted those for
+  audio only). Counters only: no queue state or control flow changes. 2026-10-23: also
+  pvFrameCountDropped (a frame given up because a whole FEC block of it never arrived:
+  accountDroppedFrame), and the counters are written with relaxed atomics (PV_STAT_ADD) since
+  MoonBridge.getVideoPacketStats reads them on another thread. Host test:
+  app/src/main/jni/moonlight-core/tests/rtp_counters_test.c (tools/test-pyrowave-native.sh).
+  2026-10-23, the decoder nudge (engine patch 0022, stream/DecoderNudge.java): Limelight.h
+  STREAM_CONFIGURATION gains pyrovisionNudge and DECODE_UNIT pyrovisionNudge (appended), plus
+  #define PYROVISION_FRAME_TYPE_NUDGE 0x6E; SdpGenerator.c sends
+  x-ss-video[0].pyrovisionNudge:1 for H.264/HEVC when asked; VideoDepacketizer.c reads frame
+  type 0x6E from the frame header and marks the decode unit (it stays a P-frame).
+  2026-11-09, UTF-8 text one code point per packet (InputStream.c, #define
+  PYROVISION_PACK_UTF8_TEXT 0): inputSendThreadProc sends every host, Sunshine included, one
+  code point per NV_UNICODE_PACKET, as upstream still does for GFE (its GFE flush and 50 ms
+  wait are unchanged and stay GFE-only). Upstream 0405384 packs up to 32 bytes of code points
+  per packet for Sunshine hosts, and the Linux engine (Vibepollo 7ff7975,
+  inputtino_keyboard.cpp unicode()) types a packet as one code point, so packed text would
+  type one wrong character. One LiSendUtf8TextEvent call is still one input queue slot (of
+  150), its packets sent batched (moreData) up to the last; one call per code point instead
+  (tried 2026-11-09) overflowed the queue and dropped text. What this gives up: upstream packed
+  to avoid many small ENet messages on a long paste, and Sunshine-family hosts now get single
+  code points without GFE's flush and 50 ms wait (a combination upstream never shipped); ENet's
+  reliable window keeps the input thread from blocking and the keyboard channel keeps order.
+  Set it to 1 once no supported engine types a packet that way. Host test: tests/text_packets_test.c
+  (tools/test-pyrowave-native.sh). The text it gets is standard UTF-8 since 2026-11-09: the JNI
+  glue converts the Java string itself (jni/moonlight-core/utf8_text.c) instead of JNI's
+  modified UTF-8, which encodes a character above U+FFFF as two surrogates.
+  2026-11-01, the link announcement (engine patch 0040, stream/LinkAnnouncement.java):
+  Limelight.h STREAM_CONFIGURATION gains pyrovisionLinkMbps (appended, with
+  #define PYROVISION_LINK_ANNOUNCEMENT); SdpGenerator.c sends
+  x-ss-video[0].pyrovisionLinkMbps for H.264/HEVC/AV1 when it is non-zero (never with
+  PyroWave, which announces pyrowaveLinkMbps). Other hosts ignore the attribute.
+  Budget: the whole RTSP ANNOUNCE (headers + SDP) must stay under 2048 bytes (the engine's
+  RTSP read buffer); every attribute added here counts against it. Measured 2026-11-01
+  (review harness, with the 24-byte encryption header): HEVC Main10 + link + nudge + 7.1
+  + IPv6 remote 1838 bytes; PyroWave with all its attributes 1972 while it still carried
+  this one (76 bytes of headroom), which is why PyroWave doesn't (now 1928). Round 3: AV1
+  High10 4:4:4 (HDR) + link + 7.1 + IPv6 remote 1773, HEVC RExt10 4:4:4 the same 1838
+  (4:4:4 adds no attribute); the largest non-PyroWave ANNOUNCE leaves 210 bytes.
+  2026-11-09, the route announcement (engine patch 0152, stream/LinkAnnouncement.route):
+  Limelight.h STREAM_CONFIGURATION gains pyrovisionRouteMedium, pyrovisionRouteEstimateMbps,
+  pyrovisionRouteRadioMbps and pyrovisionRouteLostAtMbps (appended, with #define
+  PYROVISION_ROUTE_ANNOUNCEMENT and PYROVISION_ROUTE_WIRED/WIFI/MOBILE/OTHER 1 to 4);
+  SdpGenerator.c sends x-ss-video[0].pyrovisionRoute = "<medium>,<estimate>,<radio>,<lost at>" for
+  H.264/HEVC/AV1 when the medium is set (never with PyroWave), the numbers kept within 0 to 400000.
+  Other hosts ignore it. Budget: a line is "a=<name>:<value> \r\n", 35 bytes plus the value, at
+  most 62 ("mobile,400000,400000,400000"); a real wired one ("wired,1000,0,0") is 49, so the
+  largest non-PyroWave ANNOUNCE above (1838, which carries the link) grows to 1887, and even the
+  longest value leaves 148 bytes. A Wi-Fi stream sends no link, so it stays under the wired one.
+  2026-11-09, the host's termination reason wins (Connection.c, ControlStream.c; Nightjar's
+  host-termination.patch, RamazanKara, GPL-3.0): controlReceiveThreadFunc reports the host's
+  reason before enet_peer_disconnect_now, not after it, and ClInternalConnectionTerminated
+  claims the callback with an atomic exchange of alreadyTerminated instead of a check then a
+  set. Before, once the peer was disconnected the input thread's next send failed and could
+  claim the termination with its socket error first, so a stream the PC ended showed "Lost the
+  connection". The shim only starts a thread, so calling it under enetMutex is safe.
+  2026-11-09, the audio reorder wait in µs (RtpAudioQueue.c handleMissingPackets; Nightjar's
+  bughunt-stream.patch S09): a FEC block's 4 packets of AudioPacketDuration ms were added to a
+  µs deadline without * 1000, so a host known to reorder got about 10 ms instead of 30 ms
+  before a block was given up, and reordered Wi-Fi audio counted as lost.
+  2026-11-09, the audio socket closed once (AudioStream.c startAudioStream; Nightjar's
+  bughunt-stream.patch S10): a failed thread start closed rtpSocket without marking it closed,
+  and destroyAudioStream (LiStartConnection's unwind) closed it again after joining the ping
+  thread that still used it. Only destroyAudioStream closes it now.
+  2026-11-09, no decode unit leaked at shutdown (VideoDepacketizer.c reassembleFrame;
+  Nightjar's bughunt-stream.patch S11): a frame offered to the decode-unit queue after it was
+  shut down (LBQ_INTERRUPTED) is freed with LiCompleteVideoFrame(DR_CLEANUP); only a full queue
+  was handled before.
+  2026-11-09, runt HDR and termination packets dropped (ControlStream.c
+  controlReceiveThreadFunc; Nightjar's bughunt-stream.patch S18): an HDR packet without its
+  enable byte or a short termination without its 16-bit reason is logged and freed, where the
+  failed BbGet8/BbGet16 left enableByte or terminationReason uninitialized and used them.
+  2026-11-09, input bounds (InputStream.c; Nightjar's bughunt-input.patch and the overlapping
+  hunks of Nonary's 3f9c009, mac-pyrowave): LiSendControllerMotionEvent refuses a motion type
+  of 0 (motionType - 1 >= 2 let it through and it indexed currentGamepadSensorState[...][-1]);
+  sendControllerEventInternal refuses a negative controller number (its % kept the sign and
+  indexed before currentQueuedControllerPacket); LiSendMouseMoveAsMousePositionEvent scales the
+  stored position (x / (width - 1)) back by width - 1, rounded, where width put the far edge one
+  pixel outside, and clamps the new position to width - 1 / height - 1 (upstream clamped to
+  width, so a move past the far edge sent width itself). Only those hunks of 3f9c009 are taken (not its Steam Controller extensions or
+  its trigger-edge batching); upstream e80a786 already clears currentQueuedControllerPacket in
+  initializeInputStream. Host test: tests/input_bounds_test.c (tools/test-pyrowave-native.sh).
+  2026-11-09, RTSP sends finish (PlatformSockets.c sendMtuSafe; Nightjar's networking bug hunt
+  N10): each chunk advances by what send() returned, not by the chunk's size, and EINTR sends
+  again instead of failing the RTSP request; a send of 0 still fails.
+  2026-11-13, Frame send (stream/FrameSend.java; owner decision e of 2026-11-13):
+  RTP_VIDEO_QUEUE gains lastUsedRecvTimeUs (after bufferFirstRecvTimeUs) and RTPV_QUEUE_ENTRY
+  frameLastRecvTimeUs (appended); RtpvAddPacket notes when a packet that can be its frame's
+  last used one arrived, only in the frame's last FEC block (earlier blocks read no clock for
+  it): the block's first packet has bufferFirstRecvTimeUs (read at the block's start, as
+  before); PyroWave reads the clock for every later accepted packet of that block (without
+  parity this is the read the silence deadline already took per packet, now taken before it;
+  with parity it is a new read per packet, needed because the next-frame release delivers the
+  block at its last accepted packet); other codecs read it once, when the last block holds
+  enough packets to complete. submitCompletedFrame stamps it on each
+  entry. Limelight.h DECODE_UNIT gains lastPacketReceiveTimeUs (appended), which
+  VideoDepacketizer.c fills from the entries. Timing only: no queue state or control flow
+  changes. Host test: tests/frame_send_test.c (tools/test-pyrowave-native.sh).

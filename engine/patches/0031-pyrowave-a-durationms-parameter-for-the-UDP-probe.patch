@@ -1,0 +1,440 @@
+From 23974e8378c3d54a07a11be7a456fb259001eb87 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 26 Oct 2026 03:41:17 +0000
+Subject: [PATCH 31/37] pyrowave: a durationms parameter for the UDP probe
+
+Pyrovision. The TV's "Test my network" (docs/design/tv-pyrowave-plan.md section 9) runs up
+to three probe steps, each a fixed 2 s of sending plus about 0.5 s of connection, handshake
+and grace time, so a gigabit test took 7.5 s.
+
+/pyrowave-udp-probe now takes an optional durationms, whole milliseconds from 500 to 2000.
+Absent keeps 2000 ms; a value out of range or not a number answers 400 like the other
+parameters. The duration drives the send schedule (the 1 ms ticks, or the frame cadence of
+the burst schedule), the packet count (kbps * duration / (8 * wire bytes)) and the overload
+bound (duration + 100 ms). Burst frames keep the fps cadence (frame * 1 s / fps) and are as
+many as start inside the window, ceil(fps * duration / 1000): spreading a whole number of them
+over a window that isn't a multiple of the frame time would drift (11 FPS for 500 ms ran at 10).
+The XML gains durationMs, the length used, and the log line says
+it. Paired /serverinfo advertises PyroWaveUdpProbeDurationVersion 1 next to
+PyroWaveUdpProbeVersion and PyroWaveUdpProbeBurstVersion, so a client sends the parameter
+only to an engine that takes it: an older one ignores unknown parameters and would send for
+2 s while the client listened for less.
+
+The parsing is pyrowave::probe::parse_duration_ms, next to send() in the header; its range,
+the scaled schedules and the burst cadence (11 FPS for 500 ms, 144 FPS for 800 ms) are
+unit-tested in test_component_pyrowave_udp_probe.
+docs/pyrowave-protocol.md notes the parameter.
+
+---
+ docs/pyrowave-protocol.md              |   5 +-
+ src/nvhttp.cpp                         |  14 +-
+ src/pyrowave_udp_probe.h               |  49 ++++--
+ tests/unit/test_pyrowave_udp_probe.cpp | 214 +++++++++++++++++++++++++
+ 4 files changed, 270 insertions(+), 12 deletions(-)
+
+diff --git a/docs/pyrowave-protocol.md b/docs/pyrowave-protocol.md
+index f291069..980dff5 100644
+--- a/docs/pyrowave-protocol.md
++++ b/docs/pyrowave-protocol.md
+@@ -430,7 +430,10 @@ handshake failures after the initial headers return XML with `status_code=500`
+ and a failure message. Missing or zero `handshake` retains the legacy probe.
+ The host refuses probes during stream activity and serializes them with stream
+ operations on the existing blocking worker. Each probe lasts two seconds and
+-paces whole packets in 1 ms groups. Its UDP payload is `packetsize + 48` bytes:
++paces whole packets in 1 ms groups. (Pyrovision Engine: `durationms=500`–`2000`
++asks for a shorter probe, with the packet count and both schedules scaled to it;
++it is advertised as `PyroWaveUdpProbeDurationVersion=1`, a value out of range
++answers 400, and the XML carries the length used as `durationMs`.) Its UDP payload is `packetsize + 48` bytes:
+ ASCII token at bytes 0–31, big-endian sequence at bytes 32–35, then filler.
+ Each packet is charged `packetsize + 134` wire bytes, matching the conservative
+ IPv6/encrypted streaming budget. HTTPS returns XML `expected`, `sent`, and
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index a0752e0..18bf58b 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -4114,6 +4114,8 @@ namespace nvhttp {
+       tree.put("root.PyroWaveUdpHandshakeVersion", 1);
+       // UDP probe accepts fps/pacekbps, and RTSP accepts a calibrated pyrowavePaceMbps.
+       tree.put("root.PyroWaveUdpProbeBurstVersion", 1);
++      // Pyrovision: the UDP probe accepts durationms (500-2000) and answers durationMs.
++      tree.put("root.PyroWaveUdpProbeDurationVersion", 1);
+       tree.put("root.PyroWaveCriticalFecPercentage", config::stream.pyrowave_critical_fec_percentage);
+       tree.put("root.PyroWaveMinParityShards", 2);
+     }
+@@ -6648,11 +6650,17 @@ namespace nvhttp {
+     // neither; the pace can never be below the average rate it must carry.
+     const bool burst = !get_arg(args, "fps", "").empty() || !get_arg(args, "pacekbps", "").empty();
+     const int fps = burst ? parse("fps") : 0, pace_kbps = burst ? parse("pacekbps") : 0;
++    // Pyrovision (PyroWaveUdpProbeDurationVersion 1): an optional probe length; absent = 2000 ms
++    std::optional<std::string_view> duration_value;
++    if (const auto it = args.find("durationms"); it != std::end(args)) {
++      duration_value = it->second;
++    }
++    const auto probe_ms = pyrowave::probe::parse_duration_ms(duration_value);
+     if (kbps < 5000 || kbps > 3000000 || port < 1024 || port > 65535 ||
+         packetsize < 256 || packetsize > 1392 || token.size() != 32 ||
+         token.find_first_not_of("0123456789abcdef") != std::string::npos ||
+         (handshake != "0" && handshake != "1") ||
+-        (burst && (fps < 10 || fps > 500 || pace_kbps < kbps || pace_kbps > 9999999))) {
++        (burst && (fps < 10 || fps > 500 || pace_kbps < kbps || pace_kbps > 9999999)) || !probe_ms) {
+       response->write(SimpleWeb::StatusCode::client_error_bad_request, "Invalid UDP probe parameters");
+       return;
+     }
+@@ -6679,16 +6687,18 @@ namespace nvhttp {
+             response->send();
+             announced = true;
+           }) : std::function<void(unsigned short)> {},
+-        pyrowave::probe::burst_t {fps, std::uint64_t(pace_kbps) * 1000});
++        pyrowave::probe::burst_t {fps, std::uint64_t(pace_kbps) * 1000}, *probe_ms);
+       pt::ptree tree;
+       tree.put("root.<xmlattr>.status_code", 200);
+       tree.put("root.expected", result.expected);
+       tree.put("root.sent", result.sent);
++      tree.put("root.durationMs", *probe_ms);
+       tree.put("root.elapsedMs", result.elapsed_ms);
+       tree.put("root.sendRetries", result.send_retries);
+       tree.put("root.lastSendError", result.last_send_error);
+       BOOST_LOG(info) << "PyroWave UDP probe: "sv << kbps << " kbps"sv
+                       << (fps ? " as " + std::to_string(fps) + " FPS frames paced at " + std::to_string(pace_kbps) + " kbps" : std::string())
++                      << " for "sv << *probe_ms << " ms"sv
+                       << ", sent "sv << result.sent << '/' << result.expected << " in "sv << result.elapsed_ms << " ms"sv
+                       << ", "sv << result.send_retries << " packets retried after a full send buffer"sv
+                       << (result.last_send_error ? ", last send error " + std::to_string(result.last_send_error) : std::string());
+diff --git a/src/pyrowave_udp_probe.h b/src/pyrowave_udp_probe.h
+index 9665e01..4197ec0 100644
+--- a/src/pyrowave_udp_probe.h
++++ b/src/pyrowave_udp_probe.h
+@@ -9,10 +9,29 @@
+ #include <thread>
+ #include <vector>
+ #include <array>
++#include <optional>
+ #include <stdexcept>
++#include <string_view>
+ 
+ namespace pyrowave::probe {
++// The probe's length when the client doesn't ask for one, and the longest it may ask for.
+ constexpr int duration_ms = 2000;
++// Pyrovision: a client may ask for a shorter probe (durationms, PyroWaveUdpProbeDurationVersion 1),
++// so a test of several rates doesn't spend 2 s on each.
++constexpr int min_duration_ms = 500;
++
++// The probe length for the durationms query value: duration_ms when it is absent, else whole
++// milliseconds (digits only) from min_duration_ms to duration_ms. Empty when the value is invalid.
++inline std::optional<int> parse_duration_ms(const std::optional<std::string_view> &value) {
++  if (!value) return duration_ms;
++  if (value->empty() || value->size() > 7 || value->find_first_not_of("0123456789") != std::string_view::npos) {
++    return std::nullopt;
++  }
++  int ms = 0;
++  for (const char digit : *value) ms = ms * 10 + (digit - '0');
++  if (ms < min_duration_ms || ms > duration_ms) return std::nullopt;
++  return ms;
++}
+ 
+ namespace detail {
+ // Timers may return before their requested wakeup. Keep the original absolute
+@@ -43,7 +62,8 @@ constexpr auto send_retry_budget = std::chrono::microseconds(1000);
+ // which never exposes receivers that cannot absorb back-to-back traffic at link
+ // rate. With fps set, the same packets leave as video frames on the stream
+ // pacer's schedule: each frame starts on its cadence and sends pace_bps worth of
+-// packets back-to-back per 1 ms group.
++// packets back-to-back per 1 ms group. Both schedules span the probe's length
++// (probe_ms in send).
+ struct burst_t {
+   int fps = 0;
+   std::uint64_t pace_bps = 0;
+@@ -58,14 +78,18 @@ inline std::uint32_t burst_packets_per_ms(std::uint64_t pace_bps, std::size_t pa
+ 
+ // The caller authenticates the HTTPS peer and supplies only that peer's IP.
+ // No persistent socket, detached thread, or streaming session is created.
++// probe_ms is the sending window (the caller checks it against parse_duration_ms's
++// range); the packet count, both schedules and the overload bound follow it.
+ inline result_t send(const boost::asio::ip::address &local,
+                      const boost::asio::ip::udp::endpoint &peer,
+                      int kbps, int packetsize, const std::string &token,
+                      const std::function<void(std::chrono::steady_clock::time_point)> &wait_until =
+                        [](auto due) { std::this_thread::sleep_until(due); },
+                      const std::function<void(unsigned short)> &announce_port = {},
+-                     const burst_t &burst = {}) {
++                     const burst_t &burst = {},
++                     const int probe_ms = duration_ms) {
+   using namespace std::chrono;
++  if (probe_ms <= 0) throw std::invalid_argument("The UDP probe needs a positive duration");
+   boost::asio::io_context io;
+   boost::asio::ip::udp::socket socket(io);
+   socket.open(peer.protocol());
+@@ -111,7 +135,7 @@ inline result_t send(const boost::asio::ip::address &local,
+   // encryption, UDP, IPv6, Ethernet preamble/gap/FCS (134 bytes).
+   const int wire_bytes = packetsize + 134;
+   result_t result;
+-  result.expected = std::uint64_t(kbps) * duration_ms / (8 * wire_bytes);
++  result.expected = std::uint64_t(kbps) * probe_ms / (8 * wire_bytes);
+   std::vector<unsigned char> packet(packetsize + 48, 0x5a);
+   std::copy(token.begin(), token.end(), packet.begin()); // 32 ASCII hex bytes
+   const auto start = steady_clock::now();
+@@ -143,12 +167,19 @@ inline result_t send(const boost::asio::ip::address &local,
+     }
+   };
+   // Bound overload rather than accumulating an arbitrarily long send queue.
+-  const auto overloaded = [&] { return steady_clock::now() - start > milliseconds(duration_ms + 100); };
++  const auto overloaded = [&] { return steady_clock::now() - start > milliseconds(probe_ms + 100); };
+   if (burst.fps > 0) {
+-    const auto frames = (std::max)(std::uint32_t(1), std::uint32_t(std::uint64_t(burst.fps) * duration_ms / 1000));
++    // Frames start on the fps cadence (frame * 1 s / fps) for as long as they fall inside the
++    // window: ceil(fps * probe_ms / 1000) of them. (Pyrovision: the window is no longer always
++    // 2 s, so a whole number of frames no longer always fits; spreading them over it would
++    // drift from the cadence.)
++    const auto frames = (std::max)(
++      std::uint32_t(1),
++      std::uint32_t((std::uint64_t(burst.fps) * probe_ms + 999) / 1000)
++    );
+     const auto group = burst_packets_per_ms(burst.pace_bps, packet.size(), destination.address().is_v6());
+     for (std::uint32_t frame = 0; frame < frames && !overloaded(); ++frame) {
+-      const auto frame_start = start + nanoseconds(std::uint64_t(duration_ms) * 1'000'000 * frame / frames);
++      const auto frame_start = start + nanoseconds(std::uint64_t(frame) * 1'000'000'000 / std::uint64_t(burst.fps));
+       const auto frame_end = std::uint32_t(std::uint64_t(result.expected) * (frame + 1) / frames);
+       for (std::uint32_t quantum = 0; seq < frame_end && !overloaded(); ++quantum) {
+         wait_until(frame_start + milliseconds(quantum));
+@@ -157,13 +188,13 @@ inline result_t send(const boost::asio::ip::address &local,
+     }
+   }
+   else {
+-    for (int tick = 0; tick < duration_ms; ++tick) {
++    for (int tick = 0; tick < probe_ms; ++tick) {
+       wait_until(start + milliseconds(tick));
+-      send_until(std::uint32_t(std::uint64_t(result.expected) * (tick + 1) / duration_ms));
++      send_until(std::uint32_t(std::uint64_t(result.expected) * (tick + 1) / probe_ms));
+       if (overloaded()) break;
+     }
+   }
+-  detail::wait_to_deadline(start + milliseconds(duration_ms), wait_until,
++  detail::wait_to_deadline(start + milliseconds(probe_ms), wait_until,
+                            [] { return steady_clock::now(); });
+   result.elapsed_ms = duration<double, std::milli>(steady_clock::now() - start).count();
+   return result;
+diff --git a/tests/unit/test_pyrowave_udp_probe.cpp b/tests/unit/test_pyrowave_udp_probe.cpp
+index 928b63e..bee884a 100644
+--- a/tests/unit/test_pyrowave_udp_probe.cpp
++++ b/tests/unit/test_pyrowave_udp_probe.cpp
+@@ -259,3 +259,217 @@ TEST(PyroWaveUdpProbe, BurstScheduleSendsFramesInPacedMillisecondGroups) {
+   }
+   for (const auto groups : groups_per_frame) EXPECT_EQ(groups, 21u);
+ }
++
++TEST(PyroWaveUdpProbe, DurationParameterIsOptionalAndBounded) {
++  using pyrowave::probe::parse_duration_ms;
++  // Absent: the probe keeps its 2 s; present: whole milliseconds from 500 to 2000
++  EXPECT_EQ(parse_duration_ms(std::nullopt).value_or(-1), 2000);
++  EXPECT_EQ(parse_duration_ms("500").value_or(-1), 500);
++  EXPECT_EQ(parse_duration_ms("800").value_or(-1), 800);
++  EXPECT_EQ(parse_duration_ms("0800").value_or(-1), 800);
++  EXPECT_EQ(parse_duration_ms("2000").value_or(-1), 2000);
++  for (const char *invalid : {"", "0", "499", "2001", "-800", "+800", " 800", "800 ", "800ms", "8e2", "1.5",
++                              "abc", "99999999", "4294967796"}) {
++    EXPECT_FALSE(parse_duration_ms(std::string_view {invalid})) << '"' << invalid << '"';
++  }
++}
++
++TEST(PyroWaveUdpProbe, AShorterDurationScalesTheScheduleAndThePacketCount) {
++  using namespace boost::asio;
++  using namespace std::chrono;
++  io_context io;
++  const auto loopback = ip::make_address("127.0.0.1");
++  ip::udp::socket receiver(io, {loopback, 0});
++  receiver.non_blocking(true);
++  receiver.set_option(socket_base::receive_buffer_size(1024 * 1024));
++  const auto peer = receiver.local_endpoint();
++  const std::string token(32, 'e');
++  constexpr int rate = 5000, packet_size = 1392, probe_ms = 500;
++  constexpr unsigned expected = std::uint64_t(rate) * probe_ms / (8 * (packet_size + 134));
++  static_assert(expected == 204);
++  std::vector<steady_clock::time_point> dues;
++  auto sender = std::async(std::launch::async, [&] {
++    return pyrowave::probe::send(loopback, peer, rate, packet_size, token,
++      [&](auto due) { dues.push_back(due); std::this_thread::sleep_until(due); }, {}, {}, probe_ms);
++  });
++  std::vector<bool> seen(expected, false);
++  unsigned received = 0;
++  const auto deadline = steady_clock::now() + milliseconds(800);
++  while (steady_clock::now() < deadline) {
++    unsigned char data[2048];
++    boost::system::error_code error;
++    const auto bytes = receiver.receive(buffer(data), 0, error);
++    if (error == error::would_block || error == error::try_again) {
++      std::this_thread::sleep_for(microseconds(100));
++      continue;
++    }
++    ASSERT_FALSE(error);
++    ASSERT_EQ(bytes, packet_size + 48u);
++    const auto seq = (std::uint32_t(data[32]) << 24) | (std::uint32_t(data[33]) << 16) |
++                     (std::uint32_t(data[34]) << 8) | data[35];
++    ASSERT_LT(seq, expected);
++    ASSERT_FALSE(seen[seq]);
++    seen[seq] = true;
++    ++received;
++  }
++  const auto result = sender.get();
++  EXPECT_EQ(result.expected, expected);
++  EXPECT_EQ(result.sent, expected);
++  EXPECT_EQ(received, expected);
++  EXPECT_GE(result.elapsed_ms, probe_ms);
++  EXPECT_LT(result.elapsed_ms, probe_ms + 200);
++  // One wait per millisecond of the window (then at most the window's end)
++  ASSERT_FALSE(dues.empty());
++  unsigned ticks = 0;
++  for (const auto due : dues) {
++    const auto offset = duration_cast<microseconds>(due - dues.front()).count();
++    EXPECT_LE(offset, probe_ms * 1000);
++    if (offset < probe_ms * 1000) ++ticks;
++  }
++  EXPECT_EQ(ticks, unsigned(probe_ms));
++}
++
++TEST(PyroWaveUdpProbe, BurstScheduleFollowsTheDuration) {
++  using namespace boost::asio;
++  using namespace std::chrono;
++  io_context io;
++  const auto loopback = ip::make_address("127.0.0.1");
++  ip::udp::socket receiver(io, {loopback, 0});
++  receiver.non_blocking(true);
++  receiver.set_option(socket_base::receive_buffer_size(4 * 1024 * 1024));
++  const auto peer = receiver.local_endpoint();
++  const std::string token(32, 'f');
++  // 1 s at 10 FPS: 10 frames of ~164 packets, 100 ms apart, paced 8 packets per 1 ms group
++  constexpr int rate = 20000, packet_size = 1392, fps = 10, probe_ms = 1000;
++  constexpr unsigned expected = std::uint64_t(rate) * probe_ms / (8 * (packet_size + 134));
++  static_assert(expected == 1638);
++  std::vector<steady_clock::time_point> dues;
++  auto sender = std::async(std::launch::async, [&] {
++    return pyrowave::probe::send(loopback, peer, rate, packet_size, token,
++      [&](auto due) { dues.push_back(due); std::this_thread::sleep_until(due); }, {},
++      pyrowave::probe::burst_t {fps, 100'000'000}, probe_ms);
++  });
++  unsigned received = 0;
++  const auto deadline = steady_clock::now() + milliseconds(1300);
++  while (steady_clock::now() < deadline) {
++    unsigned char data[2048];
++    boost::system::error_code error;
++    const auto bytes = receiver.receive(buffer(data), 0, error);
++    if (error == error::would_block || error == error::try_again) {
++      std::this_thread::sleep_for(microseconds(100));
++      continue;
++    }
++    ASSERT_FALSE(error);
++    ASSERT_EQ(bytes, packet_size + 48u);
++    ++received;
++  }
++  const auto result = sender.get();
++  EXPECT_EQ(result.expected, expected);
++  EXPECT_EQ(result.sent, expected);
++  EXPECT_EQ(received, expected);
++  ASSERT_FALSE(dues.empty());
++  std::vector<unsigned> groups_per_frame(fps * probe_ms / 1000, 0);
++  for (const auto due : dues) {
++    const auto offset = duration_cast<microseconds>(due - dues.front()).count();
++    if (offset >= probe_ms * 1000) {
++      EXPECT_EQ(offset, probe_ms * 1000) << "Only the window's end comes after the last frame";
++      continue;
++    }
++    EXPECT_EQ(offset % 1000, 0) << "Groups start on whole milliseconds from their frame";
++    const auto ms = offset / 1000;
++    EXPECT_LT(ms % 100, 21) << "Frame packets leave as one paced burst at the frame start";
++    ++groups_per_frame[ms / 100];
++  }
++  for (const auto groups : groups_per_frame) EXPECT_EQ(groups, 21u);
++}
++
++namespace {
++  /// Runs a burst probe on loopback and returns its waits (relative to the first) and result.
++  std::pair<std::vector<std::chrono::nanoseconds>, pyrowave::probe::result_t> burst_probe(int rate, int fps, int probe_ms) {
++    using namespace boost::asio;
++    using namespace std::chrono;
++    io_context io;
++    const auto loopback = ip::make_address("127.0.0.1");
++    ip::udp::socket receiver(io, {loopback, 0});
++    receiver.non_blocking(true);
++    receiver.set_option(socket_base::receive_buffer_size(4 * 1024 * 1024));
++    std::vector<steady_clock::time_point> dues;
++    auto sender = std::async(std::launch::async, [&] {
++      return pyrowave::probe::send(loopback, receiver.local_endpoint(), rate, 1392, std::string(32, 'g'),
++        [&](auto due) { dues.push_back(due); std::this_thread::sleep_until(due); }, {},
++        pyrowave::probe::burst_t {fps, 100'000'000}, probe_ms);
++    });
++    const auto deadline = steady_clock::now() + milliseconds(probe_ms + 300);
++    while (steady_clock::now() < deadline) {
++      unsigned char data[2048];
++      boost::system::error_code error;
++      receiver.receive(buffer(data), 0, error);
++      if (error == error::would_block || error == error::try_again) {
++        std::this_thread::sleep_for(microseconds(100));
++      }
++    }
++    const auto result = sender.get();
++    std::vector<nanoseconds> offsets;
++    for (const auto due : dues) offsets.push_back(due - dues.front());
++    return {offsets, result};
++  }
++
++  /// Every group of a frame-shaped probe starts on a whole millisecond after its frame, and the
++  /// frames start on the fps cadence (f * 1 s / fps) inside the window: returns the frames seen.
++  unsigned expect_on_cadence(const std::vector<std::chrono::nanoseconds> &offsets, int fps, int probe_ms) {
++    using namespace std::chrono;
++    const auto frame_start = [fps](std::uint64_t frame) {
++      return nanoseconds(frame * 1'000'000'000 / std::uint64_t(fps));
++    };
++    std::vector<unsigned> groups;
++    for (const auto offset : offsets) {
++      if (offset >= milliseconds(probe_ms)) {
++        EXPECT_EQ(offset, milliseconds(probe_ms)) << "Only the window's end comes after the last frame";
++        continue;
++      }
++      std::uint64_t frame = std::uint64_t(offset.count()) * std::uint64_t(fps) / 1'000'000'000;
++      while (frame > 0 && frame_start(frame) > offset) --frame;
++      while (frame_start(frame + 1) <= offset) ++frame;
++      const auto into = offset - frame_start(frame);
++      EXPECT_EQ(into.count() % 1'000'000, 0) << "Groups start on whole milliseconds from their frame";
++      EXPECT_LT(into, nanoseconds(1'000'000'000 / fps)) << "A frame's groups end before the next frame";
++      if (groups.size() <= frame) groups.resize(frame + 1, 0);
++      ++groups[frame];
++    }
++    for (std::size_t frame = 0; frame < groups.size(); ++frame) {
++      EXPECT_GT(groups[frame], 0u) << "frame " << frame << " missing";
++    }
++    return unsigned(groups.size());
++  }
++}  // namespace
++
++TEST(PyroWaveUdpProbe, BurstFramesKeepTheirCadenceAtAnyLength) {
++  // 11 FPS for 500 ms: frames every 90.9 ms, 6 of them start inside the window (the last at 454.5)
++  {
++    const auto [offsets, result] = burst_probe(20000, 11, 500);
++    EXPECT_EQ(result.sent, result.expected);
++    EXPECT_EQ(expect_on_cadence(offsets, 11, 500), 6u);
++  }
++  // 144 FPS for 800 ms: frames every 6.94 ms, 116 of them (the last at 798.6)
++  {
++    const auto [offsets, result] = burst_probe(20000, 144, 800);
++    EXPECT_EQ(result.sent, result.expected);
++    EXPECT_EQ(expect_on_cadence(offsets, 144, 800), 116u);
++  }
++  // A whole number of frames (10 FPS for 1 s, as for the old 2 s) is unchanged
++  {
++    const auto [offsets, result] = burst_probe(20000, 10, 1000);
++    EXPECT_EQ(result.sent, result.expected);
++    EXPECT_EQ(expect_on_cadence(offsets, 10, 1000), 10u);
++  }
++}
++
++TEST(PyroWaveUdpProbe, ANonPositiveDurationIsRefused) {
++  using namespace boost::asio;
++  io_context io;
++  const auto loopback = ip::make_address("127.0.0.1");
++  ip::udp::socket receiver(io, {loopback, 0});
++  EXPECT_THROW(pyrowave::probe::send(loopback, receiver.local_endpoint(), 5000, 1392, std::string(32, 'a'),
++                                     [](auto due) { std::this_thread::sleep_until(due); }, {}, {}, 0),
++               std::invalid_argument);
++}
+-- 
+2.56.0
+

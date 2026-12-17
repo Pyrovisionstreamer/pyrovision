@@ -1,0 +1,825 @@
+From 7636f0ca59eea4e2bd6835ff2e7b1c5c560d5618 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 14:43:50 +0000
+Subject: [PATCH 113/120] rtsp: validate stream parameters from the client
+
+Pyrovision. cmd_announce read the numbers in a client's RTSP ANNOUNCE with
+util::from_view, which takes any characters and checks no range, and used the
+values as given. The `/launch` and `/resume` key and the surround layout from
+the launch query went unchecked too.
+
+New src/stream_params_policy.{h,cpp}:
+- check_announce: every numeric attribute cmd_announce reads is a whole
+  decimal number (an optional '-', then digits, at most 11 characters, as
+  many as a 32-bit value takes: util::from_view reads it after the check)
+  within its range, or the ANNOUNCE is answered 400 and the attribute is
+  logged. The ranges are what Moonlight-protocol clients send, widened to
+  what the engine handles: packetSize 256 to 65459 (a UDP datagram still
+  holds it with its headers; Moonlight sends 1392, 1024 or 1184, 32 less
+  with video encryption, and moonlight-qt's own setting starts at 1024),
+  minRequiredFecPackets 0 to 254, numChannels 1 to 8, packetDuration 5, 10
+  or 20, viewport 64 to 16384, clientRefreshRateX100 0 to 400000,
+  maximumBitrateKbps 1 and configuredBitrateKbps 0 up to INT32_MAX, slices 0
+  to 255, reference frames 0 to 16, bitStreamFormat 0 to 3, the booleans 0
+  or 1, pyrowaveLinkMbps and pyrowavePaceMbps 0 to 400000 (0 is not
+  announced, for PyroWave too, which refused it); flags, masks and the CSC
+  mode take any 32-bit value. PyroWave with 4:2:0 also needs an even width
+  and height: its encoder refused odd ones only after the stream had
+  started.
+- parse_surround_params: surroundParams as before, plus at least one stream
+  and no more coupled streams than streams, as Opus multistream needs.
+- valid_launch_key: rikey is 32 hex digits (the AES-128 key).
+
+Also: an SDP attribute without ':' is skipped and an empty value is read as
+empty; a SETUP target without '=' is answered as an unknown one; fec::encode
+and the audio sender check that reed_solomon_new gave them a code (without
+one a video block goes out with its data only, logged sparsely, and audio
+stops); the audio encoder checks opus_multistream_encoder_create (without
+one, that session has no sound).
+
+Test: test_component_stream_params_policy (the TV's ANNOUNCE and other real
+clients taken, a table of values refused, inclusive bounds, PyroWave sizes,
+surround layouts, launch keys).
+
+---
+ cmake/compile_definitions/common.cmake   |   2 +
+ src/audio.cpp                            |   6 +
+ src/nvhttp.cpp                           |  16 ++
+ src/rtsp.cpp                             |  56 ++---
+ src/stream.cpp                           |  19 +-
+ src/stream_params_policy.cpp             |  99 +++++++++
+ src/stream_params_policy.h               | 148 +++++++++++++
+ tests/CMakeLists.txt                     |   2 +
+ tests/unit/test_stream_params_policy.cpp | 264 +++++++++++++++++++++++
+ 9 files changed, 587 insertions(+), 25 deletions(-)
+ create mode 100644 src/stream_params_policy.cpp
+ create mode 100644 src/stream_params_policy.h
+ create mode 100644 tests/unit/test_stream_params_policy.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 0612912..17a5369 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -102,6 +102,8 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/remote_session.h"
+         "${CMAKE_SOURCE_DIR}/src/rtsp_pending_policy.cpp"
+         "${CMAKE_SOURCE_DIR}/src/rtsp_pending_policy.h"
++        "${CMAKE_SOURCE_DIR}/src/stream_params_policy.cpp"
++        "${CMAKE_SOURCE_DIR}/src/stream_params_policy.h"
+         "${CMAKE_SOURCE_DIR}/src/remote_display_topology.cpp"
+         "${CMAKE_SOURCE_DIR}/src/remote_display_topology.h"
+         "${CMAKE_SOURCE_DIR}/src/tls_client_identity.cpp"
+diff --git a/src/audio.cpp b/src/audio.cpp
+index 449a5bb..1024d69 100644
+--- a/src/audio.cpp
++++ b/src/audio.cpp
+@@ -334,6 +334,12 @@ namespace audio {
+       OPUS_APPLICATION_RESTRICTED_LOWDELAY,
+       nullptr
+     )};
++    if (!opus) {
++      // Pyrovision: this session goes without sound; its capture keeps going and is dropped
++      BOOST_LOG(error) << "Opus refused the audio layout ("sv << stream.channelCount << " channels, "sv << stream.streams
++                       << " streams, "sv << stream.coupledStreams << " coupled); no audio for this stream"sv;
++      return;
++    }
+ 
+     opus_multistream_encoder_ctl(opus.get(), OPUS_SET_BITRATE(stream.bitrate));
+     opus_multistream_encoder_ctl(opus.get(), OPUS_SET_VBR(0));
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index bd455bd..1bff183 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -97,6 +97,7 @@
+ #include "rtsp.h"
+ #include "rtsp_pending_policy.h"
+ #include "stream.h"
++#include "stream_params_policy.h"
+ #include "system_tray.h"
+ #include "video.h"
+ #include "webrtc_stream.h"
+@@ -4595,6 +4596,13 @@ namespace nvhttp {
+         tree.put("root.<xmlattr>.status_message", "Missing a required launch parameter");
+         return;
+       }
++      // Pyrovision: the stream's AES-128 key is 16 bytes (stream_params_policy.h)
++      if (!stream_params_policy::valid_launch_key(args.find("rikey"s)->second)) {
++        tree.put("root.resume", 0);
++        tree.put("root.<xmlattr>.status_code", 400);
++        tree.put("root.<xmlattr>.status_message", "Invalid rikey");
++        return;
++      }
+ 
+       const auto verified_client = get_verified_cert(request);
+       const auto request_client_identity = resolve_client_identity(request, verified_client);
+@@ -5632,6 +5640,14 @@ namespace nvhttp {
+ 
+       return;
+     }
++    // Pyrovision: the stream's AES-128 key is 16 bytes (stream_params_policy.h)
++    if (!stream_params_policy::valid_launch_key(args.find("rikey"s)->second)) {
++      tree.put("root.resume", 0);
++      tree.put("root.<xmlattr>.status_code", 400);
++      tree.put("root.<xmlattr>.status_message", "Invalid rikey");
++
++      return;
++    }
+ 
+     // Keep the resume gate explicit at this point as well: runtime overrides
+     // below must remain bound to the paired TLS identity established above.
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index 95eded7..4ca2376 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -53,6 +53,7 @@ extern "C" {
+ #include "rtsp.h"
+ #include "rtsp_pending_policy.h"
+ #include "stream.h"
++#include "stream_params_policy.h"
+ #include "sync.h"
+ #include "thread_pool.h"
+ #include "video.h"
+@@ -2096,7 +2097,13 @@ namespace rtsp_stream {
+     seqn.content = const_cast<char *>(seqn_str.c_str());
+ 
+     std::string_view target {req->message.request.target};
+-    auto begin = std::find(std::begin(target), std::end(target), '=') + 1;
++    auto begin = std::find(std::begin(target), std::end(target), '=');
++    if (begin == std::end(target)) {
++      // Pyrovision: no "streamid=" in the target
++      cmd_not_found(server, socket, session, std::move(req));
++      return false;
++    }
++    ++begin;
+     auto end = std::find(begin, std::end(target), '/');
+     std::string_view type {begin, (size_t) std::distance(begin, end)};
+ 
+@@ -2182,11 +2189,14 @@ namespace rtsp_stream {
+         client = line.substr(2);
+       } else if (type == "a=") {
+         auto pos = line.find(':');
++        if (pos == std::string_view::npos) {
++          continue;  // Pyrovision: an attribute without a value isn't one cmd_announce reads
++        }
+ 
+         auto name = line.substr(2, pos - 2);
+         auto val = line.substr(pos + 1);
+ 
+-        if (val[val.size() - 1] == ' ') {
++        if (!val.empty() && val.back() == ' ') {
+           val = val.substr(0, val.size() - 1);
+         }
+         args.emplace(name, val);
+@@ -2210,6 +2220,14 @@ namespace rtsp_stream {
+     args.try_emplace("x-ss-video[0].intraRefresh"sv, "0"sv);
+     args.try_emplace("x-nv-video[0].clientRefreshRateX100"sv, "0"sv);
+ 
++    // Pyrovision: every number read below is a whole decimal within what the engine handles
++    // (stream_params_policy.h), so util::from_view reads it as written
++    if (const auto refusal = stream_params_policy::check_announce(args)) {
++      BOOST_LOG(warning) << "Refusing the stream: "sv << refusal->name << "=["sv << refusal->value << "] is not a value the engine takes"sv;
++      respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
++      return false;
++    }
++
+     stream::config_t config {};
+     config.gen1_framegen_fix = false;
+     config.gen2_framegen_fix = false;
+@@ -2341,27 +2359,16 @@ namespace rtsp_stream {
+         }
+       }
+     } else if (session->surround_params.length() > 3) {
+-      // Channels
+-      std::uint8_t c = session->surround_params[0] - '0';
+-      // Streams
+-      std::uint8_t n = session->surround_params[1] - '0';
+-      // Coupled streams
+-      std::uint8_t m = session->surround_params[2] - '0';
+-      auto valid = false;
+-      if ((c == 6 || c == 8) && c == config.audio.channels && n + m == c && session->surround_params.length() == c + 3) {
+-        config.audio.customStreamParams.channelCount = c;
+-        config.audio.customStreamParams.streams = n;
+-        config.audio.customStreamParams.coupledStreams = m;
+-        valid = true;
+-        for (std::uint8_t i = 0; i < c; i++) {
+-          config.audio.customStreamParams.mapping[i] = session->surround_params[i + 3] - '0';
+-          if (config.audio.customStreamParams.mapping[i] >= c) {
+-            valid = false;
+-            break;
+-          }
+-        }
++      // Pyrovision: channels, streams, coupled streams, then one mapping digit per channel, in a
++      // layout Opus multistream takes (stream_params_policy.h); anything else keeps the default
++      const auto params = stream_params_policy::parse_surround_params(session->surround_params, config.audio.channels);
++      if (params) {
++        config.audio.customStreamParams.channelCount = params->channels;
++        config.audio.customStreamParams.streams = params->streams;
++        config.audio.customStreamParams.coupledStreams = params->coupled_streams;
++        std::copy_n(params->mapping.begin(), params->channels, config.audio.customStreamParams.mapping);
+       }
+-      config.audio.flags[audio::config_t::CUSTOM_SURROUND_PARAMS] = valid;
++      config.audio.flags[audio::config_t::CUSTOM_SURROUND_PARAMS] = params.has_value();
+     }
+     if (session->continuous_audio) {
+       BOOST_LOG(info) << "Client requested continuous audio"sv;
+@@ -2401,7 +2408,8 @@ namespace rtsp_stream {
+       config.monitor.pyrowave_min_parity_shards = std::max(2, config.minRequiredFecPackets);
+       if (const auto it = args.find("x-ss-video[0].pyrowaveLinkMbps"sv); it != args.end()) {
+         const auto link_mbps = util::from_view(it->second);
+-        if (link_mbps <= 0 || link_mbps > 400000) {
++        // Pyrovision: 0 is not announced (stream_params_policy.h), as for the other codecs
++        if (link_mbps < 0 || link_mbps > 400000) {
+           respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+           return false;
+         }
+@@ -2425,7 +2433,7 @@ namespace rtsp_stream {
+       }
+       if (const auto it = args.find("x-ss-video[0].pyrowavePaceMbps"sv); it != args.end()) {
+         const auto pace_mbps = util::from_view(it->second);
+-        if (pace_mbps <= 0 || pace_mbps > 400000) {
++        if (pace_mbps < 0 || pace_mbps > 400000) {  // Pyrovision: 0 is not announced
+           respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+           return false;
+         }
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 2c1f4c4..54a8ea0 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -1382,7 +1382,20 @@ namespace stream {
+         // packets = parity_shards + data_shards
+         rs_t rs {reed_solomon_new((int) data_shards, (int) parity_shards)};
+ 
+-        reed_solomon_encode(rs.get(), shards_p.begin(), (int) nr_shards, (int) blocksize);
++        if (rs) {
++          reed_solomon_encode(rs.get(), shards_p.begin(), (int) nr_shards, (int) blocksize);
++        } else {
++          // Pyrovision: no code for these shard counts (a Reed-Solomon block holds at most 255
++          // shards). The block goes out with its data only, and says so in its FEC percentage.
++          static std::atomic<std::uint64_t> without_parity {0};
++          if (const auto seen = ++without_parity; (seen & (seen - 1)) == 0) {
++            BOOST_LOG(warning) << "FEC: no Reed-Solomon code for "sv << data_shards << " data and "sv << parity_shards
++                               << " parity shards; the block is sent without parity ("sv << seen << " so far)"sv;
++          }
++          parity_shards = 0;
++          nr_shards = data_shards;
++          fecpercentage = 0;
++        }
+       }
+ 
+       return {
+@@ -3273,6 +3286,10 @@ namespace stream {
+ 
+     audio_packet_t audio_packet;
+     fec::rs_t rs {reed_solomon_new(RTPA_DATA_SHARDS, RTPA_FEC_SHARDS)};
++    if (!rs) {
++      BOOST_LOG(error) << "Audio: no Reed-Solomon code for its FEC (out of memory?); no audio is sent"sv;
++      return;
++    }
+     crypto::aes_t iv(16);
+ 
+     // For unknown reasons, the RS parity matrix computed by our RS implementation
+diff --git a/src/stream_params_policy.cpp b/src/stream_params_policy.cpp
+new file mode 100644
+index 0000000..4250652
+--- /dev/null
++++ b/src/stream_params_policy.cpp
+@@ -0,0 +1,99 @@
++/**
++ * @file src/stream_params_policy.cpp
++ * @brief Pyrovision: the stream parameters a client sends, checked before the stream is set up.
++ */
++#include "stream_params_policy.h"
++
++#include <algorithm>
++#include <cctype>
++#include <charconv>
++
++namespace stream_params_policy {
++  std::optional<std::int64_t> parse_integer(const std::string_view text) {
++    // At most max_integer_length characters: every range is 32-bit, and util::from_view, which
++    // cmd_announce reads the values with, multiplies its place value for each one
++    if (text.empty() || text.size() > max_integer_length) {
++      return std::nullopt;
++    }
++    // std::from_chars takes a leading '-' but not '+' or spaces, and stops at the first
++    // character that isn't a digit: the whole text must be used
++    std::int64_t value {};
++    const auto *const end = text.data() + text.size();
++    const auto [ptr, ec] = std::from_chars(text.data(), end, value);
++    if (ec != std::errc {} || ptr != end) {
++      return std::nullopt;
++    }
++    return value;
++  }
++
++  bool valid_packet_duration(const std::int64_t milliseconds) {
++    return milliseconds == 5 || milliseconds == 10 || milliseconds == 20;
++  }
++
++  std::optional<refusal_t> check_announce(const announce_args_t &args) {
++    for (const auto &range : announce_ranges) {
++      const auto it = args.find(range.name);
++      if (it == args.end()) {
++        continue;
++      }
++      const auto value = parse_integer(it->second);
++      if (!value || *value < range.min || *value > range.max) {
++        return refusal_t {range.name, it->second};
++      }
++    }
++
++    const auto value_of = [&args](const std::string_view name) -> std::optional<std::int64_t> {
++      const auto it = args.find(name);
++      return it == args.end() ? std::nullopt : parse_integer(it->second);
++    };
++    const auto refuse = [&args](const std::string_view name) {
++      return refusal_t {name, args.find(name)->second};
++    };
++
++    if (const auto duration = value_of("x-nv-aqos.packetDuration"); duration && !valid_packet_duration(*duration)) {
++      return refuse("x-nv-aqos.packetDuration");
++    }
++
++    // PyroWave codes 4:2:0 only at even sizes; say so now instead of failing once the stream starts
++    if (value_of("x-nv-vqos[0].bitStreamFormat") == max_video_format && value_of("x-ss-video[0].chromaSamplingType").value_or(0) == 0) {
++      for (const auto name : {std::string_view {"x-nv-video[0].clientViewportWd"}, std::string_view {"x-nv-video[0].clientViewportHt"}}) {
++        if (const auto size = value_of(name); size && *size % 2 != 0) {
++          return refuse(name);
++        }
++      }
++    }
++    return std::nullopt;
++  }
++
++  std::optional<surround_params_t> parse_surround_params(const std::string_view params, const int channels) {
++    if (params.size() < 3 || !std::all_of(params.begin(), params.end(), [](const unsigned char c) {
++          return std::isdigit(c) != 0;
++        })) {
++      return std::nullopt;
++    }
++    surround_params_t result;
++    result.channels = params[0] - '0';
++    result.streams = params[1] - '0';
++    result.coupled_streams = params[2] - '0';
++    if ((result.channels != 6 && result.channels != 8) || result.channels != channels ||
++        params.size() != static_cast<std::size_t>(result.channels) + 3 ||
++        result.streams < 1 || result.coupled_streams > result.streams ||
++        result.streams + result.coupled_streams != result.channels) {
++      return std::nullopt;
++    }
++    for (int i = 0; i < result.channels; ++i) {
++      const int mapping = params[i + 3] - '0';
++      if (mapping >= result.channels) {
++        return std::nullopt;
++      }
++      result.mapping[i] = static_cast<std::uint8_t>(mapping);
++    }
++    return result;
++  }
++
++  bool valid_launch_key(const std::string_view rikey) {
++    return rikey.size() == 32 && std::all_of(rikey.begin(), rikey.end(), [](const unsigned char c) {
++             return std::isxdigit(c) != 0;
++           });
++  }
++}  // namespace stream_params_policy
+diff --git a/src/stream_params_policy.h b/src/stream_params_policy.h
+new file mode 100644
+index 0000000..e11f2e0
+--- /dev/null
++++ b/src/stream_params_policy.h
+@@ -0,0 +1,148 @@
++/**
++ * @file src/stream_params_policy.h
++ * @brief Pyrovision: the stream parameters a client sends, checked before the stream is set up.
++ *
++ * A client describes the stream it wants in its RTSP ANNOUNCE (SDP `a=name:value` lines) and its
++ * `/launch` or `/resume` query (the AES key, the surround layout). rtsp.cpp read the numbers with
++ * util::from_view, which takes any characters, and used the values as given. Each value is now a
++ * whole decimal number (an optional '-', then digits, nothing else) within the range below, or
++ * the request is answered 400.
++ *
++ * The ranges are what Moonlight-protocol clients send, widened to what the engine handles, so no
++ * working client is refused:
++ * - sizes and counts that size buffers or codes have real bounds (packet size, minimum parity,
++ *   channels, packet duration, viewport, slices, reference frames);
++ * - booleans are 0 or 1, and the codec is one the engine knows (it picked H.264 for anything else);
++ * - flags, masks and enumerations whose readers take any value take any 32-bit value, signed or not.
++ */
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <optional>
++#include <string_view>
++#include <unordered_map>
++
++namespace stream_params_policy {
++  /// One numeric ANNOUNCE attribute and the values accepted for it (both ends included)
++  struct range_t {
++    std::string_view name;
++    std::int64_t min;
++    std::int64_t max;
++  };
++
++  inline constexpr std::int64_t any_32_min = std::numeric_limits<std::int32_t>::min();
++  inline constexpr std::int64_t any_32_max = std::numeric_limits<std::uint32_t>::max();
++  inline constexpr std::int64_t int_max = std::numeric_limits<std::int32_t>::max();
++
++  /// The largest UDP payload over IPv4
++  inline constexpr std::int64_t max_udp_payload = 65507;
++  /// What the sender adds to a client's packet size: up to 16 bytes of RTP header beyond the
++  /// packet size, and 32 bytes of encryption prefix
++  inline constexpr std::int64_t packet_overhead = 16 + 32;
++  /// The smallest packet size taken. Moonlight sends 1392 (1360 with video encryption), 1024 for a
++  /// remote IPv4 host (992) and 1184 for IPv6 (1152); moonlight-qt's own setting starts at 1024.
++  inline constexpr std::int64_t min_packet_size = 256;
++  /// The largest: a datagram still holds it with its headers (jumbo frames fit)
++  inline constexpr std::int64_t max_packet_size = max_udp_payload - packet_overhead;
++  /// A Reed-Solomon block holds at most 255 shards, at least one of them data
++  inline constexpr std::int64_t max_min_parity_shards = 254;
++  /// moonlight-common-c's AUDIO_CONFIGURATION_MAX_CHANNEL_COUNT
++  inline constexpr std::int64_t max_audio_channels = 8;
++  /// The size limits of the codecs (PyroWave's bitstream signals at most 16384)
++  inline constexpr std::int64_t min_viewport = 64;
++  inline constexpr std::int64_t max_viewport = 16384;
++  /// rtsp_pending_policy's MAX_CAPTURE_FRAMERATE, in hundredths
++  inline constexpr std::int64_t max_refresh_rate_x100 = 4000 * 100;
++  /// moonlight-common-c carries the slice count in 8 bits
++  inline constexpr std::int64_t max_slices = 255;
++  /// H.264 and HEVC hold at most 16 reference frames
++  inline constexpr std::int64_t max_reference_frames = 16;
++  /// H.264, HEVC, AV1 and PyroWave (pyrowave::protocol::BITSTREAM_FORMAT)
++  inline constexpr std::int64_t max_video_format = 3;
++  /// The link bounds rtsp.cpp already applied to pyrowaveLinkMbps and pyrowavePaceMbps (0: not
++  /// announced, for every codec)
++  inline constexpr std::int64_t max_link_mbps = 400000;
++  /// The longest number taken: a 32-bit value's ("-2147483648")
++  inline constexpr std::size_t max_integer_length = 11;
++
++  /// Every numeric attribute cmd_announce reads, but maxFPS (rtsp_pending_policy parses that one)
++  /// and pyrovisionLinkMbps (ignored with a warning when it is not a link, pyrovision_link_pacing.h)
++  inline constexpr std::array<range_t, 27> announce_ranges {{
++    {"x-nv-audio.surround.numChannels", 1, max_audio_channels},
++    {"x-nv-audio.surround.channelMask", any_32_min, any_32_max},
++    {"x-nv-aqos.packetDuration", 5, 20},  // and one of 5, 10, 20 (valid_packet_duration)
++    {"x-nv-audio.surround.AudioQuality", 0, 1},
++    {"x-nv-general.useReliableUdp", any_32_min, any_32_max},
++    {"x-nv-video[0].packetSize", min_packet_size, max_packet_size},
++    {"x-nv-vqos[0].fec.minRequiredFecPackets", 0, max_min_parity_shards},
++    {"x-ml-general.featureFlags", any_32_min, any_32_max},
++    {"x-nv-aqos.qosTrafficType", any_32_min, any_32_max},
++    {"x-nv-vqos[0].qosTrafficType", any_32_min, any_32_max},
++    {"x-ss-general.encryptionEnabled", any_32_min, any_32_max},
++    {"x-nv-general.featureFlags", any_32_min, any_32_max},
++    {"x-nv-video[0].clientViewportWd", min_viewport, max_viewport},
++    {"x-nv-video[0].clientViewportHt", min_viewport, max_viewport},
++    {"x-nv-video[0].clientRefreshRateX100", 0, max_refresh_rate_x100},
++    {"x-nv-vqos[0].bw.maximumBitrateKbps", 1, int_max},
++    {"x-nv-video[0].videoEncoderSlicesPerFrame", 0, max_slices},
++    {"x-nv-video[0].maxNumReferenceFrames", 0, max_reference_frames},
++    {"x-nv-video[0].encoderCscMode", any_32_min, any_32_max},
++    {"x-nv-vqos[0].bitStreamFormat", 0, max_video_format},
++    {"x-nv-video[0].dynamicRangeMode", 0, 1},
++    {"x-ss-video[0].chromaSamplingType", 0, 1},
++    {"x-ss-video[0].intraRefresh", 0, 1},
++    {"x-ml-video.configuredBitrateKbps", 0, int_max},
++    {"x-ss-video[0].pyrowaveFeatures", any_32_min, any_32_max},
++    {"x-ss-video[0].pyrowaveLinkMbps", 0, max_link_mbps},
++    {"x-ss-video[0].pyrowavePaceMbps", 0, max_link_mbps},
++  }};
++
++  /// A whole decimal number: an optional '-', then digits, nothing else (no sign '+', no spaces),
++  /// at most max_integer_length characters
++  std::optional<std::int64_t> parse_integer(std::string_view text);
++
++  /// Opus frames the stream sends: 5, 10 or 20 ms
++  bool valid_packet_duration(std::int64_t milliseconds);
++
++  /// The first attribute that isn't acceptable, for the log
++  struct refusal_t {
++    std::string_view name;
++    std::string_view value;
++
++    friend bool operator==(const refusal_t &, const refusal_t &) = default;
++  };
++
++  using announce_args_t = std::unordered_map<std::string_view, std::string_view>;
++
++  /**
++   * @brief Check the ANNOUNCE attributes cmd_announce reads (after its defaults are filled in).
++   * An attribute that is absent is not checked here (cmd_announce answers 400 for a required one).
++   * PyroWave with 4:2:0 also needs an even width and height (the encoder refuses odd ones).
++   * @return The first refusal, or nothing when every value is acceptable.
++   */
++  std::optional<refusal_t> check_announce(const announce_args_t &args);
++
++  /// A custom Opus layout from `/launch`'s surroundParams
++  struct surround_params_t {
++    int channels = 0;
++    int streams = 0;
++    int coupled_streams = 0;
++    std::array<std::uint8_t, 8> mapping {};
++
++    friend bool operator==(const surround_params_t &, const surround_params_t &) = default;
++  };
++
++  /**
++   * @brief Parse surroundParams: channel count, stream count, coupled stream count, then one
++   * mapping digit per channel. Taken only for 6 or 8 channels matching @p channels, with at least
++   * one stream, no more coupled streams than streams, streams + coupled = channels (as Opus
++   * multistream needs) and every mapping below the channel count.
++   */
++  std::optional<surround_params_t> parse_surround_params(std::string_view params, int channels);
++
++  /// `rikey`: 32 hex digits, the 16-byte AES-128 key of the stream
++  bool valid_launch_key(std::string_view rikey);
++}  // namespace stream_params_policy
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 0836d24..55a0c79 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -484,6 +484,8 @@ sunshine_register_component(NAME test_component_remote_session TEST_SOURCE unit/
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/remote_session.cpp")
+ sunshine_register_component(NAME test_component_rtsp_pending_policy TEST_SOURCE unit/test_rtsp_pending_policy.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/rtsp_pending_policy.cpp")
++sunshine_register_component(NAME test_component_stream_params_policy TEST_SOURCE unit/test_stream_params_policy.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_params_policy.cpp")
+ sunshine_register_component(NAME test_component_pyrowave_udp_probe TEST_SOURCE unit/test_pyrowave_udp_probe.cpp
+     LINK_LIBRARIES Boost::asio Boost::system ${SUNSHINE_TEST_SOCKET_LIBRARIES})
+ sunshine_register_component(NAME test_component_pyrowave_policy TEST_SOURCE unit/test_pyrowave_policy.cpp
+diff --git a/tests/unit/test_stream_params_policy.cpp b/tests/unit/test_stream_params_policy.cpp
+new file mode 100644
+index 0000000..22ee840
+--- /dev/null
++++ b/tests/unit/test_stream_params_policy.cpp
+@@ -0,0 +1,264 @@
++/**
++ * @file tests/unit/test_stream_params_policy.cpp
++ * @brief The stream parameters a client sends: what is taken and what is answered 400.
++ */
++#include "../tests_common.h"
++
++#include "src/stream_params_policy.h"
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace {
++  using stream_params_policy::announce_args_t;
++  using stream_params_policy::check_announce;
++  using stream_params_policy::parse_integer;
++  using stream_params_policy::refusal_t;
++
++  /// What the Pyrovision TV app announces for 1080p60 HEVC with video encryption, 5.1 audio
++  announce_args_t tv_announce() {
++    return {
++      {"x-nv-video[0].clientViewportWd", "1920"},
++      {"x-nv-video[0].clientViewportHt", "1080"},
++      {"x-nv-video[0].maxFPS", "60"},
++      {"x-nv-video[0].packetSize", "1360"},
++      {"x-nv-video[0].rateControlMode", "4"},
++      {"x-nv-video[0].timeoutLengthMs", "7000"},
++      {"x-nv-video[0].framesWithInvalidRefThreshold", "0"},
++      {"x-nv-video[0].initialBitrateKbps", "40000"},
++      {"x-nv-video[0].initialPeakBitrateKbps", "40000"},
++      {"x-nv-vqos[0].bw.minimumBitrateKbps", "40000"},
++      {"x-nv-vqos[0].bw.maximumBitrateKbps", "40000"},
++      {"x-ml-video.configuredBitrateKbps", "40000"},
++      {"x-nv-vqos[0].fec.enable", "1"},
++      {"x-nv-vqos[0].videoQualityScoreUpdateTime", "5000"},
++      {"x-nv-vqos[0].qosTrafficType", "0"},
++      {"x-nv-aqos.qosTrafficType", "0"},
++      {"x-nv-general.featureFlags", "167"},
++      {"x-ml-general.featureFlags", "7"},
++      {"x-ss-general.encryptionEnabled", "5"},
++      {"x-nv-general.useReliableUdp", "13"},
++      {"x-nv-vqos[0].fec.minRequiredFecPackets", "2"},
++      {"x-nv-vqos[0].drc.enable", "0"},
++      {"x-nv-general.enableRecoveryMode", "0"},
++      {"x-nv-video[0].videoEncoderSlicesPerFrame", "1"},
++      {"x-nv-clientSupportHevc", "1"},
++      {"x-nv-vqos[0].bitStreamFormat", "1"},
++      {"x-nv-video[0].dynamicRangeMode", "0"},
++      {"x-nv-video[0].maxNumReferenceFrames", "1"},
++      {"x-nv-video[0].clientRefreshRateX100", "6000"},
++      {"x-nv-audio.surround.numChannels", "6"},
++      {"x-nv-audio.surround.channelMask", "63"},
++      {"x-nv-audio.surround.enable", "1"},
++      {"x-nv-audio.surround.AudioQuality", "0"},
++      {"x-nv-aqos.packetDuration", "5"},
++      {"x-nv-video[0].encoderCscMode", "3"},
++      {"x-ss-video[0].chromaSamplingType", "0"},
++      {"x-ss-video[0].intraRefresh", "0"},
++      {"x-ss-video[0].pyrovisionLinkMbps", "100"},
++    };
++  }
++
++  std::optional<refusal_t> check_with(std::string_view name, std::string_view value) {
++    auto args = tv_announce();
++    args[name] = value;
++    return check_announce(args);
++  }
++}  // namespace
++
++TEST(StreamParamsPolicy, IntegersAreWholeDecimals) {
++  EXPECT_EQ(parse_integer("0"), 0);
++  EXPECT_EQ(parse_integer("1392"), 1392);
++  EXPECT_EQ(parse_integer("-1"), -1);
++  EXPECT_EQ(parse_integer("4294967295"), 4294967295LL);
++  EXPECT_EQ(parse_integer("-2147483648"), -2147483648LL);
++  EXPECT_EQ(parse_integer("00000001392"), 1392);  // eleven characters
++  EXPECT_EQ(parse_integer("42949672950"), 42949672950LL);  // parsed; check_announce's ranges refuse it
++  for (const std::string_view text : {"", "-", "+5", " 5", "5 ", "1392x", "0x10", "1e3", "12.5", "١٢", "--1",
++                                      "000000001392", "0000000000000000000000001392", "9223372036854775807"}) {
++    EXPECT_FALSE(parse_integer(text)) << '[' << text << ']';
++  }
++}
++
++TEST(StreamParamsPolicy, RealClientsAreTaken) {
++  EXPECT_EQ(check_announce(tv_announce()), std::nullopt);
++
++  struct client_t {
++    std::string_view what;
++    std::vector<std::pair<std::string_view, std::string_view>> changes;
++  };
++  const std::vector<client_t> clients {
++    {"Moonlight, no encryption", {{"x-nv-video[0].packetSize", "1392"}, {"x-ss-general.encryptionEnabled", "0"}}},
++    {"Moonlight remote over IPv4", {{"x-nv-video[0].packetSize", "1024"}}},
++    {"Moonlight remote over IPv4, encrypted", {{"x-nv-video[0].packetSize", "992"}}},
++    {"Moonlight remote over IPv6, encrypted", {{"x-nv-video[0].packetSize", "1152"}}},
++    {"moonlight-qt with jumbo frames", {{"x-nv-video[0].packetSize", "8960"}}},
++    {"stereo, 10 ms packets", {{"x-nv-audio.surround.numChannels", "2"}, {"x-nv-audio.surround.channelMask", "3"}, {"x-nv-aqos.packetDuration", "10"}}},
++    {"7.1 high quality", {{"x-nv-audio.surround.numChannels", "8"}, {"x-nv-audio.surround.channelMask", "1599"}, {"x-nv-audio.surround.AudioQuality", "1"}}},
++    {"no minimum parity", {{"x-nv-vqos[0].fec.minRequiredFecPackets", "0"}}},
++    {"three parity shards", {{"x-nv-vqos[0].fec.minRequiredFecPackets", "3"}}},
++    {"4K120 AV1 HDR 4:4:4", {{"x-nv-video[0].clientViewportWd", "3840"}, {"x-nv-video[0].clientViewportHt", "2160"}, {"x-nv-video[0].maxFPS", "120"}, {"x-nv-video[0].clientRefreshRateX100", "11988"}, {"x-nv-vqos[0].bitStreamFormat", "2"}, {"x-nv-video[0].dynamicRangeMode", "1"}, {"x-ss-video[0].chromaSamplingType", "1"}}},
++    {"8K", {{"x-nv-video[0].clientViewportWd", "7680"}, {"x-nv-video[0].clientViewportHt", "4320"}}},
++    {"phone portrait, odd width, H.264", {{"x-nv-video[0].clientViewportWd", "1081"}, {"x-nv-video[0].clientViewportHt", "2400"}, {"x-nv-vqos[0].bitStreamFormat", "0"}}},
++    {"360p", {{"x-nv-video[0].clientViewportWd", "640"}, {"x-nv-video[0].clientViewportHt", "360"}}},
++    {"four slices, BT.2020 full range", {{"x-nv-video[0].videoEncoderSlicesPerFrame", "4"}, {"x-nv-video[0].encoderCscMode", "5"}}},
++    {"PyroWave 1440p", {{"x-nv-vqos[0].bitStreamFormat", "3"}, {"x-nv-video[0].clientViewportWd", "2560"}, {"x-nv-video[0].clientViewportHt", "1440"}, {"x-ss-video[0].pyrowaveFeatures", "1"}, {"x-ss-video[0].pyrowaveLinkMbps", "1000"}, {"x-ss-video[0].pyrowavePaceMbps", "950"}}},
++    {"PyroWave 4:4:4 at an odd size", {{"x-nv-vqos[0].bitStreamFormat", "3"}, {"x-ss-video[0].chromaSamplingType", "1"}, {"x-nv-video[0].clientViewportWd", "1281"}}},
++    {"flags as signed numbers", {{"x-nv-general.featureFlags", "-1"}, {"x-ml-general.featureFlags", "-2147483648"}, {"x-ss-general.encryptionEnabled", "4294967295"}}},
++    {"no refresh rate, 2 Gbps", {{"x-nv-video[0].clientRefreshRateX100", "0"}, {"x-nv-vqos[0].bw.maximumBitrateKbps", "2000000"}, {"x-ml-video.configuredBitrateKbps", "0"}}},
++    {"a PyroWave link of 0, not announced", {{"x-ss-video[0].pyrowaveLinkMbps", "0"}, {"x-ss-video[0].pyrowavePaceMbps", "0"}}},
++    {"a link our pacing ignores", {{"x-ss-video[0].pyrovisionLinkMbps", "fast"}}},
++  };
++  for (const auto &client : clients) {
++    auto args = tv_announce();
++    for (const auto &[name, value] : client.changes) {
++      args[name] = value;
++    }
++    EXPECT_EQ(check_announce(args), std::nullopt) << client.what;
++  }
++}
++
++TEST(StreamParamsPolicy, AnAbsentAttributeIsLeftToTheCaller) {
++  auto args = tv_announce();
++  args.erase("x-nv-video[0].packetSize");
++  args.erase("x-nv-audio.surround.numChannels");
++  EXPECT_EQ(check_announce(args), std::nullopt);
++}
++
++TEST(StreamParamsPolicy, ValuesOutsideTheRangesAreRefused) {
++  struct row_t {
++    std::string_view name;
++    std::string_view value;
++  };
++  const std::vector<row_t> rows {
++    {"x-nv-video[0].packetSize", "0"},
++    {"x-nv-video[0].packetSize", "16"},
++    {"x-nv-video[0].packetSize", "255"},
++    {"x-nv-video[0].packetSize", "65460"},
++    {"x-nv-video[0].packetSize", "-1392"},
++    {"x-nv-video[0].packetSize", "1392 "},
++    {"x-nv-video[0].packetSize", "1392abc"},
++    {"x-nv-video[0].packetSize", "0000000000000000000001392"},
++    {"x-nv-video[0].packetSize", ""},
++    {"x-nv-vqos[0].fec.minRequiredFecPackets", "-1"},
++    {"x-nv-vqos[0].fec.minRequiredFecPackets", "255"},
++    {"x-nv-vqos[0].fec.minRequiredFecPackets", "4294967298"},
++    {"x-nv-audio.surround.numChannels", "0"},
++    {"x-nv-audio.surround.numChannels", "9"},
++    {"x-nv-audio.surround.numChannels", "-6"},
++    {"x-nv-aqos.packetDuration", "0"},
++    {"x-nv-aqos.packetDuration", "-5"},
++    {"x-nv-aqos.packetDuration", "7"},
++    {"x-nv-aqos.packetDuration", "40"},
++    {"x-nv-audio.surround.AudioQuality", "2"},
++    {"x-nv-video[0].clientViewportWd", "0"},
++    {"x-nv-video[0].clientViewportWd", "63"},
++    {"x-nv-video[0].clientViewportHt", "16385"},
++    {"x-nv-video[0].clientViewportHt", "-1080"},
++    {"x-nv-video[0].clientRefreshRateX100", "-6000"},
++    {"x-nv-video[0].clientRefreshRateX100", "400001"},
++    {"x-nv-vqos[0].bw.maximumBitrateKbps", "0"},
++    {"x-nv-vqos[0].bw.maximumBitrateKbps", "2147483648"},
++    {"x-ml-video.configuredBitrateKbps", "-1"},
++    {"x-nv-video[0].videoEncoderSlicesPerFrame", "256"},
++    {"x-nv-video[0].maxNumReferenceFrames", "17"},
++    {"x-nv-vqos[0].bitStreamFormat", "4"},
++    {"x-nv-vqos[0].bitStreamFormat", "-1"},
++    {"x-nv-video[0].dynamicRangeMode", "2"},
++    {"x-ss-video[0].chromaSamplingType", "2"},
++    {"x-ss-video[0].intraRefresh", "-1"},
++    {"x-nv-general.featureFlags", "4294967296"},
++    {"x-nv-general.featureFlags", "-2147483649"},
++    {"x-ss-general.encryptionEnabled", "five"},
++    {"x-nv-general.useReliableUdp", "13.0"},
++    {"x-nv-video[0].encoderCscMode", "0x3"},
++    {"x-ss-video[0].pyrowaveLinkMbps", "-1"},
++    {"x-ss-video[0].pyrowaveLinkMbps", "400001"},
++    {"x-ss-video[0].pyrowaveLinkMbps", "fast"},
++    {"x-ss-video[0].pyrowavePaceMbps", "1e3"},
++  };
++  for (const auto &row : rows) {
++    EXPECT_EQ(check_with(row.name, row.value), (refusal_t {row.name, row.value})) << row.name << '=' << row.value;
++  }
++}
++
++TEST(StreamParamsPolicy, BoundsAreInclusive) {
++  using namespace stream_params_policy;
++  EXPECT_EQ(check_with("x-nv-video[0].packetSize", "256"), std::nullopt);
++  EXPECT_EQ(check_with("x-nv-video[0].packetSize", "65459"), std::nullopt);
++  EXPECT_EQ(max_packet_size, 65459);
++  EXPECT_EQ(check_with("x-nv-vqos[0].fec.minRequiredFecPackets", "254"), std::nullopt);
++  EXPECT_EQ(check_with("x-nv-video[0].clientViewportWd", "64"), std::nullopt);
++  EXPECT_EQ(check_with("x-nv-video[0].clientViewportWd", "16384"), std::nullopt);
++  EXPECT_EQ(check_with("x-nv-audio.surround.numChannels", "1"), std::nullopt);
++  EXPECT_EQ(check_with("x-nv-audio.surround.numChannels", "8"), std::nullopt);
++  EXPECT_EQ(check_with("x-nv-aqos.packetDuration", "20"), std::nullopt);
++  EXPECT_EQ(check_with("x-nv-video[0].clientRefreshRateX100", "400000"), std::nullopt);
++  EXPECT_EQ(check_with("x-nv-vqos[0].bw.maximumBitrateKbps", "2147483647"), std::nullopt);
++  EXPECT_EQ(check_with("x-nv-video[0].maxNumReferenceFrames", "16"), std::nullopt);
++  EXPECT_EQ(check_with("x-nv-video[0].videoEncoderSlicesPerFrame", "255"), std::nullopt);
++  EXPECT_EQ(check_with("x-ss-video[0].pyrowaveLinkMbps", "400000"), std::nullopt);
++}
++
++TEST(StreamParamsPolicy, PyroWaveFourTwoZeroNeedsAnEvenSize) {
++  auto args = tv_announce();
++  args["x-nv-vqos[0].bitStreamFormat"] = "3";
++  args["x-nv-video[0].clientViewportWd"] = "1279";
++  EXPECT_EQ(check_announce(args), (refusal_t {"x-nv-video[0].clientViewportWd", "1279"}));
++  args["x-nv-video[0].clientViewportWd"] = "1280";
++  args["x-nv-video[0].clientViewportHt"] = "719";
++  EXPECT_EQ(check_announce(args), (refusal_t {"x-nv-video[0].clientViewportHt", "719"}));
++  args["x-nv-video[0].clientViewportHt"] = "720";
++  EXPECT_EQ(check_announce(args), std::nullopt);
++  // No chroma attribute is 4:2:0
++  args.erase("x-ss-video[0].chromaSamplingType");
++  args["x-nv-video[0].clientViewportHt"] = "721";
++  EXPECT_EQ(check_announce(args), (refusal_t {"x-nv-video[0].clientViewportHt", "721"}));
++}
++
++TEST(StreamParamsPolicy, SurroundLayouts) {
++  using stream_params_policy::parse_surround_params;
++  using stream_params_policy::surround_params_t;
++
++  // What the engine's own DESCRIBE offers (audio.cpp stream_configs), and Moonlight echoes back
++  EXPECT_EQ(parse_surround_params("642014523", 6), (surround_params_t {6, 4, 2, {0, 1, 4, 5, 2, 3}}));
++  EXPECT_EQ(parse_surround_params("660012345", 6), (surround_params_t {6, 6, 0, {0, 1, 2, 3, 4, 5}}));
++  EXPECT_EQ(parse_surround_params("85301452367", 8), (surround_params_t {8, 5, 3, {0, 1, 4, 5, 2, 3, 6, 7}}));
++  EXPECT_EQ(parse_surround_params("88001234567", 8), (surround_params_t {8, 8, 0, {0, 1, 2, 3, 4, 5, 6, 7}}));
++  EXPECT_EQ(parse_surround_params("633012345", 6), (surround_params_t {6, 3, 3, {0, 1, 2, 3, 4, 5}}));
++
++  struct row_t {
++    std::string_view params;
++    int channels;
++  };
++  for (const auto &row : std::vector<row_t> {
++         {"615012345", 6},  // more coupled streams than streams
++         {"624012345", 6},
++         {"606012345", 6},  // no stream
++         {"83501234567", 8},  // more coupled streams than streams
++         {"642014523", 8},  // not the channel count the ANNOUNCE asked for
++         {"442010", 4},  // only 6 and 8 channels
++         {"64201452", 6},  // a mapping short
++         {"6420145230", 6},  // a mapping long
++         {"642014526", 6},  // a mapping beyond the channels
++         {"64201452A", 6},
++         {"6:20145230", 6},
++         {"641014523", 6},  // streams + coupled != channels
++         {"", 6},
++         {"64", 6},
++       }) {
++    EXPECT_EQ(parse_surround_params(row.params, row.channels), std::nullopt) << row.params;
++  }
++}
++
++TEST(StreamParamsPolicy, LaunchKeyIsSixteenBytes) {
++  using stream_params_policy::valid_launch_key;
++  EXPECT_TRUE(valid_launch_key("00112233445566778899aabbccddeeff"));
++  EXPECT_TRUE(valid_launch_key("00112233445566778899AABBCCDDEEFF"));
++  for (const std::string_view key : {"", "00", "00112233445566778899aabbccddeef", "00112233445566778899aabbccddeeff00", "00112233445566778899aabbccddeefg", "zz112233445566778899aabbccddeeff"}) {
++    EXPECT_FALSE(valid_launch_key(key)) << key;
++  }
++}
+-- 
+2.56.0
+

@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pyrovision latency pattern</title>
+<!--
+  Full-screen test pattern for glass-to-glass and input-to-photon measurements
+  (docs/design/latency-measurement.md). Open it on the streamed monitor, click once for full
+  screen, film the monitor and the TV with a 240 fps camera, and run
+  tools/latency/g2g_analyze.py on the video.
+
+    pattern.html                 clock mode: the marker flips every 300-700 ms (random)
+    pattern.html?mode=input      input mode: the marker flips on every key, mouse button or
+                                 gamepad button press (the first click only enters full screen)
+    pattern.html?min=300&max=700 clock interval range in ms
+
+  The marker sits at the vertical centre: both panels scan out top to bottom at different
+  rates, so the centre gives the average delay over the screen. The counter on the right is
+  milliseconds since the page opened, for reading single camera frames by eye; the analysis
+  does not need it. Esc leaves full screen and shows "Save log": a JSON of every flip with
+  its wall-clock time (for tying the camera to engine and TV traces later).
+-->
+<style>
+  :root { --bg: #000; --on: #fff; --dim: #555; }
+  html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; cursor: none;
+               font-family: ui-monospace, "DejaVu Sans Mono", monospace; }
+  #marker { position: absolute; left: 8vw; top: 30vh; width: 40vh; height: 40vh; background: var(--bg); }
+  #counter { position: absolute; right: 6vw; top: 44vh; font-size: 7vh; line-height: 1; color: #ccc;
+             font-variant-numeric: tabular-nums; }
+  #info { position: absolute; right: 6vw; top: 54vh; font-size: 2.2vh; color: var(--dim); }
+  #start { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+           justify-content: center; gap: 2vh; color: #ddd; font-size: 2.4vh; cursor: pointer;
+           background: rgba(0, 0, 0, 0.85); text-align: center; padding: 0 16px; }
+  #start button { font: inherit; padding: 1vh 2vw; cursor: pointer; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="marker"></div>
+<div id="counter">0</div>
+<div id="info"></div>
+<div id="start">
+  <div><b>Pyrovision latency pattern</b> &middot; <span id="modename"></span></div>
+  <div>Click to go full screen on this monitor. Esc leaves full screen.</div>
+  <div id="loginfo"></div>
+  <button id="save" class="hidden" type="button">Save log</button>
+</div>
+<script>
+"use strict";
+const params = new URLSearchParams(location.search);
+const mode = params.get("mode") === "input" ? "input" : "clock";
+const minMs = Math.max(150, Number(params.get("min")) || 300);
+const maxMs = Math.max(minMs, Number(params.get("max")) || 700);
+
+const marker = document.getElementById("marker");
+const counter = document.getElementById("counter");
+const info = document.getElementById("info");
+const start = document.getElementById("start");
+const save = document.getElementById("save");
+document.getElementById("modename").textContent =
+  mode === "input" ? "input mode: every key or button press flips the marker"
+                   : "clock mode: the marker flips every " + minMs + "-" + maxMs + " ms";
+
+let state = 0;          // 0 black, 1 white
+let flips = 0;
+let pending = null;     // source of a flip requested since the last frame
+let nextAt = 0;         // clock mode: rAF time of the next flip
+const log = [];         // {n, state, source, event_ms, frame_ms, wall_ms}
+let eventMs = 0;
+
+function requestFlip(source) {
+  if (pending === null) {
+    pending = source;
+    eventMs = performance.now();
+  }
+}
+
+function frame(ts) {
+  if (mode === "clock") {
+    if (nextAt === 0) nextAt = ts + maxMs;
+    if (ts >= nextAt) {
+      requestFlip("clock");
+      nextAt = ts + minMs + Math.random() * (maxMs - minMs);
+    }
+  } else {
+    pollGamepads();
+  }
+  if (pending !== null) {
+    state ^= 1;
+    flips++;
+    marker.style.background = state ? "var(--on)" : "var(--bg)";
+    log.push({ n: flips, state, source: pending, event_ms: +eventMs.toFixed(3), frame_ms: +ts.toFixed(3),
+               wall_ms: +(performance.timeOrigin + ts).toFixed(3) });
+    pending = null;
+    info.textContent = mode + " #" + flips;
+  }
+  counter.textContent = Math.floor(ts).toString();
+  requestAnimationFrame(frame);
+}
+
+const padDown = new Map();
+function pollGamepads() {
+  for (const pad of navigator.getGamepads ? navigator.getGamepads() : []) {
+    if (!pad) continue;
+    const before = padDown.get(pad.index) || [];
+    const now = pad.buttons.map((b) => b.pressed);
+    if (now.some((p, i) => p && !before[i])) requestFlip("gamepad");
+    padDown.set(pad.index, now);
+  }
+}
+
+function inFullscreen() { return document.fullscreenElement !== null; }
+
+document.addEventListener("keydown", (e) => {
+  if (mode === "input" && !e.repeat && e.key !== "Escape" && inFullscreen()) requestFlip("key:" + e.code);
+});
+document.addEventListener("pointerdown", (e) => {
+  if (!inFullscreen()) {
+    if (e.target === save) return;
+    document.documentElement.requestFullscreen().catch(() => {});
+    return;
+  }
+  if (mode === "input") requestFlip("pointer");
+});
+document.addEventListener("fullscreenchange", () => {
+  const full = inFullscreen();
+  start.classList.toggle("hidden", full);
+  save.classList.toggle("hidden", full || log.length === 0);
+  document.getElementById("loginfo").textContent = log.length ? log.length + " flips logged" : "";
+});
+save.addEventListener("click", () => {
+  const blob = new Blob([JSON.stringify({ mode, minMs, maxMs, userAgent: navigator.userAgent,
+    timeOrigin: performance.timeOrigin, flips: log }, null, 1)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "pattern-log-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json";
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

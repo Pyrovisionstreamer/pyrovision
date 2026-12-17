@@ -1,0 +1,421 @@
+Pyrovision Engine
+Copyright 2026 the Pyrovision authors.
+
+Pyrovision Engine is a modified version of Vibepollo
+(https://github.com/Nonary/Vibepollo, by Nonary), which is licensed under the GNU
+General Public License v3.0. Pyrovision Engine is distributed under the same licence.
+The unmodified upstream is the commit pinned in UPSTREAM (fetched by scripts/fetch.sh);
+the changes are the patches in patches/, applied on top of it by scripts/apply.sh. Its
+own NOTICE is installed next to this one as NOTICE.vibepollo.
+
+Vibepollo is itself built on Apollo (https://github.com/ClassicOldSong/Apollo, by
+ClassicOldSong) and Sunshine (https://github.com/LizardByte/Sunshine, by LizardByte), both
+GPL-3.0. Pyrovision Engine was built on Sunshine until the patch queue moved to Vibepollo
+for its PyroWave support.
+
+PyroWave, the intra-only GPU wavelet codec that the engine offers to capable clients, is
+by Hans-Kristian Arntzen (Themaister), MIT licence: https://github.com/Themaister/pyrowave
+(with Granite, https://github.com/Themaister/Granite, MIT, and volk, MIT). Vibepollo vendors
+them in third-party/pyrowave. Pyrovision uses them as Vibepollo patches them, plus three
+encoder fixes taken from the PyroWave repository after the vendored commit (patches
+0110-0112: by Hans-Kristian Arntzen and by Johnathon Selstad, MIT, under PyroWave's
+licence: installed next to this file as third-party/pyrowave/LICENSE; in the source tree,
+third-party/pyrowave/pyrowave/LICENSE of the patched Vibepollo tree).
+
+Patch 0121 takes one more PyroWave encoder change from Punktfunk
+(https://git.unom.io/unom/punktfunk, its
+crates/codec/pyrowave-sys/patches/0002-rdo-saving-clamp.patch), used under the MIT
+licence (Punktfunk is offered under MIT or Apache-2.0). Punktfunk's LICENSE-MIT, verbatim:
+
+MIT License
+
+Copyright (c) 2026 unom - Enrico Bühler
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Patch 0140 translates the checks of the client FEC report parser of Rubylight
+(https://github.com/RamazanKara/Rubylight, by RamazanKara, GPL-3.0-only),
+rust/core/src/fec_status.rs; 0141 to 0143 follow its ideas of a keyframe when the
+host's own socket refuses a frame, a word-at-a-time PyroWave detail-FEC hash and an
+always-on stream timings line (0142's hash uses XXH64's rounds: xxHash, by Yann
+Collet, BSD-2-Clause, the algorithm written anew).
+Patch 0144 ports LizardByte Sunshine pull request #6067
+(https://github.com/LizardByte/Sunshine/pull/6067, by G0BL1N, GPL-3.0).
+Patch 0146 follows Rubylight's ideas of holding frames within full four-block FEC and of
+keeping the parity that still fits (rust/core/src/packet.rs, network_pacing.rs); the code is
+written anew. Patch 0147's controller follows the shape of Rubylight's host adaptive FEC
+(rust/core/src/adaptive_fec.rs) and the sizing target of Punktfunk
+(https://git.unom.io/unom/punktfunk, MIT/Apache-2.0: parity sized for one unrecoverable frame in ten
+minutes); no code is taken from either.
+Patch 0152 follows the shape of Rubylight's adaptive packet pacing
+(rust/core/src/adaptive_pacing.rs, by RamazanKara, GPL-3.0-only): a start at twice the
+bitrate, a floor of 1.25 times the wire demand, tentative faster paces put back on
+loss and a longer wait after a failure; the controller is written anew.
+Patches 0170 and 0171 translate parts of Rubylight (https://github.com/RamazanKara/Rubylight, by
+RamazanKara, the original author of Rubylight, formerly Butterpollo; GPL-3.0-only) into C++, with
+the tests that apply: rust/core/src/link_rate.rs and its tests (src/pyrovision_link_rate.h), and the
+keyframe-loss triggers and evidence rules of rust/core/src/keyframe_loss.rs and its tests
+(src/pyrovision_burst_latch.h), with the wire-rate pieces of adaptive_bitrate.rs, network_pacing.rs
+and link_control.rs; the tests of 0170 carry a port of rust/core/src/link_rate/sim.rs. Patch 0172
+models our own traffic in a simulation test. Patches 0173 to 0176 wire them in. Modified by
+Pyrovision in November 2026: no PyroWave rules, no loss memory across sessions, a latch whose first
+episode is always provisional, our own packetizer, FEC reports, send refusals and control round trip
+as inputs, and 0152's pacer as the latch's pace; no encoder floor (Rubylight raises the target to
+what an encoder still sends over it; here an encoder whose rate control ignores the bitrate is not
+driven), and from the lowest rate no probe within 2 s of loss N6 counts as rate evidence. Vibepollo's adaptive packet pacing (pull request
+#364, by the same author) is not used.
+
+The Windows installer also carries drivers and a driver tool from other projects, and
+installs their licence texts in licenses\drivers (patch 0259; README.txt there names each):
+- libvirtualdisplay v1.6.4 (https://github.com/Nonary/libvirtualdisplay): the virtual display
+  driver, its probe and its Vulkan HDR layer; MIT License, the LICENSE of its release archive.
+  The text is for v1.6.4, the release the build pins
+  (third-party/libvirtualdisplay-release/windows-x64.json in the patched tree).
+- nefconc.exe 1.14.0 from nefcon (https://github.com/nefarius/nefcon, by Nefarius Software
+  Solutions e.U.): the driver install tool; MIT License, its LICENSE at tag v1.14.0.
+- SudoVDA (https://github.com/SudoMaker/SudoVDA): the fallback virtual display driver. The
+  repository has no licence file; its README states, in its "License" section at commit
+  a4b09fa2aa731a964d0cb5d139cb1e6240e4da12 (read 2026-12-11), word for word:
+  "MIT and CC0 or Public Domain (for changes I made, please consult Microsoft for their license), choose the least restrictive option."
+  Its driver source (Driver.cpp at that commit) carries the notice "Copyright (c) Microsoft
+  Corporation". The installer adds the Microsoft Public License (MS-PL) as
+  Windows-driver-samples-LICENSE.txt: the LICENSE file of Microsoft's Windows-driver-samples
+  (https://github.com/microsoft/Windows-driver-samples) at commit
+  d43983a97c79e5e7eafb4948fd2678f5e709838b, the commit that added its Indirect Display Driver
+  sample, unchanged.
+
+Changes made by Pyrovision (October and November 2026), one patch each in patches/,
+applied in this order. Each patch's commit message describes the change and how it was
+tested; README.md lists them with their test results.
+0001 PyroWave: capture frames whose DMA-BUF modifier Vulkan cannot import (NVIDIA
+     compressed layouts) are copied through EGL into one it can.
+0002 Test only: PYROVISION_PEER_LINK_MBPS stands in for the link of a client that doesn't
+     announce one, for PyroWave pacing.
+0003 API: GET /api/displays (names plus make, model and serial).
+0004 API: POST /api/display switches the streamed display by name, mid-stream.
+0005 API: GET /api/session (app, display, encoder, clients) and GET /api/stats (host
+     latency).
+0006 API: GET/POST/DELETE /api/pin list, approve and cancel pending pairings by id.
+0007 Config: session_connect_cmd and session_disconnect_cmd hooks (first client connects,
+     last client leaves).
+0008 Build: SUNSHINE_PRODUCT_NAME names the engine "Pyrovision Engine" in the logs, tray and
+     web UI titles.
+0009 Config: quiet defaults: no Vibepollo virtual display on Linux (upstream's per-client
+     one stays the default on Windows), no Lutris scan or sync, no update checks.
+0010 Branding: the Pyrovision mark as app, web UI and tray icons (branding/icons.sh renders
+     them from branding/*.svg).
+0011 Wayland capture refuses an output without a mode, so the display retry backoff applies.
+0012 The encoder probe cache trusts a fresh negative result for a codec that is only wanted
+     when available.
+0013 One pairing: GET /api/pyrovision/identity and POST /api/pyrovision/clients, which
+     registers a client certificate the Pyrovision Host paired, without a PIN.
+0014 A runtime bitrate change on FFmpeg NVENC updates the live encoder instead of
+     rebuilding it.
+0015 Native NVENC works with wlr capture (the capture gets an encode device).
+0016 The client-certificate HTTPS port turns TLS session resumption off (resumed
+     handshakes failed).
+0017 Linux audio: the host's own output is restored when the last client leaves.
+0018 PyroWave's runtime bitrate may rise above the session's starting rate, up to the
+     client's announced link.
+0019 Per-frame timing trace (PYROVISION_TIMING_TRACE).
+0020 API: per-session client uuid and host latency in /api/session and /api/stats.
+0021 A client's Quit while another client streams ends only that client
+     (cancel_ends_shared_stream restores the stock rule).
+0022 Decoder nudge: a client that asks gets a near-empty repeat picture after each frame,
+     for decoders that hold a frame until the next one arrives.
+0023 Per-session encode stages in the timing trace.
+0024 Host latency from the capture time when the capture sets no processing time (wlr).
+0025 A video send thread per session.
+0026 High GPU priority for the stream's own GPU work (gpu_priority).
+0027 Out of graphics memory: the session ends with termination 0x8007000E and its control
+     peer is kept up to 300 ms so the client gets it; a free-memory check refuses streams
+     that cannot fit (vram_check).
+0028 A failed encoder probe no longer blocks PyroWave.
+0029 The wlr screencopy capture reuses its buffers instead of allocating them every frame.
+0030 A graceful termination (0x80030023) keeps the control peer up to 300 ms as well, so
+     the client receives it.
+0031 GET /pyrowave-udp-probe takes an optional durationms (500 to 2000 ms).
+0032 A Quit that arrives while another stream operation runs waits for it instead of a 503.
+0033 A stop requested on another thread wakes the control loop.
+0034 Unit test for 0007's session hooks.
+0035 Unit test for 0009's quiet host defaults.
+0036 Unit test for 0011's refusal of an output without a mode.
+0037 Unit test for 0012's trusted codec negatives.
+0038 Linux: display_prepare_cmd / display_release_cmd ask a command (the Pyrovision Host)
+     for the stream's display at the client's mode before capture, falling back to the
+     configured output on any failure; Wayland capture refuses an output name that matches
+     no output instead of streaming the first one.
+0039 Wayland capture: when GBM's plain allocation has no DMA-BUF modifier (AMD radeonsi),
+     the capture buffers are allocated with the compositor's explicit modifiers, so
+     PyroWave imports them without a copy; PyroWave copies an implicit-layout capture
+     through EGL instead of failing.
+0040 H.264/HEVC/AV1 video is paced to the link a client announces
+     (x-ss-video[0].pyrovisionLinkMbps): 90 % of it, in batches of at most 32 KiB.
+0041 A client's IDR requests can't become an IDR storm: past 3 in a second, at most one
+     IDR per 500 ms.
+0042 On a paced link, keyframes are sized to leave within 3 frame intervals, stale frames
+     are skipped instead of the send queue clearing itself, and a late sender doesn't burst.
+0043 The paced keyframe buffer keeps at least 6 frames and applies only above a third of
+     the pace; the send backlog is trimmed in one locked step, nudges not counted.
+0044 A reconnecting client keeps its virtual gamepads, touch and pen devices (and the
+     stream audio sink) for 15 s after a disconnect.
+0045 The audio grace applies to dropped connections only; a reconnect during a drop takes
+     over the old session's devices; a desk left on the stream sink by a crash is restored.
+0046 Each session's own end (a drop or a quit) decides its audio grace; a silent client's
+     disconnect is a drop; only a silent session of the same role is taken over.
+0047 A client that leaves cleanly (the TV's own reconnects) keeps the stream audio 5 s;
+     explicit ends restore the desk's audio at once.
+0048 Runtime bitrate changes without a keyframe on VA-API (FFmpeg's rate-control buffers
+     rewritten on the next picture) and native NVENC.
+0049 Tests: link mswsock on Windows (the TLS client identity test's acceptor needs AcceptEx).
+0050 The Windows installer (MSI and setup EXE) as Pyrovision Engine: its own UpgradeCode,
+     name, folder, service (PyrovisionEngine) and registry keys; firewall rules for the stream
+     ports on every profile, from the local subnet; it never stops, uninstalls or replaces a
+     user's own Sunshine, Apollo, Vibepollo or Vibeshine and refuses to install while one is installed.
+0051 Stream: looking for a session never starts and ends the broadcast.
+0052 Windows installer says Pyrovision and refuses beside another host.
+0053 Clients can stream after PIN pairing, and the engine says Pyrovision.
+0054 Windows per_client follow-ups: monitor on, the requested refresh, NVENC stalls, no-audio
+     warning.
+0055 The installer's log lines, refusals that fit, the host check on REMOVE=.
+0057 Windows firewall rules work on every network category.
+0058 The session display test declares what its snippet now calls.
+0059 API: no login, a key in a file the operating system protects.
+0060 No website: the API answers only the routes Pyrovision Host uses, and the web UI, its build
+     step, logins, API tokens, the Start Menu shortcut and the tray's links are gone. Default
+     names and messages a user can see say Pyrovision.
+0061 The Linux state folder is ~/.config/pyrovision/engine, moved by one rename.
+0062 Sound devices and virtual pads carry the product's name.
+0063 API: every unknown route is a 404, behind the key.
+0064 /api/clients/update changes only what it is sent.
+0065 /api/apps/close ends the streams first, as the last Quit does.
+0066 A device paired again with its code takes the new name.
+0067 A client without a name of its own is "Device".
+0068 API: the key file is written before the API listens, even when Windows holds it.
+0069 API: every route checks the key first.
+0070 /api/apps/close on its own worker, and a device's End stream decided under the lock.
+0071 A device's End stream counts only others' launches, and decides again.
+0072 Nulls refused in /api/clients/update; one /api/apps/close at a time.
+0073 /api/apps/close answers whatever its worker throws.
+0074 A device's fixed mode is the stream's size too, when the client can take it.
+0075 A client without server commands isn't refused anything.
+0076 Windows: Pyrovision file names (pyrovision-engine.exe, pyrovision-service.exe, engine.conf,
+     ProgramData and APPDATA folders); no Playnite plugin, launcher or box art in the package.
+0077 Windows: one install, the app and the engine in Program Files\Pyrovision, one MSI and
+     setup EXE named Pyrovision; the engine's state moves from the earlier install.
+0078 Windows: the setup EXE takes Pyrovision's colours, font and mark.
+0079 Windows: the step 4 security review's fixes to the install.
+0080 Windows: install only under Program Files; no ACL reset of the key; DLL search System32 only.
+0081 Windows: install actions after InstallFiles again; the install folder is fixed.
+0082 Windows: the order test places actions as WiX does; the service component's new GUID.
+0083 Windows: the setup's and the uninstall's screens.
+0084 Windows: the engine's state moves in one rename, as on Linux.
+0085 Windows: the state move before the drivers, checked before InstallInitialize; a copy to
+     another drive.
+0086 Windows: nothing stays unseen at uninstall; Get source is the engine's GPL bundle.
+0087 Windows: the uninstall's app-data toggle says stream history.
+0088 Windows: the gamepad cleanup runs only when "Remove the gamepad driver" is on.
+0089 Tests: the order test counts every VBScript action and checks QtExecCmdLine.
+0090 Windows: the uninstall's cleanup as SYSTEM deletes by handle, never through a link.
+0091 Windows: the state move refuses links at any depth, owns and resets config\, rolls a copy
+     back as a copy.
+0092 Windows: the SYSTEM scripts' helper precompiled; config\'s lists set by handle.
+0093 Windows: the same-drive move renames the handle it checked; nothing written as SYSTEM by
+     name in Temp.
+0094 Tests: the NVIDIA cleanup test looks for the undo file in ProgramData\Pyrovision.
+0095 Windows: of a repeated config key the installer keeps the first line, the one the engine
+     reads.
+0096 Tests: the Windows policy test checks the package carries nothing of Playnite.
+0097 Windows: the uninstall finds the helpers' logs in Roaming\Pyrovision\logs.
+0098 Windows: the split-encode migration keeps the engine's choice.
+0099 Windows: the helpers' rolled-over logs go too.
+0100 Windows: the config setter replaces one line, case-sensitively.
+0101 Windows: a legacy split-encode line with no value is renamed without a stray space.
+0102 Windows build: build_safe_fs.ps1 hands csc full Windows paths.
+0103 Windows: the one Start entry links (ProgramMenuFolder; ICE43/ICE57).
+0104 Tests: the bootstrap migration test follows 0077, 0080 and 0086.
+0105 Windows build: the release tag's source copy is read as UTF-8.
+0106 Windows: the state move renames through NtSetInformationFile.
+0107 Windows: the gamepad driver is off unless chosen; the uninstall keeps its six toggles.
+0108 Windows: what the uninstall keeps of the user's is removed or named.
+0109 Windows: the MSI and the engine files' versions follow the engine release; every file
+     is replaced at an upgrade.
+0110 PyroWave encoder: upstream efb6230 (Hans-Kristian Arntzen, MIT), no out-of-bounds read
+     in the rate-control analysis.
+0111 PyroWave encoder: upstream e79b273 (Johnathon Selstad, MIT), the rate control's prefix
+     scan covers every bucket.
+0112 PyroWave encoder: upstream e87453a (Johnathon Selstad, MIT), no colour loss at low
+     bitrates. The bitstream is unchanged.
+0113 RTSP: the stream parameters a client sends are validated.
+0114 The GameStream listeners keep serving through accept errors and slow or greedy peers.
+0115 A pending pairing belongs to the address that started it.
+0116 Feedback wakes the control loop, control polls don't spin, input batching merges
+     what fits, and the FEC percentage field holds the parity sent.
+0117 ENet keeps a silent client as long as ping_timeout.
+0118 Nightjar's link and wireless announcements are read.
+0119 Linux types every character of a text packet.
+0120 A stream the PC ends tells its client before it disconnects.
+0121 PyroWave encoder: the rate-control analysis counts no more of a saving than its
+     16-bit field carries (from Punktfunk, MIT). The bitstream is unchanged.
+0122 No automatic reconnect for 30 s after the PC ended a client's stream (423 to a marked
+     /resume from that client).
+0123 The stream's display stays 15 s after a dropped session (Linux display_release_cmd,
+     which is told how the stream's last session ended).
+0124 Windows packaging: the elevated cache cleanup deletes only what SYSTEM or Administrators
+     own, never a link.
+0125 Windows packaging: factory-reset-appdata.ps1 runs in the 64-bit PowerShell.
+0126 Windows packaging: the separate Host's dead shortcuts, firewall rules and installer keys
+     are removed at the upgrade.
+0127 Windows packaging: a refusal's reason on the setup's error page, and in a log for a silent
+     install.
+0128 Windows packaging: the uninstaller's title, the release on same-version cards, and the app
+     started after the done page.
+0129 Windows packaging: nothing below ProgramData is removed by rd as SYSTEM, SYSTEM's temporary
+     folder is left alone, and the logs get new names.
+0130 Windows packaging: WebView2's bootstrapper is run from a new admin-only folder and only
+     when Microsoft signed it.
+0131 Windows packaging: WebView2's download folder follows the MSI extraction's rule: admin-only
+     whenever the setup is elevated.
+0132 Windows packaging: the public properties on SYSTEM's command lines are made plain and
+     quoted first.
+0133 Windows packaging: an uninstall that keeps everything still removes the empty Pyrovision
+     folders under ProgramData.
+0134 Windows packaging: pyrovision-app.ps1 moves the crash-recovery files by handle.
+0135 Windows packaging: the setup shows its Update page over an earlier Pyrovision made of
+     separate parts.
+0136 Windows packaging: the setup's done page asks whether to start Pyrovision when the user
+     signs in.
+0137 Windows packaging: the setup's cache folders are worked on through one handle; the done page's
+     Start at login after review.
+0138 Windows packaging: Start at login is read with its reason, an off that can't finish is
+     said, and the progress list follows the MSI's script.
+0140 Stream: the client's FEC reports (0x5502) are counted per session; the checks are
+     translated from Rubylight's fec_status.rs (RamazanKara, GPL-3.0-only).
+0141 Stream: a keyframe at once when the PC's own socket refuses a frame (after Rubylight).
+0142 PyroWave: the detail-FEC scan hashes records eight bytes a step (XXH64's rounds).
+0143 Stream: an always-on 5 s timings line per stream (after Rubylight).
+0144 Config: dscp_tagging turns DSCP tags off on the stream sockets (LizardByte Sunshine
+     #6067, by G0BL1N, GPL-3.0).
+0145 Stream: the client's FEC reports are placed by what the sender sent.
+0146 Stream, video: frames are held within full FEC on links not proven clean (after
+     Rubylight's full-FEC frame limit and its parity that still fits).
+0147 Stream, config: the FEC percentage follows the client's loss, fec_mode (after Rubylight's
+     host adaptive FEC and Punktfunk's loss-sized parity target).
+0150 wlr capture asks the compositor for its next frame (copy_with_damage) on an output faster
+     than the stream: a port of Sunshine pull request #5883 (LizardByte/Sunshine, by
+     superuser404notfound, GPL-3.0), adapted.
+0151 A recovery keyframe after a failed reference-frame invalidation is sent at once:
+     Vibepollo commit 3bfb3f82 (by Chase Payne).
+0152 Stream: a wireless client's video is paced from the first frame at a pace that follows
+     the loss and round trip the engine sees (x-ss-video[0].pyrovisionRoute, wifi_pacing;
+     after Rubylight's adaptive pacing, RamazanKara, GPL-3.0-only).
+0153 Stream: a client on a wireless route keeps a fixed FEC percentage (0147's range is not granted).
+0154 RTSP, video: a client's ANNOUNCE bitrate stays within the engine's ceiling.
+0155 Main, API: the engine reports the test settings set in its environment.
+0156 Audio, config: the old sink names and the web UI's origin setting are dropped.
+0170 Stream: the link-rate controller for clients without their own bitrate tuner, not wired in
+     yet (a translation of Rubylight's link_rate.rs and its tests, RamazanKara, GPL-3.0-only).
+0171 Stream: the burst guard and the pace latch's rules, not wired in yet (after Rubylight's
+     keyframe_loss.rs, RamazanKara, GPL-3.0-only).
+0172 Tests: a simulation of the link-rate controller and the latch on our own traffic.
+0173 Stream, config: who the link-rate controller and the pace latch act on (never a Pyrovision
+     client), the link_rate switch and a client's takeover of its bitrate; nothing acts yet.
+0174 Stream: the link-rate controller and the pace latch are fed each session's signals (frames
+     sent, the client's FEC reports, keyframe requests, refusals on send, the control round trip,
+     0152's pace; in the order of Rubylight's link_rate.rs, RamazanKara, GPL-3.0-only), with an
+     observe record and their state in /api/stats; nothing acts yet.
+0175 Stream: the pace latch acts: a client that announces nothing is paced through 0152's pacer
+     after a burst loss (started, stopped on the lift, resumed with a fence on a later loss), with
+     0043's keyframe cap while latched and 0152's own changes fencing the link-rate controller
+     (after Rubylight's keyframe_loss.rs and link_rate.rs, RamazanKara, GPL-3.0-only); no bitrate
+     is changed yet.
+0176 Stream: the link-rate controller acts: for a client that sets no bitrate of its own, on an
+     encoder that changes rate live, the bitrate is lowered while the network loses what FEC can't
+     repair and raised back step by step, never above the client's rate; its decisions come before
+     0152's pacer within a frame (after Rubylight's link_rate.rs, RamazanKara, GPL-3.0-only).
+0178 Stream: the pace latch's startup trigger for a client without FEC reports.
+0180 Crypto: builds against OpenSSL 4 as well as 3.
+0181 Tests: the Linux package and installer tests wait long enough on a slow, busy machine.
+0183 Config: session history and host statistics are off by default.
+0184 Main: the shutdown watchdog waits without a 50 ms poll on Linux; the signal-wait thread
+     arms it.
+0185 nvhttp: pair_expiry sleeps until a pending pairing expires instead of waking every 100 ms.
+0186 Frame limiter: Linux doesn't try to start a limiter helper that isn't installed.
+0187 Windows: the engine starts without the service's 3 s wait and builds without a tray.
+0188 Windows: the display helper is pinged as soon as its pipe exists.
+0190 Decoder nudge: FFmpeg hevc_vaapi makes nudges with a full-picture region of interest.
+0191 Input: inputtino's keyboard repeat thread sleeps instead of waking 20 times a second.
+0192 VA-API: low_power 0 when the driver has no low-power entrypoint, so the first encoder open
+     doesn't fail and retry.
+0194 Setup: a fixed window without the light bar at the top, and the check box tick centred.
+0195 Tests: the session controller's success deadlines no longer race a loaded runner.
+0196 Video: hardware encoders only, and one line when none works.
+0197 PyroWave: a capture in RAM (X11) takes any Vulkan GPU when none reports the engine's DRM
+     node.
+0198 Video: one line when a pinned AMD encoder fails (Windows).
+0199 PyroWave: a capture in RAM keeps its upload buffer and image for the session.
+0200 Linux: the render device follows the streamed output, chosen once per capture.
+0201 Video: the Linux encoder probe cache is keyed by the GPU, not "platform-default".
+0202 kmsgrab: the cards are walked by number, the boot display's first for an empty output.
+0203 PyroWave: the fallback Vulkan device order ranks discrete GPUs before integrated ones.
+0204 wlr: a capture on another GPU than the compositor's allocates LINEAR first.
+0205 Vulkan: the DRM node lookup asks each device for VK_EXT_physical_device_drm.
+0206 Linux: the render device line at every choice, its warning once per change.
+0208 Stream: a client's clipboard never reaches the log, only its size.
+0209 Stream: a file transfer request's bytes never reach the log, only its size.
+0210 Input: a pad's first rumble reaches the log at the default level.
+0211 Windows: a failing virtual gamepad feedback poll is logged once a run and backed off.
+0228 Linux: the KWin GPU bridge is built only where libdrm knows the faux bus.
+0229 Native NVENC works with KWin and portal capture (the capture gets an encode device).
+0230 Linux: native compositor capture never probes the portal; a capture method the desktop lacks falls back to automatic.
+0231 Linux: a portal that never answers no longer keeps the ports closed.
+0232 Linux: a portal request's wait ends when the engine stops.
+0233 Video: a test-only software H.264 encoder behind a build option that is off by default.
+0234 Linux: PipeWire capture asks KWin 6.8 and later for the stream's frame rate (fractional
+     rates too): a port of Sunshine pull requests #5538 and #5705 (LizardByte/Sunshine, by
+     psyke83 (Conn O'Griofa) and Kishi85, GPL-3.0), adapted.
+0235 Linux: the portal capture keeps its saved permission over a stop and asks again for a
+     stale one: a port of Sunshine pull requests #6112 and #5774 (LizardByte/Sunshine, by
+     Satish Ramteare and psyke83 (Conn O'Griofa), GPL-3.0), adapted.
+0236 Linux: a stream refused because GNOME's screen is locked gets its own status.
+0237 Linux: the portal drops a memory buffer whose stride is shorter than one row.
+0238 Linux: a capture thread's portal wait ends when its stream ends.
+0239 Pairing state: a first start stopped before it saved its first pairing state is finished by the next start.
+0240 Linux: a start on GNOME's lock screen waits for the unlock, and the portal is asked in the session type its restore uses.
+0242 Linux: a GNOME screen that only blanked (lock off) streams; a probe without capture names the capture.
+0243 A port the engine cannot bind stops it with exit code 69, not 0.
+0244 Review fixes: portal and port log lines say what they mean; a saved portal token refused at startup with no lock seen is asked for again.
+0245 Windows: the engine never installs the Steam Streaming Speakers driver; an install_steam_audio_drivers line is ignored.
+0246 The per-run log is flushed at a session's end and at shutdown, so its last lines are not lost.
+0248 A virtual pad that cannot be made is not tried again on every packet; on Windows, serverinfo says whether the PC has a pad driver.
+0249 The Windows display helper's 5 s restore grace ends on time (it took 6.25 s).
+0250 A config boolean reads the same in any case ("Enabled" is true).
+0251 The bitrate a running stream changes is read atomically by the threads that do not hold its lock.
+0252 Linux: PyroWave refuses a frame too large for its 16-bit block index (8K at 4:4:4).
+0253 A stop early in start-up ends the configuration server at once, not after the 10 s watchdog.
+0254 Windows: the crash-recovery folder is made for SYSTEM and Administrators only; a recovery file (NVIDIA settings undo, NVIDIA Control Panel and RTSS overrides) is read and deleted only when SYSTEM or Administrators own it (the undo file's contents stay writable by Users); ProgramData\Sunshine's files are no longer moved.
+0255 A decoder nudge's data packet goes out at its own length, not padded to a full packet.
+0256 Windows: the PyroWave encoder refuses a frame whose 32x32 block count would wrap its 16-bit block index (8K at 4:4:4), as the Linux encoder does since 0252.
+0257 Windows: a crash-recovery folder whose list lets other accounts change it (an older engine made it with the inherited ProgramData list) gets the SYSTEM and Administrators list, without passing it on, and only when every entry in it is a plain file or folder SYSTEM or Administrators own; the NVIDIA settings undo file no longer gives Users read, write and delete, and one that does is not applied.
+0258 Windows: the engine links again (the capture thread's stop check is a thread-local pointer, so MinGW no longer emits its TLS init function in every object).
+0259 Windows: the setup's licence page shows the app and the streaming service as free software under the GPL 3.0, with no tick and no new prompt on an update; the licence texts of libvirtualdisplay, nefconc and SudoVDA, with the Microsoft Public License, are installed in licenses\drivers.
+
+Steam and the Steam logo are trademarks of Valve Corporation. Pyrovision is not
+affiliated with or endorsed by Valve, Vibepollo, Apollo, Sunshine, Rubylight, Punktfunk or
+Moonlight. Pyrovision is not affiliated with Microsoft, Sony or Nintendo.

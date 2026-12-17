@@ -1,0 +1,141 @@
+From 31e720762e480fdece19d17e72f82983aaff4d22 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 16:44:30 +0000
+Subject: [PATCH 3/3] audio, config: drop the old sink names and the web UI's
+ origin setting
+
+Pyrovision. Two leftovers:
+- 0062 renamed the stream's sound sinks to pyrovision-* and, for one
+  release, still took a default sink named sink-sunshine* for the stream's
+  (a crashed older engine's leftover). That release is long past; only
+  pyrovision-* counts now, also when the desk's own output is looked for.
+- origin_web_ui_allowed chose who could reach the web UI, which 0060
+  removed; nothing read the value since. The setting, its config field and
+  its documentation go. An engine.conf that still has the line (the package
+  wrote origin_web_ui_allowed = pc) is consumed quietly, not warned about as
+  an unknown option. The Windows control key still refuses the name, as it
+  refuses every name not on its list.
+
+---
+ docs/configuration.md | 36 ------------------------------------
+ src/audio.cpp         |  7 ++++---
+ src/config.cpp        |  7 +++----
+ src/config.h          |  4 ----
+ 4 files changed, 7 insertions(+), 47 deletions(-)
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 0d6fc87..aff7527 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -2546,42 +2546,6 @@ back to a physical output, the virtual-only promotion is not applied.
+     </tr>
+ </table>
+ 
+-### origin_web_ui_allowed
+-
+-<table>
+-    <tr>
+-        <td>Description</td>
+-        <td colspan="2">
+-            The origin of the remote endpoint address that is not denied for HTTPS Web UI.
+-        </td>
+-    </tr>
+-    <tr>
+-        <td>Default</td>
+-        <td colspan="2">@code{}
+-            lan
+-            @endcode</td>
+-    </tr>
+-    <tr>
+-        <td>Example</td>
+-        <td colspan="2">@code{}
+-            origin_web_ui_allowed = lan
+-            @endcode</td>
+-    </tr>
+-    <tr>
+-        <td rowspan="3">Choices</td>
+-        <td>pc</td>
+-        <td>Only localhost may access the web ui</td>
+-    </tr>
+-    <tr>
+-        <td>lan</td>
+-        <td>Only LAN devices may access the web ui</td>
+-    </tr>
+-    <tr>
+-        <td>wan</td>
+-        <td>Anyone may access the web ui</td>
+-    </tr>
+-</table>
+-
+ ### csrf_allowed_origins
+ 
+ <table>
+diff --git a/src/audio.cpp b/src/audio.cpp
+index 1024d69..035b440 100644
+--- a/src/audio.cpp
++++ b/src/audio.cpp
+@@ -52,9 +52,10 @@ namespace audio {
+   /// set by that thread right before its reference goes, read by stop_audio_control on it)
+   static thread_local audio::end_e releasing_end = audio::end_e::unknown;
+ 
+-  /// A sink of the stream's, under this name or the one an older engine that crashed left behind
++  /// A sink of the stream's (0062's names; the old sink-sunshine ones counted for one release,
++  /// until 0156)
+   static bool is_stream_sink(const std::string &sink) {
+-    return sink.rfind("pyrovision-", 0) == 0 || sink.rfind("sink-sunshine", 0) == 0;
++    return sink.rfind("pyrovision-", 0) == 0;
+   }
+ 
+   /// 0045: where the desk's output is kept while the stream sink is the default (crash recovery)
+@@ -597,7 +598,7 @@ namespace audio {
+     }
+     if (target.empty()) {
+       // the first sink that isn't one of ours
+-      target = pactl_line("timeout 3 pactl list short sinks 2>/dev/null | awk '$2 !~ /^(pyrovision-|sink-sunshine)/ {print $2; exit}'");
++      target = pactl_line("timeout 3 pactl list short sinks 2>/dev/null | awk '$2 !~ /^pyrovision-/ {print $2; exit}'");
+     }
+     if (target.empty() || target.find_first_of("'\"\\$`;|&<>") != std::string::npos) {
+       BOOST_LOG(warning) << "The desk's default output is still the stream's ["sv << current << "], and no output to restore was found"sv;
+diff --git a/src/config.cpp b/src/config.cpp
+index 7d4dda5..a7f3c63 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -1023,8 +1023,6 @@ namespace config {
+   };
+ 
+   nvhttp_t nvhttp {
+-    "lan",  // origin web manager
+-
+     PRIVATE_KEY_FILE,
+     CERTIFICATE_FILE,
+ 
+@@ -2165,8 +2163,9 @@ namespace config {
+     bool_f(vars, "keep_sink_default", audio.keep_default);
+     bool_f(vars, "auto_capture_sink", audio.auto_capture);
+ 
+-    string_restricted_f(vars, "origin_web_ui_allowed", nvhttp.origin_web_ui_allowed, {"pc"sv, "lan"sv, "wan"sv});
+-    // reflect origin ACL update immediately in HTTP layer
++    // Pyrovision: the web UI it chose who could reach is gone (0060). An older engine.conf's line
++    // (the package wrote origin_web_ui_allowed = pc) is consumed quietly, not reported as unknown.
++    vars.erase("origin_web_ui_allowed");
+ 
+     std::vector<std::string> user_csrf_origins;
+     list_string_f(vars, "csrf_allowed_origins", user_csrf_origins);
+diff --git a/src/config.h b/src/config.h
+index 83e031b..0d528bd 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -331,10 +331,6 @@ namespace config {
+   };
+ 
+   struct nvhttp_t {
+-    // Could be any of the following values:
+-    // pc|lan|wan
+-    std::string origin_web_ui_allowed;
+-
+     std::string pkey;
+     std::string cert;
+ 
+-- 
+2.56.0
+

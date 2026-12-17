@@ -1,0 +1,582 @@
+From 8d37d538e637b1ec08444acc868b065408402cca Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 14:43:50 +0000
+Subject: [PATCH 120/120] stream, rtsp: a stream the PC ends tells its client
+ before it disconnects
+
+Pyrovision. A Host Quit (POST /api/apps/close), a client's Quit that ends the
+app, and the engine's stop end the streams through terminate_sessions, whose
+session::stop disconnected the control peer on the control loop's next pass
+without a termination message: the client saw a bare ENet disconnect and
+reported "connection terminated -1" (the TV's old common-c: "Control stream
+received unexpected disconnect event"; upstream's new one: "Disconnect event
+timeout expired" about 1.1 s later). terminate_sessions now stops each session
+gracefully first: the control loop sends the termination (0x80030023), flushes
+it and keeps the peer for termination_linger (300 ms, 0030) or until the client
+disconnects, then ends it as before. A stop already under way keeps its own
+reason.
+
+terminate_sessions stops every session before it joins any, so their lingers
+run side by side.
+
+The control loop's own end of a session whose app exited queued the
+termination and disconnected on the next pass, before ENet could resend it if
+it was lost; it is now the same graceful stop. A dropped client (ping timeout)
+is still stopped plainly.
+
+A client whose DISCONNECT is dispatched before the termination went out (it
+quit as the PC ended the stream) now lets go of its peer at once: 0030 did so
+only after the termination, so the loop sent to the reset peer ("Couldn't send
+termination code"), lingered 300 ms, and during the linger ENet could hand the
+freed slot to another client's CONNECT, which the stale peer mapping sent to
+the stopping session and its disconnect then cut off. The DISCONNECT handling
+moves to control_server_t::on_client_disconnect: it stops a running session
+first, then release_disconnected_peer unmaps and drops the peer once any stop
+has begun (its reason is set), so also when another thread's graceful stop has
+won but not yet published STOPPING. With the peer gone, the termination and
+the linger are skipped, and an error stop no longer waits for a peer that
+disconnected. get_session never binds a new CONNECT to a session whose stop
+has begun, even one that still reads RUNNING.
+
+Tests: regression_host_end_termination (source check: terminate_sessions and
+the app-exit end stop gracefully and stop all before joining, a graceful stop
+sends, flushes and lingers, a DISCONNECT releases a stopping session's peer,
+the ping timeout path is unchanged); regression_stream_disconnect_lifecycle,
+whose control passes now import 0030's error/graceful block (send, flush,
+linger, wait) and the DISCONNECT handler: the app-exit case in its new order;
+a DISCONNECT before the termination, and one dispatched while another thread's
+graceful stop is between its stop reason and STOPPING (no send to the gone
+peer, no mapping left, no linger); a client quitting a running stream (the
+peer is let go at once, never disconnected again); an error stop that doesn't
+wait for a client that left.
+
+---
+ src/rtsp.cpp                                  |  13 ++-
+ src/stream.cpp                                |  81 +++++++++-----
+ tests/CMakeLists.txt                          |   3 +
+ .../test_pyrovision_host_end_termination.py   |  81 ++++++++++++++
+ .../test_stream_disconnect_lifecycle.cpp.in   | 104 ++++++++++++++++--
+ .../unit/test_stream_disconnect_lifecycle.py  |  51 ++++++++-
+ 6 files changed, 295 insertions(+), 38 deletions(-)
+ create mode 100644 tests/unit/test_pyrovision_host_end_termination.py
+
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index f256a02..7793882 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -1277,11 +1277,20 @@ namespace rtsp_stream {
+ #endif
+ 
+       // Stop and join outside the lock
+-      for (auto &slot : to_cleanup) {
+-        if (all) {
++      if (all) {
++        for (auto &slot : to_cleanup) {
+           // Pyrovision (0047): terminate_sessions: a Quit that ends the app, /api/apps/close, engine stop
+           stream::session::mark_explicit_end(*slot);
++          // Pyrovision: and its client is told so. The graceful stop sends the termination
++          // (0x80030023), flushes it and keeps the peer for termination_linger (0030), as
++          // /api/clients/disconnect does; the plain stop below disconnected at once, and the
++          // client reported an error (-1) instead of an end. A stop already under way keeps its
++          // own reason (the first one wins). Every session is stopped before any is joined, so
++          // their lingers run side by side.
++          stream::session::graceful_stop(*slot);
+         }
++      }
++      for (auto &slot : to_cleanup) {
+         stream::session::stop(*slot);
+         stream::session::join(*slot);
+       }
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 0c7623f..930bc7c 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -554,6 +554,21 @@ namespace stream {
+     // If none of those are found, return nullptr
+     session_t *get_session(const net::peer_t peer, uint32_t connect_data);
+ 
++    /**
++     * @brief The client's ENet DISCONNECT (iterate): the session ends, and lets go of its peer.
++     * Control thread only.
++     */
++    void on_client_disconnect(session_t *session, net::peer_t peer, bool was_silent);
++
++    /**
++     * @brief Pyrovision: a session whose stop has begun (any reason, whether or not it has
++     * published STOPPING yet) and whose client disconnected lets go of its peer at once. ENet may
++     * hand the slot to the next connection while the session lingers, which get_session would map
++     * to this session, and the peer takes no termination any more; with control.peer gone the
++     * control loop skips the termination and 0030's linger. Control thread only.
++     */
++    void release_disconnected_peer(session_t *session, net::peer_t peer);
++
+     // Circular dependency:
+     //   iterate refers to session
+     //   session refers to broadcast_ctx_t
+@@ -1127,6 +1142,36 @@ namespace stream {
+   }
+ #endif
+ 
++  void control_server_t::on_client_disconnect(session_t *session, const net::peer_t peer, const bool was_silent) {
++    BOOST_LOG(info) << "CLIENT DISCONNECTED"sv;
++    session->client_disconnected.store(true, std::memory_order_release);
++    // Pyrovision (0046): ENet gives up on a vanished peer after a silence (since
++    // pyrovision_control_timeout.h, once ping_timeout has passed): a disconnect after a
++    // silence is a network drop, not a quit
++    if (was_silent) {
++      session->pyro_dropped.store(true, std::memory_order_release);
++      BOOST_LOG(info) << "The client went silent before it disconnected: a network drop"sv;
++    }
++    // No more clients to send video data to ^_^
++    if (session->state.load(std::memory_order_acquire) == session::state_e::RUNNING) {
++      session::stop(*session);
++    }
++    // Pyrovision: then the peer goes, whatever stop won: this one, or one another thread had
++    // begun but not yet published as STOPPING (release_disconnected_peer)
++    release_disconnected_peer(session, peer);
++  }
++
++  void control_server_t::release_disconnected_peer(session_t *session, const net::peer_t peer) {
++    if (session->stop_reason.load(std::memory_order_acquire) == stop_reason_e::none || session->control.peer != peer) {
++      return;
++    }
++    {
++      auto ptslg = _peer_to_session.lock();
++      _peer_to_session->erase(peer);
++    }
++    session->control.peer = nullptr;
++  }
++
+   session_t *control_server_t::get_session(const net::peer_t peer, uint32_t connect_data) {
+     {
+       // Fast path - look up existing session by peer
+@@ -1150,6 +1195,11 @@ namespace stream {
+         if (session_p->control.peer) {
+           continue;
+         }
++        // Pyrovision: and sessions whose stop has begun: one that let go of its departed client's
++        // peer (release_disconnected_peer) may still read RUNNING, and must never take a new one
++        if (session_p->stop_reason.load(std::memory_order_acquire) != stop_reason_e::none) {
++          continue;
++        }
+ 
+         // Identify the connection by the unique connect data if the client supports it.
+         // Only fall back to IP address matching for clients without session ID support.
+@@ -1282,29 +1332,7 @@ namespace stream {
+           }
+           break;
+         case ENET_EVENT_TYPE_DISCONNECT:
+-          BOOST_LOG(info) << "CLIENT DISCONNECTED"sv;
+-          session->client_disconnected.store(true, std::memory_order_release);
+-          // Pyrovision (0046): ENet gives up on a vanished peer after a silence (since
+-          // pyrovision_control_timeout.h, once ping_timeout has passed): a disconnect after a
+-          // silence is a network drop, not a quit
+-          if (was_silent) {
+-            session->pyro_dropped.store(true, std::memory_order_release);
+-            BOOST_LOG(info) << "The client went silent before it disconnected: a network drop"sv;
+-          }
+-          // Pyrovision: a session lingering after its termination lets go of the peer now
+-          // (ENet may hand the slot to the next connection); the control thread is the owner here
+-          if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING &&
+-              session->termination_sent_at && session->control.peer == event.peer) {
+-            {
+-              auto ptslg = _peer_to_session.lock();
+-              _peer_to_session->erase(event.peer);
+-            }
+-            session->control.peer = nullptr;
+-          }
+-          // No more clients to send video data to ^_^
+-          if (session->state == session::state_e::RUNNING) {
+-            session::stop(*session);
+-          }
++          on_client_disconnect(session, event.peer, was_silent);
+           break;
+         case ENET_EVENT_TYPE_NONE:
+           break;
+@@ -2038,6 +2066,7 @@ namespace stream {
+             }
+             const bool waiting_for_peer =
+               stopping_reason == stop_reason_e::error && !session->termination_sent_at &&
++              !session->client_disconnected.load(std::memory_order_acquire) &&
+               now.time_since_epoch().count() - session->error_stop_at.load(std::memory_order_relaxed) <
+                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(error_termination_grace).count();
+             const bool lingering = session->termination_sent_at && session->control.peer &&
+@@ -2123,9 +2152,11 @@ namespace stream {
+           } else {
+             if (game_session_requires_shutdown) {
+               BOOST_LOG(info) << "Stopping game control session because the app terminated."sv;
+-              send_termination(session);
+               session::mark_explicit_end(*session);  // Pyrovision (0047): the desk's audio at once
+-              session::stop(*session);
++              // Pyrovision: a graceful stop: the next pass sends the termination, flushes it and
++              // keeps the peer for termination_linger (0030) before the disconnect. It was queued
++              // here and the session disconnected on the next pass, before ENet could resend it.
++              session::graceful_stop(*session);
+               has_game_session_pending_or_draining = true;
+               ++pos;
+               continue;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 6a1b6f7..3ddd76a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1423,6 +1423,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision (0074): a device's fixed mode reaches the encoder, never for PyroWave
+     add_test(NAME regression_stream_size_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_stream_size_wiring.py")
++    # Pyrovision: a stream the PC ends tells its client so before it disconnects
++    add_test(NAME regression_host_end_termination
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_host_end_termination.py")
+     # Pyrovision (0054): Windows per_client defaults, NVENC wait, audio warning (code not built here).
+     add_test(NAME regression_windows_per_client_followups
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_windows_per_client_followups.py")
+diff --git a/tests/unit/test_pyrovision_host_end_termination.py b/tests/unit/test_pyrovision_host_end_termination.py
+new file mode 100644
+index 0000000..04a5499
+--- /dev/null
++++ b/tests/unit/test_pyrovision_host_end_termination.py
+@@ -0,0 +1,81 @@
++#!/usr/bin/env python3
++"""Pyrovision: a stream the PC ends tells its client so before it disconnects.
++
++Source checks (the control loop and RTSP's session teardown are not built into a unit test):
++- terminate_sessions (a Quit that ends the app, /api/apps/close, engine stop) stops each session
++  gracefully, so the control loop sends the termination (0x80030023), flushes it and keeps the
++  peer for termination_linger (0030) before the disconnect; the plain stop disconnected at once
++  and the client reported an error (-1).
++- The control loop's own end of a session whose app exited does the same.
++- A dropped client (ping timeout) is still stopped plainly: nobody is there to tell.
++- A client whose DISCONNECT arrives before the termination went out lets go of its peer at once:
++  nothing is sent to it, the linger is skipped, and no mapping is left for ENet to reuse.
++- terminate_sessions stops every session before it joins any, so their lingers overlap.
++"""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++rtsp = read("src/rtsp.cpp")
++clear = body(rtsp, "    void clear(bool all = true, bool preserve_pending_launch = false) {", "    void remove(")
++teardown = clear[clear.index("// Stop and join outside the lock"):]
++loops = teardown.split("for (auto &slot : to_cleanup) {")
++check(len(loops) == 3 and "graceful_stop(*slot);" in loops[1] and "join(" not in loops[1] and "if (all) {" in loops[0],
++      "rtsp.cpp clear(all): every session is stopped gracefully, in a loop of its own")
++check(len(loops) == 3 and re.search(r"^\s*stream::session::stop\(\*slot\);\s*stream::session::join\(\*slot\);", loops[2]),
++      "rtsp.cpp clear(): then each is stopped and joined, so the lingers run side by side")
++
++stream = read("src/stream.cpp")
++app_exit = body(stream, 'Stopping game control session because the app terminated."sv;', "continue;")
++check("session::graceful_stop(*session);" in app_exit, "stream.cpp: an app that exited ends its sessions gracefully")
++check("session::stop(*session);" not in app_exit, "stream.cpp: the app-exit end doesn't stop the session plainly")
++check("send_termination(session);" not in app_exit, "stream.cpp: the app-exit end leaves the termination to the graceful stop")
++
++graceful = body(stream, "if (stopping_reason == stop_reason_e::error || stopping_reason == stop_reason_e::graceful) {", "if (now > session->pingTimeout) {")
++check(re.search(r"send_termination\(session\);.*server->flush\(\);.*session->termination_sent_at = now;", graceful, re.DOTALL),
++      "stream.cpp: a graceful stop sends the termination and flushes it")
++check("now - *session->termination_sent_at < termination_linger" in graceful, "stream.cpp: a graceful stop keeps the peer for termination_linger")
++
++# The client's DISCONNECT ends the session, then lets go of its peer whatever stop won, even one
++# another thread has begun but not yet published (and whether or not its termination went out)
++disconnect = body(stream, "case ENET_EVENT_TYPE_DISCONNECT:", "case ENET_EVENT_TYPE_NONE:")
++check("on_client_disconnect(session, event.peer, was_silent);" in disconnect,
++      "stream.cpp: iterate hands the DISCONNECT to on_client_disconnect")
++handler = body(stream, "void control_server_t::on_client_disconnect(", "void control_server_t::release_disconnected_peer(")
++stop_at, release_at = handler.find("session::stop(*session);"), handler.find("release_disconnected_peer(session, peer);")
++check(0 <= stop_at < release_at, "stream.cpp: on_client_disconnect stops the session first, then releases the peer")
++release = body(stream, "void control_server_t::release_disconnected_peer(", "session_t *control_server_t::get_session(")
++check("stop_reason_e::none" in release and "termination_sent_at" not in release and "state_e::STOPPING" not in release and
++      "_peer_to_session->erase(peer);" in release and "session->control.peer = nullptr;" in release,
++      "stream.cpp: release_disconnected_peer acts once any stop has begun, unmaps the peer and lets it go")
++check("session->control.peer" in graceful and "!session->client_disconnected.load(std::memory_order_acquire)" in graceful,
++      "stream.cpp: a graceful or error stop neither sends to nor waits for a peer that has gone")
++
++ping_timeout = body(stream, "if (now > session->pingTimeout) {", "if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING) {")
++check("session::stop(*session);" in ping_timeout and "graceful_stop" not in ping_timeout,
++      "stream.cpp: a dropped client is stopped plainly")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+diff --git a/tests/unit/test_stream_disconnect_lifecycle.cpp.in b/tests/unit/test_stream_disconnect_lifecycle.cpp.in
+index 74dd415..084f547 100644
+--- a/tests/unit/test_stream_disconnect_lifecycle.cpp.in
++++ b/tests/unit/test_stream_disconnect_lifecycle.cpp.in
+@@ -100,6 +100,10 @@ namespace crypto {
+   }
+ }
+ namespace util {
++  struct hex_stub_t {
++    std::string_view to_string_view() const { return "hex"; }
++  };
++  template<class T> hex_stub_t hex(const T &) { return {}; }
+   template<class T> std::string_view view(const T &value) {
+     return {reinterpret_cast<const char *>(&value), sizeof(value)};
+   }
+@@ -202,6 +206,8 @@ namespace stream {
+     // and not a transport call: it never touches the peer or the cipher)
+     int wakes = 0;
+     void wake() { ++wakes; }
++    void on_client_disconnect(session_t *session, net::peer_t peer, bool was_silent);
++    void release_disconnected_peer(session_t *session, net::peer_t peer);
+   };
+   struct broadcast_t { control_server_t control_server; };
+   // Pyrovision: production's flag for the control thread (request_stop doesn't wake it from itself)
+@@ -209,9 +215,11 @@ namespace stream {
+   struct session_t {
+     state_t state;
+     /* PRODUCTION_REASON_FIELD */
+-    // Pyrovision: set by the control thread when the termination already went out before the
+-    // STOPPING branch (its own linger, not imported here), so it stays unset in these cases
++    // Pyrovision (0030): set by the control thread's error/graceful block when the termination
++    // went out, before the STOPPING branch; the error stop's code and time
+     std::optional<std::chrono::steady_clock::time_point> termination_sent_at;
++    std::atomic<std::uint32_t> termination_code {0};
++    std::atomic<std::int64_t> error_stop_at {0};
+     int input = 1;
+     event_t shutdown_storage;
+     event_t *shutdown_event = &shutdown_storage;
+@@ -245,6 +253,12 @@ namespace stream {
+     crypto::PERM permission = crypto::PERM::_allow_view;
+     bool joined = false;
+   };
++  namespace session {
++    void stop(session_t &session);
++  }
++  /* PRODUCTION_DISCONNECT_EVENT */
++  /* PRODUCTION_RELEASE_PEER */
++  /* PRODUCTION_LINGERS */
+   /* PRODUCTION_WIRE_HEADER */
+   /* PRODUCTION_WIRE_TERMINATION */
+   /* PRODUCTION_WIRE_ENCRYPTED */
+@@ -253,16 +267,32 @@ namespace stream {
+   void while_starting_do_nothing(state_t &state) {
+     require(state.load() != session::state_e::STARTING, "fixture must not wait on startup");
+   }
+-  void drain_once(control_server_t *server) {
++  // Pyrovision: time the control loop's later passes have taken (production waits for real)
++  std::chrono::steady_clock::duration fixture_clock {};
++  // One control pass: production's error/graceful block (0030: send, flush, linger, or wait for a
++  // peer), then its STOPPING branch. Returns whether a stopping session is still kept.
++  bool drain_pass(control_server_t *server) {
+     const auto previous_owner = std::exchange(control_owner, true);
+     /* PRODUCTION_SEND_TERMINATION */
+     (void) send_termination;  // The baseline STOPPING branch does not use it.
++    (void) send_error_termination;
++    const auto now = std::chrono::steady_clock::now() + fixture_clock;
++    (void) now;
++    bool has_game_session_pending_or_draining = false;
+     for (auto pos = server->_sessions->begin(); pos != server->_sessions->end();) {
+       auto session = *pos;
++      /* PRODUCTION_GRACEFUL */
+       /* PRODUCTION_STOPPING */
+       ++pos;
+     }
+     control_owner = previous_owner;
++    return has_game_session_pending_or_draining;
++  }
++  // Passes until no stopping session is kept, each past every linger and grace
++  void drain_once(control_server_t *server) {
++    for (int pass = 0; pass < 8 && drain_pass(server); ++pass) {
++      fixture_clock += std::chrono::seconds(10);
++    }
+   }
+   namespace session {
+     void graceful_stop(stream::session_t &session);
+@@ -292,6 +322,7 @@ namespace stream {
+     const auto previous_owner = std::exchange(control_owner, true);
+     const auto previous_thread = std::exchange(on_control_thread, true);
+     /* PRODUCTION_SEND_TERMINATION_APP_EXIT */
++    (void) send_termination;  // Pyrovision: the app-exit end leaves the termination to the graceful stop
+     bool has_game_session_pending_or_draining = false;
+     const bool game_session_requires_shutdown = true;
+     for (auto pos = server->_sessions->begin(); pos != server->_sessions->end();) {
+@@ -372,6 +403,16 @@ struct fixture_t {
+     during_input_reset = {};
+   }
+   void drain() { stream::drain_once(&server); }
++  bool drain_pass() { return stream::drain_pass(&server); }
++  // Pyrovision: the client's ENet DISCONNECT, dispatched on the control thread as iterate does
++  void client_disconnects() {
++    peer.connected = false;  // ENet resets the peer as it dispatches the DISCONNECT
++    const auto previous_owner = std::exchange(control_owner, true);
++    const auto previous_thread = std::exchange(stream::on_control_thread, true);
++    server.on_client_disconnect(&session, &peer, false);
++    stream::on_control_thread = previous_thread;
++    control_owner = previous_owner;
++  }
+   void completed(bool graceful) {
+     require(session.shutdown_event->raised, "media shutdown must be requested");
+     require(input_resets > 0, "input must be released even when teardown is graceful");
+@@ -434,19 +475,62 @@ int main(int argc, char **argv) {
+                 "disconnect must retain the app and enter its existing pause path");
+       }
+     } else if (name == "app_exit") {
+-      // Pyrovision (0033): the control thread stopping a session itself doesn't wake itself; its
+-      // termination goes out with the service call, and the disconnect only on the next pass
++      // Pyrovision (0033): the control thread stopping a session itself doesn't wake itself, and
++      // the disconnect waits for the next pass. Pyrovision: the app-exit end is a graceful stop,
++      // so that pass sends the termination and flushes it, and a later one disconnects after
++      // 0030's linger; it used to be queued here and left to the service call between the passes
+       stream::app_exit_once(&f.server);
+       require(f.server.wakes == 0, "the control thread must not wake itself");
+       require(session.state.load() == stream::session::state_e::STOPPING, "the app exit must stop the session");
+       require(!session.controlEnd.raised && f.peer.connected, "the disconnect must wait for the next pass");
+-      {
+-        const auto previous_owner = std::exchange(control_owner, true);
+-        f.server.flush();  // the service call between the passes
+-        control_owner = previous_owner;
+-      }
+       f.drain();
+       f.completed(true);
++    } else if (name == "disconnect_before_termination") {
++      // Pyrovision (0120): the PC ends the stream (a graceful stop) and the client's DISCONNECT is
++      // dispatched before the control loop sends the termination: the peer is let go at once,
++      // nothing is sent to it, and no mapping is left for ENet to hand to the next connection
++      stream::session::graceful_stop(session);
++      f.client_disconnects();
++      require(!f.server._peer_to_session->contains(&f.peer), "a disconnected peer must not stay mapped to the stopping session");
++      require(session.control.peer == nullptr, "a disconnected peer must be let go");
++      require(!f.drain_pass(), "a session whose client left must not linger");
++      require(sends_after_disconnect == 0, "nothing may be sent to a peer that disconnected");
++      f.completed(false);
++    } else if (name == "disconnect_during_graceful_stop") {
++      // Pyrovision (0120): the PC's graceful stop (another thread) has won the stop reason but not
++      // yet published STOPPING (input::reset runs between the two in request_stop) when the
++      // control thread dispatches the client's DISCONNECT: production's handler still lets go of
++      // the peer, and the control loop sends nothing to it and doesn't linger
++      during_input_reset = [&] { f.client_disconnects(); };
++      stream::session::graceful_stop(session);
++      require(session.state.load() == stream::session::state_e::STOPPING, "the graceful stop must land");
++      require(!f.server._peer_to_session->contains(&f.peer), "a disconnected peer must not stay mapped to the stopping session");
++      require(session.control.peer == nullptr, "a disconnected peer must be let go");
++      require(!f.drain_pass(), "a session whose client left must not linger");
++      require(sends_after_disconnect == 0, "nothing may be sent to a peer that disconnected");
++      f.completed(false);
++    } else if (name == "client_quits_running") {
++      // Pyrovision (0120): a client that quits a running stream: its DISCONNECT stops the session
++      // and lets go of the peer at once, before any control pass, and nothing disconnects the peer
++      // ENet already reset
++      f.client_disconnects();
++      require(session.state.load() == stream::session::state_e::STOPPING, "the client's disconnect must stop the session");
++      require(!f.server._peer_to_session->contains(&f.peer), "a disconnected peer must not stay mapped to the session");
++      require(session.control.peer == nullptr, "a disconnected peer must be let go at once");
++      auto disconnects = [] { return std::count(effects.begin(), effects.end(), "disconnect"); };
++      require(disconnects() == 0, "a peer ENet reset must not be disconnected again");
++      f.drain();
++      require(disconnects() == 0, "a peer ENet reset must not be disconnected again");
++      require(sends_after_disconnect == 0, "nothing may be sent to a peer that disconnected");
++      f.completed(false);
++    } else if (name == "error_stop_client_gone") {
++      // Pyrovision (0120): an error stop waits (error_termination_grace) for a control peer that
++      // hasn't connected yet, but not for one whose client disconnected
++      stream::session::error_stop(session, 0x8007000E);
++      f.client_disconnects();
++      require(!f.drain_pass(), "an error stop must not wait for a client that disconnected");
++      require(sends_after_disconnect == 0, "nothing may be sent to a peer that disconnected");
++      f.completed(false);
+     } else if (name == "request_ownership") {
+       stream::session::graceful_stop(session);
+       require(!session.controlEnd.raised, "requester published control completion prematurely");
+diff --git a/tests/unit/test_stream_disconnect_lifecycle.py b/tests/unit/test_stream_disconnect_lifecycle.py
+index 7c24d36..93096d3 100644
+--- a/tests/unit/test_stream_disconnect_lifecycle.py
++++ b/tests/unit/test_stream_disconnect_lifecycle.py
+@@ -51,6 +51,25 @@ def program(root, revision=None):
+     pause += "    ++pause_continued;\n  }"
+     termination_setup = stream[stream.index("    std::uint32_t termination_reason ="):
+                                stream.index("    auto send_termination =")]
++
++    def present(marker):
++        """Pyrovision's own production markers. Their fallbacks below model older code, for
++        --revision runs only: in the working tree a missing marker is a failure."""
++        if marker in stream:
++            return True
++        if not revision:
++            raise ValueError(f"Expected a production marker: {marker!r}")
++        return False
++
++    # Pyrovision (0030): the error and graceful stops' own block at the top of a control pass
++    # (send, flush, linger, or wait for the peer), imported into each pass of drain_once
++    graceful_marker = "if (stopping_reason == stop_reason_e::error || stopping_reason == stop_reason_e::graceful) {"
++    graceful = (stream[stream.index("          const auto stopping_reason = "):stream.index(graceful_marker)] +
++                block(stream, graceful_marker)) if present(graceful_marker) else ""
++    error_termination = ("control_terminate_t error_termination_plaintext = termination_plaintext;\n    " +
++                         block(stream, "auto send_error_termination =") + ";") if present("auto send_error_termination =") else \
++                        "auto send_error_termination = [&](session_t *) {};"
++    lingers = "\n".join(re.findall(r"constexpr auto (?:error_termination_grace|termination_linger) = [^;]+;", stream))
+     # Pyrovision 0047: every explicit end marks the session before stopping it (the audio grace
+     # reads the mark): clear() (terminate_sessions), disconnect_client and nvhttp's stop_session
+     if "void mark_explicit_end(" in stream:
+@@ -80,12 +99,38 @@ def program(root, revision=None):
+         "SEND_METHOD": block(stream, "int send(const std::string_view &payload, net::peer_t peer, bool haptics = false)"),
+         "FLUSH_METHOD": block(stream, "void flush()"),
+         "STOP": block(stream, "void stop(session_t &session)")
++                + ("\n" + block(stream, "void error_stop(session_t &session, const std::uint32_t termination_code)")
++                   if present("void error_stop(session_t &session, const std::uint32_t termination_code)") else "")
+                 + ("\n" + block(stream, "void mark_explicit_end(session_t &session)") if "void mark_explicit_end(" in stream else ""),
+         "GRACEFUL_STOP": block(stream, "void graceful_stop(session_t &session)"),
+         "UPDATE_DEVICE": block(stream, "bool update_device_info(session_t &session,"),
+-        "SEND_TERMINATION": termination_setup + block(stream, "auto send_termination =") + ";",
++        "SEND_TERMINATION": termination_setup + block(stream, "auto send_termination =") + ";\n    " + error_termination,
++        "GRACEFUL": graceful,
++        "LINGERS": lingers,
++        # Pyrovision (0120): the client's ENet DISCONNECT, as iterate dispatches it; before, the same
++        # steps sat inline there, the peer released before the stop
++        "DISCONNECT_EVENT": block(stream, "void control_server_t::on_client_disconnect(")
++                            if present("void control_server_t::on_client_disconnect(") else
++                            """void control_server_t::on_client_disconnect(session_t *session, const net::peer_t peer, const bool) {
++    session->client_disconnected.store(true, std::memory_order_release);
++    release_disconnected_peer(session, peer);
++    if (session->state.load(std::memory_order_acquire) == session::state_e::RUNNING) {
++      session::stop(*session);
++    }
++  }""",
+         "SEND_TERMINATION_APP_EXIT": termination_setup + block(stream, "auto send_termination =") + ";",
+         "APP_EXIT": block(stream, "if (game_session_requires_shutdown) {"),
++        # Pyrovision (0120): a stopping session's DISCONNECT lets go of the peer; before, only a
++        # session whose termination had gone out did (the condition inlined in iterate)
++        "RELEASE_PEER": block(stream, "void control_server_t::release_disconnected_peer(")
++                        if present("void control_server_t::release_disconnected_peer(") else
++                        """void control_server_t::release_disconnected_peer(session_t *session, const net::peer_t peer) {
++    if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING &&
++        session->termination_sent_at && session->control.peer == peer) {
++      _peer_to_session->erase(peer);
++      session->control.peer = nullptr;
++    }
++  }""",
+         "STOPPING": block(stream, "if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING)"),
+         "DISCONNECT": block(route, "for (auto &slot : to_cleanup)"),
+         "NVHTTP_DISCONNECT": block(nvhttp, "bool disconnect_client(const std::string &uuid)"),
+@@ -129,6 +174,10 @@ CASES = (
+     "racing_failure_wins",
+     "racing_graceful_wins",
+     "app_exit",
++    "disconnect_before_termination",
++    "disconnect_during_graceful_stop",
++    "error_stop_client_gone",
++    "client_quits_running",
+ )
+ 
+ 
+-- 
+2.56.0
+

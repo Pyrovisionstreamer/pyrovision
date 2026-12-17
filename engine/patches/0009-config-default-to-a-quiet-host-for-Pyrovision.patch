@@ -1,0 +1,179 @@
+From db8313f2ec1ca2058b71d25f5e30ab398b8ccedf Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 21 Oct 2026 20:26:10 +0000
+Subject: [PATCH 09/38] config: default to a quiet host for Pyrovision
+
+Change four defaults (one on Linux only) that would otherwise reach outside what the Pyrovision
+Host sets up. Each can still be set explicitly in the config file.
+
+- virtual_display_mode on Linux: disabled (was per_client). The engine never
+  creates an output there: it captures the output the Pyrovision Host names
+  (display_prepare_cmd, patch 0038) or the physical one named by output_name.
+  Upstream's Linux virtual display needs KDE, a DKMS module and a root broker.
+  On Windows upstream's default stays: per_client, a virtual display at the
+  client's mode on Vibepollo's signed driver (disabled on Windows 10 unless
+  set), with the exclusive layout, so the PC's own monitors are off while a
+  virtual display streams (docs/design/virtual-display-default.md 3.2, owner
+  decision 5 of 2026-10-28; the Host's "Keep on" sets extended_isolated).
+- lutris_enabled and lutris_auto_sync: false (were true on Linux). Auto-sync
+  adds scanned games to the app list every 30 s; the Host manages that list.
+- update_check_interval: 0 (was 86400) and notify_pre_releases: false (was
+  true). The engine is updated through its package, and a periodic check
+  would query GitHub for Nonary/vibepollo releases and announce them as
+  updates to a build that is not one.
+
+---
+ docs/configuration.md | 16 +++++++++-------
+ src/config.cpp        | 15 +++++++++++++--
+ src/config.h          |  2 +-
+ src/config_lutris.h   |  6 ++++--
+ src/update.cpp        |  5 +++++
+ 5 files changed, 32 insertions(+), 12 deletions(-)
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 64d76eb..e0f694f 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -306,7 +306,7 @@ editing the `conf` file in a text editor. Use the examples as reference.
+     <tr>
+         <td>Default</td>
+         <td colspan="2">@code{}
+-            enabled
++            disabled (Pyrovision Engine; upstream: enabled)
+             @endcode</td>
+     </tr>
+     <tr>
+@@ -330,8 +330,8 @@ editing the `conf` file in a text editor. Use the examples as reference.
+     <tr>
+         <td>Default</td>
+         <td colspan="2">@code{}
+-            86400
+-            @endcode (24 hours)</td>
++            0 (Pyrovision Engine: no update checks; upstream: 86400, 24 hours)
++            @endcode</td>
+     </tr>
+     <tr>
+         <td>Example</td>
+@@ -1331,11 +1331,13 @@ dualsense_haptics_gain = 1.5
+     <tr>
+         <td>Default</td>
+         <td colspan="2">@code{}
+-            per_client
++            per_client (Windows, as upstream); disabled (Linux, Pyrovision Engine; upstream: per_client)
+             @endcode
+             On Windows 10 hosts the default is <code>disabled</code> (physical display) instead, because the
+             Windows 11 capture features the virtual-display pipeline relies on (WGC frame-generation capture
+-            at 4x refresh) are unavailable there. An explicit value always wins.</td>
++            at 4x refresh) are unavailable there. On Linux the Pyrovision Engine never creates an output
++            itself: <code>display_prepare_cmd</code> asks the Pyrovision Host for one. An explicit value
++            always wins.</td>
+     </tr>
+     <tr>
+         <td>Example</td>
+@@ -4787,14 +4789,14 @@ synchronization without requiring a Steam Web API key or a public profile.
+ Enables local Lutris library discovery, synchronization, and launch support on
+ Linux. Steam remains enabled independently and is authoritative for Steam games.
+ 
+-Default: `true` on Linux
++Default: `false` (Pyrovision Engine; upstream: `true` on Linux)
+ 
+ ### lutris_auto_sync
+ 
+ Synchronizes installed Lutris games into `apps.json` when configuration is
+ applied and checks the Lutris database every 30 seconds.
+ 
+-Default: `true`
++Default: `false` (Pyrovision Engine; upstream: `true`)
+ 
+ ### lutris_autosync_remove_uninstalled
+ 
+diff --git a/src/config.cpp b/src/config.cpp
+index 536900b..0832d24 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -928,7 +928,18 @@ namespace config {
+     {},  // adapter_pnp_id
+     {},  // output_name
+ 
++#ifdef _WIN32
++    // Pyrovision: upstream's per-client virtual display at the client's mode, on its signed
++    // driver (docs/design/virtual-display-default.md 3.2); Windows 10 still falls back to
++    // disabled when the config doesn't set it (load_config)
+     video_t::virtual_display_mode_e::per_client,  // virtual_display_mode
++#else
++    // Pyrovision: the engine never creates an output on Linux; the Pyrovision Host makes the
++    // stream's display (display_prepare_cmd) or the physical output is captured
++    video_t::virtual_display_mode_e::disabled,  // virtual_display_mode
++#endif
++    // exclusive: the PC's own monitors are off while a virtual display streams (the owner's
++    // default, 2026-10-28; the Host's "Keep on" sets extended_isolated)
+     video_t::virtual_display_layout_e::exclusive,  // virtual_display_layout
+ 
+     4,  // virtual_display_max_clients
+@@ -1108,7 +1119,7 @@ namespace config {
+     "ipv4",  // Address family
+     {},  // Bind address
+     (platf::appdata() / default_log_filename).string(),  // log file
+-    true,  // notify_pre_releases
++    false,  // notify_pre_releases (Pyrovision: the engine is updated through its package)
+     false,  // legacy_ordering
+     true,  // system_tray
+     {},  // prep commands
+@@ -1116,7 +1127,7 @@ namespace config {
+     {},  // server commands
+     std::chrono::hours {2},  // session_token_ttl default 2h
+     std::chrono::hours {24 * 7},  // remember_me_refresh_token_ttl default 7d
+-    86400,  // update_check_interval_seconds default 24h
++    0,  // update_check_interval_seconds (Pyrovision: no update checks against GitHub; 0 disables)
+     true,  // session_history_enabled
+     0,  // session_history_ttl_days (disabled by default)
+     0  // session_history_db_size_limit_mb (disabled by default)
+diff --git a/src/config.h b/src/config.h
+index 41dd4b0..369d43b 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -507,7 +507,7 @@ namespace config {
+     std::chrono::seconds session_token_ttl;  ///< Session token time-to-live (seconds)
+     std::chrono::seconds remember_me_refresh_token_ttl;  ///< Trusted device (remember-me) refresh TTL
+     // Interval in seconds between automatic update checks (0 disables periodic checks)
+-    int update_check_interval_seconds {86400};
++    int update_check_interval_seconds {0};
+     bool session_history_enabled {true};  ///< Persist stream/session history to SQLite
+     int session_history_ttl_days {0};  ///< Delete ended sessions older than this many days (0 disables age pruning)
+     int session_history_db_size_limit_mb {0};  ///< Approximate live DB quota in MiB (0 disables size pruning)
+diff --git a/src/config_lutris.h b/src/config_lutris.h
+index 93f270e..e6909c5 100644
+--- a/src/config_lutris.h
++++ b/src/config_lutris.h
+@@ -9,8 +9,10 @@
+ 
+ namespace config {
+   struct lutris_t {
+-    bool enabled = true;
+-    bool auto_sync = true;
++    // Pyrovision: off unless configured. Auto-sync would add scanned games to the
++    // app list, which the Pyrovision Host manages itself.
++    bool enabled = false;
++    bool auto_sync = false;
+     bool autosync_remove_uninstalled = true;
+     bool include_steam = false;
+     std::vector<std::string> exclude_games;
+diff --git a/src/update.cpp b/src/update.cpp
+index 62fc6e1..e7859cf 100644
+--- a/src/update.cpp
++++ b/src/update.cpp
+@@ -244,6 +244,11 @@ namespace update {
+   // update command removed
+ 
+   void on_stream_started() {
++    // Pyrovision: update_check_interval = 0 means no update checks at all. The forced
++    // check below would otherwise contact GitHub 3 s into every stream.
++    if (config::sunshine.update_check_interval_seconds == 0) {
++      return;
++    }
+     // Kick a metadata refresh after a small delay but do not auto-execute updates while streaming.
+     std::thread([]() {
+       std::this_thread::sleep_for(3s);
+-- 
+2.56.0
+

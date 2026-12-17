@@ -1,0 +1,120 @@
+From 234d861862c921bc572606483f5148375118a90c Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:33:32 +0000
+Subject: [PATCH 203/203] pyrowave: the fallback Vulkan device order ranks
+ discrete GPUs before integrated
+
+0197's order() took the devices the capture's node doesn't decide (no node, or
+a capture in RAM whose node no device reports) in the loader's enumeration
+order, so with a desktop CPU's iGPU left on beside the card the iGPU (2 CUs)
+could encode when Mesa's device-select puts it first. Those devices now go
+discrete first, then the rest, each group in enumeration order. A device that
+reports the capture's node still comes first, and a DMA-BUF capture still
+takes only it.
+
+Tests: test_pyrowave_device_select DiscreteBeforeIntegratedWhereTheNodeDoesNotDecide;
+RamCaptureFallsBackToAnyGpu and NoNodeTakesEveryGpuInOrder now expect the
+discrete device first (they encoded enumeration order).
+
+---
+ src/platform/linux/pyrowave_device_select.h   | 15 ++++++----
+ .../linux/test_pyrowave_device_select.cpp     | 30 +++++++++++++++----
+ 2 files changed, 35 insertions(+), 10 deletions(-)
+
+diff --git a/src/platform/linux/pyrowave_device_select.h b/src/platform/linux/pyrowave_device_select.h
+index 63cf48b..6b776ea 100644
+--- a/src/platform/linux/pyrowave_device_select.h
++++ b/src/platform/linux/pyrowave_device_select.h
+@@ -11,6 +11,7 @@
+  */
+ #pragma once
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+ #include <string>
+@@ -61,21 +62,25 @@ namespace pyrowave::linux_gpu::device_select {
+   }
+ 
+   /// The devices to try (indexes into @p candidates), first to last; never a CPU device.
+-  /// No node: every device, in enumeration order. A node: the devices matching it first; when
+-  /// @p required (a DMA-BUF capture) nothing else, otherwise the others follow in enumeration
+-  /// order.
++  /// No node: every device. A node: the devices matching it first; when @p required (a DMA-BUF
++  /// capture) nothing else, otherwise the others follow. Pyrovision 0203: where the node doesn't
++  /// decide (no node, the others), discrete GPUs come before the rest (a desktop CPU's iGPU left
++  /// on beside the card), each group in enumeration order.
+   inline std::vector<std::size_t> order(const std::vector<candidate_t> &candidates, const node_t &node, bool required) {
+     std::vector<std::size_t> matched, others;
+     for (std::size_t i = 0; i < candidates.size(); ++i) {
+       if (candidates[i].type == type_e::cpu) {
+         continue;
+       }
+-      if (!node.set || matches(candidates[i], node)) {
++      if (node.set && matches(candidates[i], node)) {
+         matched.push_back(i);
+-      } else if (!required) {
++      } else if (!node.set || !required) {
+         others.push_back(i);
+       }
+     }
++    std::stable_partition(others.begin(), others.end(), [&](std::size_t i) {
++      return candidates[i].type == type_e::discrete;
++    });
+     matched.insert(matched.end(), others.begin(), others.end());
+     return matched;
+   }
+diff --git a/tests/unit/platform/linux/test_pyrowave_device_select.cpp b/tests/unit/platform/linux/test_pyrowave_device_select.cpp
+index 70953c2..4818ef1 100644
+--- a/tests/unit/platform/linux/test_pyrowave_device_select.cpp
++++ b/tests/unit/platform/linux/test_pyrowave_device_select.cpp
+@@ -62,9 +62,28 @@ TEST(PyrowaveDeviceSelect, RamCaptureFallsBackToAnyGpu) {
+   // The matching device first, then the others in enumeration order
+   const std::vector<dsel::candidate_t> three {gpu(type_e::discrete, 130, 2), gpu(type_e::integrated, 128, 0), no_drm(type_e::virtual_gpu)};
+   EXPECT_EQ(dsel::order(three, render128, false), (order_t {1, 0, 2}));
+-  // No match: enumeration order (deterministic)
++  // No match: Pyrovision 0203, the discrete GPU before the integrated one enumerated first
+   const std::vector<dsel::candidate_t> two {gpu(type_e::integrated, 130, 2), gpu(type_e::discrete, 129, 1)};
+-  EXPECT_EQ(dsel::order(two, render128, false), (order_t {0, 1}));
++  EXPECT_EQ(dsel::order(two, render128, false), (order_t {1, 0}));
++  // Two of a kind keep enumeration order (deterministic)
++  const std::vector<dsel::candidate_t> cards {gpu(type_e::discrete, 130, 2), gpu(type_e::integrated, 131, 3), gpu(type_e::discrete, 129, 1)};
++  EXPECT_EQ(dsel::order(cards, render128, false), (order_t {0, 2, 1}));
++}
++
++// Pyrovision 0203: a desktop CPU's iGPU left on beside the card (the dev PC: Raphael beside the
++// RX 9000-series GPU). The node still decides when a device reports it; the rank only orders the rest.
++TEST(PyrowaveDeviceSelect, DiscreteBeforeIntegratedWhereTheNodeDoesNotDecide) {
++  const std::vector<dsel::candidate_t> igpu_first {gpu(type_e::integrated, 128, 0), gpu(type_e::discrete, 129, 1)};
++  // The capture's node is the iGPU's: the iGPU (a DMA-BUF capture can't move)
++  EXPECT_EQ(dsel::order(igpu_first, render128, true), (order_t {0}));
++  EXPECT_EQ(dsel::order(igpu_first, render128, false), (order_t {0, 1}));
++  // No node: the card first
++  EXPECT_EQ(dsel::order(igpu_first, none, true), (order_t {1, 0}));
++  EXPECT_EQ(dsel::order(igpu_first, none, false), (order_t {1, 0}));
++  // RAM capture, a node no device reports: the card, then the iGPU, then a virtual one
++  const std::vector<dsel::candidate_t> three {no_drm(type_e::virtual_gpu), gpu(type_e::integrated, 130, 2), gpu(type_e::discrete, 131, 3), no_drm(type_e::cpu)};
++  EXPECT_EQ(dsel::order(three, render128, false), (order_t {2, 0, 1}));
++  EXPECT_TRUE(dsel::order(three, render128, true).empty());
+ }
+ 
+ TEST(PyrowaveDeviceSelect, NeverACpuDevice) {
+@@ -81,11 +100,12 @@ TEST(PyrowaveDeviceSelect, NeverACpuDevice) {
+   EXPECT_EQ(dsel::order(first, none, true), (order_t {1}));
+ }
+ 
+-// No node (the GPU test without an argument): every GPU in enumeration order, as before
++// No node (the GPU test without an argument): every GPU, discrete ones first (Pyrovision 0203;
++// enumeration order before)
+ TEST(PyrowaveDeviceSelect, NoNodeTakesEveryGpuInOrder) {
+   const std::vector<dsel::candidate_t> devices {gpu(type_e::integrated, 129, 1), no_drm(type_e::cpu), no_drm(type_e::discrete)};
+-  EXPECT_EQ(dsel::order(devices, none, true), (order_t {0, 2}));
+-  EXPECT_EQ(dsel::order(devices, none, false), (order_t {0, 2}));
++  EXPECT_EQ(dsel::order(devices, none, true), (order_t {2, 0}));
++  EXPECT_EQ(dsel::order(devices, none, false), (order_t {2, 0}));
+ }
+ 
+ TEST(PyrowaveDeviceSelect, MatchesNeedTheReportedNumbers) {
+-- 
+2.56.0
+

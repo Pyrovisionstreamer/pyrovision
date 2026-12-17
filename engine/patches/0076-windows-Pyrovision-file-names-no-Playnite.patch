@@ -1,0 +1,829 @@
+From 32a6008847a538aa3195ff117ad5cfa51abe2518 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 14:30:50 +0000
+Subject: [PATCH] windows: Pyrovision file names, no Playnite
+
+The program a user meets is pyrovision-engine.exe (OUTPUT_NAME; the cmake
+target keeps upstream's name) and the service's tools\pyrovision-service.exe,
+which starts pyrovision-engine.exe and logs to %SYSTEMROOT%\Temp\
+pyrovision-engine.log. The config and log default to engine.conf and
+engine.log on Windows too (Linux since 0061); the installer moves an older
+sunshine.conf. ProgramData\Sunshine and %APPDATA%\Sunshine (NVIDIA settings
+undo, NVCP and RTSS overrides, the display helper's snapshots and logs, the
+WGC helper's logs) are ...\Pyrovision. AppUserModelID app.pyrovision.engine.
+Tray icons assets\images\pyrovision*.ico. The NVIDIA application profile
+follows the program name. The tray_open_ui_cb declaration left by 0060 is
+gone.
+
+Playnite: no plugin build (and no .NET SDK needed), no playnite-launcher
+target, no plugins\ folder and no playnite_boxart.png in the package. The
+engine's Playnite code stays, unreached.
+
+Packaging references follow: the service file, the NV prefs restore guard,
+the process kill (new names only, still only in our folder), the ARP icon,
+the stream rules' program, the service scripts, the driver script's process
+stop, factory reset's sentinel, the setup EXE's process names and its
+installed-root lookup (either name, for an older install of ours). The
+installer policy test follows the kill list.
+---
+ CMakeLists.txt                                |   3 +-
+ cmake/packaging/common.cmake                  |   5 +-
+ cmake/packaging/windows.cmake                 |   9 +--
+ cmake/packaging/windows_wix.cmake             |   2 +-
+ cmake/targets/windows.cmake                   |  66 ++----------------
+ .../bootstrapper/VibeshineInstaller.cs        |  18 +++--
+ packaging/windows/wix/custom_actions.wxs      |  18 ++---
+ src/config.cpp                                |   4 +-
+ src/main.cpp                                  |   2 +-
+ src/platform/windows/frame_limiter_nvcp.cpp   |   2 +-
+ .../windows/nvprefs/driver_settings.cpp       |   2 +-
+ .../windows/nvprefs/nvprefs_interface.cpp     |   2 +-
+ src/platform/windows/rtss_integration.cpp     |   2 +-
+ src/state_storage.cpp                         |   1 +
+ src/system_tray.cpp                           |  14 ++--
+ src/system_tray.h                             |   1 -
+ ...pollo-locked.ico => pyrovision-locked.ico} | Bin
+ ...llo-pausing.ico => pyrovision-pausing.ico} | Bin
+ ...llo-playing.ico => pyrovision-playing.ico} | Bin
+ .../images/{apollo.ico => pyrovision.ico}     | Bin
+ .../windows/drivers/sunshine/install.ps1      |   4 +-
+ .../misc/migration/factory-reset-appdata.ps1  |   1 +
+ .../windows/misc/service/install-service.bat  |   2 +-
+ src_assets/windows/misc/sunshine-setup.ps1    |   4 +-
+ tests/unit/test_windows_installer_policy.py   |   2 +-
+ tools/CMakeLists.txt                          |  39 ++---------
+ tools/display_helper_paths.h                  |  12 ++--
+ tools/display_settings_helper.cpp             |  12 ++--
+ tools/sunshine_wgc_capture.cpp                |   6 +-
+ tools/sunshinesvc.cpp                         |   6 +-
+ 30 files changed, 80 insertions(+), 159 deletions(-)
+ rename src_assets/common/assets/web/public/images/{apollo-locked.ico => pyrovision-locked.ico} (100%)
+ rename src_assets/common/assets/web/public/images/{apollo-pausing.ico => pyrovision-pausing.ico} (100%)
+ rename src_assets/common/assets/web/public/images/{apollo-playing.ico => pyrovision-playing.ico} (100%)
+ rename src_assets/common/assets/web/public/images/{apollo.ico => pyrovision.ico} (100%)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f323fdb..26bdcf0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -18,7 +18,8 @@ endif()
+ set(PROJECT_LICENSE "GPL-3.0-only")
+ 
+ set(PROJECT_FQDN "io.github.Nonary.vibepollo")
+-set(WINDOWS_APP_USER_MODEL_ID "Nonary.Vibepollo")
++# Pyrovision: our own (the app, which shows the notifications, is app.pyrovision.host)
++set(WINDOWS_APP_USER_MODEL_ID "app.pyrovision.engine")
+ 
+ set(PROJECT_BRIEF_DESCRIPTION "GameStream host for Artemis")  # must be <= 35 characters
+ 
+diff --git a/cmake/packaging/common.cmake b/cmake/packaging/common.cmake
+index 72f4837..6c26189 100644
+--- a/cmake/packaging/common.cmake
++++ b/cmake/packaging/common.cmake
+@@ -22,7 +22,8 @@ set(CPACK_STRIP_FILES YES)
+ install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/common/assets/"
+         DESTINATION "${SUNSHINE_ASSETS_DIR}"
+         PATTERN "web" EXCLUDE
+-        PATTERN "web-legacy" EXCLUDE)
++        PATTERN "web-legacy" EXCLUDE
++        PATTERN "playnite_boxart.png" EXCLUDE)  # Pyrovision: no Playnite
+ 
+ # copy assets to build directory, for running without install
+ file(GLOB_RECURSE ALL_ASSETS
+@@ -38,7 +39,7 @@ if(WIN32)
+     install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/common/assets/web/public/images/"
+             DESTINATION "${SUNSHINE_ASSETS_DIR}/images"
+             COMPONENT assets
+-            FILES_MATCHING PATTERN "apollo*.ico")
++            FILES_MATCHING PATTERN "pyrovision*.ico")
+ endif()
+ 
+ # platform specific packaging
+diff --git a/cmake/packaging/windows.cmake b/cmake/packaging/windows.cmake
+index 3f71c5d..ced9ad2 100644
+--- a/cmake/packaging/windows.cmake
++++ b/cmake/packaging/windows.cmake
+@@ -72,7 +72,6 @@ install(TARGETS dxgi-info RUNTIME DESTINATION "tools" COMPONENT dxgi)
+ install(TARGETS audio-info RUNTIME DESTINATION "tools" COMPONENT audio)
+ 
+ # Helpers and tools
+-# - Playnite launcher helper used for Playnite-managed app launches
+ # - WGC capture helper used by the WGC display backend
+ # - Display helper used for applying/reverting display settings
+ install(TARGETS vibepollo_dualsense_haptics vibepollo_dualsense_audio
+@@ -81,9 +80,6 @@ if(DEFINED _MINHOOK_DLL)
+     install(FILES "${_MINHOOK_DLL}" DESTINATION "tools" COMPONENT application)
+ endif()
+ 
+-if (TARGET playnite-launcher)
+-    install(TARGETS playnite-launcher RUNTIME DESTINATION "tools" COMPONENT application)
+-endif()
+ if (TARGET sunshine_wgc_capture)
+     install(TARGETS sunshine_wgc_capture RUNTIME DESTINATION "tools" COMPONENT application)
+ endif()
+@@ -528,10 +524,7 @@ install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/assets/"
+         DESTINATION "${SUNSHINE_ASSETS_DIR}"
+         COMPONENT assets)
+ 
+-# Plugins (built binaries and manifests only; no SDK or project sources)
+-install(DIRECTORY "${CMAKE_BINARY_DIR}/plugins/"
+-        DESTINATION "plugins"
+-        COMPONENT assets)
++# Pyrovision: no plugins (the Playnite plugin isn't built)
+ 
+ # copy assets (excluding shaders) to build directory, for running without install
+ file(COPY "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/assets/"
+diff --git a/cmake/packaging/windows_wix.cmake b/cmake/packaging/windows_wix.cmake
+index 1dd9e18..a778316 100644
+--- a/cmake/packaging/windows_wix.cmake
++++ b/cmake/packaging/windows_wix.cmake
+@@ -5,7 +5,7 @@
+ set(CPACK_GENERATOR "WIX")
+ 
+ # Product identity and visuals
+-set(CPACK_WIX_PRODUCT_ICON "${CMAKE_SOURCE_DIR}/src_assets/common/assets/web/public/images/apollo.ico")
++set(CPACK_WIX_PRODUCT_ICON "${CMAKE_SOURCE_DIR}/src_assets/common/assets/web/public/images/pyrovision.ico")
+ set(CPACK_WIX_PROGRAM_MENU_FOLDER "${SUNSHINE_PRODUCT_NAME}")
+ 
+ # Stable Upgrade GUID to enable in-place upgrades
+diff --git a/cmake/targets/windows.cmake b/cmake/targets/windows.cmake
+index 8f5580f..8645a4c 100644
+--- a/cmake/targets/windows.cmake
++++ b/cmake/targets/windows.cmake
+@@ -36,6 +36,9 @@ if(BUILD_TESTS AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|amd64|x86_64")
+     set_tests_properties(windows_dualsense_audio PROPERTIES TIMEOUT 60)
+ endif()
+ set_target_properties(sunshine PROPERTIES LINK_SEARCH_START_STATIC 1)
++# Pyrovision: the program a user meets in Task Manager, the firewall and Apps is
++# pyrovision-engine.exe (the target keeps upstream's name, so nothing else in the build moves).
++set_target_properties(sunshine PROPERTIES OUTPUT_NAME pyrovision-engine)
+ set(CMAKE_FIND_LIBRARY_SUFFIXES ".dll")
+ 
+ # Look for zlib1.dll in Sunshine install directory or Apollo
+@@ -52,65 +55,7 @@ list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
+         Mscms.lib
+         version.lib)
+ 
+-# Build the Playnite 10 .NET plugin into the runtime/package layout. Do not copy
+-# the SDK or project sources into the installer; Playnite supplies Playnite.SDK.
+-if(DEFINED SUNSHINE_DOTNET_EXECUTABLE AND SUNSHINE_DOTNET_EXECUTABLE STREQUAL "")
+-    # Recover configurations created with the former empty cache default.
+-    unset(SUNSHINE_DOTNET_EXECUTABLE CACHE)
+-    unset(SUNSHINE_DOTNET_EXECUTABLE)
+-endif()
+-find_program(SUNSHINE_DOTNET_EXECUTABLE
+-        NAMES dotnet dotnet.exe
+-        HINTS "$ENV{DOTNET_ROOT}" "$ENV{ProgramFiles}/dotnet"
+-        DOC "Path to dotnet used to build the Playnite plugin")
+-if(NOT SUNSHINE_DOTNET_EXECUTABLE)
+-    message(FATAL_ERROR
+-            "dotnet was not found. Install the .NET SDK or set SUNSHINE_DOTNET_EXECUTABLE.")
+-endif()
+-set(SUNSHINE_PLAYNITE_PLUGIN_SOURCE_DIR
+-        "${CMAKE_SOURCE_DIR}/plugins/playnite/SunshinePlaynite")
+-set(SUNSHINE_PLAYNITE_PLUGIN_OUTPUT_DIR
+-        "${CMAKE_BINARY_DIR}/plugins/playnite/SunshinePlaynite")
+-set(SUNSHINE_PLAYNITE_PLUGIN_DLL
+-        "${SUNSHINE_PLAYNITE_PLUGIN_OUTPUT_DIR}/VibepolloPlaynite.dll")
+-set(SUNSHINE_PLAYNITE_PLUGIN_ICON
+-        "${CMAKE_SOURCE_DIR}/src_assets/common/assets/web/public/images/logo-apollo-45.png")
+-set(SUNSHINE_PLAYNITE_PLUGIN_OUTPUT_FILES
+-        "${SUNSHINE_PLAYNITE_PLUGIN_DLL}"
+-        "${SUNSHINE_PLAYNITE_PLUGIN_OUTPUT_DIR}/extension.yaml"
+-        "${SUNSHINE_PLAYNITE_PLUGIN_OUTPUT_DIR}/icon.png")
+-file(GLOB SUNSHINE_PLAYNITE_PLUGIN_SOURCES CONFIGURE_DEPENDS
+-        "${SUNSHINE_PLAYNITE_PLUGIN_SOURCE_DIR}/*.csproj"
+-        "${SUNSHINE_PLAYNITE_PLUGIN_SOURCE_DIR}/*.props"
+-        "${SUNSHINE_PLAYNITE_PLUGIN_SOURCE_DIR}/*.targets"
+-        "${SUNSHINE_PLAYNITE_PLUGIN_SOURCE_DIR}/extension.yaml")
+-file(GLOB_RECURSE SUNSHINE_PLAYNITE_PLUGIN_CODE CONFIGURE_DEPENDS
+-        "${SUNSHINE_PLAYNITE_PLUGIN_SOURCE_DIR}/src/*.cs"
+-        "${SUNSHINE_PLAYNITE_PLUGIN_SOURCE_DIR}/src/*.resx"
+-        "${SUNSHINE_PLAYNITE_PLUGIN_SOURCE_DIR}/src/*.xaml")
+-list(APPEND SUNSHINE_PLAYNITE_PLUGIN_SOURCES
+-        ${SUNSHINE_PLAYNITE_PLUGIN_CODE})
+-
+-add_custom_command(
+-        OUTPUT ${SUNSHINE_PLAYNITE_PLUGIN_OUTPUT_FILES}
+-        COMMAND ${CMAKE_COMMAND} -E make_directory "${SUNSHINE_PLAYNITE_PLUGIN_OUTPUT_DIR}"
+-        COMMAND ${CMAKE_COMMAND} -E rm -f
+-                "${SUNSHINE_PLAYNITE_PLUGIN_OUTPUT_DIR}/SunshinePlaynite.dll"
+-                "${SUNSHINE_PLAYNITE_PLUGIN_OUTPUT_DIR}/SunshinePlaynite.pdb"
+-                "${SUNSHINE_PLAYNITE_PLUGIN_OUTPUT_DIR}/VibeshinePlaynite.dll"
+-                "${SUNSHINE_PLAYNITE_PLUGIN_OUTPUT_DIR}/VibeshinePlaynite.pdb"
+-        COMMAND "${SUNSHINE_DOTNET_EXECUTABLE}" build
+-                "${SUNSHINE_PLAYNITE_PLUGIN_SOURCE_DIR}/SunshinePlaynite.csproj"
+-                --configuration Release
+-                --output "${SUNSHINE_PLAYNITE_PLUGIN_OUTPUT_DIR}"
+-                --nologo
+-                -p:ContinuousIntegrationBuild=true
+-        DEPENDS ${SUNSHINE_PLAYNITE_PLUGIN_SOURCES} "${SUNSHINE_PLAYNITE_PLUGIN_ICON}"
+-        COMMENT "Building Vibepollo Playnite plugin"
+-        VERBATIM
+-)
+-add_custom_target(build_playnite_plugin DEPENDS ${SUNSHINE_PLAYNITE_PLUGIN_OUTPUT_FILES})
+-add_dependencies(sunshine build_playnite_plugin)
++# Pyrovision: no Playnite plugin (and no .NET SDK needed to build).
+ 
+ # Ensure the Windows display helper is built and staged under the Sunshine tools
+ # directory so the runtime launcher can find it reliably.
+@@ -153,7 +98,6 @@ foreach(_packaged_target IN ITEMS
+         dxgi-info
+         audio-info
+         sunshinesvc
+-        playnite-launcher
+         sunshine_wgc_capture
+         sunshine_display_helper)
+     if(TARGET "${_packaged_target}")
+@@ -164,7 +108,7 @@ endforeach()
+ # Convenience target to build MSI via CPack (WiX)
+ add_custom_target(package_msi
+     COMMAND "${CMAKE_CPACK_COMMAND}" -G WIX -C "$<IF:$<CONFIG:>,${CMAKE_BUILD_TYPE},$<CONFIG>>"
+-    DEPENDS ${SUNSHINE_WINDOWS_PACKAGED_TARGETS} build_playnite_plugin build_uninstall_ui
++    DEPENDS ${SUNSHINE_WINDOWS_PACKAGED_TARGETS} build_uninstall_ui
+     COMMENT "Building MSI installer via CPack (WiX)"
+ )
+ 
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index b164276..5ef7039 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -2418,12 +2418,15 @@ namespace VibepolloInstaller {
+     private static readonly string[] RelatedServiceNames = {
+       "PyrovisionEngine"
+     };
++    // Pyrovision: since 0.2.0 pyrovision-engine and pyrovision-service, and the app (pyrovision);
++    // sunshine and sunshinesvc for an older install of ours (only ever under our own folder).
+     private static readonly string[] RelatedProcessNames = {
++      "pyrovision-engine",
++      "pyrovision-service",
++      "pyrovision",
+       "sunshine",
+       "sunshinesvc",
+       "sunshine_wgc_capture",
+-      "playnite-launcher",
+-      "playnite_launcher",
+       "sunshine_display_helper",
+       "vibepollo_dualsense_haptics"
+     };
+@@ -2961,6 +2964,11 @@ namespace VibepolloInstaller {
+       return MsiGetComponentPath(productCode, component, path, ref length) == 3 ? path.ToString() : null;
+     }
+ 
++    internal static bool IsOwnEngineFileName(string name) {
++      return string.Equals(name, "pyrovision-engine.exe", StringComparison.OrdinalIgnoreCase)
++        || string.Equals(name, "sunshine.exe", StringComparison.OrdinalIgnoreCase);
++    }
++
+     internal static string ReadCachedMsiInstallRoot(string cache, string productCode, Func<string, string, string> componentPath) {
+       IntPtr database = IntPtr.Zero, view = IntPtr.Zero;
+       try {
+@@ -2971,10 +2979,11 @@ namespace VibepolloInstaller {
+         while (MsiViewFetch(view, out record) == 0 && record != IntPtr.Zero) {
+           try {
+             var name = ReadMsiRecordString(record, 2).Split('|').Last();
+-            if (!string.Equals(name, "sunshine.exe", StringComparison.OrdinalIgnoreCase)) continue;
++            // Pyrovision: pyrovision-engine.exe since 0.2.0, sunshine.exe before
++            if (!IsOwnEngineFileName(name)) continue;
+             var component = ReadMsiRecordString(record, 1);
+             var path = componentPath(productCode, component);
+-            if (!string.IsNullOrWhiteSpace(path) && string.Equals(Path.GetFileName(path), "sunshine.exe", StringComparison.OrdinalIgnoreCase)) return Path.GetDirectoryName(path);
++            if (!string.IsNullOrWhiteSpace(path) && IsOwnEngineFileName(Path.GetFileName(path))) return Path.GetDirectoryName(path);
+           } finally { MsiCloseHandle(record); }
+         }
+       } catch { return null; }
+@@ -6954,6 +6963,7 @@ namespace VibepolloInstaller {
+       }
+ 
+       var sentinelFiles = new[] {
++        Path.Combine(fullRoot, "pyrovision-engine.exe"),
+         Path.Combine(fullRoot, "sunshine.exe"),
+         Path.Combine(fullRoot, "uninstall.exe"),
+         Path.Combine(fullRoot, "scripts", "factory-reset-appdata.ps1")
+diff --git a/packaging/windows/wix/custom_actions.wxs b/packaging/windows/wix/custom_actions.wxs
+index bd5b02c..80d1ede 100644
+--- a/packaging/windows/wix/custom_actions.wxs
++++ b/packaging/windows/wix/custom_actions.wxs
+@@ -83,7 +83,7 @@
+   <Fragment>
+     <DirectoryRef Id="DIR_Tools">
+       <Component Id="ApolloSvc" Guid="{CBA8A3D9-5A2A-4F76-9923-5B23D1EDFBB6}">
+-        <File Id="ApolloSvcExe" Source="!(bindpath.PayloadRoot)tools\\sunshinesvc.exe" KeyPath="yes" />
++        <File Id="ApolloSvcExe" Source="!(bindpath.PayloadRoot)tools\\pyrovision-service.exe" KeyPath="yes" />
+         <ServiceInstall
+             Id="ApolloServiceInstall"
+             Name="PyrovisionEngine"
+@@ -188,10 +188,10 @@
+                  Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]drivers\usbip-win2\install.ps1&quot; -InstallerBestEffort"/>
+ 
+ 
+-    <!-- Guard NV prefs restore on uninstall: only run if sunshine.exe still exists -->
++    <!-- Guard NV prefs restore on uninstall: only run if pyrovision-engine.exe still exists -->
+     <CustomAction Id="SetRestoreNvPrefsUndo"
+                  Property="RestoreNvPrefsUndo"
+-                 Value="&quot;[SystemFolder]cmd.exe&quot; /C if exist &quot;[INSTALL_ROOT]sunshine.exe&quot; ( &quot;[INSTALL_ROOT]sunshine.exe&quot; --restore-nvprefs-undo ) else ( exit /b 0 )"/>
++                 Value="&quot;[SystemFolder]cmd.exe&quot; /C if exist &quot;[INSTALL_ROOT]pyrovision-engine.exe&quot; ( &quot;[INSTALL_ROOT]pyrovision-engine.exe&quot; --restore-nvprefs-undo ) else ( exit /b 0 )"/>
+ 
+     <CustomAction Id="SetUninstallSudovda"
+                  Property="UninstallSudovda"
+@@ -235,13 +235,13 @@
+     <!-- Immediate setters for quiet process kill and service removal on manual uninstall.
+          Pyrovision: only our program names, and only directly in our install folder or its
+          tools\ folder (a whole-folder compare), so an INSTALL_ROOT that is a parent folder never
+-         reaches another host's sunshine.exe below it. -->
++         reaches another host's program below it. -->
+     <CustomAction Id="SetKillProcsQuietImmediate"
+                  Property="QtExecCmdLine"
+-                 Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -Command &quot;$n='sunshine','sunshinesvc','sunshine_wgc_capture','sunshine_display_helper','playnite-launcher','playnite_launcher','vibepollo_dualsense_haptics'; $r=('[INSTALL_ROOT]').TrimEnd('\'); $d=@($r, ($r + '\tools')); if ($r.Length -gt 3) { foreach($p in $n){ Get-Process -Name $p -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($d -icontains [IO.Path]::GetDirectoryName($_.Path)) } | Stop-Process -Force -ErrorAction SilentlyContinue } }&quot;"/>
++                 Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -Command &quot;$n='pyrovision-engine','pyrovision-service','sunshine_wgc_capture','sunshine_display_helper','vibepollo_dualsense_haptics'; $r=('[INSTALL_ROOT]').TrimEnd('\'); $d=@($r, ($r + '\tools')); if ($r.Length -gt 3) { foreach($p in $n){ Get-Process -Name $p -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($d -icontains [IO.Path]::GetDirectoryName($_.Path)) } | Stop-Process -Force -ErrorAction SilentlyContinue } }&quot;"/>
+     <CustomAction Id="SetKillProcsQuiet"
+                  Property="KillProcsQuiet"
+-                 Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -Command &quot;$n='sunshine','sunshinesvc','sunshine_wgc_capture','sunshine_display_helper','playnite-launcher','playnite_launcher','vibepollo_dualsense_haptics'; $r=('[INSTALL_ROOT]').TrimEnd('\'); $d=@($r, ($r + '\tools')); if ($r.Length -gt 3) { foreach($p in $n){ Get-Process -Name $p -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($d -icontains [IO.Path]::GetDirectoryName($_.Path)) } | Stop-Process -Force -ErrorAction SilentlyContinue } }&quot;"/>
++                 Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -Command &quot;$n='pyrovision-engine','pyrovision-service','sunshine_wgc_capture','sunshine_display_helper','vibepollo_dualsense_haptics'; $r=('[INSTALL_ROOT]').TrimEnd('\'); $d=@($r, ($r + '\tools')); if ($r.Length -gt 3) { foreach($p in $n){ Get-Process -Name $p -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($d -icontains [IO.Path]::GetDirectoryName($_.Path)) } | Stop-Process -Force -ErrorAction SilentlyContinue } }&quot;"/>
+ 
+     <CustomAction Id="SetUpdatePathRemove"
+                  Property="UpdatePathRemove"
+@@ -285,7 +285,7 @@
+           <RegistryValue Name="URLInfoAbout" Type="string" Value="$(var.PyrovisionPublisherWebsite)" />
+           <RegistryValue Name="HelpLink" Type="string" Value="$(var.PyrovisionPublisherIssueUrl)" />
+           <RegistryValue Name="InstallLocation" Type="string" Value="[INSTALL_ROOT]" />
+-          <RegistryValue Name="DisplayIcon" Type="string" Value="[INSTALL_ROOT]sunshine.exe" />
++          <RegistryValue Name="DisplayIcon" Type="string" Value="[INSTALL_ROOT]pyrovision-engine.exe" />
+           <RegistryValue Name="UninstallString" Type="string" Value="&quot;[INSTALL_ROOT]uninstall.exe&quot;" />
+           <RegistryValue Name="QuietUninstallString" Type="string" Value="&quot;[INSTALL_ROOT]uninstall.exe&quot; /quiet" />
+           <RegistryValue Name="NoModify" Type="integer" Value="1" />
+@@ -303,7 +303,7 @@
+         <Firewall:FirewallException xmlns:Firewall="http://schemas.microsoft.com/wix/FirewallExtension"
+                                     Id="FE_PyrovisionStreamTcp"
+                                     Name="Pyrovision stream TCP"
+-                                    Program="[INSTALL_ROOT]sunshine.exe"
++                                    Program="[INSTALL_ROOT]pyrovision-engine.exe"
+                                     Protocol="tcp"
+                                     Port="47984,47989,48010"
+                                     IgnoreFailure="yes"
+@@ -312,7 +312,7 @@
+         <Firewall:FirewallException xmlns:Firewall="http://schemas.microsoft.com/wix/FirewallExtension"
+                                     Id="FE_PyrovisionStreamUdp"
+                                     Name="Pyrovision stream UDP"
+-                                    Program="[INSTALL_ROOT]sunshine.exe"
++                                    Program="[INSTALL_ROOT]pyrovision-engine.exe"
+                                     Protocol="udp"
+                                     Port="47998-48000"
+                                     IgnoreFailure="yes"
+diff --git a/src/config.cpp b/src/config.cpp
+index 5705830..f69c665 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -1089,7 +1089,9 @@ namespace config {
+   };
+ 
+   namespace {
+-    #ifdef __linux__
++    #if defined(__linux__) || defined(_WIN32)
++    // Pyrovision: engine.conf and engine.log (Linux since 0.2.0, patch 0061; Windows since
++    // 0.2.0, whose installer moves sunshine.conf: move-engine-state.ps1)
+     constexpr std::string_view default_config_filename = "engine.conf";
+     constexpr std::string_view default_log_filename = "engine.log";
+     #else
+diff --git a/src/main.cpp b/src/main.cpp
+index 9b2c916..10527ef 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1027,7 +1027,7 @@ int main(int argc, char *argv[]) {
+     BOOST_LOG(fatal) << "HTTP interface failed to initialize"sv;
+ 
+ #ifdef _WIN32
+-    BOOST_LOG(fatal) << "Pyrovision Engine runs as the PyrovisionEngine service: start it from the Start Menu shortcut or the Pyrovision Host, not by running sunshine.exe by hand."sv;
++    BOOST_LOG(fatal) << "Pyrovision's streaming service runs as the PyrovisionEngine service: Pyrovision starts it. Don't run pyrovision-engine.exe by hand."sv;
+     std::this_thread::sleep_for(10s);
+ #endif
+ 
+diff --git a/src/platform/windows/frame_limiter_nvcp.cpp b/src/platform/windows/frame_limiter_nvcp.cpp
+index 5435c0f..f8761e8 100644
+--- a/src/platform/windows/frame_limiter_nvcp.cpp
++++ b/src/platform/windows/frame_limiter_nvcp.cpp
+@@ -525,7 +525,7 @@ namespace platf::frame_limiter_nvcp {
+         return std::nullopt;
+       }
+ 
+-      cached = base / L"Sunshine";
++      cached = base / L"Pyrovision";
+       return cached;
+     }
+ 
+diff --git a/src/platform/windows/nvprefs/driver_settings.cpp b/src/platform/windows/nvprefs/driver_settings.cpp
+index c9d0851..1a12de0 100644
+--- a/src/platform/windows/nvprefs/driver_settings.cpp
++++ b/src/platform/windows/nvprefs/driver_settings.cpp
+@@ -11,7 +11,7 @@
+ namespace {
+ 
+   const auto sunshine_application_profile_name = L"SunshineStream";
+-  const auto sunshine_application_path = L"sunshine.exe";
++  const auto sunshine_application_path = L"pyrovision-engine.exe";
+ 
+   void nvapi_error_message(NvAPI_Status status) {
+     NvAPI_ShortString message = {};
+diff --git a/src/platform/windows/nvprefs/nvprefs_interface.cpp b/src/platform/windows/nvprefs/nvprefs_interface.cpp
+index 1110a40..865e922 100644
+--- a/src/platform/windows/nvprefs/nvprefs_interface.cpp
++++ b/src/platform/windows/nvprefs/nvprefs_interface.cpp
+@@ -13,7 +13,7 @@
+ 
+ namespace {
+ 
+-  const auto sunshine_program_data_folder = "Sunshine";
++  const auto sunshine_program_data_folder = "Pyrovision";
+   const auto nvprefs_undo_file_name = "nvprefs_undo.json";
+ 
+   void report_cleanup_failure(const char *message) noexcept {
+diff --git a/src/platform/windows/rtss_integration.cpp b/src/platform/windows/rtss_integration.cpp
+index 6edfa5d..1c5f8f5 100644
+--- a/src/platform/windows/rtss_integration.cpp
++++ b/src/platform/windows/rtss_integration.cpp
+@@ -341,7 +341,7 @@ namespace platf {
+         return std::nullopt;
+       }
+ 
+-      cached = base / L"Sunshine";
++      cached = base / L"Pyrovision";
+       return cached;
+     }
+ 
+diff --git a/src/state_storage.cpp b/src/state_storage.cpp
+index 9b5027e..245bcb5 100644
+--- a/src/state_storage.cpp
++++ b/src/state_storage.cpp
+@@ -911,6 +911,7 @@ namespace statefile {
+       "vibeshine_state.json"sv,
+       "vibeshine_state.json.bak"sv,
+       "sunshine.conf"sv,
++      "engine.conf"sv,
+       "apps.json"sv,
+     };
+ 
+diff --git a/src/system_tray.cpp b/src/system_tray.cpp
+index de46e4b..26d3126 100644
+--- a/src/system_tray.cpp
++++ b/src/system_tray.cpp
+@@ -12,10 +12,10 @@
+     #include <Windows.h>
+     #include <accctrl.h>
+     #include <aclapi.h>
+-    #define TRAY_ICON SUNSHINE_ASSETS_DIR "/images/apollo.ico"
+-    #define TRAY_ICON_PLAYING SUNSHINE_ASSETS_DIR "/images/apollo-playing.ico"
+-    #define TRAY_ICON_PAUSING SUNSHINE_ASSETS_DIR "/images/apollo-pausing.ico"
+-    #define TRAY_ICON_LOCKED SUNSHINE_ASSETS_DIR "/images/apollo-locked.ico"
++    #define TRAY_ICON SUNSHINE_ASSETS_DIR "/images/pyrovision.ico"
++    #define TRAY_ICON_PLAYING SUNSHINE_ASSETS_DIR "/images/pyrovision-playing.ico"
++    #define TRAY_ICON_PAUSING SUNSHINE_ASSETS_DIR "/images/pyrovision-pausing.ico"
++    #define TRAY_ICON_LOCKED SUNSHINE_ASSETS_DIR "/images/pyrovision-locked.ico"
+   #elif defined(__linux__) || defined(linux) || defined(__linux)
+     #define TRAY_ICON SUNSHINE_TRAY_PREFIX "-tray"
+     #define TRAY_ICON_PLAYING SUNSHINE_TRAY_PREFIX "-playing"
+@@ -23,9 +23,9 @@
+     #define TRAY_ICON_LOCKED SUNSHINE_TRAY_PREFIX "-locked"
+   #elif defined(__APPLE__) || defined(__MACH__)
+     #define TRAY_ICON SUNSHINE_ASSETS_DIR "/images/logo-apollo-16.png"
+-    #define TRAY_ICON_PLAYING SUNSHINE_ASSETS_DIR "/images/apollo-playing-16.png"
+-    #define TRAY_ICON_PAUSING SUNSHINE_ASSETS_DIR "/images/apollo-pausing-16.png"
+-    #define TRAY_ICON_LOCKED SUNSHINE_ASSETS_DIR "/images/apollo-locked-16.png"
++    #define TRAY_ICON_PLAYING SUNSHINE_ASSETS_DIR "/images/pyrovision-playing-16.png"
++    #define TRAY_ICON_PAUSING SUNSHINE_ASSETS_DIR "/images/pyrovision-pausing-16.png"
++    #define TRAY_ICON_LOCKED SUNSHINE_ASSETS_DIR "/images/pyrovision-locked-16.png"
+     #include <dispatch/dispatch.h>
+   #endif
+ 
+diff --git a/src/system_tray.h b/src/system_tray.h
+index 3a29efc..b6f0114 100644
+--- a/src/system_tray.h
++++ b/src/system_tray.h
+@@ -16,7 +16,6 @@ namespace system_tray {
+    * @brief Callback for opening the UI from the system tray.
+    * @param item The tray menu item.
+    */
+-  void tray_open_ui_cb([[maybe_unused]] struct tray_menu *item);
+ 
+   void tray_force_stop_cb(struct tray_menu *item);
+ 
+diff --git a/src_assets/common/assets/web/public/images/apollo-locked.ico b/src_assets/common/assets/web/public/images/pyrovision-locked.ico
+similarity index 100%
+rename from src_assets/common/assets/web/public/images/apollo-locked.ico
+rename to src_assets/common/assets/web/public/images/pyrovision-locked.ico
+diff --git a/src_assets/common/assets/web/public/images/apollo-pausing.ico b/src_assets/common/assets/web/public/images/pyrovision-pausing.ico
+similarity index 100%
+rename from src_assets/common/assets/web/public/images/apollo-pausing.ico
+rename to src_assets/common/assets/web/public/images/pyrovision-pausing.ico
+diff --git a/src_assets/common/assets/web/public/images/apollo-playing.ico b/src_assets/common/assets/web/public/images/pyrovision-playing.ico
+similarity index 100%
+rename from src_assets/common/assets/web/public/images/apollo-playing.ico
+rename to src_assets/common/assets/web/public/images/pyrovision-playing.ico
+diff --git a/src_assets/common/assets/web/public/images/apollo.ico b/src_assets/common/assets/web/public/images/pyrovision.ico
+similarity index 100%
+rename from src_assets/common/assets/web/public/images/apollo.ico
+rename to src_assets/common/assets/web/public/images/pyrovision.ico
+diff --git a/src_assets/windows/drivers/sunshine/install.ps1 b/src_assets/windows/drivers/sunshine/install.ps1
+index b4a8fbd..8f78db0 100644
+--- a/src_assets/windows/drivers/sunshine/install.ps1
++++ b/src_assets/windows/drivers/sunshine/install.ps1
+@@ -818,7 +818,7 @@ function Remove-CertificateIfPresent {
+     }
+ }
+ 
+-# Pyrovision: our service is PyrovisionEngine. ApolloService, and a sunshine.exe running
++# Pyrovision: our service is PyrovisionEngine. ApolloService, and a program running
+ # from another folder, belong to a user's own Apollo/Vibepollo/Sunshine: left alone.
+ function Stop-ApolloForDriverInstall {
+     $service = Get-Service -Name 'PyrovisionEngine' -ErrorAction SilentlyContinue
+@@ -838,7 +838,7 @@ function Stop-ApolloForDriverInstall {
+ 
+     # This script is <install root>\drivers\sunshine\install.ps1
+     $installRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($scriptDir, '..', '..')).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+-    foreach ($process in @(Get-Process -Name 'sunshine', 'sunshinesvc' -ErrorAction SilentlyContinue | Where-Object {
++    foreach ($process in @(Get-Process -Name 'pyrovision-engine', 'pyrovision-service', 'sunshine', 'sunshinesvc' -ErrorAction SilentlyContinue | Where-Object {
+         $_.Path -and $_.Path.StartsWith($installRoot, [System.StringComparison]::OrdinalIgnoreCase)
+     })) {
+         Write-Host "[SunshineVirtualDisplay] Stopping Pyrovision Engine process $($process.Id) before driver repair."
+diff --git a/src_assets/windows/misc/migration/factory-reset-appdata.ps1 b/src_assets/windows/misc/migration/factory-reset-appdata.ps1
+index 515d690..e5381a9 100644
+--- a/src_assets/windows/misc/migration/factory-reset-appdata.ps1
++++ b/src_assets/windows/misc/migration/factory-reset-appdata.ps1
+@@ -19,6 +19,7 @@ function Test-SafeInstallRoot {
+     }
+ 
+     foreach ($sentinel in @(
++        (Join-Path -Path $fullPath -ChildPath 'pyrovision-engine.exe'),
+         (Join-Path -Path $fullPath -ChildPath 'sunshine.exe'),
+         (Join-Path -Path $fullPath -ChildPath 'uninstall.exe'),
+         (Join-Path -Path (Join-Path -Path $fullPath -ChildPath 'scripts') -ChildPath 'factory-reset-appdata.ps1')
+diff --git a/src_assets/windows/misc/service/install-service.bat b/src_assets/windows/misc/service/install-service.bat
+index f0ffca0..55d7804 100644
+--- a/src_assets/windows/misc/service/install-service.bat
++++ b/src_assets/windows/misc/service/install-service.bat
+@@ -6,7 +6,7 @@ for %%I in ("%~dp0\..") do set "ROOT_DIR=%%~fI"
+ 
+ rem Pyrovision: our own service. ApolloService and sunshinesvc belong to a user's own host.
+ set SERVICE_NAME=PyrovisionEngine
+-set "SERVICE_BIN=%ROOT_DIR%\tools\sunshinesvc.exe"
++set "SERVICE_BIN=%ROOT_DIR%\tools\pyrovision-service.exe"
+ set "SERVICE_CONFIG_DIR=%LOCALAPPDATA%\Pyrovision\Engine"
+ set "SERVICE_CONFIG_FILE=%SERVICE_CONFIG_DIR%\service_start_type.txt"
+ 
+diff --git a/src_assets/windows/misc/sunshine-setup.ps1 b/src_assets/windows/misc/sunshine-setup.ps1
+index 7e34245..dd4c771 100644
+--- a/src_assets/windows/misc/sunshine-setup.ps1
++++ b/src_assets/windows/misc/sunshine-setup.ps1
+@@ -360,7 +360,7 @@ function Invoke-ScriptIfExist {
+     }
+ }
+ 
+-# Function to execute sunshine.exe with arguments if it exists
++# Function to execute pyrovision-engine.exe with arguments if it exists
+ function Invoke-SunshineIfExist {
+     param(
+         [string]$Arguments,
+@@ -372,7 +372,7 @@ function Invoke-SunshineIfExist {
+         Write-LogMessage -Message "$Emoji $Description" -Level "Step"
+     }
+ 
+-    $SunshinePath = Join-Path $RootDir "sunshine.exe"
++    $SunshinePath = Join-Path $RootDir "pyrovision-engine.exe"
+ 
+     if (Test-Path $SunshinePath) {
+         Write-LogMessage -Message "Executing: $SunshinePath $Arguments" -Level "Information"
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index 29dda0f..aecb9b0 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -344,7 +344,7 @@ def msi_actions():
+     kill = ("$r=('[INSTALL_ROOT]').TrimEnd('\\'); $d=@($r, ($r + '\\tools')); if ($r.Length -gt 3) { foreach($p in $n){ "
+             "Get-Process -Name $p -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($d -icontains [IO.Path]::GetDirectoryName($_.Path)) } "
+             "| Stop-Process -Force -ErrorAction SilentlyContinue } }")
+-    names = "$n='sunshine','sunshinesvc','sunshine_wgc_capture','sunshine_display_helper','playnite-launcher','playnite_launcher','vibepollo_dualsense_haptics'; "
++    names = "$n='pyrovision-engine','pyrovision-service','sunshine_wgc_capture','sunshine_display_helper','vibepollo_dualsense_haptics'; "
+     kills = re.findall(r'<CustomAction Id="SetKillProcsQuiet(?:Immediate)?"\s+Property="[^"]+"\s+Value="([^"]+)"', custom)
+     check(len(kills) == 2 and all(names + kill in value for value in kills),
+           "the process kill: our program names only, directly in our folder or its tools folder")
+diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
+index 030c97f..17b069c 100644
+--- a/tools/CMakeLists.txt
++++ b/tools/CMakeLists.txt
+@@ -38,6 +38,8 @@ target_link_libraries(audio-info
+ target_compile_options(audio-info PRIVATE ${SUNSHINE_COMPILE_OPTIONS})
+ 
+ add_executable(sunshinesvc sunshinesvc.cpp)
++# Pyrovision: the service's program is tools\pyrovision-service.exe
++set_target_properties(sunshinesvc PROPERTIES OUTPUT_NAME pyrovision-service)
+ target_link_libraries(sunshinesvc
+         ${CMAKE_THREAD_LIBS_INIT}
+         wtsapi32
+@@ -46,44 +48,11 @@ target_compile_options(sunshinesvc PRIVATE ${SUNSHINE_COMPILE_OPTIONS})
+ 
+ add_custom_command(TARGET sunshinesvc POST_BUILD
+         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/wix_payload/tools"
+-        COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:sunshinesvc>" "${CMAKE_BINARY_DIR}/wix_payload/tools/sunshinesvc.exe"
++        COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:sunshinesvc>" "${CMAKE_BINARY_DIR}/wix_payload/tools/pyrovision-service.exe"
+ )
+ 
+ # Playnite launcher: per-launch helper that hosts a private IPC server
+-add_executable(playnite-launcher
+-        playnite_launcher/main.cpp
+-        playnite_launcher/launcher.cpp
+-        playnite_launcher/arguments.cpp
+-        playnite_launcher/cleanup.cpp
+-        playnite_launcher/focus_utils.cpp
+-        playnite_launcher/lossless_scaling.cpp
+-        playnite_launcher/lossless_scaling_policy.cpp
+-        playnite_launcher/playnite_process.cpp)
+-set_target_properties(playnite-launcher PROPERTIES CXX_STANDARD 23)
+-set_target_properties(playnite-launcher PROPERTIES WIN32_EXECUTABLE TRUE)
+-target_include_directories(playnite-launcher PRIVATE ${CMAKE_SOURCE_DIR}/tools/playnite_launcher)
+-target_sources(playnite-launcher PRIVATE
+-        ${CMAKE_SOURCE_DIR}/src/logging.cpp
+-        ${CMAKE_SOURCE_DIR}/src/logging_policy.cpp
+-        ${CMAKE_SOURCE_DIR}/src/platform/windows/playnite_ipc.cpp
+-        ${CMAKE_SOURCE_DIR}/src/platform/windows/playnite_protocol.cpp
+-        ${CMAKE_SOURCE_DIR}/src/platform/windows/ipc/pipes.cpp
+-        ${CMAKE_SOURCE_DIR}/src/platform/windows/ipc/misc_utils.cpp)
+-target_compile_definitions(playnite-launcher PRIVATE SUNSHINE_PLAYNITE_LAUNCHER)
+-target_link_libraries(playnite-launcher
+-        ${Boost_LIBRARIES}
+-        ${CMAKE_THREAD_LIBS_INIT}
+-        nlohmann_json::nlohmann_json
+-        user32
+-        userenv
+-        ole32
+-        oleaut32
+-        Psapi
+-        shell32
+-        shlwapi
+-        wtsapi32
+-        ${PLATFORM_LIBRARIES})
+-target_compile_options(playnite-launcher PRIVATE ${SUNSHINE_COMPILE_OPTIONS})
++# Pyrovision: no Playnite launcher
+ # Add sunshine_wgc_capture executable
+ add_executable(sunshine_wgc_capture
+         sunshine_wgc_capture.cpp
+diff --git a/tools/display_helper_paths.h b/tools/display_helper_paths.h
+index b0b0af6..07b4be2 100644
+--- a/tools/display_helper_paths.h
++++ b/tools/display_helper_paths.h
+@@ -90,7 +90,7 @@ namespace display_helper_paths {
+     appdataW.resize(MAX_PATH);
+     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appdataW.data()))) {
+       appdataW.resize(wcslen(appdataW.c_str()));
+-      auto path = std::filesystem::path(appdataW) / L"Sunshine";
++      auto path = std::filesystem::path(appdataW) / L"Pyrovision";
+       std::error_code ec;
+       std::filesystem::create_directories(path, ec);
+       return path;
+@@ -104,7 +104,7 @@ namespace display_helper_paths {
+       DWORD written = GetEnvironmentVariableW(L"APPDATA", envAppData.data(), needed);
+       if (written > 0) {
+         envAppData.resize(written);
+-        auto path = std::filesystem::path(envAppData) / L"Sunshine";
++        auto path = std::filesystem::path(envAppData) / L"Pyrovision";
+         std::error_code ec;
+         std::filesystem::create_directories(path, ec);
+         return path;
+@@ -117,12 +117,12 @@ namespace display_helper_paths {
+     DWORD tlen = GetTempPathW(MAX_PATH, tempW.data());
+     if (tlen > 0 && tlen < MAX_PATH) {
+       tempW.resize(tlen);
+-      auto path = std::filesystem::path(tempW) / L"Sunshine";
++      auto path = std::filesystem::path(tempW) / L"Pyrovision";
+       std::error_code ec;
+       std::filesystem::create_directories(path, ec);
+       return path;
+     }
+-    auto path = std::filesystem::path(L".") / L"Sunshine";
++    auto path = std::filesystem::path(L".") / L"Pyrovision";
+     std::error_code ec;
+     std::filesystem::create_directories(path, ec);
+     return path;
+@@ -135,7 +135,7 @@ namespace display_helper_paths {
+       programDataW.resize(MAX_PATH);
+       if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, SHGFP_TYPE_CURRENT, programDataW.data()))) {
+         programDataW.resize(wcslen(programDataW.c_str()));
+-        auto path = std::filesystem::path(programDataW) / L"Sunshine";
++        auto path = std::filesystem::path(programDataW) / L"Pyrovision";
+         std::error_code ec;
+         std::filesystem::create_directories(path, ec);
+         return path;
+@@ -194,7 +194,7 @@ namespace display_helper_paths {
+       programDataW.resize(MAX_PATH);
+       if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, SHGFP_TYPE_CURRENT, programDataW.data()))) {
+         programDataW.resize(wcslen(programDataW.c_str()));
+-        roots.push_back(std::filesystem::path(programDataW) / L"Sunshine");
++        roots.push_back(std::filesystem::path(programDataW) / L"Pyrovision");
+       }
+     }
+     for (const auto &root : executable_config_search_roots()) {
+diff --git a/tools/display_settings_helper.cpp b/tools/display_settings_helper.cpp
+index dcc34f0..5e33e07 100644
+--- a/tools/display_settings_helper.cpp
++++ b/tools/display_settings_helper.cpp
+@@ -5053,7 +5053,7 @@ namespace {
+     appdataW.resize(MAX_PATH);
+     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appdataW.data()))) {
+       appdataW.resize(wcslen(appdataW.c_str()));
+-      auto path = std::filesystem::path(appdataW) / L"Sunshine";
++      auto path = std::filesystem::path(appdataW) / L"Pyrovision";
+       std::error_code ec;
+       std::filesystem::create_directories(path, ec);
+       return path;
+@@ -5067,7 +5067,7 @@ namespace {
+       DWORD written = GetEnvironmentVariableW(L"APPDATA", envAppData.data(), needed);
+       if (written > 0) {
+         envAppData.resize(written);
+-        auto path = std::filesystem::path(envAppData) / L"Sunshine";
++        auto path = std::filesystem::path(envAppData) / L"Pyrovision";
+         std::error_code ec;
+         std::filesystem::create_directories(path, ec);
+         return path;
+@@ -5080,12 +5080,12 @@ namespace {
+     DWORD tlen = GetTempPathW(MAX_PATH, tempW.data());
+     if (tlen > 0 && tlen < MAX_PATH) {
+       tempW.resize(tlen);
+-      auto path = std::filesystem::path(tempW) / L"Sunshine";
++      auto path = std::filesystem::path(tempW) / L"Pyrovision";
+       std::error_code ec;
+       std::filesystem::create_directories(path, ec);
+       return path;
+     }
+-    auto path = std::filesystem::path(L".") / L"Sunshine";
++    auto path = std::filesystem::path(L".") / L"Pyrovision";
+     std::error_code ec;
+     std::filesystem::create_directories(path, ec);
+     return path;
+@@ -5098,7 +5098,7 @@ namespace {
+       programDataW.resize(MAX_PATH);
+       if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, SHGFP_TYPE_CURRENT, programDataW.data()))) {
+         programDataW.resize(wcslen(programDataW.c_str()));
+-        auto path = std::filesystem::path(programDataW) / L"Sunshine";
++        auto path = std::filesystem::path(programDataW) / L"Pyrovision";
+         std::error_code ec;
+         std::filesystem::create_directories(path, ec);
+         return path;
+@@ -5157,7 +5157,7 @@ namespace {
+       programDataW.resize(MAX_PATH);
+       if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, SHGFP_TYPE_CURRENT, programDataW.data()))) {
+         programDataW.resize(wcslen(programDataW.c_str()));
+-        roots.push_back(std::filesystem::path(programDataW) / L"Sunshine");
++        roots.push_back(std::filesystem::path(programDataW) / L"Pyrovision");
+       }
+     }
+     for (const auto &root : executable_config_search_roots()) {
+diff --git a/tools/sunshine_wgc_capture.cpp b/tools/sunshine_wgc_capture.cpp
+index d0aca9f..de4665f 100644
+--- a/tools/sunshine_wgc_capture.cpp
++++ b/tools/sunshine_wgc_capture.cpp
+@@ -2177,7 +2177,7 @@ std::filesystem::path get_roaming_log_directory() {
+ 
+   std::filesystem::path result(roaming_path);
+   CoTaskMemFree(roaming_path);
+-  result /= L"Sunshine";
++  result /= L"Pyrovision";
+ 
+   std::error_code ec;
+   std::filesystem::create_directories(result, ec);
+@@ -2191,9 +2191,9 @@ std::filesystem::path get_roaming_log_directory() {
+ /**
+  * @brief Helper function to get the WGC helper log path.
+  *
+- * Logs live under Roaming/Sunshine so they sit with the other Sunshine logs.
++ * Logs live under Roaming/Pyrovision so they sit with the other Sunshine logs.
+  * When session-mode logging is enabled, the returned file path is used to derive
+- * the base name and output directory (typically Roaming/Sunshine/logs).
++ * the base name and output directory (typically Roaming/Pyrovision/logs).
+  * Falls back to the system temporary directory (or current directory) if the roaming
+  * folder cannot be resolved.
+  *
+diff --git a/tools/sunshinesvc.cpp b/tools/sunshinesvc.cpp
+index ee64203..1a26e78 100644
+--- a/tools/sunshinesvc.cpp
++++ b/tools/sunshinesvc.cpp
+@@ -125,9 +125,9 @@ HANDLE DuplicateTokenForSession(DWORD console_session_id) {
+ HANDLE OpenLogFileHandle() {
+   WCHAR log_file_name[MAX_PATH];
+ 
+-  // Create sunshine.log in the Temp folder (usually %SYSTEMROOT%\Temp)
++  // Create pyrovision-engine.log in the Temp folder (usually %SYSTEMROOT%\Temp)
+   GetTempPathW(_countof(log_file_name), log_file_name);
+-  wcscat_s(log_file_name, L"sunshine.log");
++  wcscat_s(log_file_name, L"pyrovision-engine.log");
+ 
+   // The file handle must be inheritable for our child process to use it
+   SECURITY_ATTRIBUTES security_attributes = {sizeof(security_attributes), nullptr, TRUE};
+@@ -288,7 +288,7 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
+     UpdateProcThreadAttribute(startup_info.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job_handle, sizeof(job_handle), nullptr, nullptr);
+ 
+     PROCESS_INFORMATION process_info;
+-    if (!CreateProcessAsUserW(console_token, L"Sunshine.exe", nullptr, nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, (LPSTARTUPINFOW) &startup_info, &process_info)) {
++    if (!CreateProcessAsUserW(console_token, L"pyrovision-engine.exe", nullptr, nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, (LPSTARTUPINFOW) &startup_info, &process_info)) {
+       CloseHandle(console_token);
+       CloseHandle(job_handle);
+       continue;
+-- 
+2.56.0
+

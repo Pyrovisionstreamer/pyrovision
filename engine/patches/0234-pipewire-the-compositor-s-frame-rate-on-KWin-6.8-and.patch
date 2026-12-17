@@ -1,0 +1,374 @@
+From dbd07e53e0cc7a8c9103dcfb4565a5d3e1b14467 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 01 Dec 2026 00:19:16 +0000
+Subject: [PATCH] pipewire: the compositor's frame rate on KWin 6.8 and later
+ (Sunshine #5538, #5705)
+
+---
+ src/platform/linux/pipewire.cpp               | 60 ++++++++++--
+ src/platform/linux/pipewire_rate_policy.h     | 95 +++++++++++++++++++
+ .../platform/linux/test_pipewire_format.cpp   | 88 +++++++++++++++++
+ 3 files changed, 236 insertions(+), 7 deletions(-)
+ create mode 100644 src/platform/linux/pipewire_rate_policy.h
+
+diff --git a/src/platform/linux/pipewire.cpp b/src/platform/linux/pipewire.cpp
+index f6e11bd..dba4fe3 100644
+--- a/src/platform/linux/pipewire.cpp
++++ b/src/platform/linux/pipewire.cpp
+@@ -22,6 +22,7 @@
+ #include "hdr_policy.h"
+ #include "pipewire_cuda_policy.h"
+ #include "pipewire_format.h"
++#include "pipewire_rate_policy.h"
+ #include "private_display.h"
+ #include "src/main.h"
+ #include "src/platform/common.h"
+@@ -243,7 +244,7 @@ namespace pipewire {
+       }
+     }
+ 
+-    int ensure_stream(const platf::mem_type_e mem_type, const uint32_t width, const uint32_t height, const uint32_t refresh_rate, const struct dmabuf_format_info_t *dmabuf_infos, const int n_dmabuf_infos, const bool display_is_nvidia) {
++    int ensure_stream(const platf::mem_type_e mem_type, const uint32_t width, const uint32_t height, const AVRational target_framerate, const struct dmabuf_format_info_t *dmabuf_infos, const int n_dmabuf_infos, const bool display_is_nvidia) {
+       pw_thread_loop_lock(loop);
+       if (!stream_data.stream) {
+         if (!core) {
+@@ -285,7 +286,7 @@ namespace pipewire {
+                 (force_hdr10_formats_ && dmabuf_infos[i].format != SPA_VIDEO_FORMAT_xBGR_210LE)) {
+               continue;
+             }
+-            auto format_param = build_format_parameter(&pod_builder, width, height, refresh_rate, dmabuf_infos[i].format, dmabuf_infos[i].modifiers, dmabuf_infos[i].n_modifiers);
++            auto format_param = build_format_parameter(&pod_builder, width, height, target_framerate, dmabuf_infos[i].format, dmabuf_infos[i].modifiers, dmabuf_infos[i].n_modifiers);
+             params[n_params] = format_param;
+             n_params++;
+           }
+@@ -302,7 +303,7 @@ namespace pipewire {
+               (force_hdr10_formats_ && fmt.pw_format != SPA_VIDEO_FORMAT_xBGR_210LE)) {
+             continue;
+           }
+-          auto format_param = build_format_parameter(&pod_builder, width, height, refresh_rate, fmt.pw_format, nullptr, 0);
++          auto format_param = build_format_parameter(&pod_builder, width, height, target_framerate, fmt.pw_format, nullptr, 0);
+           params[n_params] = format_param;
+           n_params++;
+         }
+@@ -399,6 +400,10 @@ namespace pipewire {
+       negotiate_maxframerate_ = negotiate_maxframerate;
+     }
+ 
++    bool negotiate_maxframerate() const {
++      return negotiate_maxframerate_;
++    }
++
+     void set_gamescope_requested_size(bool enabled) {
+       gamescope_requested_size_ = enabled;
+     }
+@@ -428,7 +433,7 @@ namespace pipewire {
+     bool force_sdr_formats_ = false;
+     bool force_hdr10_formats_ = false;
+ 
+-    struct spa_pod *build_format_parameter(struct spa_pod_builder *b, uint32_t width, uint32_t height, uint32_t refresh_rate, int32_t format, uint64_t *modifiers, int n_modifiers) {
++    struct spa_pod *build_format_parameter(struct spa_pod_builder *b, uint32_t width, uint32_t height, AVRational target_framerate, int32_t format, uint64_t *modifiers, int n_modifiers) {
+       struct spa_pod_frame object_frame;
+       struct spa_pod_frame modifier_frame;
+       std::array<struct spa_rectangle, 3> sizes;
+@@ -446,7 +451,7 @@ namespace pipewire {
+         // Valve's private SPA_FORMAT_VIDEO_requested_size property.
+         spa_pod_builder_add(b, 0x70000, SPA_POD_Rectangle(&sizes[0]), 0);
+       }
+-      add_framerate_parameters(b, negotiate_maxframerate_);
++      add_target_framerate_parameters(b, negotiate_maxframerate_, SPA_FRACTION(static_cast<uint32_t>(target_framerate.num), static_cast<uint32_t>(target_framerate.den)));
+ 
+       if (format == SPA_VIDEO_FORMAT_xBGR_210LE) {
+         spa_pod_builder_add(b, SPA_FORMAT_VIDEO_colorPrimaries, SPA_POD_Id(SPA_VIDEO_COLOR_PRIMARIES_BT2020), 0);
+@@ -805,6 +810,22 @@ namespace pipewire {
+       // Verify or update display parameters for streaming to ensure absolute touch inputs work as expected
+       verify_and_update_display_parameters();
+ 
++      // Pyrovision 0234 (Sunshine #5538, #5569, #5705): ask the compositor for the stream's
++      // rate (fractional rates too) on KWin 6.8 and later, whose desktop animations run at
++      // half speed with variable rate (https://bugs.kde.org/show_bug.cgi?id=524129); keep
++      // variable rate (0/1, paced by `delay`) on older KWin, on other compositors and
++      // without maxFramerate (gamescope, the portal's fallback), whose fixed 0/1 rate a
++      // target cannot match. Decided per init, after configure_stream() set maxFramerate:
++      // the compositor can change while the engine runs (desktop mode and Game Mode)
++      const std::vector<int> kwin_version = pipewire.negotiate_maxframerate() ? get_running_kwin_version() : std::vector<int> {};
++      if (negotiate_variable_rate(kwin_version)) {
++        target_framerate = AVRational {0, 1};
++        BOOST_LOG(info) << "[pipewire] Requested variable rate capture [host pacing: "sv << std::chrono::duration<double, std::milli>(delay).count() << "ms]"sv;
++      } else {
++        target_framerate = config.framerateX100 > 0 ? ::video::framerateX100_to_rational(config.framerateX100) : AVRational {static_cast<int>(config.framerate), 1};
++        BOOST_LOG(info) << "[pipewire] Requested compositor frame rate ["sv << target_framerate.num << '/' << target_framerate.den << "] from KWin "sv << kwin_version[0] << '.' << kwin_version[1] << '.' << kwin_version[2];
++      }
++
+       framerate = config.framerate;
+ 
+       if (!shared_state) {
+@@ -824,7 +845,7 @@ namespace pipewire {
+       }
+ 
+       // Start PipeWire now so format negotiation can proceed before capture start
+-      if (pipewire.ensure_stream(mem_type, width, height, framerate, dmabuf_infos.data(), n_dmabuf_infos, display_is_nvidia) < 0) {
++      if (pipewire.ensure_stream(mem_type, width, height, target_framerate, dmabuf_infos.data(), n_dmabuf_infos, display_is_nvidia) < 0) {
+         BOOST_LOG(error) << "[pipewire] Failed to ensure pipewire stream. pipewire_t::init() failed.";
+         return -1;
+       }
+@@ -948,7 +969,7 @@ namespace pipewire {
+     platf::capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
+       auto next_frame = std::chrono::steady_clock::now();
+ 
+-      if (pipewire.ensure_stream(mem_type, width, height, framerate, dmabuf_infos.data(), n_dmabuf_infos, display_is_nvidia) < 0) {
++      if (pipewire.ensure_stream(mem_type, width, height, target_framerate, dmabuf_infos.data(), n_dmabuf_infos, display_is_nvidia) < 0) {
+         BOOST_LOG(error) << "[pipewire] Failed to ensure pipewire stream. capture() failed with error.";
+         return platf::capture_e::error;
+       }
+@@ -1107,6 +1128,30 @@ namespace pipewire {
+       return false;
+     }
+ 
++    /**
++     * @brief The running KWin's version from its D-Bus `supportInformation()` (Pyrovision 0234, Sunshine #5538).
++     * @return {major, minor, micro}, or empty when no KWin answers on the session bus.
++     */
++    static std::vector<int> get_running_kwin_version() {
++      GDBusConnection *conn = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
++      if (!conn) {
++        return {};
++      }
++      // At most 2 s: a stuck KWin must not hold up the stream start (the default is 25 s)
++      GVariant *reply = g_dbus_connection_call_sync(conn, "org.kde.KWin", "/KWin", "org.kde.KWin", "supportInformation", nullptr, G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, nullptr);
++      std::vector<int> version;
++      if (reply) {
++        const gchar *support_information = nullptr;
++        g_variant_get(reply, "(&s)", &support_information);
++        if (support_information) {
++          version = parse_kwin_version(support_information);
++        }
++        g_variant_unref(reply);
++      }
++      g_object_unref(conn);
++      return version;
++    }
++
+   private:
+     bool is_buffer_redundant(const egl::img_descriptor_t *img) {
+       // Check for corrupted frame
+@@ -1233,6 +1278,7 @@ namespace pipewire {
+     std::optional<std::uint64_t> last_seq {};
+     std::uint64_t sequence {};
+     uint32_t framerate;
++    AVRational target_framerate {0, 1};  ///< Pyrovision 0234: asked of the compositor, 0/1 = variable rate
+ 
+   protected:
+     virtual bool capture_format_valid() {
+diff --git a/src/platform/linux/pipewire_rate_policy.h b/src/platform/linux/pipewire_rate_policy.h
+new file mode 100644
+index 0000000..f5bda8e
+--- /dev/null
++++ b/src/platform/linux/pipewire_rate_policy.h
+@@ -0,0 +1,95 @@
++/**
++ * @file src/platform/linux/pipewire_rate_policy.h
++ * @brief Pyrovision 0234: which frame rate the PipeWire capture asks the compositor for.
++ *
++ * Port of Sunshine #5538 (variable rate gated by KWin version, fractional rates) and
++ * #5705 (the gate covers KWin 6.7.x up to 6.7.79; with #5569, other compositors keep
++ * variable rate).
++ */
++#pragma once
++
++#include <charconv>
++#include <limits>
++#include <string_view>
++#include <system_error>
++#include <vector>
++
++#include "pipewire_format.h"
++
++namespace pipewire {
++  /**
++   * @brief Add the frame rate properties of a capture format, asking for `target_rate`.
++   *
++   * `target_rate` 0/1 is variable rate (frames on damage only, paced by the engine), and
++   * then this adds the same properties as add_framerate_parameters(). Otherwise, with
++   * maxFramerate, the target is the preferred maximum and the frame rate stays 0/1. Without
++   * maxFramerate (gamescope, the portal's fallback after a failed negotiation) the target
++   * is not used and the frame rate stays 0/1, the same properties as before: gamescope and
++   * KWin offer a fixed frame rate of 0/1, which a fixed 60/1 cannot match.
++   */
++  inline void add_target_framerate_parameters(spa_pod_builder *builder, bool negotiate_maxframerate, spa_fraction target_rate) {
++    const auto variable_rate = SPA_FRACTION(0, 1);
++    if (negotiate_maxframerate) {
++      spa_pod_builder_add(builder, SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&variable_rate), 0);
++      // As in add_framerate_parameters(): a range from 0 up accepts compositors such as KWin
++      // whose maximum-rate range starts at 1 fps
++      const auto maximum_rate = SPA_FRACTION(std::numeric_limits<int32_t>::max(), 1);
++      spa_pod_builder_add(builder, SPA_FORMAT_VIDEO_maxFramerate,
++                          SPA_POD_CHOICE_RANGE_Fraction(&target_rate, &variable_rate, &maximum_rate), 0);
++    } else {
++      spa_pod_builder_add(builder, SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&variable_rate), 0);
++    }
++  }
++
++  /**
++   * @brief KWin's version from its `supportInformation()` text, as {major, minor, micro}.
++   * @return Empty when the text has no "KWin version: X.Y.Z" line.
++   */
++  inline std::vector<int> parse_kwin_version(std::string_view support_information) {
++    constexpr std::string_view key = "KWin version: ";
++    for (auto at = support_information.find(key); at != std::string_view::npos; at = support_information.find(key, at + 1)) {
++      std::vector<int> version;
++      auto rest = support_information.substr(at + key.size());
++      for (int part = 0; part < 3; ++part) {
++        if (part > 0) {
++          if (rest.empty() || rest.front() != '.') {
++            break;
++          }
++          rest.remove_prefix(1);
++        }
++        int value = 0;
++        const auto [end, error] = std::from_chars(rest.data(), rest.data() + rest.size(), value);
++        if (error != std::errc {} || end == rest.data()) {
++          break;
++        }
++        version.push_back(value);
++        rest.remove_prefix(static_cast<size_t>(end - rest.data()));
++      }
++      if (version.size() == 3) {
++        return version;
++      }
++    }
++    return {};
++  }
++
++  /**
++   * @brief Whether the capture asks the compositor for variable rate (0/1).
++   *
++   * KWin 5.x up to 6.7.79 (6.7.80 and up are 6.8 previews) gets variable rate: fixed rate
++   * there runs about 3% short of the requested rate. KWin 6.8 and later (and any other
++   * KWin) gets the target rate: with variable rate its desktop animations run at half
++   * speed (https://bugs.kde.org/show_bug.cgi?id=524129). Any other compositor (no KWin on
++   * the session bus: mutter) keeps variable rate, whose pacing upstream found better on
++   * mutter. Gamescope capture never asks this (it has no maxFramerate).
++   * @param kwin_version The running KWin's {major, minor, micro}, empty if none answered.
++   */
++  inline bool negotiate_variable_rate(const std::vector<int> &kwin_version) {
++    if (kwin_version.size() < 3) {
++      return true;
++    }
++    const int major = kwin_version[0];
++    const int minor = kwin_version[1];
++    const int micro = kwin_version[2];
++    return major == 5 || (major == 6 && (minor < 7 || (minor == 7 && micro < 80)));
++  }
++}  // namespace pipewire
+diff --git a/tests/unit/platform/linux/test_pipewire_format.cpp b/tests/unit/platform/linux/test_pipewire_format.cpp
+index 23c4b48..4ab9206 100644
+--- a/tests/unit/platform/linux/test_pipewire_format.cpp
++++ b/tests/unit/platform/linux/test_pipewire_format.cpp
+@@ -5,9 +5,12 @@
+ #include "../../../tests_common.h"
+ 
+ #include <array>
++#include <cstring>
++#include <vector>
+ #include <spa/param/video/format-utils.h>
+ #include <spa/pod/filter.h>
+ #include <src/platform/linux/pipewire_format.h>
++#include <src/platform/linux/pipewire_rate_policy.h>
+ 
+ namespace {
+   struct format_pod_t {
+@@ -86,6 +89,91 @@ TEST(PipewireFormat, CanOmitOptionalMaximumForGamescope) {
+   EXPECT_EQ(spa_pod_find_prop(format, nullptr, SPA_FORMAT_VIDEO_maxFramerate), nullptr);
+ }
+ 
++// Pyrovision 0234 (Sunshine #5538): variable rate asks exactly what it asked before
++TEST(PipewireFormat, VariableTargetRateMatchesTheVariableRateFormat) {
++  for (const bool negotiate_maxframerate : {true, false}) {
++    format_pod_t before;
++    pipewire::add_framerate_parameters(&before.builder, negotiate_maxframerate);
++    format_pod_t after;
++    pipewire::add_target_framerate_parameters(&after.builder, negotiate_maxframerate, SPA_FRACTION(0, 1));
++    const auto *a = before.finish();
++    const auto *b = after.finish();
++    ASSERT_EQ(SPA_POD_SIZE(a), SPA_POD_SIZE(b));
++    EXPECT_EQ(std::memcmp(a, b, SPA_POD_SIZE(a)), 0) << negotiate_maxframerate;
++  }
++}
++
++// KWin 6.8 gets the stream's rate as its maximum
++TEST(PipewireFormat, TargetRateBecomesKwinMaximum) {
++  format_pod_t producer;
++  producer.add_producer_rates(1, 119);
++  format_pod_t consumer;
++  pipewire::add_target_framerate_parameters(&consumer.builder, true, SPA_FRACTION(60, 1));
++  spa_video_info_raw format {};
++  ASSERT_GE(negotiate(producer.finish(), consumer.finish(), format), 0);
++  EXPECT_EQ(format.framerate.num, 0u);
++  EXPECT_EQ(format.max_framerate.num, 60u);
++  EXPECT_EQ(format.max_framerate.denom, 1u);
++}
++
++TEST(PipewireFormat, FractionalTargetRateIsKept) {
++  format_pod_t producer;
++  producer.add_producer_rates(1, 119);
++  format_pod_t consumer;
++  pipewire::add_target_framerate_parameters(&consumer.builder, true, SPA_FRACTION(60000, 1001));
++  spa_video_info_raw format {};
++  ASSERT_GE(negotiate(producer.finish(), consumer.finish(), format), 0);
++  EXPECT_EQ(format.max_framerate.num, 60000u);
++  EXPECT_EQ(format.max_framerate.denom, 1001u);
++}
++
++// Without maxFramerate (gamescope, the portal's fallback) a target is never the frame rate:
++// gamescope and KWin offer a fixed frame rate of 0/1, which a fixed 60/1 cannot match
++TEST(PipewireFormat, WithoutMaximumTheTargetIsNotAsked) {
++  for (const auto target : {SPA_FRACTION(60, 1), SPA_FRACTION(60000, 1001)}) {
++    format_pod_t before;
++    pipewire::add_framerate_parameters(&before.builder, false);
++    format_pod_t after;
++    pipewire::add_target_framerate_parameters(&after.builder, false, target);
++    const auto *a = before.finish();
++    const auto *b = after.finish();
++    ASSERT_EQ(SPA_POD_SIZE(a), SPA_POD_SIZE(b));
++    EXPECT_EQ(std::memcmp(a, b, SPA_POD_SIZE(a)), 0) << target.num << '/' << target.denom;
++    EXPECT_EQ(spa_pod_find_prop(b, nullptr, SPA_FORMAT_VIDEO_maxFramerate), nullptr);
++  }
++}
++
++// Gamescope's producer offers a fixed frame rate of 0/1 and no maximum
++TEST(PipewireFormat, GamescopeNegotiatesWithATarget) {
++  format_pod_t producer;
++  const auto variable_rate = SPA_FRACTION(0, 1);
++  spa_pod_builder_add(&producer.builder, SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&variable_rate), 0);
++  format_pod_t consumer;
++  pipewire::add_target_framerate_parameters(&consumer.builder, false, SPA_FRACTION(60, 1));
++  spa_video_info_raw format {};
++  ASSERT_GE(negotiate(producer.finish(), consumer.finish(), format), 0);
++  EXPECT_EQ(format.framerate.num, 0u);
++  EXPECT_EQ(format.framerate.denom, 1u);
++}
++
++TEST(PipewireFormat, ParsesKwinSupportInformation) {
++  EXPECT_EQ(pipewire::parse_kwin_version("KWin Support Information:\n==========\nVersion\n=======\nKWin version: 6.8.1\nQt Version: 6.10.1\n"), (std::vector<int> {6, 8, 1}));
++  EXPECT_EQ(pipewire::parse_kwin_version("KWin version: 6.7.80\n"), (std::vector<int> {6, 7, 80}));
++  EXPECT_TRUE(pipewire::parse_kwin_version("").empty());
++  EXPECT_TRUE(pipewire::parse_kwin_version("KWin version: 6.8\n").empty());
++  EXPECT_TRUE(pipewire::parse_kwin_version("KWin version: unknown\n").empty());
++}
++
++TEST(PipewireFormat, VariableRateOnlyUpToKwin67) {
++  EXPECT_TRUE(pipewire::negotiate_variable_rate({}));  // mutter, gamescope: no KWin answered
++  EXPECT_TRUE(pipewire::negotiate_variable_rate({5, 27, 11}));
++  EXPECT_TRUE(pipewire::negotiate_variable_rate({6, 3, 6}));  // Debian 13
++  EXPECT_TRUE(pipewire::negotiate_variable_rate({6, 7, 79}));
++  EXPECT_FALSE(pipewire::negotiate_variable_rate({6, 7, 80}));  // a 6.8 preview
++  EXPECT_FALSE(pipewire::negotiate_variable_rate({6, 8, 1}));  // Fedora 45
++  EXPECT_FALSE(pipewire::negotiate_variable_rate({7, 0, 0}));
++}
++
+ TEST(PipewireFormat, ZeroOnlyMaximumReproducesKwinNegotiationFailure) {
+   format_pod_t producer;
+   producer.add_producer_rates(1, 119);
+-- 
+2.56.0
+

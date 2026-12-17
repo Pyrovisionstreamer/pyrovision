@@ -1,0 +1,42 @@
+From fbc1f2255eaac5528eb74d862614c755b7dead19 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 04 Nov 2026 05:42:39 +0000
+Subject: [PATCH 1/5] PyroWave: enable the Windows decoder on ARM64
+
+The Windows gate allowed x86_64 only, so ARM64 builds (6.2.0-daily.196 ships one)
+had no PyroWave. The decoder path is the same D3D11 + Vulkan interop on both;
+!disable-pyrowave still turns it off.
+---
+ app/app.pro      | 2 +-
+ moonlight-qt.pro | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/app/app.pro b/app/app.pro
+index 171285c5..810e7b79 100644
+--- a/app/app.pro
++++ b/app/app.pro
+@@ -589,7 +589,7 @@ linux:!disable-kwin-scanout-guard:packagesExist(wayland-client) {
+ # PyroWave decoding runs on Vulkan. Windows shares D3D11 surfaces; Linux
+ # presents the decoded planes through libplacebo. macOS exports MoltenVK images
+ # as Metal textures so decoding and presentation share the same GPU planes.
+-win32:!winrt:contains(QT_ARCH, x86_64):!disable-pyrowave {
++win32:!winrt:if(contains(QT_ARCH, x86_64)|contains(QT_ARCH, arm64)):!disable-pyrowave {
+     message(PyroWave decoder enabled)
+     CONFIG += pyrowave
+ }
+diff --git a/moonlight-qt.pro b/moonlight-qt.pro
+index c7c1618c..657293b3 100644
+--- a/moonlight-qt.pro
++++ b/moonlight-qt.pro
+@@ -18,7 +18,7 @@ win32:!winrt {
+ 
+ # PyroWave codec library (see pyrowave/VENDOR.txt). Must match the condition
+ # in app/app.pro. Linux uses libplacebo; macOS shares MoltenVK outputs with Metal.
+-win32:!winrt:contains(QT_ARCH, x86_64):!disable-pyrowave {
++win32:!winrt:if(contains(QT_ARCH, x86_64)|contains(QT_ARCH, arm64)):!disable-pyrowave {
+     SUBDIRS += pyrowave
+     app.depends += pyrowave
+ }
+-- 
+2.56.0.windows.4
+

@@ -1,0 +1,575 @@
+From 4585dac4bc599be502b832ac1241f2473e667fc8 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 22:23:06 +0000
+Subject: [PATCH 29/29] wlgrab: reuse the wlr screencopy capture buffers
+
+Pyrovision (research/vram/2026-10-24-vram-startup-research.md section 1). Every captured frame
+created a GBM buffer (14.7 MB at 2560x1440) and, through a linux-dmabuf round trip, a
+wl_buffer for the compositor to copy into; ready() destroyed both. The memory itself lived on
+in the frame's DMA-BUF fd, which the capture image (egl::img_descriptor_t) takes over and keeps
+until the capture pool hands that image out again (img->reset()) or trims it; the encoder's
+retained EGLImage import of its last frame keeps it too. Under a game every frame was an
+allocation that could fail ("Failed to create GBM buffer", a capture reinit that rebuilds every
+encoder).
+
+Now dmabuf_t keeps a ring of slots (a GBM buffer and its wl_buffer, created on the slot's first
+copy) and copies into one nothing holds:
+- Each slot has a lease. The frame takes it with the DMA-BUF fd, and wlr_vram_t::snapshot moves
+  it into the capture image with the fd; the image drops it in reset() or its destructor. A
+  slot is copied into again only when the ring holds the only reference: no frame and no
+  image shows that buffer, so no encoder reads it. The encoders release an image only after
+  their synchronous convert/encode of it (native NVENC waits for the bitstream; PyroWave for
+  its fence), when they take the next one.
+- The bound: leases are held by at most the two frame_t and the twelve images of the capture
+  pool (capture_buffer_size), so the ring never needs more than 14; a larger ring is logged as
+  a warning. Free slots unused for 2 s are destroyed, so the ring keeps the stream's steady need
+  rather than a peak (a session start, a second client joining).
+- A new size or format starts a new ring (images holding old slots keep their own fds). A
+  failed wl_buffer creation drops its slot; a failed copy releases it.
+- GBM allocation failures with ENOMEM still count for the GPU memory check (0027), now only
+  when a slot is created.
+- PYROVISION_TIMING_TRACE gains a kind=cap record per capture (listen_ns, buffer_ns, copy_ns,
+  ready_ns, capture_ns, ring size, new=1 when the frame needed a new buffer).
+- Test only: PYROVISION_TEST_CAPTURE_RING=<n> keeps at most n buffers (0: a new buffer and
+  wl_buffer for every frame, as before), to compare in one build.
+
+Measured on the test instance (native NVENC, 1080p60 clients, capture of the 2560x1440 DP-2 at
+165 Hz, 20 s steady; research/vram/ring-off and ring-trim, PYROVISION_TEST_CAPTURE_RING=0 against
+the default):
+- Capture, request to copy done, p50: HEVC 0.90 -> 0.59 ms, PyroWave 1.87 -> 1.57 ms, both
+  0.86 -> 0.58 ms. The wl_buffer round trip (buffer offered to copy issued) 0.17 -> 0.002 ms;
+  the compositor also offers the buffer sooner (0.12-0.16 -> 0.03 ms).
+- capture->pop (delivery to the encoder) p50 0.37 -> 0.33 ms (HEVC), 1.39 -> 1.32 (PyroWave),
+  0.38 -> 0.32 (both); host latency (capture->header) 2.29 -> 2.25, 5.59 -> 5.51, 2.68 -> 2.62.
+  EGL/Vulkan import stages unchanged (still one import per frame).
+- No frame needed a new buffer in steady state; the ring settled at 2 buffers for HEVC and 3
+  for PyroWave or both.
+- GPU memory flat over each run, but higher: +17 MiB (HEVC), +34 (PyroWave), +32 (both) over
+  the per-frame buffers, about one 1440p buffer per kept slot; the engine's own per-process
+  figure is unchanged (245 / 86 / 319 MiB), so it is buffer memory nvidia-smi doesn't
+  attribute (the engine's GBM buffers, or the compositor's per-wl_buffer state). Without the
+  2 s trim the ring kept its start-up peak (3/4/4) and cost +33/+84/+95 MiB.
+
+The GPU memory check's need (0027) is recalibrated with the ring (research/vram/calib-2, MiB
+above the idle engine: HEVC 1080p 284, 720p 266, 4K 344, H.264 1080p 285, a second HEVC 68,
+PyroWave 1080p 186, 4K 305, next to HEVC 149): the capture share is 38 MiB for an NVENC stream,
+52 for PyroWave and 15 for PyroWave joining NVENC; NVENC 10 MiB per Mpixel. HEVC 1080p now
+needs about 296 MiB and is refused below 222.
+---
+ src/platform/linux/graphics.h             |   4 +
+ src/platform/linux/wayland.cpp            | 203 ++++++++++++++++++----
+ src/platform/linux/wayland.h              |  40 ++++-
+ src/platform/linux/wlgrab.cpp             |   2 +
+ src/pyrovision_gpu_memory.cpp             |  30 ++--
+ tests/unit/test_pyrovision_gpu_memory.cpp |  26 +--
+ 6 files changed, 244 insertions(+), 61 deletions(-)
+
+diff --git a/src/platform/linux/graphics.h b/src/platform/linux/graphics.h
+index 67e6269..cb9afe9 100644
+--- a/src/platform/linux/graphics.h
++++ b/src/platform/linux/graphics.h
+@@ -302,9 +302,13 @@ namespace egl {
+ 
+     void reset() {
+       reset_surface(sd);
++      buffer_lease.reset();
+     }
+ 
+     surface_descriptor_t sd;
++    /// Pyrovision: the wlr capture ring slot sd's buffer belongs to (wayland.h frame_t); held
++    /// with the image, so the compositor doesn't copy into it while an encoder reads it
++    std::shared_ptr<void> buffer_lease;
+     std::string capture_render_device;
+     int capture_offset_x = 0;
+     int capture_offset_y = 0;
+diff --git a/src/platform/linux/wayland.cpp b/src/platform/linux/wayland.cpp
+index 860dca6..13b3fed 100644
+--- a/src/platform/linux/wayland.cpp
++++ b/src/platform/linux/wayland.cpp
+@@ -20,6 +20,7 @@
+ // local includes
+ #include "graphics.h"
+ #include "src/logging.h"
++#include "src/drm_timing_trace.h"
+ #include "src/platform/common.h"
+ #include "src/pyrovision_gpu_memory.h"
+ #include "src/round_robin.h"
+@@ -256,17 +257,122 @@ namespace wl {
+     return true;
+   }
+ 
+-  // Cleanup GBM
++  // Cleanup GBM: the capture ring (Pyrovision)
+   void dmabuf_t::cleanup_gbm() {
+-    if (current_bo) {
+-      gbm_bo_destroy(current_bo);
+-      current_bo = nullptr;
++    destroy_ring();
++  }
++
++  void dmabuf_t::destroy_ring() {
++    for (auto &slot : ring) {
++      if (slot->buffer) {
++        wl_buffer_destroy(slot->buffer);
++      }
++      if (slot->bo) {
++        gbm_bo_destroy(slot->bo);
++      }
++    }
++    ring.clear();
++    copying = nullptr;
++    ring_high_water = 0;
++  }
++
++  void dmabuf_t::drop_slot(ring_slot_t *slot) {
++    if (copying == slot) {
++      copying = nullptr;
++    }
++    std::erase_if(ring, [&](const auto &candidate) {
++      if (candidate.get() != slot) {
++        return false;
++      }
++      if (slot->buffer) {
++        wl_buffer_destroy(slot->buffer);
++      }
++      if (slot->bo) {
++        gbm_bo_destroy(slot->bo);
++      }
++      return true;
++    });
++  }
++
++  namespace {
++    /// PYROVISION_TEST_CAPTURE_RING=<n> (test only): keep at most n buffers (0: a new buffer and
++    /// wl_buffer for every frame, as before the ring), to measure the difference in one build.
++    /// Frames beyond n get a buffer of their own, dropped when the copy is done.
++    std::size_t capture_ring_max() {
++      static const std::size_t max = [] {
++        std::size_t n = 16;
++        if (const char *value = std::getenv("PYROVISION_TEST_CAPTURE_RING"); value && *value) {
++          n = std::strtoul(value, nullptr, 10);
++          BOOST_LOG(warning) << "TEST ONLY: PYROVISION_TEST_CAPTURE_RING=" << n << ", at most " << n << " kept capture buffers"sv;
++        }
++        return n;
++      }();
++      return max;
++    }
++  }  // namespace
++
++  dmabuf_t::ring_slot_t *dmabuf_t::acquire_slot() {
++    constexpr auto idle_slot_lifetime = 2s;
++    const auto now = std::chrono::steady_clock::now();
++
++    // The first slot whose last frame every holder has let go of (the ring's own reference is
++    // the only one). Taking the first keeps the later ones idle, so they can go.
++    ring_slot_t *chosen = nullptr;
++    for (auto &slot : ring) {
++      if (slot->lease.use_count() == 1) {
++        chosen = slot.get();
++        break;
++      }
++    }
++    // Free slots unused for a while go: the ring keeps the stream's steady need, not its peak
++    // (a session start or a second client's join)
++    std::erase_if(ring, [&](const auto &slot) {
++      if (slot.get() == chosen || slot.get() == copying || slot->lease.use_count() != 1 ||
++          now - slot->last_used < idle_slot_lifetime) {
++        return false;
++      }
++      if (slot->buffer) {
++        wl_buffer_destroy(slot->buffer);
++      }
++      if (slot->bo) {
++        gbm_bo_destroy(slot->bo);
++      }
++      return true;
++    });
++    new_slot = !chosen;
++    if (chosen) {
++      chosen->last_used = now;
++      return chosen;
+     }
+ 
+-    if (current_wl_buffer) {
+-      wl_buffer_destroy(current_wl_buffer);
+-      current_wl_buffer = nullptr;
++    auto slot = std::make_unique<ring_slot_t>();
++    errno = 0;
++    slot->bo = gbm_bo_create(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
++    if (!slot->bo) {
++      const int gbm_errno = errno;
++      if (gbm_errno == ENOMEM) {
++        // Pyrovision GPU memory check: three in a row end the streams with the memory termination
++        pyrovision_gpu_memory::note_capture(pyrovision_gpu_memory::source_e::gbm);
++      }
++      BOOST_LOG(error) << "Failed to create GBM buffer ("sv << (gbm_errno ? std::strerror(gbm_errno) : "no errno") << ')';
++      return nullptr;
+     }
++    slot->stride = gbm_bo_get_stride(slot->bo);
++    slot->modifier = gbm_bo_get_modifier(slot->bo);
++    slot->last_used = now;
++    ring.push_back(std::move(slot));
++    if (ring.size() > ring_high_water) {
++      ring_high_water = ring.size();
++      // The bound: the 12-image capture pool plus the two frames; more means a leak
++      if (ring.size() > 14 && ring.size() <= capture_ring_max()) {
++        BOOST_LOG(warning) << "[wayland] Capture ring: "sv << ring.size() << " buffers of "sv
++                           << dmabuf_info.width << 'x' << dmabuf_info.height << ", more than the capture can hold"sv;
++      } else {
++        BOOST_LOG(debug) << "[wayland] Capture ring: "sv << ring.size() << " buffers of "sv
++                         << dmabuf_info.width << 'x' << dmabuf_info.height;
++      }
++    }
++    return ring.back().get();
+   }
+ 
+   dmabuf_t::dmabuf_t():
+@@ -305,6 +411,7 @@ namespace wl {
+ 
+     // Store frame data pointer for callbacks
+     zwlr_screencopy_frame_v1_set_user_data(frame, this);
++    listen_ns = drm_timing_trace::on() ? drm_timing_trace::now_ns() : 0;
+ 
+     // Add listener
+     zwlr_screencopy_frame_v1_add_listener(frame, &listener, this);
+@@ -369,45 +476,49 @@ namespace wl {
+       return;
+     }
+ 
+-    // Create GBM buffer
+-    errno = 0;
+-    current_bo = gbm_bo_create(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
+-    if (!current_bo) {
+-      const int gbm_errno = errno;
+-      if (gbm_errno == ENOMEM) {
+-        // Pyrovision GPU memory check: three in a row end the streams with the memory termination
+-        pyrovision_gpu_memory::note_capture(pyrovision_gpu_memory::source_e::gbm);
+-      }
+-      BOOST_LOG(error) << "Failed to create GBM buffer ("sv << (gbm_errno ? std::strerror(gbm_errno) : "no errno") << ')';
++    // Pyrovision: copy into a capture ring slot; a new size or format starts a new ring (images
++    // still holding old slots keep their own DMA-BUF fds)
++    if (ring_width != dmabuf_info.width || ring_height != dmabuf_info.height || ring_format != dmabuf_info.format) {
++      destroy_ring();
++      ring_width = dmabuf_info.width;
++      ring_height = dmabuf_info.height;
++      ring_format = dmabuf_info.format;
++    }
++    auto *slot = acquire_slot();
++    if (!slot) {
+       zwlr_screencopy_frame_v1_destroy(frame);
+       status = REINIT;
+       return;
+     }
+ 
+     // Get buffer info
+-    int fd = gbm_bo_get_fd(current_bo);
++    int fd = gbm_bo_get_fd(slot->bo);
+     if (fd < 0) {
+       BOOST_LOG(error) << "Failed to get buffer FD"sv;
+-      gbm_bo_destroy(current_bo);
+-      current_bo = nullptr;
++      drop_slot(slot);
+       zwlr_screencopy_frame_v1_destroy(frame);
+       status = REINIT;
+       return;
+     }
+-
+-    uint32_t stride = gbm_bo_get_stride(current_bo);
+-    uint64_t modifier = gbm_bo_get_modifier(current_bo);
++    copying = slot;
+ 
+     // Store in surface descriptor for later use
+     auto next_frame = get_next_frame();
+     next_frame->sd.fds[0] = fd;
+-    next_frame->sd.pitches[0] = stride;
++    next_frame->sd.pitches[0] = slot->stride;
+     next_frame->sd.offsets[0] = 0;
+-    next_frame->sd.modifier = modifier;
++    next_frame->sd.modifier = slot->modifier;
++    next_frame->buffer_lease = slot->lease;
++
++    if (slot->buffer) {
++      copy_ns = drm_timing_trace::on() ? drm_timing_trace::now_ns() : 0;
++      zwlr_screencopy_frame_v1_copy(frame, slot->buffer);
++      return;
++    }
+ 
+     // Create linux-dmabuf buffer
+     auto params = zwp_linux_dmabuf_v1_create_params(dmabuf_interface);
+-    zwp_linux_buffer_params_v1_add(params, fd, 0, 0, stride, modifier >> 32, modifier & 0xffffffff);
++    zwp_linux_buffer_params_v1_add(params, fd, 0, 0, slot->stride, slot->modifier >> 32, slot->modifier & 0xffffffff);
+ 
+     // Add listener for buffer creation
+     zwp_linux_buffer_params_v1_add_listener(params, &params_listener, frame);
+@@ -419,6 +530,7 @@ namespace wl {
+   // Buffer done callback - time to create buffer
+   void dmabuf_t::buffer_done(zwlr_screencopy_frame_v1 *frame) {
+     auto next_frame = get_next_frame();
++    buffer_done_ns = drm_timing_trace::on() ? drm_timing_trace::now_ns() : 0;
+ 
+     // Prefer DMA-BUF if supported
+     if (dmabuf_info.supported && dmabuf_interface) {
+@@ -450,11 +562,14 @@ namespace wl {
+     auto frame = static_cast<zwlr_screencopy_frame_v1 *>(data);
+     auto self = static_cast<dmabuf_t *>(zwlr_screencopy_frame_v1_get_user_data(frame));
+ 
+-    // Store for cleanup
+-    self->current_wl_buffer = buffer;
++    // Pyrovision: the slot keeps it for its next copies
++    if (self->copying) {
++      self->copying->buffer = buffer;
++    }
+ 
+     // Start the actual copy
+     zwp_linux_buffer_params_v1_destroy(params);
++    self->copy_ns = drm_timing_trace::on() ? drm_timing_trace::now_ns() : 0;
+     zwlr_screencopy_frame_v1_copy(frame, buffer);
+   }
+ 
+@@ -467,7 +582,10 @@ namespace wl {
+     auto self = static_cast<dmabuf_t *>(zwlr_screencopy_frame_v1_get_user_data(frame));
+ 
+     BOOST_LOG(error) << "[wayland] Failed to create buffer from params"sv;
+-    self->cleanup_gbm();
++    if (self->copying) {
++      self->get_next_frame()->destroy();
++      self->drop_slot(self->copying);
++    }
+ 
+     zwp_linux_buffer_params_v1_destroy(params);
+     zwlr_screencopy_frame_v1_destroy(frame);
+@@ -491,13 +609,23 @@ namespace wl {
+       std::chrono::duration_cast<std::chrono::steady_clock::duration>(ready_ts)
+     };
+ 
+-    // Keep the GBM buffer alive but destroy the Wayland objects
+-    if (current_wl_buffer) {
+-      wl_buffer_destroy(current_wl_buffer);
+-      current_wl_buffer = nullptr;
++    // Pyrovision: the slot's buffers stay in the ring; the frame holds the slot's lease
++    if (drm_timing_trace::on()) {
++      // One kind=cap record per capture: request, buffer offered, copy issued, copy done, and
++      // the compositor's capture time (capture_ns, the encoder records' capture time)
++      const auto ready_ns = drm_timing_trace::now_ns();
++      drm_timing_trace::write([&](auto &trace) {
++        trace << "kind=cap listen_ns=" << listen_ns << " buffer_ns=" << buffer_done_ns << " copy_ns=" << copy_ns
++              << " ready_ns=" << ready_ns << " capture_ns=" << drm_timing_trace::ns(*current_frame->frame_timestamp)
++              << " ring=" << ring.size() << " new=" << (new_slot ? 1 : 0);
++      });
+     }
+-
+-    cleanup_gbm();
++    if (copying && ring.size() > capture_ring_max()) {
++      // Beyond the kept buffers (test only): as before the ring, the buffer goes and the
++      // frame's fd keeps the memory
++      drop_slot(copying);
++    }
++    copying = nullptr;
+ 
+     zwlr_screencopy_frame_v1_destroy(frame);
+     status = READY;
+@@ -507,8 +635,8 @@ namespace wl {
+   void dmabuf_t::failed(zwlr_screencopy_frame_v1 *frame) {
+     BOOST_LOG(error) << "[wayland] Frame capture failed"sv;
+ 
+-    // Clean up resources
+-    cleanup_gbm();
++    // Clean up resources (the slot returns to the ring when the frame lets go of it)
++    copying = nullptr;
+     auto next_frame = get_next_frame();
+     next_frame->destroy();
+ 
+@@ -533,6 +661,7 @@ namespace wl {
+         sd.fds[x] = -1;
+       }
+     }
++    buffer_lease.reset();
+   }
+ 
+   frame_t::frame_t() {
+diff --git a/src/platform/linux/wayland.h b/src/platform/linux/wayland.h
+index 932f6de..f3d05a9 100644
+--- a/src/platform/linux/wayland.h
++++ b/src/platform/linux/wayland.h
+@@ -8,6 +8,8 @@
+ #include <bitset>
+ #include <chrono>
+ #include <functional>
++#include <memory>
++#include <vector>
+ 
+ #ifdef SUNSHINE_BUILD_WAYLAND
+   #include <linux-dmabuf-unstable-v1.h>
+@@ -34,6 +36,9 @@ namespace wl {
+ 
+     egl::surface_descriptor_t sd;
+     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
++    /// Pyrovision: the capture ring slot whose buffer sd shows. While anyone holds this (the
++    /// frame, then the capture image it moves into), the slot is not copied into again.
++    std::shared_ptr<void> buffer_lease;
+   };
+ 
+   class dmabuf_t {
+@@ -73,9 +78,31 @@ namespace wl {
+     zwlr_screencopy_frame_v1_listener listener;
+ 
+   private:
++    /**
++     * Pyrovision: a capture buffer and its wl_buffer, kept and copied into again. Upstream
++     * created a GBM buffer (14.7 MB at 1440p) and a wl_buffer (a linux-dmabuf round trip) for
++     * every frame. A slot is reused only when nothing holds its lease: the frame_t, and the
++     * capture image (egl::img_descriptor_t) the frame moves into, which an encoder holds until
++     * it has taken the next image, after its synchronous convert/encode of this one. So no
++     * consumer still reads a buffer the compositor copies into.
++     */
++    struct ring_slot_t {
++      struct gbm_bo *bo = nullptr;
++      struct wl_buffer *buffer = nullptr;  ///< Created on the slot's first copy
++      std::uint32_t stride = 0;
++      std::uint64_t modifier = 0;
++      std::shared_ptr<char> lease = std::make_shared<char>(0);
++      std::chrono::steady_clock::time_point last_used {};
++    };
++
+     bool init_gbm();
+     void cleanup_gbm();
+     void create_and_copy_dmabuf(zwlr_screencopy_frame_v1 *frame);
++    /// A slot nothing holds, else a new one; nullptr when GBM cannot allocate. Free slots unused
++    /// for 2 s go, so the ring settles at what the stream keeps in flight.
++    ring_slot_t *acquire_slot();
++    void destroy_ring();
++    void drop_slot(ring_slot_t *slot);
+ 
+     zwp_linux_dmabuf_v1 *dmabuf_interface {nullptr};
+ 
+@@ -95,8 +122,17 @@ namespace wl {
+     } dmabuf_info;
+ 
+     struct gbm_device *gbm_device {nullptr};
+-    struct gbm_bo *current_bo {nullptr};
+-    struct wl_buffer *current_wl_buffer {nullptr};
++    std::vector<std::unique_ptr<ring_slot_t>> ring;
++    ring_slot_t *copying {nullptr};  ///< The slot of the copy in flight
++    std::uint32_t ring_width {0};
++    std::uint32_t ring_height {0};
++    std::uint32_t ring_format {0};
++    std::size_t ring_high_water {0};
++    /// Pyrovision timing trace (kind=cap, PYROVISION_TIMING_TRACE): this capture's steps
++    std::int64_t listen_ns {0};
++    std::int64_t buffer_done_ns {0};
++    std::int64_t copy_ns {0};
++    bool new_slot {false};
+     bool y_invert {false};
+   };
+ 
+diff --git a/src/platform/linux/wlgrab.cpp b/src/platform/linux/wlgrab.cpp
+index dbb19b9..6eb7980 100644
+--- a/src/platform/linux/wlgrab.cpp
++++ b/src/platform/linux/wlgrab.cpp
+@@ -381,6 +381,8 @@ namespace wl {
+ 
+       img->sd = current_frame->sd;
+       img->frame_timestamp = current_frame->frame_timestamp;
++      // Pyrovision: the capture ring slot stays out of use while the image holds it
++      img->buffer_lease = std::move(current_frame->buffer_lease);
+ 
+       // Prevent dmabuf from closing the file descriptors.
+       std::fill_n(current_frame->sd.fds, 4, -1);
+diff --git a/src/pyrovision_gpu_memory.cpp b/src/pyrovision_gpu_memory.cpp
+index 1b82074..d07d892 100644
+--- a/src/pyrovision_gpu_memory.cpp
++++ b/src/pyrovision_gpu_memory.cpp
+@@ -147,32 +147,38 @@ namespace pyrovision_gpu_memory {
+   }
+ 
+   std::uint32_t need_mib(const stream_t &stream) {
+-    // Calibration: research/vram/calib-1 (memtest-dev.sh, RTX 30-series GPU, 615.78, native NVENC, wlr
+-    // capture of a 2560x1440 output, game closed), steady use above the idle engine, MiB:
+-    //   HEVC 1080p 268, 720p 258, 4K 337; H.264 1080p 278; a second HEVC 1080p next to one 69;
+-    //   PyroWave 1080p 155, 4K 281, next to HEVC 133.
++    // Calibration: research/vram/calib-2 (memtest-dev.sh, RTX 30-series GPU, 615.78, native NVENC, wlr
++    // capture of a 2560x1440 output with the capture ring, game closed), steady use above the
++    // idle engine, MiB:
++    //   HEVC 1080p 284, 720p 266, 4K 344; H.264 1080p 285; a second HEVC 1080p next to one 68;
++    //   PyroWave 1080p 186, 4K 305, next to HEVC 149.
+     // NVENC: the CUDA primary context, once per process, then per session a fixed part
+     // (encoder, bitstream, GL/EGL conversion) and a per-pixel part (DPB, input surface, NV12).
+     constexpr double cuda_context = 177;
+     constexpr double nvenc_session = 46;
+-    constexpr double nvenc_per_mpix = 11;
+-    constexpr double h264_extra = 10;
++    constexpr double nvenc_per_mpix = 10;
+     // PyroWave: its own Vulkan device per session, wavelet images per pixel.
+     constexpr double pyrowave_session = 92;
+     constexpr double pyrowave_per_mpix = 20;
+-    // The capture buffers, paid by the first stream (shared by the others).
+-    constexpr double capture = 22;
++    // The capture ring (wayland.cpp): the first stream pays for it; NVENC settles at two
++    // buffers, PyroWave at three, so PyroWave joining an NVENC stream adds one
++    constexpr double nvenc_capture = 38;
++    constexpr double pyrowave_capture = 52;
++    constexpr double pyrowave_capture_join = 15;
+     constexpr double margin = 1.05;
+ 
+     const double mpix = std::max(0, stream.width) * double(std::max(0, stream.height)) / 1e6;
+-    double need = !stream.capture || stream.capture_running ? 0 : capture;
++    double need = 0;
+     if (stream.codec == codec_e::pyrowave) {
++      if (stream.capture) {
++        need += stream.capture_running ? pyrowave_capture_join : pyrowave_capture;
++      }
+       need += pyrowave_session + pyrowave_per_mpix * mpix;
+     } else {
+-      need += (stream.cuda_context_held ? 0 : cuda_context) + nvenc_session + nvenc_per_mpix * mpix;
+-      if (stream.codec == codec_e::h264) {
+-        need += h264_extra;
++      if (stream.capture && !stream.capture_running) {
++        need += nvenc_capture;
+       }
++      need += (stream.cuda_context_held ? 0 : cuda_context) + nvenc_session + nvenc_per_mpix * mpix;
+     }
+     return static_cast<std::uint32_t>(need * margin + 0.5);
+   }
+diff --git a/tests/unit/test_pyrovision_gpu_memory.cpp b/tests/unit/test_pyrovision_gpu_memory.cpp
+index 1fd5045..2474aa5 100644
+--- a/tests/unit/test_pyrovision_gpu_memory.cpp
++++ b/tests/unit/test_pyrovision_gpu_memory.cpp
+@@ -61,19 +61,25 @@ TEST_F(PyrovisionGpuMemory, CaptureOutOfMemoryIsRecentForTenSeconds) {
+ 
+ TEST_F(PyrovisionGpuMemory, NeedFollowsTheCalibration) {
+   using mem::codec_e;
+-  // research/vram/calib-1, steady MiB above the idle engine, plus 5 %
+-  const auto hevc1080 = mem::need_mib({codec_e::hevc, 1920, 1080, false, false});
+-  EXPECT_NEAR(hevc1080, 268 * 1.05, 6);
+-  EXPECT_NEAR(mem::need_mib({codec_e::hevc, 1280, 720, false, false}), 258 * 1.05, 6);
+-  EXPECT_NEAR(mem::need_mib({codec_e::hevc, 3840, 2160, false, false}), 337 * 1.05, 6);
+-  EXPECT_NEAR(mem::need_mib({codec_e::h264, 1920, 1080, false, false}), 278 * 1.05, 6);
++  // research/vram/calib-2, steady MiB above the idle engine, plus 5 %
++  const auto near = [](std::uint32_t need, double measured) {
++    EXPECT_NEAR(need, measured * 1.05, 8) << "measured " << measured;
++  };
++  near(mem::need_mib({codec_e::hevc, 1920, 1080, false, false}), 284);
++  near(mem::need_mib({codec_e::hevc, 1280, 720, false, false}), 266);
++  near(mem::need_mib({codec_e::hevc, 3840, 2160, false, false}), 344);
++  near(mem::need_mib({codec_e::h264, 1920, 1080, false, false}), 285);
+   // A second HEVC next to one: no context, no capture
+-  EXPECT_NEAR(mem::need_mib({codec_e::hevc, 1920, 1080, true, true}), 69 * 1.05, 6);
+-  EXPECT_NEAR(mem::need_mib({codec_e::pyrowave, 1920, 1080, false, false}), 155 * 1.05, 6);
+-  EXPECT_NEAR(mem::need_mib({codec_e::pyrowave, 3840, 2160, false, false}), 281 * 1.05, 6);
+-  EXPECT_NEAR(mem::need_mib({codec_e::pyrowave, 1920, 1080, false, true}), 133 * 1.05, 6);
++  near(mem::need_mib({codec_e::hevc, 1920, 1080, true, true}), 68);
++  near(mem::need_mib({codec_e::pyrowave, 1920, 1080, false, false}), 186);
++  near(mem::need_mib({codec_e::pyrowave, 3840, 2160, false, false}), 305);
++  near(mem::need_mib({codec_e::pyrowave, 1920, 1080, false, true}), 149);
+   // A held CUDA context means nothing to PyroWave
+   EXPECT_EQ(mem::need_mib({codec_e::pyrowave, 1920, 1080, true, false}), mem::need_mib({codec_e::pyrowave, 1920, 1080, false, false}));
++  // The probe captures nothing: the capture ring's share (2 x 14.7 MB at 1440p and the
++  // compositor's) is left out
++  const auto probe = mem::need_mib({codec_e::hevc, 1920, 1080, false, false, false});
++  EXPECT_NEAR(double(mem::need_mib({codec_e::hevc, 1920, 1080, false, false})) - probe, 40, 1);
+ }
+ 
+ TEST_F(PyrovisionGpuMemory, RefusesOnlyWhenClearlyShort) {
+-- 
+2.56.0
+

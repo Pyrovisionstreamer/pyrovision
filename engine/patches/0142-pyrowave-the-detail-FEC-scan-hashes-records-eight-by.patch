@@ -1,0 +1,250 @@
+From 0b9c4a62415188f7577b857d89add1c46f95c115 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 16:11:50 +0000
+Subject: [PATCH 142/144] pyrowave: the detail-FEC scan hashes records eight
+ bytes a step
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Pyrovision (Phase 1, N9a; backlog §5 "detail-FEC scan hashes every record").
+detail_fec_controller_t::observe hashes every block record of a frame that
+arrives more than 1% late (most frames from a source faster than the stream) to
+tell a stable picture from motion, before the frame's first packet can leave. It
+hashed one byte per FNV-1a step: a multiply chain the CPU can't overlap.
+record_hash (src/pyrowave_policy.{h,cpp}) takes eight bytes a step in four
+independent lanes, with XXH64's rounds, merge and final mix (xxHash, Yann Collet,
+BSD-2-Clause; the algorithm, written anew), the record's length in the seed, and
+the same three sequence bits of byte 3 masked (they change every frame).
+Rubylight made the same change with a one-lane mix (record_hash in its
+rust/core/src/pyrowave.rs, RamazanKara, GPL-3.0; "a byte at a time took 0.9 ms
+of a 0.83 MB frame").
+
+The hash is compared only with earlier frames' hashes of the same controller, in
+the same process; nothing on the wire or the client depends on it, so its value
+may change. What it decides doesn't: a record counts as unchanged when its hash
+matches, so only a collision (now 2^-64-ish per record, as before) could differ.
+
+Measured (scratch harness, g++ 16.2 -O3 as the engine builds, Ryzen 5 5600X,
+median of 400 calls, three runs alike; synthetic frames of 32x32-block records:
+3100 for 1080p 4:2:0, 12400 for 4K; observe() at a slow cadence so every call
+scans):
+
+                                   observe()            the hash alone
+  1080p 0.42 MB (400 Mbit/s 120)   925 -> 144 us        358 -> 50 us
+  1080p 0.80 MB (800 Mbit/s 120)   1730 -> 174 us       716 -> 78 us
+  4K    1.66 MB (800 Mbit/s 60)    3658 -> 589 us       1420 -> 260 us
+
+(the old loop inlined in observe() ran slower than the same loop alone). What is
+left is mostly the per-record hash map.
+
+Tests: test_component_pyrowave_policy gains RecordHashIgnoresOnlyTheSequenceBits
+(13 record sizes through every lane and tail path: bits 4-6 of byte 3 leave the
+hash alone, every other bit flip, a word more or less and a word moved change it);
+its detail-FEC tests (cadence, similarity, sequence bits, reordering, padding,
+sparse blocks, malformed frames) pass unchanged. A harness ran 300 random frame
+sequences (24000 decisions, 648 of them with detail FEC, still pictures, motion and
+the 75% similarity threshold) through the old and the new controller: identical.
+On the test instance (coordinator, 2026-11-09) PyroWave from the 165 Hz output
+decoded at 59.6 fps.
+
+---
+ src/pyrowave_policy.cpp             | 92 +++++++++++++++++++++++++++--
+ src/pyrowave_policy.h               |  8 +++
+ tests/unit/test_pyrowave_policy.cpp | 44 ++++++++++++++
+ 3 files changed, 139 insertions(+), 5 deletions(-)
+
+diff --git a/src/pyrowave_policy.cpp b/src/pyrowave_policy.cpp
+index c9b2334..46b975f 100644
+--- a/src/pyrowave_policy.cpp
++++ b/src/pyrowave_policy.cpp
+@@ -8,6 +8,7 @@
+ #include "pyrowave_protocol.h"
+ 
+ #include <algorithm>
++#include <bit>
+ #include <cstring>
+ #include <limits>
+ #include <stdexcept>
+@@ -601,6 +602,91 @@ namespace pyrowave::policy {
+     }
+   }
+ 
++  namespace {
++    // XXH64's primes and round (Yann Collet, BSD-2-Clause; the algorithm, not its code)
++    constexpr std::uint64_t P1 = 0x9E3779B185EBCA87ull;
++    constexpr std::uint64_t P2 = 0xC2B2AE3D27D4EB4Full;
++    constexpr std::uint64_t P3 = 0x165667B19E3779F9ull;
++    constexpr std::uint64_t P4 = 0x85EBCA77C2B2AE63ull;
++    constexpr std::uint64_t P5 = 0x27D4EB2F165667C5ull;
++
++    std::uint64_t hash_round(std::uint64_t acc, std::uint64_t input) {
++      return std::rotl(acc + input * P2, 31) * P1;
++    }
++
++    std::uint64_t hash_merge(std::uint64_t acc, std::uint64_t lane) {
++      return (acc ^ hash_round(0, lane)) * P1 + P4;
++    }
++
++    /// Native byte order: the hash only has to agree with itself
++    std::uint64_t load64(const std::uint8_t *p) {
++      std::uint64_t value;
++      std::memcpy(&value, p, sizeof(value));
++      return value;
++    }
++
++    std::uint32_t load32(const std::uint8_t *p) {
++      std::uint32_t value;
++      std::memcpy(&value, p, sizeof(value));
++      return value;
++    }
++
++    // Byte 3's bits 4-6 (the sequence number) within a word loaded from offset 0
++    constexpr bool little_endian = std::endian::native == std::endian::little;
++    constexpr std::uint64_t sequence_mask64 = ~(std::uint64_t(0x70) << (little_endian ? 24 : 32));
++    constexpr std::uint32_t sequence_mask32 = ~(std::uint32_t(0x70) << (little_endian ? 24 : 0));
++  }  // namespace
++
++  std::uint64_t record_hash(std::span<const std::uint8_t> record) {
++    const auto *p = record.data();
++    const auto n = record.size();
++    std::size_t i = 0;
++    std::uint64_t h;
++    if (n >= 32) {
++      std::uint64_t v1 = P1 + P2;
++      std::uint64_t v2 = P2;
++      std::uint64_t v3 = 0;
++      std::uint64_t v4 = 0 - P1;
++      v1 = hash_round(v1, load64(p) & sequence_mask64);
++      v2 = hash_round(v2, load64(p + 8));
++      v3 = hash_round(v3, load64(p + 16));
++      v4 = hash_round(v4, load64(p + 24));
++      for (i = 32; i + 32 <= n; i += 32) {
++        v1 = hash_round(v1, load64(p + i));
++        v2 = hash_round(v2, load64(p + i + 8));
++        v3 = hash_round(v3, load64(p + i + 16));
++        v4 = hash_round(v4, load64(p + i + 24));
++      }
++      h = std::rotl(v1, 1) + std::rotl(v2, 7) + std::rotl(v3, 12) + std::rotl(v4, 18);
++      h = hash_merge(h, v1);
++      h = hash_merge(h, v2);
++      h = hash_merge(h, v3);
++      h = hash_merge(h, v4);
++    } else {
++      h = P5;
++    }
++    h += n;
++    for (; i + 8 <= n; i += 8) {
++      h ^= hash_round(0, i == 0 ? load64(p) & sequence_mask64 : load64(p + i));
++      h = std::rotl(h, 27) * P1 + P4;
++    }
++    if (i + 4 <= n) {
++      h ^= std::uint64_t(i == 0 ? load32(p) & sequence_mask32 : load32(p + i)) * P1;
++      h = std::rotl(h, 23) * P2 + P3;
++      i += 4;
++    }
++    for (; i < n; ++i) {
++      h ^= std::uint64_t(i == 3 ? p[i] & 0x8f : p[i]) * P5;
++      h = std::rotl(h, 11) * P1;
++    }
++    h ^= h >> 33;
++    h *= P2;
++    h ^= h >> 29;
++    h *= P3;
++    h ^= h >> 32;
++    return h;
++  }
++
+   detail_fec_t detail_fec_controller_t::observe(std::span<const std::uint8_t> frame, std::chrono::steady_clock::time_point when, int bitrate_kbps) {
+     const auto reset = [&]() -> detail_fec_t {
+       previous_blocks.clear();
+@@ -653,11 +739,7 @@ namespace pyrowave::policy {
+         const auto index = index_word >> 8;
+         // Hash complete records, masking only the three sequence bits. Indexing
+         // by block ID makes padding and the record packer's reordering irrelevant.
+-        std::uint64_t hash = 14695981039346656037ull;
+-        for (std::size_t i = 0; i < bytes; ++i) {
+-          hash ^= i == 3 ? record[i] & 0x8f : record[i];
+-          hash *= 1099511628211ull;
+-        }
++        const auto hash = record_hash({record, bytes});
+         if (!hashes.emplace(index, hash).second) {
+           return reset();
+         }
+diff --git a/src/pyrowave_policy.h b/src/pyrowave_policy.h
+index 6556304..4ad5fdd 100644
+--- a/src/pyrowave_policy.h
++++ b/src/pyrowave_policy.h
+@@ -201,6 +201,14 @@ namespace pyrowave::policy {
+     std::size_t frame_wire_budget = 0;
+   };
+ 
++  /// Pyrovision: a block record's contents for detail_fec_controller_t, without the three
++  /// sequence bits of its fourth byte (they change every frame). Eight bytes a step, four lanes
++  /// (XXH64's rounds): with the bytewise FNV-1a it replaces, the scan of a 0.42 MB 1080p frame
++  /// took 0.92 ms before its first packet could leave, now 0.14 ms (Ryzen 5 5600X). Compared
++  /// only with earlier frames' hashes in the same process: never sent, so it only has to stay
++  /// the same within one run.
++  std::uint64_t record_hash(std::span<const std::uint8_t> record);
++
+   /// Conservative activity estimate from record contents, ignoring sequence bits
+   /// and padding. No GPU readback; quantization changes count as picture changes.
+   /// Extra protection requires 250 ms of similar frames below negotiated FPS.
+diff --git a/tests/unit/test_pyrowave_policy.cpp b/tests/unit/test_pyrowave_policy.cpp
+index ea0a7ee..0b83f89 100644
+--- a/tests/unit/test_pyrowave_policy.cpp
++++ b/tests/unit/test_pyrowave_policy.cpp
+@@ -549,6 +549,50 @@ TEST(PyroWavePolicy, DetailFecRejectsHitchesDiscontinuitiesAndMalformedFrames) {
+   EXPECT_EQ(controller.observe(frame, now, 100000).percentage, 0);
+ }
+ 
++TEST(PyroWavePolicy, RecordHashIgnoresOnlyTheSequenceBits) {
++  // Every size the four-lane loop and its tails meet (records are 8 bytes or more, in words)
++  std::mt19937 rng(7);
++  for (const std::size_t size : {8u, 12u, 16u, 28u, 32u, 36u, 40u, 60u, 64u, 68u, 100u, 1024u, 16380u}) {
++    SCOPED_TRACE(size);
++    std::vector<std::uint8_t> record(size);
++    for (auto &byte : record) {
++      byte = std::uint8_t(rng());
++    }
++    const auto base = record_hash(record);
++    EXPECT_EQ(record_hash(record), base);
++    // Bits 4-6 of byte 3: the frame's sequence number
++    for (int bit = 4; bit <= 6; ++bit) {
++      auto changed = record;
++      changed[3] ^= std::uint8_t(1u << bit);
++      EXPECT_EQ(record_hash(changed), base) << "sequence bit " << bit;
++    }
++    // Any other bit changes it (in the largest record: its ends and every 61st byte)
++    for (std::size_t byte = 0; byte < size; ++byte) {
++      if (size > 1024 && byte >= 64 && byte < size - 64 && byte % 61 != 0) {
++        continue;
++      }
++      for (int bit = 0; bit < 8; ++bit) {
++        if (byte == 3 && bit >= 4 && bit <= 6) {
++          continue;
++        }
++        auto changed = record;
++        changed[byte] ^= std::uint8_t(1u << bit);
++        ASSERT_NE(record_hash(changed), base) << "byte " << byte << " bit " << bit;
++      }
++    }
++    // So does the length: the same bytes with a zero word more or less
++    auto longer = record;
++    longer.insert(longer.end(), 4, 0);
++    EXPECT_NE(record_hash(longer), base);
++    EXPECT_NE(record_hash({record.data(), size - 4}), base);
++  }
++  // Records that differ only in where a word sits
++  std::vector<std::uint8_t> a(64, 0), b(64, 0);
++  a[40] = 1;
++  b[48] = 1;
++  EXPECT_NE(record_hash(a), record_hash(b));
++}
++
+ TEST(PyroWavePolicy, DetailFecHandlesSparseBlocksAndDisappearingDetail) {
+   using namespace std::chrono;
+   detail_fec_controller_t controller(120);
+-- 
+2.56.0
+

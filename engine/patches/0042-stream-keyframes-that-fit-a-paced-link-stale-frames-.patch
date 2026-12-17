@@ -1,0 +1,349 @@
+From b16db0cd7ce0dcaa51b45f53b2be770ae705a33c Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 02 Nov 2026 01:19:22 +0000
+Subject: [PATCH 42/42] stream: keyframes that fit a paced link, stale frames
+ skipped, no catch-up bursts
+
+Pyrovision. Review of 0040 (2026-11-01, 4K120 HEVC on vaapi at an announced 100 Mbps):
+FFmpeg's VA-API encoders use a one-second rate-control buffer, and radeonsi made 4.75-4.98 MB
+keyframes; paced at 86 Mbps each took 452-474 ms, about 54 frames at 120 fps. The session's
+mail queue holds 32 and raise() clears it when full, so every keyframe was followed by
+"Network dropped 32 frames" and more IDR requests (73 fps received).
+
+- Keyframe size (video.cpp, avcodec encoders): with a link announced, rc_buffer_size is
+  capped at 3 frame intervals of the pace less FEC (pyrovision_link_pacing::
+  keyframe_buffer_bits; 100 Mbps: 3.75 Mbit at 60 fps, 1.875 at 120). Never raised; logged
+  ("Link pacing: rate-control buffer ..."). radeonsi honours it for hevc_vaapi: 4K120
+  keyframes 291 KB (33 ms) instead of 4.75 MB. Native NVENC (its own one-frame VBV) and
+  PyroWave untouched; h264_vaapi/av1_vaapi go through the same field (av1 already used one
+  frame).
+- Stale frames (videoSendThread): for a paced H.264/HEVC/AV1 session the sender looks at its
+  queue (new queue_t::inspect) before each frame. A frame with a newer keyframe queued behind
+  it is skipped (the client needs nothing before a keyframe). With 16 or more frames queued
+  and no keyframe among them (a quarter second at 60 fps, before the queue clears itself at
+  32) the backlog is dropped and a keyframe asked of the encoder, at most once per 500 ms
+  like 0041's client requests; until it comes the following frames are skipped too (they
+  reference what was dropped). Logged once a second at most ("Link pacing: the send queue fell
+  behind ..."). Skipped frames never reach the wire: the client sees a frame-number gap,
+  which the TV's tuner counts as loss (PacketLoss: frames unseen) and steps down from.
+- No catch-up bursts (L3): a sender more than two batches late on a link-paced session
+  restarts its pace at now instead of sending the missed time at line rate.
+
+Owner decision 2026-11-01: the bitrate is not capped to the link (0040's connect cap is
+gone); an ask above the link is survived by the above and corrected by the client's tuner.
+
+Not changed (review notes): native NVENC and AMF still fall back from RFI to an IDR when the
+reference frame can't be invalidated (L2); with link pacing such an IDR is now bounded by the
+keyframe cap only on the avcodec path.
+
+Loopback (RX 9000-series GPU, hevc_vaapi, announced 100 Mbps, an IDR asked every 3 s, 25 s):
+4K120 at 40 Mbps 110 fps received, 0 "Network dropped", keyframes 291 KB / 33 ms; 4K60 at
+40 Mbps 0 dropped, keyframes 491 KB / 56 ms (one 1.1 MB outlier); asking 150 Mbps at 1080p60
+(encoder ~70 Mbps, above the link) and 80 Mbps at 4K120: no termination, 32.6 / 42.9 fps,
+1-3 IDRs a second. test_component_pyrovision_link_pacing: the buffer maths (a buffer-sized
+keyframe leaves in 2.5-3.6 frame intervals at 30/60/120 fps), the backlog rules, the
+re-anchor threshold.
+
+---
+ src/pyrovision_link_pacing.h               | 61 ++++++++++++++++++++++
+ src/stream.cpp                             | 61 ++++++++++++++++++++++
+ src/thread_safe.h                          |  8 +++
+ src/video.cpp                              | 18 +++++++
+ tests/unit/test_pyrovision_link_pacing.cpp | 46 ++++++++++++++++
+ 5 files changed, 194 insertions(+)
+
+diff --git a/src/pyrovision_link_pacing.h b/src/pyrovision_link_pacing.h
+index d7bc7f5..11ac6d1 100644
+--- a/src/pyrovision_link_pacing.h
++++ b/src/pyrovision_link_pacing.h
+@@ -14,6 +14,7 @@
+ 
+ #include <algorithm>
+ #include <charconv>
++#include <climits>
+ #include <cstddef>
+ #include <cstdint>
+ #include <optional>
+@@ -88,4 +89,64 @@ namespace pyrovision_link_pacing {
+     if (encoder_kbps <= 0) return 0;
+     return std::uint64_t(encoder_kbps) * (100 + std::max(fec_percentage, 0)) / 100;
+   }
++
++  // --- 0042: keyframes and backlogs on a paced link ---
++
++  /// A keyframe should leave within this many frame intervals at the pace
++  inline constexpr int keyframe_intervals = 3;
++
++  /**
++   * The encoder's rate-control buffer (rc_buffer_size, bits) that keeps a keyframe within
++   * keyframe_intervals frame intervals at the pace: the encoder bits those intervals carry
++   * at pace_percent of the link, FEC (@p fec_percentage) taken off. 0 when no link or fps.
++   * Without it FFmpeg's VA-API encoders use a one-second buffer, and radeonsi made 1.7 MB
++   * (1080p) to 5 MB (4K) keyframes at 40 Mbps: 160 to 470 ms on a 100 Mbps link.
++   */
++  inline std::int64_t keyframe_buffer_bits(std::uint64_t link_bps, int fps, int fec_percentage) {
++    if (link_bps == 0 || fps <= 0) {
++      return 0;
++    }
++    const auto paced_bps = std::min<std::uint64_t>(link_bps, std::uint64_t(max_link_mbps) * 1'000'000) * pace_percent / 100;
++    const auto bits = paced_bps * keyframe_intervals / std::uint64_t(fps) * 100 / std::uint64_t(100 + std::max(fec_percentage, 0));
++    return static_cast<std::int64_t>(std::min<std::uint64_t>(bits, std::uint64_t(INT32_MAX)));
++  }
++
++  /// Frames queued for one paced session past which the queued ones are stale (a quarter
++  /// second at 60 fps; the mail queue clears itself at 32)
++  inline constexpr std::size_t stale_backlog_frames = 16;
++
++  enum class backlog_e {
++    send,  ///< send the frame
++    skip,  ///< a newer keyframe is queued (or a dropped backlog awaits one): skip this frame
++    drop,  ///< the backlog is stale: drop it with this frame and ask the encoder for a keyframe
++  };
++
++  /**
++   * What the sender of a paced session does with the frame it took from its queue.
++   * @param popped_is_idr the frame taken is a keyframe
++   * @param pending frames still queued behind it
++   * @param idr_pending one of those is a keyframe
++   * @param awaiting_idr a backlog was dropped and no keyframe has been sent since: the frames
++   *        that follow reference what was dropped, so they are of no use to the client
++   */
++  inline backlog_e backlog_action(bool popped_is_idr, std::size_t pending, bool idr_pending, bool awaiting_idr = false) {
++    if (popped_is_idr) {
++      return backlog_e::send;
++    }
++    if (idr_pending || awaiting_idr) {
++      return backlog_e::skip;
++    }
++    if (pending >= stale_backlog_frames) {
++      return backlog_e::drop;
++    }
++    return backlog_e::send;
++  }
++
++  /**
++   * How late the sender may fall behind its deadline before it re-anchors the pace at now
++   * instead of catching up in one burst: two batches' time
++   */
++  inline std::uint64_t reanchor_after_ns(std::uint64_t batch_ns) {
++    return 2 * batch_ns;
++  }
+ }  // namespace pyrovision_link_pacing
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 2a48dc2..2ffe989 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -2334,6 +2334,13 @@ namespace stream {
+       // Pyrovision link pacing: the pace last logged, and the encoder bitrate last warned about
+       int logged_link_ceiling = -1;
+       int warned_link_bitrate = 0;
++      // Pyrovision (0042): stale frames skipped before a queued keyframe, backlogs dropped, and
++      // when that was last logged
++      std::uint64_t stale_skipped = 0;
++      std::uint64_t backlogs_dropped = 0;
++      std::chrono::steady_clock::time_point last_backlog_log {};
++      std::chrono::steady_clock::time_point last_backlog_idr {};
++      bool awaiting_idr = false;
+     };
+     std::unordered_map<session_t *, wire_timeline_state_t> wire_timeline_by_session;
+ 
+@@ -2362,6 +2369,49 @@ namespace stream {
+         ).first;
+       }
+       auto &wire_timeline_state = wire_state_it->second;
++
++      // Pyrovision link pacing (0042): on a paced link the queue can fall behind (a keyframe
++      // takes several frame intervals). The mail queue clears itself, every frame, when 32 are
++      // waiting; instead skip whole stale frames: those before a queued keyframe (the client
++      // needs nothing before it), or the whole backlog with a keyframe asked of the encoder.
++      if (session->config.monitor.pyrovision_peer_link_bps &&
++          session->config.monitor.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT) {
++        const auto [pending, idr_pending] = packets->inspect([](const video::packet_t &queued) {
++          return queued && queued->is_idr();
++        });
++        const auto action = pyrovision_link_pacing::backlog_action(packet->is_idr(), pending, idr_pending,
++                                                                   wire_timeline_state.awaiting_idr);
++        if (packet->is_idr()) {
++          wire_timeline_state.awaiting_idr = false;
++        }
++        if (action != pyrovision_link_pacing::backlog_e::send) {
++          if (action == pyrovision_link_pacing::backlog_e::drop) {
++            packets->discard_if([](const video::packet_t &queued) {
++              return !queued || !queued->is_idr();
++            });
++            ++wire_timeline_state.backlogs_dropped;
++            wire_timeline_state.stale_skipped += pending;
++            wire_timeline_state.awaiting_idr = true;
++          }
++          ++wire_timeline_state.stale_skipped;
++          // Restart from a keyframe, asked at most once per 500 ms as for the client's own
++          // requests (0041): an ask far above the link would otherwise make every few frames
++          // a keyframe. Until it comes the frames are skipped (they reference what was dropped).
++          if (wire_timeline_state.awaiting_idr && !idr_pending && session->video.idr_events &&
++              packet_pop_timestamp - wire_timeline_state.last_backlog_idr >= pyrovision_idr::storm_interval) {
++            wire_timeline_state.last_backlog_idr = packet_pop_timestamp;
++            session->video.idr_events->raise(true);
++          }
++          if (packet_pop_timestamp - wire_timeline_state.last_backlog_log >= 1s) {
++            wire_timeline_state.last_backlog_log = packet_pop_timestamp;
++            BOOST_LOG(warning) << "Link pacing: the send queue fell behind the client's link; "sv
++                               << wire_timeline_state.stale_skipped << " stale frames skipped, "sv
++                               << wire_timeline_state.backlogs_dropped << " backlogs dropped for a keyframe so far ("sv
++                               << pending << " queued now)"sv;
++          }
++          continue;
++        }
++      }
+       packet_queue_latency_logger.collect_and_log(std::chrono::duration<double, std::milli>(packet_pop_timestamp - packet->packet_enqueue_timestamp).count());
+       if (packet->frame_timestamp && !packet->decoder_nudge) {
+         if (last_frame_timestamp) {
+@@ -2658,12 +2708,16 @@ namespace stream {
+         // (x-ss-video[0].pyrovisionLinkMbps) gets H.264/HEVC/AV1 frames spread at 90% of it,
+         // through the ceiling path below (exact bit-time deadlines before every batch), in
+         // batches of at most 32 KiB. Without an announcement nothing changes.
++        bool link_paced = false;
++        std::uint64_t link_batch_ns = 0;
+         if (!pyrowave_session && session->config.monitor.pyrovision_peer_link_bps) {
+           const auto link_datagram = blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
+           const auto link_ceiling = pyrovision_link_pacing::ceiling_kbps(
+             session->config.monitor.pyrovision_peer_link_bps, link_datagram, session->video.peer.address().is_v6());
+           pacing_ceiling = pyrovision_link_pacing::combine(pacing_ceiling, link_ceiling);
+           capped_batch_packets = pyrovision_link_pacing::burst_packets(pacing_ceiling, link_datagram);
++          link_paced = pacing_ceiling > 0;
++          link_batch_ns = video_pacing_delay_ns(capped_batch_packets, link_datagram, pacing_ceiling);
+           if (wire_timeline_state.logged_link_ceiling != pacing_ceiling) {
+             wire_timeline_state.logged_link_ceiling = pacing_ceiling;
+             BOOST_LOG(info) << "Link pacing: "sv << session->video.peer.address() << " announced "sv
+@@ -2875,6 +2929,13 @@ namespace stream {
+                   }
+                 } else {
+                   ratecontrol_late_logger.collect_and_log(std::chrono::duration<double, std::milli>(now - due).count());
++                  // Pyrovision link pacing (0042): a sender more than two batches late (it was
++                  // descheduled, or a batch blocked) restarts the pace at now instead of sending
++                  // the missed time in one burst at line rate
++                  if (link_paced && std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now - due).count()) >
++                                      pyrovision_link_pacing::reanchor_after_ns(link_batch_ns)) {
++                    ratecontrol_frame_start += now - due;
++                  }
+                 }
+ 
+                 ratecontrol_group_packets_sent = 0;
+diff --git a/src/thread_safe.h b/src/thread_safe.h
+index 5104bb6..16281fd 100644
+--- a/src/thread_safe.h
++++ b/src/thread_safe.h
+@@ -13,6 +13,7 @@
+ #include <functional>
+ #include <map>
+ #include <mutex>
++#include <utility>
+ #include <vector>
+ 
+ // local includes
+@@ -391,6 +392,13 @@ namespace safe {
+       return true;
+     }
+ 
++    // Pyrovision: the number of pending items and whether one of them matches, in one look
++    template<class Predicate>
++    std::pair<std::size_t, bool> inspect(Predicate matches) {
++      std::lock_guard ul {_lock};
++      return {_queue.size(), std::any_of(_queue.begin(), _queue.end(), matches)};
++    }
++
+     // Remove one producer's stale messages without disturbing other items
+     // sharing this queue (for example controllers in the same stream).
+     template<class Predicate>
+diff --git a/src/video.cpp b/src/video.cpp
+index 64102d5..aeec33e 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -50,6 +50,7 @@ extern "C" {
+ #include "pyrovision_avcodec_rate.h"
+ #include "pyrovision_decoder_nudge.h"
+ #include "pyrovision_gpu_memory.h"
++#include "pyrovision_link_pacing.h"
+ #include "pyrovision_probe_cache.h"
+ #include "pyrovision_vram_check.h"
+ #include "pyrowave_host.h"
+@@ -4531,6 +4532,23 @@ namespace video {
+       // Allow the encoding device a final opportunity to set/unset or override any options
+       encode_device->init_codec_options(ctx.get(), &options);
+ 
++      // Pyrovision link pacing (0042): on a paced link a keyframe must leave within a few frame
++      // intervals, or the frames behind it queue for hundreds of ms. Cap the rate-control
++      // buffer (VA-API's default is one second of bitrate) at keyframe_intervals at the pace.
++      if (config.pyrovision_peer_link_bps) {
++        const auto cap = pyrovision_link_pacing::keyframe_buffer_bits(
++          config.pyrovision_peer_link_bps, config.framerate, config::stream.fec_percentage);
++        const std::int64_t current = ctx->rc_buffer_size > 0 ? ctx->rc_buffer_size :
++                                     ctx->rc_max_rate > 0    ? ctx->rc_max_rate :
++                                                               ctx->bit_rate;
++        if (cap > 0 && cap < current) {
++          ctx->rc_buffer_size = static_cast<int>(cap);
++          BOOST_LOG(info) << "Link pacing: rate-control buffer "sv << cap / 1000 << " kbit (was "sv << current / 1000
++                          << "), so a keyframe leaves within "sv << pyrovision_link_pacing::keyframe_intervals
++                          << " frame intervals on the client's "sv << config.pyrovision_peer_link_bps / 1'000'000 << " Mbps link"sv;
++        }
++      }
++
+       auto status = avcodec_open2(ctx.get(), codec, &options);
+       if (status) {
+         char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
+diff --git a/tests/unit/test_pyrovision_link_pacing.cpp b/tests/unit/test_pyrovision_link_pacing.cpp
+index 5b55d6e..a5efda1 100644
+--- a/tests/unit/test_pyrovision_link_pacing.cpp
++++ b/tests/unit/test_pyrovision_link_pacing.cpp
+@@ -167,3 +167,49 @@ TEST(PyrovisionLinkPacing, AFrameAtTheConfiguredBitrateTakesLessThanAFrameInterv
+   // A runtime bitrate above the pace is noticed (stream.cpp warns)
+   EXPECT_GT(lp::video_payload_kbps(75000, 20), std::uint64_t(ceiling));
+ }
++
++// --- 0042 ---
++
++TEST(PyrovisionLinkPacing, AKeyframeLeavesWithinThreeFrameIntervals) {
++  // 100 Mbps link, 20% FEC: 90 Mbps * 3 / fps / 1.2
++  EXPECT_EQ(lp::keyframe_buffer_bits(mbps(100), 60, 20), 3'750'000);  // 469 KB at 60 fps
++  EXPECT_EQ(lp::keyframe_buffer_bits(mbps(100), 120, 20), 1'875'000);
++  EXPECT_EQ(lp::keyframe_buffer_bits(0, 60, 20), 0);
++  EXPECT_EQ(lp::keyframe_buffer_bits(mbps(100), 0, 20), 0);
++  // A keyframe of that many encoder bits, with FEC and headers, leaves in about 3 intervals
++  for (const int fps : {30, 60, 120}) {
++    const auto ceiling = lp::ceiling_kbps(mbps(100), encrypted_datagram, false);
++    const auto bytes = std::size_t(lp::keyframe_buffer_bits(mbps(100), fps, 20) / 8);
++    const auto paced = schedule(packets_for(bytes), ceiling, lp::burst_packets(ceiling, encrypted_datagram), encrypted_datagram);
++    const double intervals = paced.back().end_us / (1e6 / fps);
++    EXPECT_GT(intervals, 2.5) << fps;
++    EXPECT_LT(intervals, 3.6) << fps;
++  }
++  // Fits in an int (AVCodecContext::rc_buffer_size) even for a huge link at 1 fps
++  EXPECT_LE(lp::keyframe_buffer_bits(mbps(400000), 1, 0), std::int64_t(INT32_MAX));
++}
++
++TEST(PyrovisionLinkPacing, StaleFramesBeforeAQueuedKeyframeAreSkipped) {
++  using lp::backlog_e;
++  EXPECT_EQ(lp::backlog_action(false, 3, true), backlog_e::skip);
++  EXPECT_EQ(lp::backlog_action(false, 0, false), backlog_e::send);
++  EXPECT_EQ(lp::backlog_action(false, 15, false), backlog_e::send);
++  // a keyframe is sent even with another one queued behind it (it may be the one the client waits for)
++  EXPECT_EQ(lp::backlog_action(true, 20, true), backlog_e::send);
++  // a quarter second queued and no keyframe among it: drop it and ask for one
++  EXPECT_EQ(lp::backlog_action(false, 16, false), backlog_e::drop);
++  EXPECT_EQ(lp::backlog_action(false, 31, false), backlog_e::drop);
++  // a keyframe itself is never dropped as stale
++  EXPECT_EQ(lp::backlog_action(true, 16, false), backlog_e::send);
++  EXPECT_LT(lp::stale_backlog_frames, 32u);  // before the mail queue clears itself
++  // after a dropped backlog, frames until the next keyframe are of no use: skipped
++  EXPECT_EQ(lp::backlog_action(false, 0, false, true), backlog_e::skip);
++  EXPECT_EQ(lp::backlog_action(false, 20, false, true), backlog_e::skip);
++  EXPECT_EQ(lp::backlog_action(true, 0, false, true), backlog_e::send);
++}
++
++TEST(PyrovisionLinkPacing, ALateSenderReanchorsAfterTwoBatches) {
++  const auto ceiling = lp::ceiling_kbps(mbps(100), plain_datagram, false);
++  const auto batch_ns = stream::video_pacing_delay_ns(lp::burst_packets(ceiling, plain_datagram), plain_datagram, ceiling);
++  EXPECT_NEAR(double(lp::reanchor_after_ns(batch_ns)), 1.85e6, 0.05e6);  // about 1.9 ms at 100 Mbps
++}
+-- 
+2.56.0
+

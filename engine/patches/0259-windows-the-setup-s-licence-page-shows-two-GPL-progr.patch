@@ -1,0 +1,653 @@
+From 70957367e37543b2cd6ac444a6bb57ca720bff11 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 17:42:03 +0000
+Subject: [PATCH] windows: the setup's licence page shows two GPL programs and
+ no tick; the driver licences are installed
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The app (the Pyrovision Host) is GPL-3.0-only since 2026-12-11, like the
+streaming service. The setup's licence page (0083) still showed it as
+closed, with a tick it had to take before Install:
+- the page is "Free software": both programs install together, both
+  free software under the GNU GPL version 3. The app's card has the
+  same "Open source · GPL 3.0" tag and wording as the streaming
+  service's, its Read licence (the app's LICENSE, as before) and a Get
+  source with the same link as the service's (SourceOfferLink: the
+  release of this build's tag, or the list of releases when no tag was
+  filled in), so the one source URL of 2026-11-08 stays one. No "Closed source" tag, no
+  "don't copy, share or resell it".
+- no tick: the GPL needs no acceptance to receive or run a program
+  (section 9), and nothing else on the page ever took one. Install is on
+  from the start and has the focus.
+- an update, reinstall or downgrade goes straight to the install: the
+  page is never shown again, so a user who accepted the closed text
+  before meets no new prompt. The accepted licence's hash in
+  HKCU\Software\Pyrovision\Setup (AcceptedAppLicence) is no longer read
+  or written, and stays for an older setup run later.
+
+The installer carried three pieces from other projects without their
+licence texts. They are now installed with the app, whichever drivers
+are chosen, in licenses\drivers (the driver folders stay as they
+were), with a README.txt naming each:
+- libvirtualdisplay-LICENSE.txt: the MIT LICENSE of the pinned release
+  archive libvirtualdisplay-1.6.4-windows-x64.zip (sha256 as pinned in
+  windows-x64.json; line ends LF here, CRLF in the archive);
+- nefcon-LICENSE.txt: nefcon's MIT LICENSE at tag v1.14.0, the version
+  of the nefconc.exe shipped in drivers\sunshine and drivers\sudovda;
+- SudoVDA-licence-statement.txt: SudoVDA has no licence file; its
+  README's licence sentence, quoted word for word, with the repository
+  and the commit it was read at, and the copyright notice of its
+  driver source ("Copyright (c) Microsoft Corporation", Driver.cpp);
+- Windows-driver-samples-LICENSE.txt: the Microsoft Public License, the
+  LICENSE file of Microsoft's Windows-driver-samples at commit
+  d43983a97c79e5e7eafb4948fd2678f5e709838b (the commit that added the
+  Indirect Display Driver sample), unchanged: the licence Microsoft
+  publishes that sample under. SudoVDA's README says "please consult
+  Microsoft for their license" (quoted in full in the SudoVDA file).
+
+Also: test_layout.ps1 renders the app licence's text instead of the
+tick page; comments that called the app closed say GPL-3.0-only.
+test_windows_installer_policy checks the page (no tick, no fingerprint,
+no licence page on an update, both Get source buttons on the one
+source URL, the only Pyrovision address but the support form's) and
+the texts (LF line ends as committed, the libvirtualdisplay text
+against the pin's LICENSE hash, the
+nefcon text by its hash, the SudoVDA sentence word for word, the
+MS-PL text by its hash and the Microsoft copyright line).
+
+Not built and not run on Windows.
+---
+ cmake/packaging/windows.cmake                 |  14 +-
+ .../bootstrapper/VibeshineInstaller.cs        | 125 +++++-------------
+ .../bootstrapper/build_bootstrapper.ps1       |   2 +-
+ .../windows/bootstrapper/test_layout.ps1      |  12 +-
+ packaging/windows/driver_licenses/README.txt  |  32 +++++
+ .../SudoVDA-licence-statement.txt             |  23 ++++
+ .../Windows-driver-samples-LICENSE.txt        |  23 ++++
+ .../libvirtualdisplay-LICENSE.txt             |  21 +++
+ .../driver_licenses/nefcon-LICENSE.txt        |  21 +++
+ .../windows/misc/migration/pyrovision-app.ps1 |   2 +-
+ tests/unit/test_windows_installer_policy.py   |  79 ++++++++++-
+ 11 files changed, 252 insertions(+), 102 deletions(-)
+ create mode 100644 packaging/windows/driver_licenses/README.txt
+ create mode 100644 packaging/windows/driver_licenses/SudoVDA-licence-statement.txt
+ create mode 100644 packaging/windows/driver_licenses/Windows-driver-samples-LICENSE.txt
+ create mode 100644 packaging/windows/driver_licenses/libvirtualdisplay-LICENSE.txt
+ create mode 100644 packaging/windows/driver_licenses/nefcon-LICENSE.txt
+
+diff --git a/cmake/packaging/windows.cmake b/cmake/packaging/windows.cmake
+index b0255b1..3e7e35a 100644
+--- a/cmake/packaging/windows.cmake
++++ b/cmake/packaging/windows.cmake
+@@ -5,8 +5,8 @@ include("${CMAKE_SOURCE_DIR}/cmake/packaging/windows_usbip_contract.cmake")
+ 
+ install(TARGETS sunshine RUNTIME DESTINATION "." COMPONENT application)
+ 
+-# Pyrovision (0.2.0): one install. The app (the Pyrovision Host, a separate, closed program
+-# that talks to the engine over its local API) is installed next to the engine as
++# Pyrovision (0.2.0): one install. The app (the Pyrovision Host, a separate program, GPL-3.0-only
++# since 2026-12-11, that talks to the engine over its local API) is installed next to the engine as
+ # pyrovision.exe, built before this (`npx tauri build --no-bundle` in host/app). Its licence and
+ # notices and the engine's (GPL-3.0, with its source offer) are kept apart under licenses\:
+ # the two are separate programs, and each one's terms are its own.
+@@ -33,6 +33,16 @@ if(PYROVISION_ENGINE_NOTICE)
+ endif()
+ install(FILES "${CMAKE_SOURCE_DIR}/packaging/windows/dualsense_usbip_NOTICES.txt"
+         DESTINATION "licenses" COMPONENT application)
++# Pyrovision: the licence texts of the drivers and driver tools from other projects
++# (libvirtualdisplay, nefconc, SudoVDA, and the Microsoft Public License text that goes with
++# SudoVDA's Microsoft copyright notice; README.txt names each), with the app, so they are on
++# the PC whichever drivers are chosen; the driver folders stay as they were.
++install(FILES "${CMAKE_SOURCE_DIR}/packaging/windows/driver_licenses/README.txt"
++              "${CMAKE_SOURCE_DIR}/packaging/windows/driver_licenses/libvirtualdisplay-LICENSE.txt"
++              "${CMAKE_SOURCE_DIR}/packaging/windows/driver_licenses/nefcon-LICENSE.txt"
++              "${CMAKE_SOURCE_DIR}/packaging/windows/driver_licenses/SudoVDA-licence-statement.txt"
++              "${CMAKE_SOURCE_DIR}/packaging/windows/driver_licenses/Windows-driver-samples-LICENSE.txt"
++        DESTINATION "licenses/drivers" COMPONENT application)
+ 
+ # Hardening: include zlib1.dll (loaded via LoadLibrary() in openssl's libcrypto.a)
+ # Check for zlib in Sunshine or Apollo install directories
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index cfbaeba..b9a338f 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -232,7 +232,6 @@ namespace VibepolloInstaller {
+     private readonly CheckBox _removeStartAtLoginCheckBox;
+     private readonly CheckBox _removeAppDataCheckBox;
+ 
+-    private readonly CheckBox _acceptLicenceCheckBox;
+     private readonly CheckBox _openNowCheckBox;
+     // The done page's "Start Pyrovision when I sign in" (owner, 2026-11-12): ticked by default
+     private readonly CheckBox _startAtLoginCheckBox;
+@@ -247,7 +246,6 @@ namespace VibepolloInstaller {
+     private string _pageMessage = string.Empty;
+     private Control _pageFocus;
+     private Button _installPrimaryButton;
+-    private bool _licenceFromUpgrade;
+     private UninstallChoices _lastUninstallChoices = UninstallChoices.Defaults();
+     private InstallerResult _lastResult;
+     private string _lastFailureDetail;
+@@ -291,16 +289,18 @@ namespace VibepolloInstaller {
+     private const uint SWP_NOACTIVATE = 0x0010;
+     private const int SW_RESTORE = 9;
+ 
+-    // The app's own licence (closed source), embedded by build_bootstrapper.ps1 from the app's
+-    // LICENSE; License.txt is the streaming service's GPL.
++    // The app's own licence (GPL-3.0-only since 2026-12-11), embedded by build_bootstrapper.ps1
++    // from the app's LICENSE; License.txt is the streaming service's GPL. Neither takes a tick:
++    // the GPL needs no acceptance to run a program (section 9), so the licence page only shows
++    // them and an update never comes back to it. Older setups kept the accepted app licence's
++    // hash in HKCU\Software\Pyrovision\Setup (AcceptedAppLicence); this one neither reads nor
++    // writes it, and leaves it there for an older setup run later.
+     private const string AppLicenseResourceName = "AppLicense.txt";
+-    // Which app licence this account accepted, so an update skips the licence page unless the
+-    // licence changed (Installer.dc.html, Upgrade).
+-    private const string SetupStateKey = @"Software\Pyrovision\Setup";
+-    private const string AcceptedLicenceValue = "AcceptedAppLicence";
+     // "Get source": the streaming service's Corresponding Source (GPL-3.0 section 6(d)) for this
+     // exact engine version: upstream Vibepollo at the pinned commit, our patches and the build
+-    // scripts. Not the installer, not the closed app. The one place this URL is written.
++    // scripts. The app card's "Get source" opens the same link (one source link, built from
++    // the tag; docs/release.md says where a release carries the app's source). The one place
++    // this URL is written.
+     // Until the public pyrovision repo opens at full release, it is the GPL source bundle on the
+     // testers' release page of this build: the release step fills in the release's tag
+     // (build_bootstrapper.ps1 -ReleaseTag, docs/release.md "Windows GPL source bundle"); a build
+@@ -555,11 +555,6 @@ namespace VibepolloInstaller {
+       _overlayPrimaryButton = MakeButton("OK", ButtonKind.Primary, (sender, eventArgs) => ResolveOverlay("primary"));
+       overlayButtons.Children.Add(_overlayPrimaryButton);
+ 
+-      // Licence page: only the app's licence takes a tick (Installer.dc.html, Licence).
+-      _acceptLicenceCheckBox = MakeCheckBox("I accept the Pyrovision licence", false);
+-      _acceptLicenceCheckBox.Checked += (sender, e) => UpdateInstallButtonState();
+-      _acceptLicenceCheckBox.Unchecked += (sender, e) => UpdateInstallButtonState();
+-
+       // Done page
+       _openNowCheckBox = MakeCheckBox("Open Pyrovision now", true);
+       _startAtLoginCheckBox = MakeCheckBox("Start Pyrovision when I sign in", true);
+@@ -707,36 +702,34 @@ namespace VibepolloInstaller {
+       body.Children.Add(MakeOptionsLink(async (sender, e) => await ShowDriverOptionsAsync()));
+ 
+       AddFooterButton(_footerRight, MakeCancelButton("Cancel", (sender, e) => Close()));
+-      var next = MakeButton("Next", ButtonKind.Primary, (sender, e) => ShowLicencePage(false));
++      var next = MakeButton("Next", ButtonKind.Primary, (sender, e) => ShowLicencePage());
+       next.IsDefault = true;
+       AddFooterButton(_footerRight, next);
+       EndPage("Install Pyrovision", string.Empty, next);
+     }
+ 
+-    private void ShowLicencePage(bool fromUpgrade) {
+-      _licenceFromUpgrade = fromUpgrade;
++    // Both programs are GPL-3.0 (the app since 2026-12-11): two cards, each with its licence and
++    // its source, and no tick. Install is on from the start.
++    private void ShowLicencePage() {
+       var body = BeginPage(SetupPage.Licence);
+       body.Margin = new Thickness(30, 20, 30, 18);
+-      body.Children.Add(MakeTitleBlock("Two licences",
+-        "Pyrovision is two programs that install together. Each has its own licence."));
++      body.Children.Add(MakeTitleBlock("Free software",
++        "Pyrovision is two programs that install together, both free software under the GNU GPL version 3."));
+ 
+       var appCard = MakeCard();
+       appCard.Margin = new Thickness(0, 12, 0, 0);
+       var appStack = (StackPanel)appCard.Child;
+-      appStack.Children.Add(MakeCardHeader("Pyrovision app", MakeTag("Closed source", false)));
++      appStack.Children.Add(MakeCardHeader("Pyrovision app", MakeTag("Open source · GPL 3.0", true)));
+       appStack.Children.Add(MakeCardText(
+-        "The window, tray and pairing. For your own PCs only: don't copy, share or resell it."));
+-      var acceptRow = new DockPanel { LastChildFill = false, Margin = new Thickness(0, 6, 0, 0) };
+-      var readAppLicence = MakeButton("Read licence", ButtonKind.Link,
+-        async (sender, e) => await ShowLicenseDialogAsync("Pyrovision app licence", _appLicenseText));
+-      DockPanel.SetDock(readAppLicence, Dock.Right);
+-      acceptRow.Children.Add(readAppLicence);
+-      Detach(_acceptLicenceCheckBox);
+-      _acceptLicenceCheckBox.VerticalAlignment = VerticalAlignment.Center;
+-      _acceptLicenceCheckBox.Margin = new Thickness(0, 0, 8, 0);
+-      DockPanel.SetDock(_acceptLicenceCheckBox, Dock.Left);
+-      acceptRow.Children.Add(_acceptLicenceCheckBox);
+-      appStack.Children.Add(acceptRow);
++        "The window, tray and pairing. Free software you may use, study, share and change, with nothing to accept."));
++      var appLinks = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(-4, 2, 0, 0) };
++      appLinks.Children.Add(MakeButton("Read licence", ButtonKind.Link,
++        async (sender, e) => await ShowLicenseDialogAsync("Pyrovision app licence", _appLicenseText)));
++      var appSource = MakeButton("Get source", ButtonKind.Link, (sender, e) => OpenExternalUrl(SourceOfferLink()));
++      appSource.ToolTip = SourceOfferLink();
++      appSource.Margin = new Thickness(4, 0, 0, 0);
++      appLinks.Children.Add(appSource);
++      appStack.Children.Add(appLinks);
+       body.Children.Add(appCard);
+ 
+       var gplCard = MakeCard();
+@@ -755,21 +748,14 @@ namespace VibepolloInstaller {
+       gplStack.Children.Add(gplLinks);
+       body.Children.Add(gplCard);
+ 
+-      AddFooterButton(_footerRight, MakeCancelButton("Back", (sender, e) => {
+-        if (_licenceFromUpgrade) {
+-          ShowUpgradePage();
+-        } else {
+-          ShowWelcomePage();
+-        }
+-      }));
+-      var install = MakeButton(fromUpgrade ? BuildInstallButtonLabel() : "Install", ButtonKind.Primary,
++      AddFooterButton(_footerRight, MakeCancelButton("Back", (sender, e) => ShowWelcomePage()));
++      var install = MakeButton("Install", ButtonKind.Primary,
+         async (sender, e) => await StartInstallAsync());
+       install.IsDefault = true;
+       AddFooterButton(_footerRight, install);
+       _installPrimaryButton = install;
+       UpdateInstallButtonState();
+-      // Focus on the tick: Install stays off until it's ticked.
+-      EndPage("Two licences", string.Empty, _acceptLicenceCheckBox);
++      EndPage("Free software", string.Empty, install);
+     }
+ 
+     private void ShowUpgradePage() {
+@@ -807,14 +793,9 @@ namespace VibepolloInstaller {
+         AddFooterButton(_footerLeft, MakeButton("Uninstall", ButtonKind.Danger, (sender, e) => ShowUninstallConfirmPage()), 0);
+       }
+       AddFooterButton(_footerRight, MakeCancelButton("Cancel", (sender, e) => Close()));
+-      var go = MakeButton(LicenceNeedsAcceptance() ? "Next" : BuildInstallButtonLabel(), ButtonKind.Primary,
+-        async (sender, e) => {
+-          if (LicenceNeedsAcceptance()) {
+-            ShowLicencePage(true);
+-          } else {
+-            await StartInstallAsync();
+-          }
+-        });
++      // No licence page on an update: nothing on it takes a tick
++      var go = MakeButton(BuildInstallButtonLabel(), ButtonKind.Primary,
++        async (sender, e) => await StartInstallAsync());
+       go.IsDefault = true;
+       AddFooterButton(_footerRight, go);
+       EndPage(title, help, go);
+@@ -1214,12 +1195,6 @@ namespace VibepolloInstaller {
+       if (_isBusy) {
+         return;
+       }
+-      if (_page == SetupPage.Licence) {
+-        if (_acceptLicenceCheckBox.IsChecked != true) {
+-          return;
+-        }
+-        RememberLicenceAccepted();
+-      }
+       await RunInstallFlow();
+     }
+ 
+@@ -1639,7 +1614,7 @@ namespace VibepolloInstaller {
+ 
+     private void UpdateInstallButtonState() {
+       if (_installPrimaryButton != null) {
+-        _installPrimaryButton.IsEnabled = !_isBusy && _acceptLicenceCheckBox.IsChecked == true;
++        _installPrimaryButton.IsEnabled = !_isBusy;
+       }
+     }
+ 
+@@ -1730,37 +1705,6 @@ namespace VibepolloInstaller {
+       return true;
+     }
+ 
+-    // The app's licence was accepted before, by this account, for this exact text: an update
+-    // skips the licence page unless the text changed.
+-    private bool LicenceNeedsAcceptance() {
+-      try {
+-        using (var key = Registry.CurrentUser.OpenSubKey(SetupStateKey)) {
+-          var accepted = key == null ? null : key.GetValue(AcceptedLicenceValue) as string;
+-          return !string.Equals(accepted, AppLicenceFingerprint(), StringComparison.OrdinalIgnoreCase);
+-        }
+-      } catch {
+-        return true;
+-      }
+-    }
+-
+-    private void RememberLicenceAccepted() {
+-      try {
+-        using (var key = Registry.CurrentUser.CreateSubKey(SetupStateKey)) {
+-          if (key != null) {
+-            key.SetValue(AcceptedLicenceValue, AppLicenceFingerprint(), RegistryValueKind.String);
+-          }
+-        }
+-      } catch {
+-      }
+-    }
+-
+-    private string AppLicenceFingerprint() {
+-      using (var sha = SHA256.Create()) {
+-        var hash = sha.ComputeHash(Encoding.UTF8.GetBytes(_appLicenseText ?? string.Empty));
+-        return BitConverter.ToString(hash).Replace("-", string.Empty);
+-      }
+-    }
+-
+     // ---- Building blocks (Installer.dc.html classes in brackets) ----------------------------
+ 
+     // Focus (.pv-btn:focus-visible): a 3 px bubblegum ring outside the control, keyboard only.
+@@ -9633,8 +9577,9 @@ namespace VibepolloInstaller {
+       return kept;
+     }
+ 
+-    // The setup's remembered choices in the user's registry (licence accepted, driver choices):
+-    // part of "pairings and settings". Every signed-in account's (its hive is loaded), not only
++    // The setup's remembered choices in the user's registry (the app licence an older setup
++    // recorded as accepted under Setup, the driver choices under Engine\Installer): part of
++    // "pairings and settings". Every signed-in account's (its hive is loaded), not only
+     // the uninstalling user's: an uninstall run by another account, or elevated as another
+     // administrator, left the signed-in user's HKCU\Software\Pyrovision\Setup behind with no Kept
+     // line naming it (VM 0020 F3).
+diff --git a/packaging/windows/bootstrapper/build_bootstrapper.ps1 b/packaging/windows/bootstrapper/build_bootstrapper.ps1
+index ade14a3..3750c75 100644
+--- a/packaging/windows/bootstrapper/build_bootstrapper.ps1
++++ b/packaging/windows/bootstrapper/build_bootstrapper.ps1
+@@ -9,7 +9,7 @@ param(
+     [string]$ProductName = "Vibepollo",
+     [string]$CompanyName = "Nonary",
+     [switch]$UninstallOnly,
+-    # Pyrovision: the app's licence (closed source), shown on the setup's licence page next to
++    # Pyrovision: the app's licence (GPL-3.0-only), shown on the setup's licence page next to
+     # the streaming service's GPL. Default: LICENSE in $env:PYROVISION_HOST_DIR (the folder the
+     # MSI build takes the app from).
+     [string]$AppLicensePath = "",
+diff --git a/packaging/windows/bootstrapper/test_layout.ps1 b/packaging/windows/bootstrapper/test_layout.ps1
+index 97edb2f..3046f1a 100644
+--- a/packaging/windows/bootstrapper/test_layout.ps1
++++ b/packaging/windows/bootstrapper/test_layout.ps1
+@@ -52,7 +52,7 @@ internal static class LayoutTest {
+   }
+ 
+   static readonly string[] Pages = {
+-    "setup-1-welcome", "setup-2-licence", "setup-2b-licence-accepted", "setup-2c-licence-text",
++    "setup-1-welcome", "setup-2-licence", "setup-2b-licence-app-text", "setup-2c-licence-text",
+     "setup-1b-driver-options", "setup-3-progress", "setup-4-done", "setup-4b-done-warning-restart",
+     "setup-5-error-1618", "setup-5b-error-other-host", "setup-5c-error-restart-first", "setup-6-upgrade",
+     "uninstall-1-confirm", "uninstall-1b-confirm-reset", "uninstall-3b-done-kept", "uninstall-2-progress",
+@@ -68,13 +68,13 @@ internal static class LayoutTest {
+       Call(window, "ShowWelcomePage");
+       Call(window, "ShowDriverOptionsAsync");
+     }
+-    else if (page == "setup-2-licence") Call(window, "ShowLicencePage", false);
+-    else if (page == "setup-2b-licence-accepted") {
+-      Call(window, "ShowLicencePage", false);
+-      Field<CheckBox>(window, "_acceptLicenceCheckBox").IsChecked = true;
++    else if (page == "setup-2-licence") Call(window, "ShowLicencePage");
++    else if (page == "setup-2b-licence-app-text") {
++      Call(window, "ShowLicencePage");
++      Call(window, "ShowLicenseDialogAsync", "Pyrovision app licence", Field<string>(window, "_appLicenseText"));
+     }
+     else if (page == "setup-2c-licence-text") {
+-      Call(window, "ShowLicencePage", false);
++      Call(window, "ShowLicencePage");
+       Call(window, "ShowLicenseDialogAsync", "Streaming service licence", Field<string>(window, "_licenseText"));
+     }
+     else if (page == "setup-3-progress") {
+diff --git a/packaging/windows/driver_licenses/README.txt b/packaging/windows/driver_licenses/README.txt
+new file mode 100644
+index 0000000..5fa5097
+--- /dev/null
++++ b/packaging/windows/driver_licenses/README.txt
+@@ -0,0 +1,32 @@
++Licences of the drivers and driver tools Pyrovision installs that come from other projects.
++The two MIT LICENSE files are those projects' own texts; the MS-PL file is Microsoft's text
++from Windows-driver-samples; the SudoVDA file quotes its README and the copyright notice of
++its driver source.
++
++libvirtualdisplay-LICENSE.txt
++    libvirtualdisplay v1.6.4 (https://github.com/Nonary/libvirtualdisplay): the virtual
++    display driver, its probe and the Vulkan HDR layer in drivers\sunshine. MIT License: the
++    LICENSE in its release archive libvirtualdisplay-1.6.4-windows-x64.zip, the release this
++    build pins (third-party/libvirtualdisplay-release/windows-x64.json in the source). This
++    text is for that release only; a build pointed at another copy of the driver
++    (SUNSHINE_LIBVIRTUALDISPLAY_PREBUILT_DIR) ships whatever that copy is.
++
++nefcon-LICENSE.txt
++    nefconc.exe 1.14.0 (https://github.com/nefarius/nefcon), the driver install tool in
++    drivers\sunshine and drivers\sudovda. MIT License: the LICENSE at tag v1.14.0.
++
++SudoVDA-licence-statement.txt
++    SudoVDA (https://github.com/SudoMaker/SudoVDA), the fallback virtual display driver in
++    drivers\sudovda. The repository has no licence file; this file quotes the licence
++    statement of its README word for word, with where it was read.
++
++Windows-driver-samples-LICENSE.txt
++    The Microsoft Public License (MS-PL): the LICENSE file of Microsoft's Windows-driver-samples
++    repository (https://github.com/microsoft/Windows-driver-samples) at commit
++    d43983a97c79e5e7eafb4948fd2678f5e709838b, the commit that added its Indirect Display
++    Driver sample (video/IndirectDisplay/IddSampleDriver). SudoVDA's README says "please
++    consult Microsoft for their license" (quoted in full in SudoVDA-licence-statement.txt),
++    and its driver source keeps Microsoft's copyright notice, which that file also quotes.
++
++usbip-win2's licence is drivers\usbip-win2\LICENSE.txt, installed with that driver when it is
++chosen; the DualSense USB/IP parts' notices are in licenses\dualsense_usbip_NOTICES.txt.
+diff --git a/packaging/windows/driver_licenses/SudoVDA-licence-statement.txt b/packaging/windows/driver_licenses/SudoVDA-licence-statement.txt
+new file mode 100644
+index 0000000..b70b7a3
+--- /dev/null
++++ b/packaging/windows/driver_licenses/SudoVDA-licence-statement.txt
+@@ -0,0 +1,23 @@
++SudoVDA, the fallback virtual display driver (drivers\sudovda: SudoVDA.inf, SudoVDA.dll,
++sudovda.cat, sudovda.cer)
++
++The SudoVDA repository, https://github.com/SudoMaker/SudoVDA, has no licence file. Its
++README.md states the licence in its "License" section, in this one sentence, quoted word for
++word as it reads at commit a4b09fa2aa731a964d0cb5d139cb1e6240e4da12 (the repository's newest
++commit when it was read, 2026-12-11):
++
++MIT and CC0 or Public Domain (for changes I made, please consult Microsoft for their license), choose the least restrictive option.
++
++The driver's source file "Virtual Display Driver (HDR)/SudoVDA/Driver.cpp" at the same commit
++carries this copyright notice in its opening comment, quoted as it reads there:
++
++Copyright (c) Microsoft Corporation
++
++The Microsoft Public License (MS-PL) is in Windows-driver-samples-LICENSE.txt beside this file:
++the LICENSE file of Microsoft's Windows-driver-samples repository at the commit that added its
++Indirect Display Driver sample (see README.txt). The SudoVDA.dll in drivers\sudovda has no
++copyright string in it (none in its ASCII or UTF-16 strings).
++
++The driver files are the ones Vibepollo carries in src_assets/windows/drivers/sudovda
++(SudoVDA.inf DriverVer 07/14/2025,1.10.9.289). The repository has no tags or releases, so
++which of its commits those files were built from is not known.
+diff --git a/packaging/windows/driver_licenses/Windows-driver-samples-LICENSE.txt b/packaging/windows/driver_licenses/Windows-driver-samples-LICENSE.txt
+new file mode 100644
+index 0000000..6ef3ee3
+--- /dev/null
++++ b/packaging/windows/driver_licenses/Windows-driver-samples-LICENSE.txt
+@@ -0,0 +1,23 @@
++The Microsoft Public License (MS-PL)
++Copyright (c) 2015 Microsoft
++
++This license governs use of the accompanying software. If you use the software, you
++ accept this license. If you do not accept the license, do not use the software.
++
++1. Definitions
++ The terms "reproduce," "reproduction," "derivative works," and "distribution" have the
++ same meaning here as under U.S. copyright law.
++ A "contribution" is the original software, or any additions or changes to the software.
++ A "contributor" is any person that distributes its contribution under this license.
++ "Licensed patents" are a contributor's patent claims that read directly on its contribution.
++
++2. Grant of Rights
++ (A) Copyright Grant- Subject to the terms of this license, including the license conditions and limitations in section 3, each contributor grants you a non-exclusive, worldwide, royalty-free copyright license to reproduce its contribution, prepare derivative works of its contribution, and distribute its contribution or any derivative works that you create.
++ (B) Patent Grant- Subject to the terms of this license, including the license conditions and limitations in section 3, each contributor grants you a non-exclusive, worldwide, royalty-free license under its licensed patents to make, have made, use, sell, offer for sale, import, and/or otherwise dispose of its contribution in the software or derivative works of the contribution in the software.
++
++3. Conditions and Limitations
++ (A) No Trademark License- This license does not grant you rights to use any contributors' name, logo, or trademarks.
++ (B) If you bring a patent claim against any contributor over patents that you claim are infringed by the software, your patent license from such contributor to the software ends automatically.
++ (C) If you distribute any portion of the software, you must retain all copyright, patent, trademark, and attribution notices that are present in the software.
++ (D) If you distribute any portion of the software in source code form, you may do so only under this license by including a complete copy of this license with your distribution. If you distribute any portion of the software in compiled or object code form, you may only do so under a license that complies with this license.
++ (E) The software is licensed "as-is." You bear the risk of using it. The contributors give no express warranties, guarantees or conditions. You may have additional consumer rights under your local laws which this license cannot change. To the extent permitted under your local laws, the contributors exclude the implied warranties of merchantability, fitness for a particular purpose and non-infringement.
+diff --git a/packaging/windows/driver_licenses/libvirtualdisplay-LICENSE.txt b/packaging/windows/driver_licenses/libvirtualdisplay-LICENSE.txt
+new file mode 100644
+index 0000000..a354dcd
+--- /dev/null
++++ b/packaging/windows/driver_licenses/libvirtualdisplay-LICENSE.txt
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 Chase Payne
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/packaging/windows/driver_licenses/nefcon-LICENSE.txt b/packaging/windows/driver_licenses/nefcon-LICENSE.txt
+new file mode 100644
+index 0000000..2f593dd
+--- /dev/null
++++ b/packaging/windows/driver_licenses/nefcon-LICENSE.txt
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2022-2025 Nefarius Software Solutions e.U.
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/src_assets/windows/misc/migration/pyrovision-app.ps1 b/src_assets/windows/misc/migration/pyrovision-app.ps1
+index 817bed6..a88a579 100644
+--- a/src_assets/windows/misc/migration/pyrovision-app.ps1
++++ b/src_assets/windows/misc/migration/pyrovision-app.ps1
+@@ -440,7 +440,7 @@ if (Test-On $Logs) {
+     }
+ }
+ if (Test-On $Settings) {
+-    # The setup's remembered choices (licence accepted, driver choices), then empty keys of ours
++    # The setup's remembered choices (an older setup's accepted app licence, the driver choices), then empty keys of ours
+     foreach ($key in @('HKCU:\Software\Pyrovision\Setup', 'HKCU:\Software\Pyrovision\Engine\Installer\DriverSelections')) {
+         Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction SilentlyContinue
+     }
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index d35e7e2..d70c60b 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -1920,16 +1920,23 @@ def no_playnite():
+ def source_offer():
+     """Owner decision 2026-11-08: "Get source" is the GPL Corresponding Source of that exact engine
+     version, one constant built from the release's tag, the testers' release page until the public
+-    repo at full release."""
++    repo at full release. Since the app is GPL-3.0-only too (owner, 2026-12-11), its card's "Get
++    source" is the same link, built from the same tag (one source link, no second address)."""
+     cs = read("packaging", "windows", "bootstrapper", "VibeshineInstaller.cs")
+     build = read("packaging", "windows", "bootstrapper", "build_bootstrapper.ps1")
+-    urls = [lit for lit in cs_string_literals(cs) if "github.com/Pyrovisionstreamer/pyrovision" in lit and "tester-reports" not in lit]
++    # Every Pyrovision address in the setup, on any host, but the support form's (by its exact string)
++    support = "https://github.com/Pyrovisionstreamer/pyrovision-tester-reports/issues/new"
++    urls = [lit for lit in cs_string_literals(cs) if "://" in lit and "pyrovision" in lit.lower() and lit != support]
+     check(urls == ["https://github.com/Pyrovisionstreamer/pyrovision-testers/releases/tag/@PYROVISION_RELEASE_TAG@"],
+           f"one source URL, the testers' release of this build's tag: {urls}")
+     check(re.search(r'private const string SourceOfferUrl = "[^"]+";', cs) is not None and cs.count("@PYROVISION_RELEASE_TAG@") == 1,
+           "the URL is one constant, the token written once")
+     check("switches to the public pyrovision repo" in cs, "the constant says it switches to the public repo at full release")
+     check('OpenExternalUrl(SourceOfferLink())' in cs and 'MakeButton("Get source"' in cs, "Get source opens the constant's link")
++    get_source = 'MakeButton("Get source", ButtonKind.Link, (sender, e) => OpenExternalUrl(SourceOfferLink()));'
++    check(cs.count('MakeButton("Get source"') == 2 and cs.count(get_source) == 2
++          and cs.count(".ToolTip = SourceOfferLink();") == 2,
++          "both Get source buttons (the app's and the service's) open and show the constant's link")
+     check("$source.Replace('@PYROVISION_RELEASE_TAG@', $ReleaseTag)" in build and "[string]$ReleaseTag = $env:PYROVISION_RELEASE_TAG" in build
+           and "^[A-Za-z0-9][A-Za-z0-9._-]*$" in build, "the release step fills the tag in (checked) at build time")
+ 
+@@ -2373,6 +2380,74 @@ def progress_follows_the_msi_script():
+     check('<Custom Action="SetPvFirewall" After="StartServices">' in patch, "the firewall runs after the service starts")
+ 
+ 
++@section
++def licence_page_and_driver_licences():
++    """Pyrovision (owner, 2026-12-11): the app is GPL-3.0-only like the streaming service. The
++    setup's licence page shows both licences with no tick, Install is on from the start, and an
++    update never comes back to the page (the GPL needs no acceptance, section 9). The texts of
++    the drivers from other projects are installed under licenses\\drivers, unchanged."""
++    import hashlib
++    import json
++    setup = read("packaging", "windows", "bootstrapper", "VibeshineInstaller.cs")
++    for gone in ("Closed source", "resell", "I accept the Pyrovision licence", "_acceptLicenceCheckBox",
++                 "LicenceNeedsAcceptance", "RememberLicenceAccepted", "AppLicenceFingerprint",
++                 "\"Two licences\"", "_licenceFromUpgrade"):
++        check(gone not in setup, f"the setup has no {gone} (the app's licence takes no tick)")
++    check('key.SetValue("AcceptedAppLicence"' not in setup and "SetValue(AcceptedLicenceValue" not in setup,
++          "the setup never writes an accepted-licence hash")
++    page = setup.split("private void ShowLicencePage() {")[1].split("\n    }\n")[0] if "private void ShowLicencePage() {" in setup else ""
++    check('MakeTitleBlock("Free software",' in page
++          and page.count('MakeTag("Open source · GPL 3.0", true)') == 2
++          and page.count('OpenExternalUrl(SourceOfferLink())') == 2,
++          "the licence page: \"Free software\", two GPL cards, each with Get source to the tag's release")
++    check('EndPage("Free software", string.Empty, install);' in page, "the licence page's focus is on Install")
++    check("_installPrimaryButton.IsEnabled = !_isBusy;" in setup, "Install is on unless the setup is busy")
++    upgrade = setup.split("private void ShowUpgradePage() {")[1].split("\n    }\n")[0] if "private void ShowUpgradePage() {" in setup else ""
++    check(upgrade and "ShowLicencePage" not in upgrade and "async (sender, e) => await StartInstallAsync());" in upgrade,
++          "an update, reinstall or downgrade goes straight to the install, never to the licence page")
++    layout = read("packaging", "windows", "bootstrapper", "test_layout.ps1")
++    check("_acceptLicenceCheckBox" not in layout and '"ShowLicencePage", false' not in layout,
++          "test_layout.ps1 follows the page (no tick, no fromUpgrade argument)")
++    # The driver licence texts: installed with the app, and the upstream texts unchanged
++    cmake = read("cmake", "packaging", "windows.cmake")
++    block = re.search(r'install\(FILES "\$\{CMAKE_SOURCE_DIR\}/packaging/windows/driver_licenses/README\.txt".*?\)', cmake, re.S)
++    check(block is not None and all(f"driver_licenses/{n}" in block.group(0) for n in
++                                    ("libvirtualdisplay-LICENSE.txt", "nefcon-LICENSE.txt", "SudoVDA-licence-statement.txt",
++                                     "Windows-driver-samples-LICENSE.txt"))
++          and 'DESTINATION "licenses/drivers" COMPONENT application' in block.group(0),
++          "the driver licence texts go to licenses\\drivers with the app")
++    texts = ROOT / "packaging" / "windows" / "driver_licenses"
++    # cmake installs these bytes as they are: CRLF from a checkout with core.autocrlf would differ
++    # from the texts committed (the hashes below)
++    crlf = sorted(p.name for p in texts.iterdir() if p.is_file() and b"\r" in p.read_bytes())
++    check(not crlf, f"the driver licence texts keep their LF line ends (installed byte for byte): CR in {crlf}")
++    pin = json.loads(read("third-party", "libvirtualdisplay-release", "windows-x64.json"))
++    lvd = (texts / "libvirtualdisplay-LICENSE.txt").read_bytes()
++    # The release archive's LICENSE has CRLF line ends; the copy here has LF
++    check(b"\r" not in lvd and hashlib.sha256(lvd.replace(b"\n", b"\r\n")).hexdigest() == pin["files"]["LICENSE"],
++          "libvirtualdisplay-LICENSE.txt is the pinned release archive's LICENSE (bump it with the pin)")
++    check(pin["tag"] == "v1.6.4" and "libvirtualdisplay v1.6.4" in (texts / "README.txt").read_text(encoding="utf-8"),
++          "README.txt names the pinned libvirtualdisplay release")
++    nef = (texts / "nefcon-LICENSE.txt").read_bytes()
++    check(hashlib.sha256(nef).hexdigest() == "19be8cb05e2604e7dad1c8970b2605288275abbe8519746bbc6421ed55a9df73"
++          and b"Copyright (c) 2022-2025 Nefarius Software Solutions e.U." in nef,
++          "nefcon-LICENSE.txt is nefcon's LICENSE at v1.14.0 (nefconc.exe 1.14.0.0)")
++    sudo = (texts / "SudoVDA-licence-statement.txt").read_text(encoding="utf-8")
++    check("\nMIT and CC0 or Public Domain (for changes I made, please consult Microsoft for their license), "
++          "choose the least restrictive option.\n" in sudo
++          and "a4b09fa2aa731a964d0cb5d139cb1e6240e4da12" in sudo and "https://github.com/SudoMaker/SudoVDA" in sudo,
++          "SudoVDA's README statement is quoted word for word, with the repository and commit")
++    mspl = (texts / "Windows-driver-samples-LICENSE.txt").read_bytes()
++    check(hashlib.sha256(mspl).hexdigest() == "07639618c7b94ab9953cc61715f6325877e1854dca611ed9b1bd54497cf5e93a"
++          and mspl.startswith(b"The Microsoft Public License (MS-PL)\n"),
++          "Windows-driver-samples-LICENSE.txt is the MS-PL LICENSE of Windows-driver-samples at d43983a9, unchanged")
++    check("\n\nCopyright (c) Microsoft Corporation\n\n" in sudo and "Windows-driver-samples-LICENSE.txt" in sudo,
++          "the SudoVDA file carries its Driver.cpp's Microsoft copyright notice and names the MS-PL text")
++    readme = (texts / "README.txt").read_text(encoding="utf-8")
++    check("\nWindows-driver-samples-LICENSE.txt\n" in readme and "d43983a97c79e5e7eafb4948fd2678f5e709838b" in readme,
++          "README.txt names the MS-PL text with the commit it was taken at")
++
++
+ @section
+ def public_properties_on_system_command_lines():
+     """Track W5: every public property in a PowerShell or cmd command line sits inside double
+-- 
+2.56.1
+

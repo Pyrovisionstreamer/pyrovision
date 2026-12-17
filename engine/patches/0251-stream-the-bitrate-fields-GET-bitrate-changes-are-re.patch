@@ -1,0 +1,299 @@
+From 847df247bd65de7db65be9b42844268cee2d83ed Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 01:01:25 +0000
+Subject: [PATCH] stream: the bitrate fields GET /bitrate changes are read
+ atomically
+
+set_bitrate_for_sessions (GET /bitrate) writes a session's
+config.monitor.bitrate and client_requested_bitrate under the sessions'
+lock only, while the video send thread (0042's link-pacing warning,
+0147's FEC room, PyroWave's pacing line), the sessions API and the
+session's history record read them without it: a data race (undefined
+behaviour; on x86-64 and arm64 an aligned int does not tear, so in
+practice a stale read at worst).
+
+load_bitrate_field / store_bitrate_field read and write them through
+std::atomic_ref<int> (relaxed): the setter's two writes and every read
+outside the sessions' lock. The video thread copies config.monitor for
+the encoder under the sessions' lock (the session is in the list, so a
+GET /bitrate can already reach it). Readers under that lock (pacing
+admission) are unchanged. The values read are the same fields as before; the
+link-rate controller's pyro_bitrate_kbps is untouched.
+
+Tests: test_pyrovision_stream_timings_wiring checks that the send thread,
+get_all_session_info and the history record read the two fields only
+through load_bitrate_field; the wiring tests that pin release-36 function
+text put 0251's chunks back first (REPLACED_0251 in
+pyrovision_n6_lines.py, the 0175/0176 way); adaptive_fec and wifi_pacing
+wiring follow the new names.
+---
+ src/stream.cpp                                | 49 +++++++++++++------
+ tests/unit/pyrovision_n6_lines.py             | 23 +++++++++
+ .../test_pyrovision_adaptive_fec_wiring.py    |  3 +-
+ ...est_pyrovision_link_rate_session_wiring.py |  5 ++
+ ...est_pyrovision_link_rate_signals_wiring.py |  5 ++
+ .../test_pyrovision_stream_timings_wiring.py  | 20 +++++++-
+ .../test_pyrovision_wifi_pacing_wiring.py     |  3 +-
+ 7 files changed, 90 insertions(+), 18 deletions(-)
+
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 0a82f60..b4d6147 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -1026,6 +1026,17 @@ namespace stream {
+     return !starting || reserve(*starting, 0);
+   }
+ 
++  /// Pyrovision (0251): a session's config.monitor.bitrate or client_requested_bitrate.
++  /// set_bitrate_for_sessions (GET /bitrate) changes them under the sessions' lock only, while
++  /// the video send thread, the sessions API and the session's start read them without it.
++  static int load_bitrate_field(int &field) {
++    return std::atomic_ref<int>(field).load(std::memory_order_relaxed);
++  }
++
++  static void store_bitrate_field(int &field, const int kbps) {
++    std::atomic_ref<int>(field).store(kbps, std::memory_order_relaxed);
++  }
++
+   int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps) {
+     if (bitrate_kbps <= 0) {
+       return 0;
+@@ -1054,9 +1065,9 @@ namespace stream {
+       }
+       // Keep the session metadata (runtime sessions API, history, stats) in sync with the
+       // value the encoder thread will adopt from the event below.
+-      session->config.monitor.bitrate = bitrate_kbps;
++      store_bitrate_field(session->config.monitor.bitrate, bitrate_kbps);
+       session->pyro_bitrate_kbps.store(bitrate_kbps, std::memory_order_relaxed);
+-      session->config.monitor.client_requested_bitrate = bitrate_kbps;
++      store_bitrate_field(session->config.monitor.client_requested_bitrate, bitrate_kbps);
+       session->video.bitrate_events->raise(bitrate_kbps);
+       ++updated;
+     }
+@@ -1382,13 +1393,12 @@ namespace stream {
+       info.width = session->config.monitor.width;
+       info.height = session->config.monitor.height;
+       info.fps = session->stream_fps;
+-      info.encoder_bitrate_kbps = session->config.monitor.bitrate;
++      info.encoder_bitrate_kbps = load_bitrate_field(session->config.monitor.bitrate);
+       // Pyrovision (N6, 0176): the bitrate in effect (N6's, a /bitrate's, or the ask): every session's,
+       // reporting only
+       info.applied_bitrate_kbps = session->pyro_bitrate_kbps.load(std::memory_order_relaxed);
+-      info.requested_bitrate_kbps = session->config.monitor.client_requested_bitrate
+-                                      ? session->config.monitor.client_requested_bitrate
+-                                      : session->config.monitor.bitrate;
++      const auto requested_kbps = load_bitrate_field(session->config.monitor.client_requested_bitrate);
++      info.requested_bitrate_kbps = requested_kbps ? requested_kbps : info.encoder_bitrate_kbps;
+       info.video_format = session->config.monitor.videoFormat;
+       info.dynamic_range = session->config.monitor.dynamicRange;
+       info.hdr = session->config.monitor.dynamicRange != 0 &&
+@@ -3702,7 +3712,8 @@ namespace stream {
+         const auto room_link_bps = pyrovision_wifi_pacing::fec_room_link_bps(session->config.monitor.pyrovision_peer_link_bps,
+                                                                               session->config.monitor.pyrovision_announced_link_bps,
+                                                                               session->config.monitor.pyrovision_wifi_pacing);
+-        if ((room_link_bps || config::stream.pacing_max_bitrate_kbps > 0) && session->config.monitor.bitrate > 0) {
++        const auto encoder_kbps = load_bitrate_field(session->config.monitor.bitrate);
++        if ((room_link_bps || config::stream.pacing_max_bitrate_kbps > 0) && encoder_kbps > 0) {
+           // The pace (UDP payload kbps) carries whole datagrams: each holds payload_bytes of the
+           // frame, the rest is the video header (and the encryption prefix)
+           const auto datagram = std::size_t(session->config.packetsize) + MAX_RTP_HEADER_SIZE +
+@@ -3712,7 +3723,7 @@ namespace stream {
+             config::stream.pacing_max_bitrate_kbps,
+             room_link_bps ? pyrovision_link_pacing::ceiling_kbps(room_link_bps, datagram, session->video.peer.address().is_v6()) : 0);
+           fec_room = int(std::clamp<std::int64_t>(std::int64_t(pace_kbps) * std::int64_t(payload_bytes) * 100 /
+-                                                    (std::int64_t(datagram) * session->config.monitor.bitrate) -
++                                                    (std::int64_t(datagram) * encoder_kbps) -
+                                                     100,
+                                                   0, pyrovision_adaptive_fec::protocol_max_percent));
+         }
+@@ -3938,7 +3949,8 @@ namespace stream {
+             wire_timeline_state.cached_link_bps, session->config.monitor.pyrowave_peer_link_bps);
+           const auto link_interface_id = wire_timeline_state.cached_interface_id;
+           const auto &monitor = session->config.monitor;
+-          const auto stream_kbps = monitor.client_requested_bitrate > 0 ? monitor.client_requested_bitrate : monitor.bitrate;
++          const auto requested_kbps = load_bitrate_field(session->config.monitor.client_requested_bitrate);
++          const auto stream_kbps = requested_kbps > 0 ? requested_kbps : load_bitrate_field(session->config.monitor.bitrate);
+           // Ethernet header/FCS/preamble/interpacket gap, IP header, UDP header,
+           // plus the optional encrypted-video prefix all occupy link time.
+           const auto ip_header_bytes = session->video.peer.address().is_v6() ? 40u : 20u;
+@@ -4015,7 +4027,7 @@ namespace stream {
+                                   std::string {});
+           }
+           // A runtime bitrate (GET /bitrate) above the pace makes frames queue: say so once per value
+-          const auto encoder_kbps = session->config.monitor.bitrate;
++          const auto encoder_kbps = load_bitrate_field(session->config.monitor.bitrate);
+           const auto needed_kbps = pyrovision_link_pacing::video_payload_kbps(encoder_kbps, fecPercentage);
+           if (needed_kbps > std::uint64_t(pacing_ceiling) && wire_timeline_state.warned_link_bitrate != encoder_kbps) {
+             wire_timeline_state.warned_link_bitrate = encoder_kbps;
+@@ -4986,8 +4998,16 @@ namespace stream {
+       sender.join();
+     });
+ 
++    // Pyrovision (0251): the encoder's copy of the session's config, taken under the sessions' lock:
++    // GET /bitrate (set_bitrate_for_sessions) can change its bitrate fields from the moment the
++    // session is in the list
++    const auto capture_config = [&]() {
++      auto lg = ref->control_server._sessions.lock();
++      return session->config.monitor;
++    }();
++
+     BOOST_LOG(debug) << "Start capturing Video"sv;
+-    video::capture(session->mail, session->config.monitor, session);
++    video::capture(session->mail, capture_config, session);
+   }
+ 
+   void audioThread(session_t *session) {
+@@ -5776,10 +5796,9 @@ namespace stream {
+         meta.width = session.config.monitor.width;
+         meta.height = session.config.monitor.height;
+         meta.target_fps = session.stream_fps;
+-        meta.encoder_bitrate_kbps = session.config.monitor.bitrate;
+-        meta.requested_bitrate_kbps = session.config.monitor.client_requested_bitrate
+-                                        ? session.config.monitor.client_requested_bitrate
+-                                        : session.config.monitor.bitrate;
++        meta.encoder_bitrate_kbps = load_bitrate_field(session.config.monitor.bitrate);
++        const auto requested_kbps = load_bitrate_field(session.config.monitor.client_requested_bitrate);
++        meta.requested_bitrate_kbps = requested_kbps ? requested_kbps : meta.encoder_bitrate_kbps;
+         meta.codec = std::string(video_format_name(session.config.monitor.videoFormat));
+         meta.hdr = session.config.monitor.dynamicRange != 0 &&
+                    !session.config.monitor.prefer_sdr_10bit &&
+diff --git a/tests/unit/pyrovision_n6_lines.py b/tests/unit/pyrovision_n6_lines.py
+index 8372178..c80d462 100644
+--- a/tests/unit/pyrovision_n6_lines.py
++++ b/tests/unit/pyrovision_n6_lines.py
+@@ -739,3 +739,26 @@ LINES_0190 = {
+     ],
+ }
+ LINES_0190_UNCOMMENTED = ["      } else if (va_nudger.on()) {"]
++# 0251 (not N6): its changed chunks in stream.cpp, (new text, release 82 text) each: the cross-thread
++# reads of monitor.bitrate and client_requested_bitrate made atomic. The pinning tests put the
++# release 82 text back before their pins.
++REPLACED_0251 = [
++    ("\n  /// Pyrovision (0251): a session's config.monitor.bitrate or client_requested_bitrate.\n  /// set_bitrate_for_sessions (GET /bitrate) changes them under the sessions' lock only, while\n  /// the video send thread, the sessions API and the session's start read them without it.\n  static int load_bitrate_field(int &field) {\n    return std::atomic_ref<int>(field).load(std::memory_order_relaxed);\n  }\n\n  static void store_bitrate_field(int &field, const int kbps) {\n    std::atomic_ref<int>(field).store(kbps, std::memory_order_relaxed);\n  }\n\n  int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps) {\n",
++     '\n  int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps) {\n'),
++    ('      // value the encoder thread will adopt from the event below.\n      store_bitrate_field(session->config.monitor.bitrate, bitrate_kbps);\n      session->pyro_bitrate_kbps.store(bitrate_kbps, std::memory_order_relaxed);\n      store_bitrate_field(session->config.monitor.client_requested_bitrate, bitrate_kbps);\n      session->video.bitrate_events->raise(bitrate_kbps);\n',
++     '      // value the encoder thread will adopt from the event below.\n      session->config.monitor.bitrate = bitrate_kbps;\n      session->pyro_bitrate_kbps.store(bitrate_kbps, std::memory_order_relaxed);\n      session->config.monitor.client_requested_bitrate = bitrate_kbps;\n      session->video.bitrate_events->raise(bitrate_kbps);\n'),
++    ("      info.fps = session->stream_fps;\n      info.encoder_bitrate_kbps = load_bitrate_field(session->config.monitor.bitrate);\n      // Pyrovision (N6, 0176): the bitrate in effect (N6's, a /bitrate's, or the ask): every session's,\n",
++     "      info.fps = session->stream_fps;\n      info.encoder_bitrate_kbps = session->config.monitor.bitrate;\n      // Pyrovision (N6, 0176): the bitrate in effect (N6's, a /bitrate's, or the ask): every session's,\n"),
++    ('      info.applied_bitrate_kbps = session->pyro_bitrate_kbps.load(std::memory_order_relaxed);\n      const auto requested_kbps = load_bitrate_field(session->config.monitor.client_requested_bitrate);\n      info.requested_bitrate_kbps = requested_kbps ? requested_kbps : info.encoder_bitrate_kbps;\n      info.video_format = session->config.monitor.videoFormat;\n',
++     '      info.applied_bitrate_kbps = session->pyro_bitrate_kbps.load(std::memory_order_relaxed);\n      info.requested_bitrate_kbps = session->config.monitor.client_requested_bitrate\n                                      ? session->config.monitor.client_requested_bitrate\n                                      : session->config.monitor.bitrate;\n      info.video_format = session->config.monitor.videoFormat;\n'),
++    ('                                                                              session->config.monitor.pyrovision_wifi_pacing);\n        const auto encoder_kbps = load_bitrate_field(session->config.monitor.bitrate);\n        if ((room_link_bps || config::stream.pacing_max_bitrate_kbps > 0) && encoder_kbps > 0) {\n          // The pace (UDP payload kbps) carries whole datagrams: each holds payload_bytes of the\n',
++     '                                                                              session->config.monitor.pyrovision_wifi_pacing);\n        if ((room_link_bps || config::stream.pacing_max_bitrate_kbps > 0) && session->config.monitor.bitrate > 0) {\n          // The pace (UDP payload kbps) carries whole datagrams: each holds payload_bytes of the\n'),
++    ('          fec_room = int(std::clamp<std::int64_t>(std::int64_t(pace_kbps) * std::int64_t(payload_bytes) * 100 /\n                                                    (std::int64_t(datagram) * encoder_kbps) -\n                                                    100,\n',
++     '          fec_room = int(std::clamp<std::int64_t>(std::int64_t(pace_kbps) * std::int64_t(payload_bytes) * 100 /\n                                                    (std::int64_t(datagram) * session->config.monitor.bitrate) -\n                                                    100,\n'),
++    ('          const auto &monitor = session->config.monitor;\n          const auto requested_kbps = load_bitrate_field(session->config.monitor.client_requested_bitrate);\n          const auto stream_kbps = requested_kbps > 0 ? requested_kbps : load_bitrate_field(session->config.monitor.bitrate);\n          // Ethernet header/FCS/preamble/interpacket gap, IP header, UDP header,\n',
++     '          const auto &monitor = session->config.monitor;\n          const auto stream_kbps = monitor.client_requested_bitrate > 0 ? monitor.client_requested_bitrate : monitor.bitrate;\n          // Ethernet header/FCS/preamble/interpacket gap, IP header, UDP header,\n'),
++    ('          // A runtime bitrate (GET /bitrate) above the pace makes frames queue: say so once per value\n          const auto encoder_kbps = load_bitrate_field(session->config.monitor.bitrate);\n          const auto needed_kbps = pyrovision_link_pacing::video_payload_kbps(encoder_kbps, fecPercentage);\n',
++     '          // A runtime bitrate (GET /bitrate) above the pace makes frames queue: say so once per value\n          const auto encoder_kbps = session->config.monitor.bitrate;\n          const auto needed_kbps = pyrovision_link_pacing::video_payload_kbps(encoder_kbps, fecPercentage);\n'),
++    ('        meta.target_fps = session.stream_fps;\n        meta.encoder_bitrate_kbps = load_bitrate_field(session.config.monitor.bitrate);\n        const auto requested_kbps = load_bitrate_field(session.config.monitor.client_requested_bitrate);\n        meta.requested_bitrate_kbps = requested_kbps ? requested_kbps : meta.encoder_bitrate_kbps;\n        meta.codec = std::string(video_format_name(session.config.monitor.videoFormat));\n',
++     '        meta.target_fps = session.stream_fps;\n        meta.encoder_bitrate_kbps = session.config.monitor.bitrate;\n        meta.requested_bitrate_kbps = session.config.monitor.client_requested_bitrate\n                                        ? session.config.monitor.client_requested_bitrate\n                                        : session.config.monitor.bitrate;\n        meta.codec = std::string(video_format_name(session.config.monitor.videoFormat));\n'),
++]
+diff --git a/tests/unit/test_pyrovision_adaptive_fec_wiring.py b/tests/unit/test_pyrovision_adaptive_fec_wiring.py
+index 1e27885..e9f0bd1 100644
+--- a/tests/unit/test_pyrovision_adaptive_fec_wiring.py
++++ b/tests/unit/test_pyrovision_adaptive_fec_wiring.py
+@@ -68,7 +68,8 @@ pick = body(sender, "auto fecPercentage = pyrowave_session ? 0 : config::stream.
+ # on a paced Wi-Fi session, never its keyframe link)
+ check("session->fec_adaptive.set_room(fec_room);" in pick and "pyrovision_link_pacing::ceiling_kbps(room_link_bps, datagram" in pick
+       and "config::stream.pacing_max_bitrate_kbps > 0" in pick
+-      and re.search(r"std::int64_t\(pace_kbps\) \* std::int64_t\(payload_bytes\) \* 100 /\s*\(std::int64_t\(datagram\) \* session->config\.monitor\.bitrate\)", pick),
++      and re.search(r"std::int64_t\(pace_kbps\) \* std::int64_t\(payload_bytes\) \* 100 /\s*\(std::int64_t\(datagram\) \* encoder_kbps\)", pick)
++      and "const auto encoder_kbps = load_bitrate_field(session->config.monitor.bitrate);" in pick,
+       "stream.cpp: on an announced link or under pacing_max_bitrate_kbps the percentage never takes the video, headers included, past the pace")
+ check("if (!pyrowave_session) {" in pick and "session->fec_adaptive.tick(std::chrono::steady_clock::now());" in pick
+       and "fecPercentage = session->fec_adaptive.percent();" in pick and "std::lock_guard lg {session->fec_status_mutex};" in pick,
+diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+index 5c3db41..7857007 100644
+--- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+@@ -71,6 +71,7 @@ STREAM_0176_REPLACED = N6_LINES["STREAM_0176_REPLACED"]  # 0176's changed chunks
+ VIDEO_0176 = N6_LINES["VIDEO_0176"]  # 0176's lines in the encoders' loops (the change report)
+ RTSP_0176_REPLACED = N6_LINES["RTSP_0176_REPLACED"]  # 0176's one changed line in the ANNOUNCE's N6 block (its log line)
+ RELEASE_38_0153 = N6_LINES["RELEASE_38_0153"]
++REPLACED_0251 = N6_LINES["REPLACED_0251"]  # 0251 (not N6): its changed chunks, put back before the pins
+ # 0190 (not N6): its inserted lines in the pinned functions it edits, taken out before N6's rules
+ LINES_0190 = N6_LINES["LINES_0190"]
+ LINES_0190_UNCOMMENTED = N6_LINES["LINES_0190_UNCOMMENTED"]
+@@ -233,6 +234,10 @@ pinned(without(announce, [KEY_READ, n6_record], "rtsp.cpp cmd_announce"),
+ # --- The session ---
+ 
+ stream = read("src/stream.cpp")
++# 0251 (not N6): its atomic reads of the bitrate fields, each chunk there once, put back to release 82's text
++for _new, _old in REPLACED_0251:
++    check(stream.count(_new) == 1, f"stream.cpp: 0251's chunk is there once ({stream.count(_new)}): {_new.strip().splitlines()[0][:80]}")
++    stream = stream.replace(_new, _old, 1)
+ ALLOC = """      // Pyrovision (N6, pyrovision_link_rate_session.h): what the ANNOUNCE decided, and where the
+       // encoder publishes its rate control as it opens; nothing for a Pyrovision client or PyroWave
+       session->link_rate.announce = config.pyrovision_link_rate;
+diff --git a/tests/unit/test_pyrovision_link_rate_signals_wiring.py b/tests/unit/test_pyrovision_link_rate_signals_wiring.py
+index 321f01e..b6e34c4 100644
+--- a/tests/unit/test_pyrovision_link_rate_signals_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_signals_wiring.py
+@@ -70,6 +70,7 @@ STREAM_0174 = N6_LINES["STREAM_0174"]
+ HEADERS_0174 = N6_LINES["HEADERS_0174"]
+ HEADERS_0174_REPLACED = N6_LINES["HEADERS_0174_REPLACED"]
+ RELEASE_38_0153 = N6_LINES["RELEASE_38_0153"]
++REPLACED_0251 = N6_LINES["REPLACED_0251"]  # 0251 (not N6): its changed chunks, put back before the pins
+ STREAM_0175 = N6_LINES["STREAM_0175"]
+ STREAM_0175_REPLACED = N6_LINES["STREAM_0175_REPLACED"]
+ VIDEO_0175 = N6_LINES["VIDEO_0175"]
+@@ -168,6 +169,10 @@ check({k: len(v) for k, v in STREAM_0176.items()} == {"videoSendThread": 2, "con
+       "pyrovision_n6_lines.py: 0176's chunks per function")
+ 
+ stream = read("src/stream.cpp")
++# 0251 (not N6): its atomic reads of the bitrate fields, each chunk there once, put back to release 82's text
++for _new, _old in REPLACED_0251:
++    check(stream.count(_new) == 1, f"stream.cpp: 0251's chunk is there once ({stream.count(_new)}): {_new.strip().splitlines()[0][:80]}")
++    stream = stream.replace(_new, _old, 1)
+ signals = read("src/pyrovision_link_rate_signals.h")
+ GATE = "if (!session.link_rate_wired) {\n      return;\n    }"
+ 
+diff --git a/tests/unit/test_pyrovision_stream_timings_wiring.py b/tests/unit/test_pyrovision_stream_timings_wiring.py
+index 0942ba7..4e65e51 100644
+--- a/tests/unit/test_pyrovision_stream_timings_wiring.py
++++ b/tests/unit/test_pyrovision_stream_timings_wiring.py
+@@ -55,8 +55,26 @@ check("stream.pyrowave = session.config.monitor.videoFormat == pyrowave::protoco
+ check("session.pyro_bitrate_kbps.load(std::memory_order_relaxed)" in identity and "config.monitor.bitrate" not in identity,
+       "stream.cpp: the line reads the target bitrate from the session's atomic")
+ setter = body(stream, "int set_bitrate_for_sessions(", "return updated;")
+-check("session->config.monitor.bitrate = bitrate_kbps;\n      session->pyro_bitrate_kbps.store(bitrate_kbps, std::memory_order_relaxed);" in setter,
++check("store_bitrate_field(session->config.monitor.bitrate, bitrate_kbps);\n      session->pyro_bitrate_kbps.store(bitrate_kbps, std::memory_order_relaxed);" in setter and
++      "store_bitrate_field(session->config.monitor.client_requested_bitrate, bitrate_kbps);" in setter,
+       "stream.cpp: a runtime bitrate updates the atomic with the config")
++# 0251: the config fields the setter changes are read atomically by the threads that do not hold
++# the sessions' lock (the send thread, the sessions API, the session's history record)
++for start, end in (("void videoSendThread(", "void audioBroadcastThread("),
++                   ("std::vector<session_info_t> get_all_session_info(", "return result;"),
++                   ("session_history::session_metadata_t meta;", "session_history::begin_session(meta);")):
++  part = body(stream, start, end)
++  for field in ("bitrate", "client_requested_bitrate"):
++    for owner in ("session->config", "session.config"):
++      part = part.replace("load_bitrate_field(" + owner + ".monitor." + field + ")", "")
++  check(part != "" and "monitor.bitrate" not in part.replace("monitor.bitrate_", "") and "monitor.client_requested_bitrate" not in part,
++        "stream.cpp: " + start + " reads monitor.bitrate and client_requested_bitrate through load_bitrate_field (0251)")
++# 0251: the video thread hands the encoder a copy of the config taken under the setter's lock
++video_thread = body(stream, "void videoThread(session_t *session) {", "void audioThread(session_t *session) {")
++check("const auto capture_config = [&]() {\n      auto lg = ref->control_server._sessions.lock();\n      return session->config.monitor;\n    }();" in video_thread and
++      "video::capture(session->mail, capture_config, session);" in video_thread and
++      "video::capture(session->mail, session->config.monitor" not in video_thread,
++      "stream.cpp: videoThread copies config.monitor for the encoder under the sessions' lock (0251)")
+ check("session->pyro_bitrate_kbps.store(session->config.monitor.bitrate, std::memory_order_relaxed);" in body(stream, "std::shared_ptr<session_t> alloc(", "return session;"),
+       "stream.cpp: a new session's atomic starts at its bitrate")
+ 
+diff --git a/tests/unit/test_pyrovision_wifi_pacing_wiring.py b/tests/unit/test_pyrovision_wifi_pacing_wiring.py
+index dfc9d88..3debb07 100644
+--- a/tests/unit/test_pyrovision_wifi_pacing_wiring.py
++++ b/tests/unit/test_pyrovision_wifi_pacing_wiring.py
+@@ -148,7 +148,8 @@ room = body(sender, "int fec_room = pyrovision_adaptive_fec::protocol_max_percen
+ check(re.search(r"const auto room_link_bps = pyrovision_wifi_pacing::fec_room_link_bps\(session->config\.monitor\.pyrovision_peer_link_bps,\s*"
+                 r"session->config\.monitor\.pyrovision_announced_link_bps,\s*session->config\.monitor\.pyrovision_wifi_pacing\);", room),
+       "stream.cpp: 0147's room takes fec_room_link_bps (the announced link, no Wi-Fi keyframe link)")
+-check("if ((room_link_bps || config::stream.pacing_max_bitrate_kbps > 0) && session->config.monitor.bitrate > 0) {" in room and
++check("const auto encoder_kbps = load_bitrate_field(session->config.monitor.bitrate);\n"
++      "        if ((room_link_bps || config::stream.pacing_max_bitrate_kbps > 0) && encoder_kbps > 0) {" in room and
+       "room_link_bps ? pyrovision_link_pacing::ceiling_kbps(room_link_bps, datagram," in room and
+       room.count("pyrovision_peer_link_bps") == 1,
+       "stream.cpp: 0147's room paces the link fec_room_link_bps returns, and reads the link field nowhere else")
+-- 
+2.56.0
+

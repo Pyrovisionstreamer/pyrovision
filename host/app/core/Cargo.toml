@@ -1,0 +1,91 @@
+[package]
+name = "pyrovision-host-core"
+description = "Pyrovision Host backend: platform layer, engine client, sources, Pyrovision link server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Staging signature strings (release_sig.rs, design release-json.md section 2.1): a staging build
+# accepts only staging signatures. Release builds never enable it.
+staging = []
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# All of the report redactor's names in one pass (diagnostics.rs); already in Cargo.lock
+aho-corasick = "1.1"
+# The release signature's armor (release_sig.rs); already comes with axum and reqwest
+base64 = "0.22"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+# The link's own HTTP/1.1 server loop (link.rs serve_with: a header-read deadline axum::serve
+# can't set); all three already come with axum
+hyper = { version = "1.12", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+tower-service = "0.3"
+# The report zip (report.rs); both already come with Tauri
+crc32fast = "1.5"
+flate2 = "1.1"
+mdns-sd = "0.21.6"
+minisign-verify = "0.2"
+rand = "0.9"
+# Ed25519 for the release signature check (release_sig.rs); already comes with rustls
+ring = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+# The report form URL (report.rs), query-encoded; already comes with reqwest
+url = "2.5"
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tokio-tungstenite = "0.29"
+tower = { version = "0.5", features = ["util"] }
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-gencat"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+# `pyrovision stay-awake` (platform/linux/stay_awake.rs): the GNOME and KDE inhibits live as long
+# as a bus connection. Already in Cargo.lock through tauri-plugin-single-instance, the same version
+# and features (the blocking API is in its defaults)
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5.19"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_Devices_Display",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Com",
+  "Win32_System_Console",
+  "Win32_System_Power",
+  "Win32_System_Threading",
+  "Win32_System_SystemInformation",
+  "Win32_Security",
+  "Win32_System_Registry",
+  "Win32_Storage_Xps",
+  "Win32_UI_Shell",
+  "Win32_UI_HiDpi",
+  "Win32_System_Performance",
+  # GetTickCount64 is in SystemInformation; QueryUnbiasedInterruptTime (release_client.rs)
+  "Win32_System_WindowsProgramming",
+  "Win32_System_Diagnostics_Debug",
+  # GetModuleHandleW for the hotkey's card window (platform/windows/stop_card.rs), and the DLL
+  # search order (platform/windows.rs harden_dll_search)
+  "Win32_System_LibraryLoader",
+  # The update installer (release_install/win.rs): the admin-only folder, the held file,
+  # WinVerifyTrust and the signer certificate's EKUs
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  # CRYPT_PROVIDER_DATA and the WTHelper functions are behind these two
+  "Win32_Security_Cryptography_Catalog",
+  "Win32_Security_Cryptography_Sip",
+  "Win32_Security_WinTrust",
+  "Win32_Storage_FileSystem",
+] }

@@ -1,0 +1,359 @@
+From 7fc09f412c36d013930c431e0fd88e5aeaa328c1 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 17:14:28 +0000
+Subject: [PATCH 2/3] main, api: the engine reports the test settings set in
+ its environment
+
+Pyrovision (owner decision D10, 2026-11-12: keep and warn). Ten settings
+for tests and A/B checks are read from the engine's environment, not from
+engine.conf: PYROVISION_PEER_LINK_MBPS (0002, 0040), PYROVISION_TIMING_TRACE
+(0019), PYROVISION_TEST_VRAM_FREE_MB
+and PYROVISION_TEST_OOM (0027), PYROVISION_TEST_CAPTURE_RING (0029),
+PYROVISION_TEST_CAPTURE_MODIFIERS (0039), PYROVISION_TEST_KEYFRAME_CAP
+(0043), PYROVISION_TEST_REFUSE_FRAME_EVERY (0141), PYROVISION_TEST_FEC_CAP
+(0146) and PYROVISION_TEST_WLR_CAPTURE (0150). They stay in shipped engines;
+until now only some of them logged when set, each in its own way, and
+nothing outside the log showed one.
+
+New src/pyrovision_test_settings.h lists them all and reads which are set
+(once; values printable ASCII, at most 64 characters). The engine logs a
+warning per active one at start, after the log level line, and
+GET /api/session carries `test_settings`, a list of {"name", "value"},
+empty in normal use, so the Host's Health can show it (the Host side is a
+separate change). The readers still read their own variable where they
+act.
+
+Tests: test_component_pyrovision_test_settings (none set, list order, every
+name, values cut and made printable); regression_pyrovision_test_settings
+(every PYROVISION_* name in src/ but the PYROVISION_DISPLAY_* ones the
+engine sets for its display commands is in the list, and every listed name
+is still read; the start log and the API field are there).
+
+---
+ src/confighttp_pyrovision.cpp                |  9 ++
+ src/main.cpp                                 |  7 ++
+ src/pyrovision_test_settings.h               | 87 ++++++++++++++++++++
+ tests/CMakeLists.txt                         |  5 ++
+ tests/unit/test_pyrovision_test_settings.cpp | 62 ++++++++++++++
+ tests/unit/test_pyrovision_test_settings.py  | 64 ++++++++++++++
+ 6 files changed, 234 insertions(+)
+ create mode 100644 src/pyrovision_test_settings.h
+ create mode 100644 tests/unit/test_pyrovision_test_settings.cpp
+ create mode 100644 tests/unit/test_pyrovision_test_settings.py
+
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index 289a435..1306d9a 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -46,6 +46,7 @@
+ #include "process.h"
+ #include "pyrovision_control_key.h"
+ #include "pyrovision_pairing.h"
++#include "pyrovision_test_settings.h"
+ #include "rtsp.h"
+ #include "stream.h"
+ #include "utility.h"
+@@ -257,6 +258,10 @@ namespace confighttp {
+ 
+   /**
+    * @brief Describe the running stream: app, captured display, encoder and connected clients.
++   * @details `test_settings` lists the test settings set in the engine's environment
++   *          (pyrovision_test_settings.h), each `{"name", "value"}` (the value printable ASCII, at
++   *          most 64 characters, then "..."): empty in normal use. Answered whether or not a
++   *          stream runs, for the Host's Health.
+    * @param response The HTTP response object.
+    * @param request The HTTP request object.
+    *
+@@ -273,6 +278,10 @@ namespace confighttp {
+     const bool app_running = proc::proc.current_app_id() > 0;
+     output_tree["app"] = app_running ? nlohmann::json {{"id", proc::proc.current_app_id()}, {"name", proc::proc.get_last_run_app_name()}} : nlohmann::json(nullptr);
+     output_tree["encoder"] = video::active_encoder_name();
++    output_tree["test_settings"] = nlohmann::json::array();
++    for (const auto &setting : pyrovision_test_settings::current()) {
++      output_tree["test_settings"].push_back({{"name", setting.name}, {"value", setting.value}});
++    }
+ 
+     const auto sessions = stream::get_all_session_info();
+     output_tree["display"] = sessions.empty() ? nlohmann::json(nullptr) : nlohmann::json(video::current_display_name());
+diff --git a/src/main.cpp b/src/main.cpp
+index 10527ef..f1c2776 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -30,6 +30,7 @@
+ #include "main.h"
+ #include "nvhttp.h"
+ #include "pairing_recovery.h"
++#include "pyrovision_test_settings.h"
+ #include "process.h"
+ #ifdef __linux__
+   #include "pyrovision_state_move.h"
+@@ -443,6 +444,12 @@ int main(int argc, char *argv[]) {
+     BOOST_LOG(info) << "Prerelease build detected; default min_log_level is debug unless overridden.";
+   }
+   BOOST_LOG(info) << "Effective min_log_level=" << config::sunshine.min_log_level;
++  // Pyrovision (pyrovision_test_settings.h, owner decision D10): a test setting in the environment
++  // changes how the engine streams, so each one set is a warning at start (and in GET /api/session)
++  for (const auto &setting : pyrovision_test_settings::current()) {
++    BOOST_LOG(warning) << "Test setting active: "sv << setting.name << '=' << setting.value
++                       << " (for tests only; unset it for normal use)"sv;
++  }
+ 
+   // Log publisher metadata
+   log_publisher_data();
+diff --git a/src/pyrovision_test_settings.h b/src/pyrovision_test_settings.h
+new file mode 100644
+index 0000000..3ae15d0
+--- /dev/null
++++ b/src/pyrovision_test_settings.h
+@@ -0,0 +1,87 @@
++/**
++ * @file src/pyrovision_test_settings.h
++ * @brief Pyrovision: the test settings a shipped engine reads from its environment, in one list.
++ *
++ * The engine keeps a few settings for tests and A/B checks that are read from its environment, not
++ * from engine.conf. They stay in shipped engines (owner decision D10, 2026-11-12: keep and warn),
++ * so the engine says when one is set: at start, one warning line per setting set, and in
++ * `GET /api/session` as `test_settings`, a list of `{"name", "value"}` (empty in normal use) that
++ * the Host's Health can show.
++ *
++ * Each reader still reads its own variable where it acts, and its own header says what it does;
++ * this list is what is reported. A new PYROVISION_* name the engine reads goes here too:
++ * regression_pyrovision_test_settings checks the sources against the list (all but the
++ * PYROVISION_DISPLAY_* names, which the engine sets for its display commands).
++ */
++#pragma once
++
++// standard includes
++#include <array>
++#include <cstddef>
++#include <cstdlib>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace pyrovision_test_settings {
++  /// Every test setting the engine reads from its environment, with the patch that added it
++  inline constexpr std::array<std::string_view, 10> names {{
++    "PYROVISION_PEER_LINK_MBPS",  // 0002, 0040: stands in for a client's announced link
++    "PYROVISION_TIMING_TRACE",  // 0019: writes a per-frame timing trace to this file
++    "PYROVISION_TEST_VRAM_FREE_MB",  // 0027: replaces NVML's free graphics memory figure
++    "PYROVISION_TEST_OOM",  // 0027: injects out-of-memory failures
++    "PYROVISION_TEST_CAPTURE_RING",  // 0029: the capture ring's size
++    "PYROVISION_TEST_CAPTURE_MODIFIERS",  // 0039: which DMA-BUF modifiers capture may use
++    "PYROVISION_TEST_KEYFRAME_CAP",  // 0043: off leaves keyframes uncapped
++    "PYROVISION_TEST_REFUSE_FRAME_EVERY",  // 0141: refuses every nth frame at the socket
++    "PYROVISION_TEST_FEC_CAP",  // 0146: off leaves every encoder's buffer alone
++    "PYROVISION_TEST_WLR_CAPTURE",  // 0150: forces a wlr capture mode
++  }};
++
++  /// The longest value reported; a longer one is cut there and ends in "..."
++  inline constexpr std::size_t max_value_length = 64;
++
++  struct setting_t {
++    std::string name;
++    std::string value;
++
++    bool operator==(const setting_t &) const = default;
++  };
++
++  /// A value as reported: printable ASCII only (anything else becomes '?'), at most
++  /// max_value_length characters
++  inline std::string reported_value(std::string_view value) {
++    std::string out;
++    for (const char c : value.substr(0, max_value_length)) {
++      out.push_back(c >= 0x20 && c < 0x7f ? c : '?');
++    }
++    if (value.size() > max_value_length) {
++      out += "...";
++    }
++    return out;
++  }
++
++  /**
++   * The settings that are set, to a value that isn't empty, in the order of names.
++   * @param lookup getenv's shape: a name in, the value or nullptr out
++   */
++  template<class Lookup>
++  std::vector<setting_t> active(Lookup &&lookup) {
++    std::vector<setting_t> settings;
++    for (const auto name : names) {
++      const char *value = lookup(std::string(name).c_str());
++      if (value != nullptr && *value != '\0') {
++        settings.push_back({std::string(name), reported_value(value)});
++      }
++    }
++    return settings;
++  }
++
++  /// The engine's own, read once (its environment doesn't change after start)
++  inline const std::vector<setting_t> &current() {
++    static const auto settings = active([](const char *name) {
++      return std::getenv(name);
++    });
++    return settings;
++  }
++}  // namespace pyrovision_test_settings
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 25f5350..ae116dc 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -488,6 +488,8 @@ sunshine_register_component(NAME test_component_rtsp_pending_policy TEST_SOURCE
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/rtsp_pending_policy.cpp")
+ sunshine_register_component(NAME test_component_stream_params_policy TEST_SOURCE unit/test_stream_params_policy.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_params_policy.cpp")
++# Pyrovision (D10): the test settings the engine reports
++sunshine_register_component(NAME test_component_pyrovision_test_settings TEST_SOURCE unit/test_pyrovision_test_settings.cpp)
+ sunshine_register_component(NAME test_component_pyrowave_udp_probe TEST_SOURCE unit/test_pyrowave_udp_probe.cpp
+     LINK_LIBRARIES Boost::asio Boost::system ${SUNSHINE_TEST_SOCKET_LIBRARIES})
+ sunshine_register_component(NAME test_component_pyrowave_policy TEST_SOURCE unit/test_pyrowave_policy.cpp
+@@ -1436,6 +1438,9 @@ if(Python3_Interpreter_FOUND)
+     endif()
+     add_test(NAME regression_client_facing_text
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_client_facing_text.py")
++    # Pyrovision (D10): every test setting the sources read is in the reported list
++    add_test(NAME regression_pyrovision_test_settings
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_test_settings.py")
+     # Pyrovision (0074): a device's fixed mode reaches the encoder, never for PyroWave
+     add_test(NAME regression_stream_size_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_stream_size_wiring.py")
+diff --git a/tests/unit/test_pyrovision_test_settings.cpp b/tests/unit/test_pyrovision_test_settings.cpp
+new file mode 100644
+index 0000000..938dc3c
+--- /dev/null
++++ b/tests/unit/test_pyrovision_test_settings.cpp
+@@ -0,0 +1,62 @@
++/**
++ * @file tests/unit/test_pyrovision_test_settings.cpp
++ * @brief Pyrovision: the test settings the engine reports (src/pyrovision_test_settings.h).
++ */
++#include "../tests_common.h"
++
++#include "src/pyrovision_test_settings.h"
++
++#include <map>
++#include <set>
++#include <string>
++#include <vector>
++
++using pyrovision_test_settings::active;
++using pyrovision_test_settings::setting_t;
++
++namespace {
++  auto lookup_in(const std::map<std::string, std::string> &environment) {
++    return [&environment](const char *name) -> const char * {
++      const auto it = environment.find(name);
++      return it == environment.end() ? nullptr : it->second.c_str();
++    };
++  }
++}  // namespace
++
++TEST(PyrovisionTestSettings, NoneSetInNormalUse) {
++  const std::map<std::string, std::string> environment {{"HOME", "/home/a"}, {"PYROVISION_OTHER", "1"}};
++  EXPECT_TRUE(active(lookup_in(environment)).empty());
++}
++
++TEST(PyrovisionTestSettings, EachSetOneIsReportedInListOrder) {
++  const std::map<std::string, std::string> environment {
++    {"PYROVISION_TEST_FEC_CAP", "off"},
++    {"PYROVISION_PEER_LINK_MBPS", "940"},
++    {"PYROVISION_TEST_OOM", ""},  // empty: not set
++  };
++  EXPECT_EQ(active(lookup_in(environment)), (std::vector<setting_t> {{"PYROVISION_PEER_LINK_MBPS", "940"}, {"PYROVISION_TEST_FEC_CAP", "off"}}));
++}
++
++TEST(PyrovisionTestSettings, EveryNameIsFoundOnce) {
++  std::map<std::string, std::string> environment;
++  for (const auto name : pyrovision_test_settings::names) {
++    environment[std::string(name)] = "1";
++  }
++  const auto settings = active(lookup_in(environment));
++  ASSERT_EQ(settings.size(), pyrovision_test_settings::names.size());
++  std::set<std::string> distinct;
++  for (const auto &setting : settings) {
++    distinct.insert(setting.name);
++  }
++  EXPECT_EQ(distinct.size(), settings.size());
++}
++
++TEST(PyrovisionTestSettings, ValuesAreCutAndPrintable) {
++  using pyrovision_test_settings::max_value_length;
++  using pyrovision_test_settings::reported_value;
++  EXPECT_EQ(reported_value("encode@3"), "encode@3");
++  EXPECT_EQ(reported_value("a\nb\x1b"), "a?b?");
++  const std::string long_value(max_value_length + 10, 'x');
++  EXPECT_EQ(reported_value(long_value), std::string(max_value_length, 'x') + "...");
++  EXPECT_EQ(reported_value(std::string(max_value_length, 'y')), std::string(max_value_length, 'y'));
++}
+diff --git a/tests/unit/test_pyrovision_test_settings.py b/tests/unit/test_pyrovision_test_settings.py
+new file mode 100644
+index 0000000..f462977
+--- /dev/null
++++ b/tests/unit/test_pyrovision_test_settings.py
+@@ -0,0 +1,64 @@
++#!/usr/bin/env python3
++"""Pyrovision: every test setting the engine reads is reported (src/pyrovision_test_settings.h).
++
++Source checks:
++- Every PYROVISION_* name in src/ (the engine reads them with getenv, often through a constant),
++  but the PYROVISION_DISPLAY_* names the engine sets for its display commands, is in the helper's
++  list, and every name in the list is still read somewhere in src/.
++- main.cpp logs each active one at start; GET /api/session carries test_settings.
++"""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++HELPER = "src/pyrovision_test_settings.h"
++# Whole names only: "PYROVISION_TEST_*" in a comment ends in "_" and isn't one
++NAME = re.compile(r"\bPYROVISION_(?!DISPLAY_)[A-Z0-9_]*[A-Z0-9]\b")
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++helper = read(HELPER)
++listed_block = re.search(r"names \{\{(.*?)\}\};", helper, re.DOTALL)
++check(listed_block is not None, f"{HELPER}: no names {{{{ ... }}}} list")
++listed = re.findall(r'"(PYROVISION_[A-Z0-9_]+)"', listed_block.group(1)) if listed_block else []
++check(len(listed) == len(set(listed)), f"{HELPER}: a name listed twice ({listed})")
++count = re.search(r"std::array<std::string_view, (\d+)> names", helper)
++check(count is not None and int(count.group(1)) == len(listed), f"{HELPER}: the array's size isn't the list's length")
++
++read_in = {}
++for path in sorted((ROOT / "src").rglob("*")):
++    if not path.is_file() or path.suffix not in {".h", ".hpp", ".cpp", ".c", ".m", ".mm"}:
++        continue
++    rel = path.relative_to(ROOT).as_posix()
++    if rel == HELPER:
++        continue
++    for name in NAME.findall(path.read_text(encoding="utf-8", errors="replace")):
++        read_in.setdefault(name, rel)
++
++for name, rel in sorted(read_in.items()):
++    check(name in listed, f"{name} ({rel}) is not in {HELPER}'s names: add it, so the engine reports it")
++for name in listed:
++    check(name in read_in, f"{name} is listed in {HELPER} but nothing in src/ reads it any more")
++
++main_cpp = read("src/main.cpp")
++check("pyrovision_test_settings::current()" in main_cpp, "main.cpp: the active test settings aren't logged at start")
++api = read("src/confighttp_pyrovision.cpp")
++check('output_tree["test_settings"]' in api and "pyrovision_test_settings::current()" in api,
++      "confighttp_pyrovision.cpp: GET /api/session has no test_settings")
++
++if failures:
++    for failure in failures:
++        print("FAIL:", failure)
++    sys.exit(1)
++print(f"OK: {len(listed)} test settings, each read in src/ and reported")
+-- 
+2.56.0
+

@@ -1,0 +1,220 @@
+From d4b785fc178f9f90ca374b9dbd23fb9134b78819 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 16:06:08 +0000
+Subject: [PATCH 151/151] video: upstream 3bfb3f82, a recovery IDR after a
+ failed reference invalidation is sent at once
+
+Pyrovision. Backport of Vibepollo commit 3bfb3f82ac1a ("fix(video): retry
+recovery IDRs after reference invalidation fallback", Chase Payne, GPL-3.0; a
+port of Nonary/vibeshine#349). Master carries the same change twice, as
+3bfb3f82 and e0d5fa95, both cherry-picks of 73a00e80.
+
+When a client reports lost frames and the encoder can't invalidate them (native
+NVENC or AMF refusing the range, or an encoder without RFI), the session asks
+itself for an IDR. The encode loop didn't know: it went on waiting up to the
+minimum-FPS interval (50 ms at the default minimum_fps_target of 20) for the
+next captured image, so on a still desktop, or between changes with
+event-driven wlr capture (0150), the recovery keyframe waited too. Now
+encode_session_t::invalidate_ref_frames answers false when it fell back, and
+the async encode loop treats that like a client's IDR request: it encodes at
+once (the last image again, as an IDR) and the decoder nudge (0022) follows it
+as it follows requested IDRs.
+
+Adapted: our loop takes the invalidations with 0116's drain_ready, so the
+fallback check is video::policy::invalidate_ready (video_policy.h), which hands
+every range to the encoder, also after one fails, and says whether any fell
+back. Upstream's test extracts code from video.cpp with a script; it isn't
+taken. Not taken either: upstream's retry_idr carry-over for repeated direct
+(WGC) inputs, which our tree doesn't have.
+
+On Linux this concerns native NVENC (encoder = nvenc with wlr capture, 0015);
+VA-API announces no RFI, so its clients ask for IDRs directly and nothing
+changes for them. The IDR storm guard (0041) is unchanged: it limits client
+IDR requests, and RFI fallbacks were never counted by it.
+
+Test: test_component_pyrovision_control_polls (3 new: a fallback among several
+ranges is reported and every range is still handed over; successful
+invalidations request nothing; a contended mailbox is left alone).
+
+---
+ src/video.cpp                                | 23 ++++++----
+ src/video.h                                  |  7 +++-
+ src/video_policy.h                           | 19 +++++++++
+ tests/unit/test_pyrovision_control_polls.cpp | 44 ++++++++++++++++++++
+ 4 files changed, 83 insertions(+), 10 deletions(-)
+
+diff --git a/src/video.cpp b/src/video.cpp
+index 5de26d8..2297e75 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -1330,9 +1330,10 @@ namespace video {
+       }
+     }
+ 
+-    void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) override {
++    bool invalidate_ref_frames(int64_t first_frame, int64_t last_frame) override {
+       BOOST_LOG(error) << "Encoder doesn't support reference frame invalidation";
+       request_idr_frame();
++      return false;
+     }
+ 
+     /**
+@@ -1503,14 +1504,16 @@ namespace video {
+       force_idr = false;
+     }
+ 
+-    void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) override {
++    bool invalidate_ref_frames(int64_t first_frame, int64_t last_frame) override {
+       if (!device || !device->nvenc) {
+-        return;
++        return false;
+       }
+ 
+       if (!device->nvenc->invalidate_ref_frames(first_frame, last_frame)) {
+         force_idr = true;
++        return false;
+       }
++      return true;
+     }
+ 
+     bool set_bitrate(int bitrate_kbps) override {
+@@ -1583,14 +1586,16 @@ namespace video {
+       // backpressure drops, so clearing it here would lose recovery IDRs.
+     }
+ 
+-    void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) override {
++    bool invalidate_ref_frames(int64_t first_frame, int64_t last_frame) override {
+       if (!device || !device->amf) {
+-        return;
++        return false;
+       }
+ 
+       if (!device->amf->invalidate_ref_frames(first_frame, last_frame)) {
+         force_idr = true;
++        return false;
+       }
++      return true;
+     }
+ 
+     bool set_bitrate(int bitrate_kbps) override {
+@@ -5855,10 +5860,10 @@ namespace video {
+         }
+       }
+ 
+-      bool requested_idr_frame = false;
+-
+-      policy::drain_ready(*invalidate_ref_frames_events, [&session](const std::pair<int64_t, int64_t> &frames) {
+-        session->invalidate_ref_frames(frames.first, frames.second);
++      // Vibepollo 3bfb3f82: an invalidation the encoder couldn't do asked it for an IDR; that is
++      // a requested IDR here too, encoded at once rather than with the next captured image
++      bool requested_idr_frame = policy::invalidate_ready(*invalidate_ref_frames_events, [&session](int64_t first_frame, int64_t last_frame) {
++        return session->invalidate_ref_frames(first_frame, last_frame);
+       });
+ 
+       if (idr_events->peek()) {
+diff --git a/src/video.h b/src/video.h
+index 685abde..d652e4c 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -299,7 +299,12 @@ namespace video {
+ 
+     virtual void request_normal_frame() = 0;
+ 
+-    virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
++    /**
++     * @brief Invalidate the reference frames a client lost (RFI).
++     * @return false when the encoder can't, and asked itself for an IDR instead (Vibepollo
++     *         3bfb3f82; the encode loop then treats it as a requested IDR).
++     */
++    virtual bool invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
+ 
+     /**
+      * @brief Apply a new encoder bitrate to the live encoder without rebuilding it.
+diff --git a/src/video_policy.h b/src/video_policy.h
+index 52b56df..a4b67a8 100644
+--- a/src/video_policy.h
++++ b/src/video_policy.h
+@@ -27,6 +27,25 @@ namespace video::policy {
+     return taken;
+   }
+ 
++  /**
++   * Pyrovision (Vibepollo 3bfb3f82, "retry recovery IDRs after reference invalidation fallback"):
++   * hand every reference-frame invalidation a mailbox holds now to the encoder, each one even after
++   * one fails. An encoder that can't invalidate (no RFI, or the driver refused the range) asks
++   * itself for an IDR and answers false.
++   * @param invalidate Called as invalidate(first_frame, last_frame); false when it fell back to an IDR.
++   * @return Whether any invalidation fell back to an IDR: the encode loop treats that as a
++   *         requested IDR and encodes at once, instead of waiting up to the minimum-FPS interval
++   *         for the next captured image (a still desktop, or event-driven capture between changes).
++   */
++  template<class Mailbox, class Invalidate>
++  bool invalidate_ready(Mailbox &mailbox, Invalidate &&invalidate) {
++    bool fell_back = false;
++    drain_ready(mailbox, [&](const auto &frames) {
++      fell_back |= !invalidate(frames.first, frames.second);
++    });
++    return fell_back;
++  }
++
+   template<class Queue, class Context, class ShutdownSignal, class JoinSignal>
+   bool try_admit_capture_session(
+     Queue &queue,
+diff --git a/tests/unit/test_pyrovision_control_polls.cpp b/tests/unit/test_pyrovision_control_polls.cpp
+index 1db5381..2ba4459 100644
+--- a/tests/unit/test_pyrovision_control_polls.cpp
++++ b/tests/unit/test_pyrovision_control_polls.cpp
+@@ -91,6 +91,50 @@ TEST(PyrovisionControlPolls, AQueueGivesEveryValueInOrder) {
+   EXPECT_EQ(taken, (std::vector<std::pair<std::int64_t, std::int64_t>> {{1, 2}, {5, 7}}));
+ }
+ 
++TEST(PyrovisionControlPolls, AnInvalidationThatFellBackIsARequestedIdr) {
++  // Vibepollo 3bfb3f82: every range is handed over, also after one the encoder couldn't do, and
++  // the loop learns that one fell back to an IDR
++  safe::queue_t<std::pair<std::int64_t, std::int64_t>> invalidations;
++  invalidations.raise(1, 2);
++  invalidations.raise(5, 7);
++  invalidations.raise(9, 9);
++  std::vector<std::pair<std::int64_t, std::int64_t>> handed;
++  EXPECT_TRUE(video::policy::invalidate_ready(invalidations, [&handed](std::int64_t first, std::int64_t last) {
++    handed.emplace_back(first, last);
++    return first != 5;
++  }));
++  EXPECT_EQ(handed, (std::vector<std::pair<std::int64_t, std::int64_t>> {{1, 2}, {5, 7}, {9, 9}}));
++}
++
++TEST(PyrovisionControlPolls, InvalidationsTheEncoderDidRequestNoIdr) {
++  safe::queue_t<std::pair<std::int64_t, std::int64_t>> invalidations;
++  invalidations.raise(1, 2);
++  invalidations.raise(3, 4);
++  int handed = 0;
++  EXPECT_FALSE(video::policy::invalidate_ready(invalidations, [&handed](std::int64_t, std::int64_t) {
++    ++handed;
++    return true;
++  }));
++  EXPECT_EQ(handed, 2);
++  // Nothing queued
++  EXPECT_FALSE(video::policy::invalidate_ready(invalidations, [](std::int64_t, std::int64_t) {
++    ADD_FAILURE() << "nothing was raised";
++    return false;
++  }));
++}
++
++TEST(PyrovisionControlPolls, AContendedInvalidationMailboxIsLeftForTheNextFrame) {
++  struct contended_ranges_t {
++    std::optional<std::pair<std::int64_t, std::int64_t>> pop(std::chrono::milliseconds) {
++      return std::nullopt;
++    }
++  } mailbox;
++  EXPECT_FALSE(video::policy::invalidate_ready(mailbox, [](std::int64_t, std::int64_t) {
++    ADD_FAILURE() << "nothing could be taken";
++    return false;
++  }));
++}
++
+ TEST(PyrovisionControlPolls, AStoppedMailboxGivesNothing) {
+   safe::event_t<int> bitrate_events;
+   bitrate_events.raise(20000);
+-- 
+2.56.0
+

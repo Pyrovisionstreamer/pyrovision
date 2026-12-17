@@ -1,0 +1,45 @@
+From 5e9c630331a7509e2934e83e4dea9caae605b915 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 22 Oct 2026 02:59:11 +0000
+Subject: [PATCH 15/15] wlgrab: give native NVENC an encode device for wlr
+ capture
+
+encoder = nvenc (Vibepollo's native NVENC, with reference frame
+invalidation and in-place bitrate changes) had no encode device for the
+wlroots screencopy backend: wlr_vram_t only made FFmpeg devices, the
+base class answered nullptr and the stream ended a second after it
+started ("NvEnc: native device creation failed 3 times"). wlr_vram_t now
+returns cuda::make_nvenc_gl_encode_device(), the same GL/DMA-BUF import
+into CUDA that KMS capture uses, so `capture = wlr` works with both
+nvenc and nvenc_legacy.
+
+---
+ src/platform/linux/wlgrab.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/platform/linux/wlgrab.cpp b/src/platform/linux/wlgrab.cpp
+index c38f9b3..dbb19b9 100644
+--- a/src/platform/linux/wlgrab.cpp
++++ b/src/platform/linux/wlgrab.cpp
+@@ -419,6 +419,18 @@ namespace wl {
+       return std::make_unique<platf::avcodec_encode_device_t>();
+     }
+ 
++    // Native NVENC (`encoder = nvenc`): the same GL/DMA-BUF import as the FFmpeg path above,
++    // into the native encoder (RFI, live bitrate). Without it the base class answers nullptr
++    // and a wlr stream ends with "native device creation failed".
++    std::unique_ptr<platf::nvenc_encode_device_t> make_nvenc_encode_device(platf::pix_fmt_e pix_fmt) override {
++#ifdef SUNSHINE_BUILD_CUDA
++      if (mem_type == platf::mem_type_e::cuda) {
++        return cuda::make_nvenc_gl_encode_device(width, height, 0, 0, pix_fmt);
++      }
++#endif
++      return nullptr;
++    }
++
+     int dummy_img(platf::img_t *img) override {
+       // Empty images are recognized as dummies by the zero sequence number
+       return 0;
+-- 
+2.56.0
+

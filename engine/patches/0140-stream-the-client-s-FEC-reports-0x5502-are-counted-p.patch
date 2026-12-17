@@ -1,0 +1,1353 @@
+From bc0c32b13b72f0e1436633c03be1b7c12a3dd497 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 16:07:19 +0000
+Subject: [PATCH 140/144] stream: the client's FEC reports (0x5502) are counted
+ per session
+
+Pyrovision (Phase 1, N1). moonlight-common-c announces ML_FF_FEC_STATUS in
+x-ml-general.featureFlags and sends every Sunshine-family host SS_FRAME_FEC_STATUS
+(control type 0x5502, Video.h) from its video queue (RtpVideoQueue.c,
+reportFinalFrameFecStatus). Vibepollo had no handler, nor has LizardByte
+Sunshine master (0ddc73d, 2026-11-09; its #5094, which read them, was closed
+unmerged): the reports fell to "type [Unknown]" and the engine never saw the
+client's loss. Host to client, 0x5502 is Sunshine's RGB LED message; the control
+stream's handlers see only what clients send and the LED is only ever sent
+(packetTypes[IDX_SET_RGB_LED]), so mapping the type for receiving leaves it
+alone.
+
+The handler (src/pyrovision_fec_status.h) takes exactly the 21 packed big-endian
+bytes and checks them as Rubylight's rust/core/src/fec_status.rs does
+(RamazanKara, GPL-3.0; its checks and test cases translated): 1 to 4 blocks with
+the index inside, 1 to 1023 data packets, parity equal to the client's
+ceil(data x percentage / 100) and a block with parity within one Reed-Solomon
+code (255 packets), no more received than sent, no more missing than not
+received, and a sequence range no wider than the block. One more shape is
+accepted: every count zero, block 0 of 1, which the client's queue sends before it
+has started any block (RtpvInitializeQueue's state, from its "lost FEC blocks"
+path when the session's first frame lost its block 0 whole; it repeats once per
+frame until a block starts); it counts a lost block and a dropped frame. A report
+that fails is counted as rejected (the session's first logged at info with the
+reason, the rest at debug).
+
+What the client reports, read from its queue: a block it rebuilt from parity
+(when data-many packets have arrived), a block it gave up on (fewer packets than
+data when a later block or frame began, or on PyroWave at its deadline), and,
+when the next packet skips a block that never arrived, the counts the queue kept
+from the last block it finished, under the key it had moved on to (block b+1, or
+block 0 of the next frame); it then drops the frame it names. So a report in
+which every data packet arrived, or one with the previous report's counts under
+the key that follows it, counts a block lost and its frame dropped. After such a
+repeat (or a given-up block's second report under its own key) the queue sits at
+block 0 of the frame after the packet it rejected, so a further repeat may name
+block 0 of a frame up to 64 ahead. Only the previous report is compared: matching
+any of the last 8 took genuine reports for repeats when 16-bit sequence numbers
+came round (the review's regular stream: 44 of 48 rebuilt blocks counted lost).
+The 64-frame window is a known limit: a genuine report can still be taken for a
+repeat when frames of 1024 packets or more bring identical counts round exactly
+65536 sequence numbers later, and a repeat is missed after an outage of 64 frames
+or more (the review's constructed chain64 and outage streams); checking a report's
+sequence range against what the host sent for its frame and block would make it
+exact. A given-up block reported twice under its key with the same counts (the
+client couldn't finish it and the next packet skipped blocks) drops its frame,
+on PyroWave too.
+Each frame and block counts once (the last 64 frames are remembered).
+
+What the reports can't show: a block that arrives whole sends nothing, nor does a
+frame that never arrives or whose last blocks vanish right before the next frame
+(the client tells the host of those only by asking for a keyframe or
+invalidating references). The client queues at most 8 reports per 100 ms ping
+interval (ControlStream.c, frameFecStatusQueue) and drops the rest, and reports
+travel unreliable and unsequenced; a repeat whose original never arrived counts as
+a rebuilt or given-up block of the frame it names.
+
+Per codec: on H.264, HEVC and AV1 a given-up block drops its frame
+(frames_unrecoverable); on PyroWave the client shows it with the lost detail
+blank (completeBlockWithLostPackets), so a PyroWave session's frames with a
+given-up block count as frames_with_holes (they are dropped when the block's
+first or critical packets were lost, or when a later block never arrived and the
+next frame began, which the reports can't show). A block that
+never arrived drops its frame on every codec.
+
+Per session, under a lock the control thread and the API share: reports,
+rejected, duplicates; blocks recovered, unrecoverable and lost; frames that lost
+packets or blocks, and of those recovered, unrecoverable (dropped) and with
+holes; data packets missing and rebuilt; parity packets lost (in a rebuilt block
+only the gaps below the last packet it took: the parity after it was never
+waited for; in a given-up block all it never got). GET /api/stats gives them per
+session as "fec" (the Host's serde ignores fields it doesn't know); engine/
+README.md says what they measure, for adaptive FEC. Counters only: nothing adapts
+to them yet, and the client is unchanged.
+
+Checked against the real client code (scratch harnesses: host-shaped packets
+through RtpVideoQueue.c with real nanors parity, every report through the
+tracker; the engine's vendored moonlight-common-c and the TV's, 20000-frame runs
+with random, burst and whole-block loss): no report rejected, the all-zero report
+of a first frame without its block 0 included; no frame counted
+dropped that the client showed; no report adds more packets than its block lost,
+and a rebuilt block's lost parity equals the parity dropped before the rebuild
+(the only differences where the run lost or reordered reports); the review's
+three-block case reads 1 rebuilt, 1 lost, the frame dropped, and its regular
+stream 48 rebuilt, 0 lost. Not seen: 164-178 dropped frames per run that no
+report names, and frames counted recovered whose last blocks then vanished (28-32
+per run at mixed loss, 115-166 of about 480 dropped at 1-3 % sustained loss). The
+client's cap dropped about 15 % of the reports at 3 % loss and 120 fps. On
+PyroWave (the TV's queue) 2737 of 3451 frames counted with holes were shown and
+714 dropped (65 for a later block that never arrived, the rest for lost first or
+critical packets); every frame counted dropped was. The review's round-3 cases: a
+first frame without its block 0 (both queues, and PyroWave) gives 0 rejected;
+its constructed chain64 stream takes one genuine report for a repeat at a gap of
+exactly 64 frames of 1024 packets (none at 63); after its outage streams the
+client's own queue misreports a block whose sequence numbers came round, and the
+tracker counts what the client says.
+
+Tests: test_component_pyrovision_fec_status (the client's struct filled as its
+reportFinalFrameFecStatus does, wrapped sequence numbers, Rubylight's rejection
+cases each with its reason, raised percentages and blocks without parity, each
+block and frame counted once, the client's repeat within a frame, across a frame
+boundary and after another repeat, the review's three-block case and its regular
+stream whose sequence numbers come round, PyroWave's frames with holes and a
+given-up block reported twice, the all-zero report of a queue that hasn't started
+a block (from the reviewer's live PyroWave run), parity after a rebuild not counted
+lost, a repeat whose original was lost, the 64-frame memory); regression_fec_status_wiring (source check: Video.h's struct is still
+the 21 bytes parsed, the control stream maps 0x5502 to the session's tracker
+under its lock and tells it a PyroWave session, the RGB LED type is never mapped,
+the session info and /api/stats carry every counter). On the test instance
+(coordinator, 2026-11-09, pvclient's PVCLIENT_DROP): one datagram in 40 lost (828
+in all): 378 blocks rebuilt of 378 reported, 379 data packets missing and all
+rebuilt, no parity lost, nothing dropped; 3 in 40: 2487 lost, 1512 data missing,
+190 parity, 1 frame dropped; 4 in 40: 3604 lost, 1842 data, 262 parity, 144
+frames dropped (the client decoded 877); no loss: all zero.
+
+---
+ src/confighttp_pyrovision.cpp                 |  28 +-
+ src/pyrovision_fec_status.h                   | 409 +++++++++++++
+ src/stream.cpp                                |  41 ++
+ src/stream.h                                  |   3 +
+ tests/CMakeLists.txt                          |   4 +
+ tests/unit/test_pyrovision_fec_status.cpp     | 536 ++++++++++++++++++
+ .../unit/test_pyrovision_fec_status_wiring.py |  85 +++
+ 7 files changed, 1105 insertions(+), 1 deletion(-)
+ create mode 100644 src/pyrovision_fec_status.h
+ create mode 100644 tests/unit/test_pyrovision_fec_status.cpp
+ create mode 100644 tests/unit/test_pyrovision_fec_status_wiring.py
+
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index 08f4c45..675e1ac 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -78,6 +78,25 @@ namespace confighttp {
+       return {{"min", round2(stats.min_ms)}, {"avg", round2(stats.avg_ms)}, {"max", round2(stats.max_ms)}};
+     }
+ 
++    /// The client's FEC reports since the session started (pyrovision_fec_status.h)
++    nlohmann::json fec_json(const pyrovision_fec_status::counters_t &fec) {
++      return {
++        {"reports", fec.reports},
++        {"rejected", fec.rejected},
++        {"duplicates", fec.duplicates},
++        {"blocks_recovered", fec.blocks_recovered},
++        {"blocks_unrecoverable", fec.blocks_unrecoverable},
++        {"blocks_lost", fec.blocks_lost},
++        {"frames_fec_needed", fec.frames_fec_needed},
++        {"frames_recovered", fec.frames_recovered()},
++        {"frames_unrecoverable", fec.frames_unrecoverable},
++        {"frames_with_holes", fec.frames_with_holes},
++        {"data_missing", fec.data_missing},
++        {"data_recovered", fec.data_recovered},
++        {"parity_missing", fec.parity_missing},
++      };
++    }
++
+     std::string_view codec_api_name(int video_format) {
+       switch (video_format) {
+         case 0:
+@@ -222,7 +241,13 @@ namespace confighttp {
+    *          picture that the capture backend sends at its minimum rate; `host_latency_ms` covers
+    *          the frames that carry a capture time and is null when there are none. The top-level
+    *          figures cover every session's frames together; `sessions` gives each session's own
+-   *          (keyed by `client_uuid`), which is what a device's latency budget must use.
++   *          (keyed by `client_uuid`), which is what a device's latency budget must use, and
++   *          `fec`, the client's FEC reports since its stream started (Moonlight's 0x5502, one per
++   *          FEC block it rebuilt, gave up on or never got): blocks recovered, unrecoverable and
++   *          `blocks_lost` (reports naming a block that never arrived; each drops its frame),
++   *          frames that needed FEC and of those recovered, dropped (`frames_unrecoverable`) or,
++   *          on PyroWave, shown with holes (`frames_with_holes`), data packets missing and
++   *          rebuilt, parity packets lost, and reports rejected or repeated.
+    * @param response The HTTP response object.
+    * @param request The HTTP request object.
+    *
+@@ -249,6 +274,7 @@ namespace confighttp {
+         {"frames", info.host_latency.frames},
+         {"frames_sent", info.host_latency.frames_sent},
+         {"host_latency_ms", latency_json(info.host_latency)},
++        {"fec", fec_json(info.fec_status)},
+       });
+     }
+     output_tree["encoder"] = video::active_encoder_name();
+diff --git a/src/pyrovision_fec_status.h b/src/pyrovision_fec_status.h
+new file mode 100644
+index 0000000..cb47678
+--- /dev/null
++++ b/src/pyrovision_fec_status.h
+@@ -0,0 +1,409 @@
++/**
++ * @file src/pyrovision_fec_status.h
++ * @brief Pyrovision: the client's per-block FEC report (client to host 0x5502) and a session's
++ *        loss counters.
++ *
++ * moonlight-common-c announces ML_FF_FEC_STATUS in x-ml-general.featureFlags and sends any
++ * Sunshine-family host SS_FRAME_FEC_STATUS (control type 0x5502, Video.h) from its video queue
++ * (RtpVideoQueue.c, reportFinalFrameFecStatus): for a block it rebuilt from parity (as soon as
++ * data-many packets arrived), for a block it gave up on (fewer packets than data when the next
++ * block or frame began, or on PyroWave at its deadline), and when the next packet skips a block
++ * that never arrived. In that last case the report carries the counts the queue kept from the
++ * last block it finished, under the key it had moved on to (block b+1, or block 0 of the next
++ * frame), and the client drops the frame it names: a report in which every data packet arrived,
++ * or one with the previous report's counts under the key that follows it, names a block that
++ * never arrived. A block that arrives whole sends nothing; nor does a frame that never arrives,
++ * or whose last blocks vanish right before the next frame (the client asks for a keyframe or
++ * invalidates references instead). The client queues at most 8 reports per 100 ms ping interval
++ * (ControlStream.c, frameFecStatusQueue) and drops the rest, and reports go out unreliable and
++ * unsequenced: under heavy loss many never arrive, and a repeat whose original was lost counts
++ * as a rebuilt or given-up block of the frame it names. Vibepollo had no handler: the reports
++ * were dropped. The same number from host to client is Sunshine's RGB LED message
++ * (IDX_SET_RGB_LED); the control stream's handlers only see what clients send, so the two never
++ * meet.
++ *
++ * On PyroWave the TV client shows a frame with a given-up block, the lost detail zero-filled
++ * (completeBlockWithLostPackets), unless the block's first or critical packets are missing; on
++ * H.264, HEVC and AV1 the frame is dropped. A PyroWave session's tracker counts such frames as
++ * frames_with_holes instead of frames_unrecoverable.
++ *
++ * The payload is 21 packed bytes, every multibyte field big-endian (unlike the control header):
++ * u32 frame, u16 highest received sequence number, u16 next contiguous sequence number, u16
++ * packets missing below the highest, u16 data packets, u16 parity packets, u16 data received,
++ * u16 parity received, u8 FEC percentage, u8 block index, u8 block count. The checks are those
++ * of Rubylight's rust/core/src/fec_status.rs (RamazanKara, GPL-3.0), translated: what a
++ * moonlight-common-c queue can report once it has started a block, plus the all-zero report it
++ * sends before that (queue_start()), and nothing else.
++ *
++ * Known limit of the repeat rule (tracker_t): a repeat after a repeat may name block 0 of a frame
++ * up to max_repeat_gap (64) ahead. So a genuine report can be taken for a repeat when frames of
++ * 1024 packets or more bring identical counts round exactly 65536 sequence numbers later within
++ * 64 frames, and a repeat is missed after an outage of 64 frames or more. Both need a constructed
++ * stream; checking a report's sequence range against what the host sent for its frame and block
++ * would make the rule exact.
++ *
++ * Counters only: nothing reacts to them yet (adaptive FEC, pacing and bitrate build on them).
++ * Not thread-safe: the owner holds a lock.
++ */
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <string_view>
++
++namespace pyrovision_fec_status {
++  /// moonlight-common-c's SS_FRAME_FEC_PTYPE, client to host (host to client it is the RGB LED)
++  inline constexpr std::uint16_t packet_type = 0x5502;
++  /// sizeof(SS_FRAME_FEC_STATUS), packed
++  inline constexpr std::size_t payload_size = 21;
++  /// Two bits of block count in the video packet header
++  inline constexpr unsigned max_blocks = 4;
++  /// Ten bits of data packet count in fecInfo
++  inline constexpr unsigned max_data_packets = 1023;
++  /// One Reed-Solomon code (nanors DATA_SHARDS_MAX): data plus parity of a block with parity
++  inline constexpr unsigned max_block_packets = 255;
++
++  struct report_t {
++    std::uint32_t frame = 0;
++    std::uint16_t highest_received = 0;
++    std::uint16_t next_contiguous = 0;
++    std::uint16_t missing_before_highest = 0;
++    std::uint16_t data = 0;
++    std::uint16_t parity = 0;
++    std::uint16_t received_data = 0;
++    std::uint16_t received_parity = 0;
++    std::uint8_t percentage = 0;
++    std::uint8_t block = 0;
++    std::uint8_t blocks = 0;
++  };
++
++  /// Why a report was refused (for the log)
++  enum class error_e {
++    none,
++    size,  ///< not exactly payload_size bytes
++    blocks,  ///< block count 0 or above max_blocks, or an index outside it
++    data,  ///< no data packets, or more than the header can carry
++    parity,  ///< parity that the percentage doesn't give, or a block larger than one code
++    received,  ///< more packets received than the block has
++    missing,  ///< more packets missing than the block has left
++    sequence,  ///< a sequence range wider than the block
++  };
++
++  inline std::string_view error_name(const error_e error) {
++    switch (error) {
++      case error_e::none:
++        return "none";
++      case error_e::size:
++        return "size";
++      case error_e::blocks:
++        return "block index/count";
++      case error_e::data:
++        return "data packet count";
++      case error_e::parity:
++        return "parity packet count";
++      case error_e::received:
++        return "received counts";
++      case error_e::missing:
++        return "missing count";
++      case error_e::sequence:
++        return "sequence range";
++    }
++    return "unknown";
++  }
++
++  /// The report a client's queue sends before it has started any block (RtpvInitializeQueue's
++  /// state: every count zero, block 0 of 1): the session's first frame, or one right after it,
++  /// lost its block 0 whole (RtpVideoQueue.c, "lost FEC blocks"). It repeats once per frame
++  /// until a block starts, and names a frame the client drops.
++  inline bool queue_start(const report_t &report) {
++    return report.highest_received == 0 && report.next_contiguous == 0 && report.missing_before_highest == 0 &&
++           report.data == 0 && report.parity == 0 && report.received_data == 0 && report.received_parity == 0 &&
++           report.percentage == 0 && report.block == 0 && report.blocks == 1;
++  }
++
++  /// The report in @p payload, or none (and @p error says why) when it isn't one a client can send
++  inline std::optional<report_t> parse(const std::string_view payload, error_e *error = nullptr) {
++    const auto fail = [error](const error_e why) -> std::optional<report_t> {
++      if (error) {
++        *error = why;
++      }
++      return std::nullopt;
++    };
++    if (payload.size() != payload_size) {
++      return fail(error_e::size);
++    }
++    const auto byte = [&payload](const std::size_t at) {
++      return static_cast<std::uint8_t>(payload[at]);
++    };
++    const auto u16 = [&byte](const std::size_t at) {
++      return static_cast<std::uint16_t>((byte(at) << 8) | byte(at + 1));
++    };
++    report_t report;
++    report.frame = (std::uint32_t(byte(0)) << 24) | (std::uint32_t(byte(1)) << 16) | (std::uint32_t(byte(2)) << 8) | byte(3);
++    report.highest_received = u16(4);
++    report.next_contiguous = u16(6);
++    report.missing_before_highest = u16(8);
++    report.data = u16(10);
++    report.parity = u16(12);
++    report.received_data = u16(14);
++    report.received_parity = u16(16);
++    report.percentage = byte(18);
++    report.block = byte(19);
++    report.blocks = byte(20);
++
++    if (report.blocks == 0 || report.blocks > max_blocks || report.block >= report.blocks) {
++      return fail(error_e::blocks);
++    }
++    if (queue_start(report)) {
++      if (error) {
++        *error = error_e::none;
++      }
++      return report;  // classify(): whole, a block that never arrived
++    }
++    if (report.data == 0 || report.data > max_data_packets) {
++      return fail(error_e::data);
++    }
++    // The client derives parity from the header's percentage as the sender does
++    // ((data * percentage + 99) / 100); a block with parity is one Reed-Solomon code
++    const std::uint32_t total = std::uint32_t(report.data) + report.parity;
++    if (report.parity != (std::uint32_t(report.data) * report.percentage + 99) / 100 ||
++        (report.parity != 0 && total > max_block_packets)) {
++      return fail(error_e::parity);
++    }
++    if (report.received_data > report.data || report.received_parity > report.parity) {
++      return fail(error_e::received);
++    }
++    const std::uint32_t received = std::uint32_t(report.received_data) + report.received_parity;
++    if (report.missing_before_highest > total - received) {
++      return fail(error_e::missing);
++    }
++    // highest + 1 - next contiguous, modulo the 16-bit sequence space
++    const auto span = static_cast<std::uint16_t>(report.highest_received + 1u - report.next_contiguous);
++    if (span > total) {
++      return fail(error_e::sequence);
++    }
++    if (error) {
++      *error = error_e::none;
++    }
++    return report;
++  }
++
++  /// What a valid report's counts say on their own
++  enum class block_e {
++    recovered,  ///< data packets were lost and the client rebuilt them from parity
++    unrecoverable,  ///< fewer packets arrived than the block has data packets
++    whole,  ///< every data packet arrived: never a block's own report, only a finished block's counts repeated for a block that never arrived
++  };
++
++  /// The same counts: everything but the frame and block
++  inline bool same_counts(const report_t &a, const report_t &b) {
++    return a.highest_received == b.highest_received && a.next_contiguous == b.next_contiguous &&
++           a.missing_before_highest == b.missing_before_highest && a.data == b.data && a.parity == b.parity &&
++           a.received_data == b.received_data && a.received_parity == b.received_parity && a.percentage == b.percentage &&
++           a.blocks == b.blocks;
++  }
++
++  inline block_e classify(const report_t &report) {
++    if (report.received_data == report.data) {
++      return block_e::whole;
++    }
++    if (std::uint32_t(report.received_data) + report.received_parity >= report.data) {
++      return block_e::recovered;
++    }
++    return block_e::unrecoverable;
++  }
++
++  /// A session's counters since it started
++  struct counters_t {
++    std::uint64_t reports = 0;  ///< valid reports counted (repeats of a key excluded)
++    std::uint64_t rejected = 0;  ///< reports refused by parse()
++    std::uint64_t duplicates = 0;  ///< reports of a frame and block already counted
++    std::uint64_t blocks_recovered = 0;  ///< blocks rebuilt from parity
++    std::uint64_t blocks_unrecoverable = 0;  ///< blocks given up with fewer packets than data
++    /// Reports naming a block that never arrived (each may stand for more than one)
++    std::uint64_t blocks_lost = 0;
++    std::uint64_t frames_fec_needed = 0;  ///< frames the reports show lost packets or blocks of
++    /// Of those, frames the client dropped: a given-up block (not on PyroWave) or one that never arrived
++    std::uint64_t frames_unrecoverable = 0;
++    /// Of those, PyroWave frames with a given-up block: shown with the lost detail zero-filled
++    /// (dropped when the block's first or critical packets were lost, or when a later block of
++    /// the frame never arrived and no report says so; the reports can't tell)
++    std::uint64_t frames_with_holes = 0;
++    /// Every frame ever counted with holes, those later found dropped included: only grows, so
++    /// differences over an interval count the frames newly with holes
++    std::uint64_t frames_with_holes_seen = 0;
++    /// Data packets missing from the blocks reported recovered or unrecoverable
++    std::uint64_t data_missing = 0;
++    /// Parity packets lost from those blocks: in a recovered block the gaps below the last
++    /// packet it took (the parity after it was not waited for), in an unrecoverable block all
++    /// it never got
++    std::uint64_t parity_missing = 0;
++    std::uint64_t data_recovered = 0;  ///< of data_missing, the packets rebuilt from parity
++
++    /// Frames whose lost packets the client rebuilt in every block it reported
++    std::uint64_t frames_recovered() const {
++      return frames_fec_needed - frames_unrecoverable - frames_with_holes;
++    }
++  };
++
++  enum class result_e {
++    counted,
++    duplicate,
++    rejected,
++  };
++
++  /**
++   * A session's reports. Each frame and block is counted once (the last recent_frames frames
++   * are remembered). A report that only repeats a finished block's counts for a block that never
++   * arrived counts that block lost and its frame dropped: block_e::whole, or the previous
++   * report's counts under the key the client moves on to after it (the next block of its frame,
++   * or block 0 of the next frame). After such a repeat the client's queue sits at block 0 of the
++   * frame after the packet it rejected, so a further repeat may name block 0 of a frame up to
++   * max_repeat_gap ahead (a known limit: see the file's comment). Only the previous report is
++   * compared: its 16-bit sequence numbers can't come round again within one report. A given-up
++   * block's second report under its own key with the same counts means the client couldn't
++   * finish the block and dropped its frame (on PyroWave too).
++   */
++  class tracker_t {
++  public:
++    static constexpr std::size_t recent_frames = 64;
++    static constexpr std::uint32_t max_repeat_gap = 64;
++
++    /// A PyroWave session's tracker counts frames with a given-up block as frames_with_holes
++    void set_pyrowave(bool pyrowave) {
++      pyrowave_ = pyrowave;
++    }
++
++    result_e add(const std::string_view payload, error_e *error = nullptr) {
++      const auto report = parse(payload, error);
++      if (!report) {
++        ++counters_.rejected;
++        return result_e::rejected;
++      }
++      auto &entry = entry_for(report->frame);
++      const auto bit = static_cast<std::uint8_t>(1u << report->block);
++      if (entry.blocks & bit) {
++        ++counters_.duplicates;
++        // A given-up block reported again under its key as the next packet skips blocks: the
++        // client couldn't finish it (on PyroWave the zero-filling failed too) and drops its
++        // frame, and the queue may repeat these counts at the start of a later frame
++        if (last_ && same_counts(*last_, *report)) {
++          last_chain_ = true;
++          if (last_->frame == report->frame && last_->block == report->block && classify(*report) == block_e::unrecoverable) {
++            frame_lost(entry);
++          }
++        }
++        return result_e::duplicate;
++      }
++      entry.blocks |= bit;
++      ++counters_.reports;
++      const auto kind = classify(*report);
++      const bool repeat = kind == block_e::whole || (last_ && same_counts(*last_, *report) && follows(*report));
++      last_ = *report;
++      last_chain_ = repeat;
++      if (repeat) {
++        // A block that never arrived: the client drops the frame this report names
++        ++counters_.blocks_lost;
++        frame_lost(entry);
++        return result_e::counted;
++      }
++      const std::uint32_t data_missing = report->data - report->received_data;
++      counters_.data_missing += data_missing;
++      if (kind == block_e::recovered) {
++        // Rebuilt as soon as data-many packets arrived: what is missing below the last one
++        // taken was lost, parity beyond it was never waited for
++        ++counters_.blocks_recovered;
++        counters_.data_recovered += data_missing;
++        counters_.parity_missing += report->missing_before_highest > data_missing ? report->missing_before_highest - data_missing : 0;
++        frame_needed(entry);
++      } else {
++        // Given up when a later block or frame began (or at PyroWave's deadline): everything
++        // not received was lost
++        ++counters_.blocks_unrecoverable;
++        counters_.parity_missing += report->parity - report->received_parity;
++        if (pyrowave_) {
++          frame_with_holes(entry);
++        } else {
++          frame_lost(entry);
++        }
++      }
++      return result_e::counted;
++    }
++
++    const counters_t &counters() const {
++      return counters_;
++    }
++
++  private:
++    struct entry_t {
++      std::uint32_t frame = 0;
++      std::uint8_t blocks = 0;  ///< blocks reported, a bit each
++      bool fec_needed = false;
++      bool with_holes = false;
++      bool unrecoverable = false;
++      bool used = false;
++    };
++
++    entry_t &entry_for(const std::uint32_t frame) {
++      for (auto &entry : recent_) {
++        if (entry.used && entry.frame == frame) {
++          return entry;
++        }
++      }
++      auto &entry = recent_[next_];
++      next_ = (next_ + 1) % recent_.size();
++      entry = entry_t {frame, 0, false, false, false, true};
++      return entry;
++    }
++
++    /// The key the client reports a repeat of the previous report under
++    bool follows(const report_t &report) const {
++      const auto &previous = *last_;
++      if (report.frame == previous.frame && report.block == previous.block + 1) {
++        return true;  // the next block of its frame
++      }
++      const std::uint32_t ahead = report.frame - previous.frame;  // modulo 2^32
++      if (report.block != 0 || ahead == 0) {
++        return false;
++      }
++      return ahead == 1 || (last_chain_ && ahead <= max_repeat_gap);
++    }
++
++    void frame_needed(entry_t &entry) {
++      if (!entry.fec_needed) {
++        entry.fec_needed = true;
++        ++counters_.frames_fec_needed;
++      }
++    }
++
++    void frame_with_holes(entry_t &entry) {
++      frame_needed(entry);
++      if (!entry.unrecoverable && !entry.with_holes) {
++        entry.with_holes = true;
++        ++counters_.frames_with_holes;
++        ++counters_.frames_with_holes_seen;
++      }
++    }
++
++    void frame_lost(entry_t &entry) {
++      frame_needed(entry);
++      if (entry.with_holes) {
++        entry.with_holes = false;  // a block of it never arrived after all: dropped
++        --counters_.frames_with_holes;
++      }
++      if (!entry.unrecoverable) {
++        entry.unrecoverable = true;
++        ++counters_.frames_unrecoverable;
++      }
++    }
++
++    std::array<entry_t, recent_frames> recent_ {};
++    std::size_t next_ = 0;  ///< the oldest entry, replaced next
++    std::optional<report_t> last_;  ///< the previous report counted
++    bool last_chain_ = false;  ///< it came from a skipped block (a repeat, or a given-up block's second report)
++    bool pyrowave_ = false;
++    counters_t counters_;
++  };
++}  // namespace pyrovision_fec_status
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 930bc7c..76f599e 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -59,6 +59,7 @@ extern "C" {
+ #include "pyrovision_control_timeout.h"
+ #include "pyrovision_control_wake.h"
+ #include "pyrovision_decoder_nudge.h"
++#include "pyrovision_fec_status.h"
+ #include "pyrovision_idr_limiter.h"
+ #include "pyrovision_link_pacing.h"
+ #include "pyrovision_session_hook.h"
+@@ -813,6 +814,13 @@ namespace stream {
+     /// Pyrovision, control thread only: the client's IDR requests (pyrovision_idr_limiter.h)
+     pyrovision_idr::limiter_t idr_limiter;
+ 
++    /// Pyrovision: the client's FEC reports (0x5502, pyrovision_fec_status.h), written by the
++    /// control thread, read by GET /api/stats
++    std::mutex fec_status_mutex;
++    pyrovision_fec_status::tracker_t fec_status;
++    /// Pyrovision, control thread only: the first malformed report was logged
++    bool fec_status_rejection_logged = false;
++
+ #if defined(_WIN32) || defined(__linux__)
+     struct {
+       bool active = false;
+@@ -1047,6 +1055,10 @@ namespace stream {
+       info.idr_requests = session->stats.idr_requests.load(std::memory_order_relaxed);
+       info.invalidate_ref_count = session->stats.invalidate_ref_count.load(std::memory_order_relaxed);
+       info.client_reported_losses = session->stats.client_reported_losses.load(std::memory_order_relaxed);
++      {
++        std::lock_guard lg {session->fec_status_mutex};
++        info.fec_status = session->fec_status.counters();
++      }
+       info.encode_latency_ms = session->stats.last_encode_latency_us10.load(std::memory_order_relaxed) / 10.0;
+       info.last_frame_index = session->stats.last_frame_index.load(std::memory_order_relaxed);
+       info.uptime_seconds = std::chrono::duration<double>(now - session->stats.start_time).count();
+@@ -1720,6 +1732,35 @@ namespace stream {
+         << "---end stats---";
+     });
+ 
++    // Pyrovision: the client's FEC report for a block it had to rebuild or gave up on
++    // (moonlight-common-c's SS_FRAME_FEC_STATUS, sent to every Sunshine-family host). Client to
++    // host only: packetTypes[IDX_SET_RGB_LED] is the same number from host to client, which is
++    // only ever sent, never mapped here. Counted per session for GET /api/stats; nothing reacts
++    // to it yet.
++    server->map(pyrovision_fec_status::packet_type, [&](session_t *session, const std::string_view &payload) {
++      pyrovision_fec_status::error_e error = pyrovision_fec_status::error_e::none;
++      pyrovision_fec_status::result_e result;
++      {
++        std::lock_guard lg {session->fec_status_mutex};
++        // PyroWave shows a frame with a given-up block, the lost detail zero-filled
++        session->fec_status.set_pyrowave(session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT);
++        result = session->fec_status.add(payload, &error);
++      }
++      if (result != pyrovision_fec_status::result_e::rejected) {
++        BOOST_LOG(verbose) << "type [FEC status] "sv << (result == pyrovision_fec_status::result_e::duplicate ? "repeated"sv : "counted"sv);
++        return;
++      }
++      // A client that sends these malformed has a different idea of the message: say so once
++      if (!session->fec_status_rejection_logged) {
++        session->fec_status_rejection_logged = true;
++        BOOST_LOG(info) << "Ignoring the client's FEC reports that don't parse (first: "sv << payload.size()
++                        << " bytes, "sv << pyrovision_fec_status::error_name(error) << "); counted as rejected"sv;
++      } else {
++        BOOST_LOG(debug) << "Ignoring a malformed FEC report ("sv << payload.size() << " bytes, "sv
++                         << pyrovision_fec_status::error_name(error) << ')';
++      }
++    });
++
+     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
+       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
+ 
+diff --git a/src/stream.h b/src/stream.h
+index bd45127..dd16c01 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -25,6 +25,7 @@
+ #include "video.h"
+ #include "stream_protocol.h"
+ #include "remote_session.h"
++#include "pyrovision_fec_status.h"
+ #include "pyrovision_latency_window.h"
+ 
+ namespace rtsp_stream {
+@@ -185,6 +186,8 @@ namespace stream {
+     std::uint32_t idr_requests;
+     std::uint32_t invalidate_ref_count;
+     std::int64_t client_reported_losses;
++    /// Pyrovision: the client's FEC reports (0x5502) since the session started
++    pyrovision_fec_status::counters_t fec_status;
+     double encode_latency_ms;  // last frame encode latency in ms
+     std::int64_t last_frame_index;
+     double uptime_seconds;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 3ddd76a..c22cd20 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -951,6 +951,7 @@ sunshine_register_component(NAME test_component_pyrovision_dmabuf_modifiers TEST
+ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOURCE unit/test_pyrovision_link_pacing.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_idr_limiter TEST_SOURCE unit/test_pyrovision_idr_limiter.cpp)
++sunshine_register_component(NAME test_component_pyrovision_fec_status TEST_SOURCE unit/test_pyrovision_fec_status.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_session_end TEST_SOURCE unit/test_pyrovision_session_end.cpp)
+@@ -1423,6 +1424,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision (0074): a device's fixed mode reaches the encoder, never for PyroWave
+     add_test(NAME regression_stream_size_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_stream_size_wiring.py")
++    # Pyrovision: the client's FEC report (0x5502) is counted and shown in /api/stats
++    add_test(NAME regression_fec_status_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_fec_status_wiring.py")
+     # Pyrovision: a stream the PC ends tells its client so before it disconnects
+     add_test(NAME regression_host_end_termination
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_host_end_termination.py")
+diff --git a/tests/unit/test_pyrovision_fec_status.cpp b/tests/unit/test_pyrovision_fec_status.cpp
+new file mode 100644
+index 0000000..60d542a
+--- /dev/null
++++ b/tests/unit/test_pyrovision_fec_status.cpp
+@@ -0,0 +1,536 @@
++/**
++ * @file tests/unit/test_pyrovision_fec_status.cpp
++ * @brief Pyrovision: the client's per-block FEC report (0x5502) and a session's loss counters.
++ *
++ * The parse cases follow Rubylight's rust/core/src/fec_status.rs tests (RamazanKara, GPL-3.0).
++ */
++#include "src/pyrovision_fec_status.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <gtest/gtest.h>
++#include <string>
++#include <string_view>
++
++namespace {
++  using namespace pyrovision_fec_status;
++
++#pragma pack(push, 1)
++  /// moonlight-common-c's SS_FRAME_FEC_STATUS (src/Video.h), fields big-endian
++  struct client_status_t {
++    std::uint32_t frameIndex;
++    std::uint16_t highestReceivedSequenceNumber;
++    std::uint16_t nextContiguousSequenceNumber;
++    std::uint16_t missingPacketsBeforeHighestReceived;
++    std::uint16_t totalDataPackets;
++    std::uint16_t totalParityPackets;
++    std::uint16_t receivedDataPackets;
++    std::uint16_t receivedParityPackets;
++    std::uint8_t fecPercentage;
++    std::uint8_t multiFecBlockIndex;
++    std::uint8_t multiFecBlockCount;
++  };
++#pragma pack(pop)
++  static_assert(sizeof(client_status_t) == payload_size);
++
++  std::uint16_t be16(std::uint16_t v) {
++    const std::uint8_t b[2] = {std::uint8_t(v >> 8), std::uint8_t(v)};
++    std::uint16_t out;
++    std::memcpy(&out, b, 2);
++    return out;
++  }
++
++  std::uint32_t be32(std::uint32_t v) {
++    const std::uint8_t b[4] = {std::uint8_t(v >> 24), std::uint8_t(v >> 16), std::uint8_t(v >> 8), std::uint8_t(v)};
++    std::uint32_t out;
++    std::memcpy(&out, b, 4);
++    return out;
++  }
++
++  /// A queue's state as the client's reportFinalFrameFecStatus() sends it (RtpVideoQueue.c)
++  struct queue_t {
++    std::uint32_t frame = 1000;
++    std::uint16_t lowest = 100;  ///< bufferLowestSequenceNumber
++    std::uint16_t data = 10;
++    std::uint8_t percentage = 20;
++    std::uint16_t received_data = 9;
++    std::uint16_t received_parity = 1;
++    std::uint8_t block = 0;
++    std::uint8_t blocks = 1;
++
++    std::uint16_t parity() const {
++      return std::uint16_t((data * percentage + 99) / 100);
++    }
++
++    std::string payload() const {
++      // Packets arrived in order but for the missing ones: the highest received is the last
++      // one counted, and everything below it that didn't arrive is missing
++      const auto received = std::uint16_t(received_data + received_parity);
++      const auto missing = std::uint16_t(data - received_data);
++      client_status_t status {};
++      status.frameIndex = be32(frame);
++      status.highestReceivedSequenceNumber = be16(std::uint16_t(lowest + received + missing - 1));
++      status.nextContiguousSequenceNumber = be16(std::uint16_t(lowest + received_data));
++      status.missingPacketsBeforeHighestReceived = be16(missing);
++      status.totalDataPackets = be16(data);
++      status.totalParityPackets = be16(parity());
++      status.receivedDataPackets = be16(received_data);
++      status.receivedParityPackets = be16(received_parity);
++      status.fecPercentage = percentage;
++      status.multiFecBlockIndex = block;
++      status.multiFecBlockCount = blocks;
++      return std::string(reinterpret_cast<const char *>(&status), sizeof(status));
++    }
++  };
++
++  /// Rubylight's case: sequence numbers cross 65535, one of ten data packets was recovered
++  std::string rubylight_payload() {
++    const std::uint8_t bytes[] = {0x12, 0x34, 0x56, 0x78, 0, 4, 0xff, 0xfe, 0, 1, 0, 10, 0, 2, 0, 9, 0, 1, 20, 1, 3};
++    return std::string(reinterpret_cast<const char *>(bytes), sizeof(bytes));
++  }
++
++  void put16(std::string &payload, std::size_t at, std::uint16_t value) {
++    payload[at] = char(value >> 8);
++    payload[at + 1] = char(value);
++  }
++}  // namespace
++
++TEST(PyrovisionFecStatus, ParsesThePackedBigEndianFieldsAndWrappedSequences) {
++  error_e error = error_e::size;
++  const auto report = parse(rubylight_payload(), &error);
++  ASSERT_TRUE(report);
++  EXPECT_EQ(error, error_e::none);
++  EXPECT_EQ(report->frame, 0x12345678u);
++  EXPECT_EQ(report->highest_received, 4);
++  EXPECT_EQ(report->next_contiguous, 65534);
++  EXPECT_EQ(report->missing_before_highest, 1);
++  EXPECT_EQ(report->data, 10);
++  EXPECT_EQ(report->parity, 2);
++  EXPECT_EQ(report->received_data, 9);
++  EXPECT_EQ(report->received_parity, 1);
++  EXPECT_EQ(report->percentage, 20);
++  EXPECT_EQ(report->block, 1);
++  EXPECT_EQ(report->blocks, 3);
++  EXPECT_EQ(classify(*report), block_e::recovered);
++}
++
++TEST(PyrovisionFecStatus, ReadsWhatTheClientSends) {
++  queue_t queue;
++  queue.frame = 0xdeadbeef;
++  queue.lowest = 65530;  // the block's sequence numbers wrap
++  queue.block = 2;
++  queue.blocks = 4;
++  const auto report = parse(queue.payload());
++  ASSERT_TRUE(report);
++  EXPECT_EQ(report->frame, 0xdeadbeefu);
++  EXPECT_EQ(report->data, 10);
++  EXPECT_EQ(report->parity, 2);
++  EXPECT_EQ(report->block, 2);
++  EXPECT_EQ(report->blocks, 4);
++  EXPECT_EQ(classify(*report), block_e::recovered);
++
++  queue.received_parity = 0;
++  EXPECT_EQ(classify(*parse(queue.payload())), block_e::unrecoverable);
++  queue.received_data = 10;
++  EXPECT_EQ(classify(*parse(queue.payload())), block_e::whole);
++}
++
++TEST(PyrovisionFecStatus, RejectsBadLengthsCountsBlocksAndSequenceRanges) {
++  for (std::size_t length = 0; length <= 64; ++length) {
++    if (length != payload_size) {
++      error_e error = error_e::none;
++      EXPECT_FALSE(parse(std::string(length, '\0'), &error)) << length;
++      EXPECT_EQ(error, error_e::size) << length;
++    }
++  }
++  struct field_t {
++    std::size_t offset;
++    std::uint16_t value;
++    error_e error;
++  };
++  for (const auto [offset, value, why] : {
++         field_t {10, 0, error_e::data},  // no data packets
++         field_t {10, 1024, error_e::data},  // more than ten bits
++         field_t {12, 3, error_e::parity},  // 20% of 10 is 2
++         field_t {14, 11, error_e::received},  // more data than the block has
++         field_t {16, 3, error_e::received},  // more parity than the block has
++         field_t {8, 3, error_e::missing},  // 12 packets, 10 received: at most 2 missing
++         field_t {6, 100, error_e::sequence},  // a range wider than the block
++       }) {
++    auto payload = rubylight_payload();
++    put16(payload, offset, value);
++    error_e error = error_e::none;
++    EXPECT_FALSE(parse(payload, &error)) << "offset " << offset << " value " << value;
++    EXPECT_EQ(error, why) << "offset " << offset << " value " << value;
++  }
++  struct byte_t {
++    std::size_t offset;
++    std::uint8_t value;
++    error_e error;
++  };
++  for (const auto [offset, value, why] : {
++         byte_t {18, 0, error_e::parity},  // 0% gives no parity, but 2 are claimed
++         byte_t {19, 3, error_e::blocks},  // block 3 of 3
++         byte_t {20, 0, error_e::blocks},  // no blocks
++         byte_t {20, 5, error_e::blocks},  // more than two bits of count
++       }) {
++    auto payload = rubylight_payload();
++    payload[offset] = char(value);
++    error_e error = error_e::none;
++    EXPECT_FALSE(parse(payload, &error)) << "offset " << offset << " value " << int(value);
++    EXPECT_EQ(error, why) << "offset " << offset << " value " << int(value);
++  }
++  // Parity making one block larger than a Reed-Solomon code
++  queue_t big;
++  big.data = 220;
++  big.percentage = 20;  // 44 parity: 264 packets
++  big.received_data = 219;
++  EXPECT_FALSE(parse(big.payload()));
++}
++
++TEST(PyrovisionFecStatus, AcceptsNoFecAndRaisedPercentages) {
++  // A raised minimum parity is sent as a percentage above 100 (0116), PyroWave's detail blocks
++  // and over-size frames as no parity at all, with up to 1023 data packets
++  auto payload = rubylight_payload();
++  put16(payload, 12, 26);  // ceil(10 * 255 / 100)
++  payload[18] = char(255);
++  EXPECT_TRUE(parse(payload));
++
++  queue_t no_fec;
++  no_fec.data = 1023;
++  no_fec.percentage = 0;
++  no_fec.received_data = 1000;
++  no_fec.received_parity = 0;
++  const auto report = parse(no_fec.payload());
++  ASSERT_TRUE(report);
++  EXPECT_EQ(report->parity, 0);
++  EXPECT_EQ(classify(*report), block_e::unrecoverable);
++}
++
++TEST(PyrovisionFecStatus, CountsEachBlockOnceAndEachFrameOnce) {
++  tracker_t tracker;
++  queue_t queue;
++  queue.blocks = 3;
++
++  // Frame 1000: block 0 rebuilt, block 1 given up when block 2 began (the client reports it,
++  // and again under the same key before it drops the frame)
++  queue.block = 0;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++  queue.block = 1;
++  queue.lowest = 112;
++  queue.received_data = 5;
++  queue.received_parity = 2;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::duplicate);
++
++  // Frame 1001: one block rebuilt
++  queue.frame = 1001;
++  queue.block = 0;
++  queue.lowest = 160;
++  queue.received_data = 8;
++  queue.received_parity = 2;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++
++  // Frame 1002: a report in which every data packet arrived is only ever a finished block's
++  // counts repeated for a block that never arrived: the frame is lost
++  queue.frame = 1002;
++  queue.block = 2;
++  queue.lowest = 200;
++  queue.received_data = 10;
++  queue.received_parity = 0;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++
++  // A malformed one
++  EXPECT_EQ(tracker.add(std::string_view("short")), result_e::rejected);
++
++  const auto &c = tracker.counters();
++  EXPECT_EQ(c.reports, 4u);
++  EXPECT_EQ(c.duplicates, 1u);
++  EXPECT_EQ(c.rejected, 1u);
++  EXPECT_EQ(c.blocks_recovered, 2u);
++  EXPECT_EQ(c.blocks_unrecoverable, 1u);
++  EXPECT_EQ(c.blocks_lost, 1u);
++  EXPECT_EQ(c.frames_fec_needed, 3u);
++  EXPECT_EQ(c.frames_unrecoverable, 2u);
++  EXPECT_EQ(c.frames_recovered(), 1u);
++  // 1 + 5 + 2 data packets missing, of which 1 + 2 rebuilt; no parity lost: the rebuilt blocks
++  // took their parity in order, and the given-up block got both of its parity packets
++  EXPECT_EQ(c.data_missing, 8u);
++  EXPECT_EQ(c.data_recovered, 3u);
++  EXPECT_EQ(c.parity_missing, 0u);
++}
++
++/// The client's own reports for a frame of three 20+4 blocks whose block 0 loses data packet 3
++/// (rebuilt from the first parity packet) and whose block 1 never arrives: RtpVideoQueue.c sends
++/// block 0's report, moves on to block 1 keeping block 0's counts, and when block 2's first packet
++/// comes reports those counts again under block 1 before it drops the frame. Counted before as a
++/// second rebuilt block and a recovered frame.
++TEST(PyrovisionFecStatus, AFinishedBlocksCountsRepeatedForTheNextBlockMeanTheFrameIsLost) {
++  // highest 20 (the first parity packet), next contiguous 3, 1 missing, 19 + 1 received
++  const std::uint8_t block0[] = {0, 0, 0, 1, 0, 20, 0, 3, 0, 1, 0, 20, 0, 4, 0, 19, 0, 1, 20, 0, 3};
++  std::uint8_t block1[sizeof(block0)];
++  std::memcpy(block1, block0, sizeof(block0));
++  block1[19] = 1;
++  const auto as_view = [](const std::uint8_t *bytes) {
++    return std::string_view(reinterpret_cast<const char *>(bytes), payload_size);
++  };
++  tracker_t tracker;
++  EXPECT_EQ(tracker.add(as_view(block0)), result_e::counted);
++  EXPECT_EQ(tracker.add(as_view(block1)), result_e::counted);
++  const auto &c = tracker.counters();
++  EXPECT_EQ(c.blocks_recovered, 1u);
++  EXPECT_EQ(c.blocks_lost, 1u);
++  EXPECT_EQ(c.frames_fec_needed, 1u);
++  EXPECT_EQ(c.frames_unrecoverable, 1u);
++  EXPECT_EQ(c.frames_recovered(), 0u);
++  EXPECT_EQ(c.data_missing, 1u);
++  EXPECT_EQ(c.data_recovered, 1u);
++  EXPECT_EQ(c.parity_missing, 0u);
++}
++
++TEST(PyrovisionFecStatus, ARepeatAcrossAFrameBoundaryNamesTheNextFrame) {
++  tracker_t tracker;
++  queue_t queue;
++  // Frame 7, one block, rebuilt; frame 8's block 0 never arrives and its block 1 does: the
++  // client repeats frame 7's counts as frame 8, block 0
++  queue.frame = 7;
++  queue.blocks = 1;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++  queue.frame = 8;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++  // Frame 9's block 0 given up; frame 10's block 0 never arrives: frame 9's counts again
++  queue.frame = 9;
++  queue.lowest = 300;
++  queue.received_data = 4;
++  queue.received_parity = 1;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++  queue.frame = 10;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++  const auto &c = tracker.counters();
++  EXPECT_EQ(c.blocks_recovered, 1u);
++  EXPECT_EQ(c.blocks_unrecoverable, 1u);
++  EXPECT_EQ(c.blocks_lost, 2u);
++  EXPECT_EQ(c.frames_fec_needed, 4u);
++  EXPECT_EQ(c.frames_unrecoverable, 3u);  // 8, 9 and 10; frame 7 was rebuilt
++  EXPECT_EQ(c.frames_recovered(), 1u);
++  // Frame 9's 6 data and 1 parity missing; frame 7's 1 data
++  EXPECT_EQ(c.data_missing, 7u);
++  EXPECT_EQ(c.parity_missing, 1u);
++}
++
++TEST(PyrovisionFecStatus, ParityAfterTheRebuildIsNotLost) {
++  tracker_t tracker;
++  queue_t queue;
++  queue.data = 15;  // 3 parity
++  queue.received_data = 14;
++  queue.received_parity = 1;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++  // Rebuilt at the first parity packet: the other two were not waited for
++  EXPECT_EQ(tracker.counters().parity_missing, 0u);
++  // Frame 1002, sequence numbers 300-317: data packet 314 and parity packet 315 lost, rebuilt at
++  // parity packet 316 (highest 316, next contiguous 314, 2 missing): one parity packet lost
++  const std::uint8_t rebuilt_at_second_parity[] = {0, 0, 0x03, 0xea, 0x01, 0x3c, 0x01, 0x3a, 0, 2, 0, 15, 0, 3, 0, 14, 0, 1, 20, 0, 1};
++  EXPECT_TRUE(parse(std::string_view(reinterpret_cast<const char *>(rebuilt_at_second_parity), payload_size)));
++  EXPECT_EQ(tracker.add(std::string_view(reinterpret_cast<const char *>(rebuilt_at_second_parity), payload_size)), result_e::counted);
++  EXPECT_EQ(tracker.counters().data_missing, 2u);
++  EXPECT_EQ(tracker.counters().parity_missing, 1u);
++}
++
++TEST(PyrovisionFecStatus, RemembersOnlyRecentFrames) {
++  tracker_t tracker;
++  queue_t queue;
++  for (std::uint32_t frame = 0; frame < tracker_t::recent_frames; ++frame) {
++    queue.frame = frame;
++    queue.lowest = std::uint16_t(frame * 12);  // each frame's own sequence numbers
++    EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++  }
++  // Frame 0 is still remembered; one more frame pushes it out, after which a late repeat of it
++  // is counted again (a report 64 frames late is rarer than losing count of a burst)
++  queue.frame = 0;
++  queue.lowest = 0;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::duplicate);
++  queue.frame = tracker_t::recent_frames;
++  queue.lowest = std::uint16_t(tracker_t::recent_frames * 12);
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++  queue.frame = 0;
++  queue.lowest = 0;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++  EXPECT_EQ(tracker.counters().frames_fec_needed, tracker_t::recent_frames + 2);
++  EXPECT_EQ(tracker.counters().blocks_recovered, tracker_t::recent_frames + 2);
++  EXPECT_EQ(tracker.counters().blocks_lost, 0u);
++}
++
++/// The review's "regular 60 1 2048" stream: 8-packet frames (6 data, 2 parity) whose first data
++/// packet is lost every 2048 frames, so the sequence numbers of the rebuilt blocks come round
++/// every 4 reports (65536 / (8 x 2048)). Each report is a block rebuilt; none repeats the one
++/// before it. Matching any of the last 8 reports counted 44 of 48 as lost.
++TEST(PyrovisionFecStatus, SequenceNumbersComingRoundDontMakeARepeat) {
++  tracker_t tracker;
++  for (std::uint32_t k = 1; k <= 48; ++k) {
++    const std::uint32_t frame = 2048 * k;
++    const auto lowest = std::uint16_t((frame - 1) * 8);
++    // Packet 0 lost: 1-5 and the first parity packet arrive, rebuilt at lowest + 6
++    const std::uint16_t highest = std::uint16_t(lowest + 6);
++    const std::uint8_t bytes[] = {
++      std::uint8_t(frame >> 24), std::uint8_t(frame >> 16), std::uint8_t(frame >> 8), std::uint8_t(frame),
++      std::uint8_t(highest >> 8), std::uint8_t(highest), std::uint8_t(lowest >> 8), std::uint8_t(lowest),
++      0, 1, 0, 6, 0, 2, 0, 5, 0, 1, 20, 0, 1};
++    ASSERT_EQ(tracker.add(std::string_view(reinterpret_cast<const char *>(bytes), sizeof(bytes))), result_e::counted) << k;
++  }
++  const auto &c = tracker.counters();
++  EXPECT_EQ(c.blocks_recovered, 48u);
++  EXPECT_EQ(c.blocks_lost, 0u);
++  EXPECT_EQ(c.frames_unrecoverable, 0u);
++  EXPECT_EQ(c.frames_recovered(), 48u);
++}
++
++TEST(PyrovisionFecStatus, PyroWaveFramesWithAGivenUpBlockAreShownWithHoles) {
++  for (const bool pyrowave : {false, true}) {
++    SCOPED_TRACE(pyrowave);
++    tracker_t tracker;
++    tracker.set_pyrowave(pyrowave);
++    queue_t queue;
++    queue.data = 20;  // 4 parity
++    queue.received_data = 10;
++    queue.received_parity = 2;
++    // Frame 5's only block given up; frame 6's block 0 never arrives (its block 1 does)
++    queue.frame = 5;
++    queue.lowest = 100;
++    EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++    queue.frame = 6;
++    EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++    // Frame 9: block 0 given up, then block 1 never arrives
++    queue.frame = 9;
++    queue.lowest = 400;
++    queue.blocks = 2;
++    EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++    queue.block = 1;
++    EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++    const auto &c = tracker.counters();
++    EXPECT_EQ(c.blocks_unrecoverable, 2u);
++    EXPECT_EQ(c.blocks_lost, 2u);
++    EXPECT_EQ(c.frames_fec_needed, 3u);
++    // A block that never arrived drops the frame on every codec; a given-up block drops it on
++    // H.264/HEVC/AV1 and leaves holes on PyroWave
++    EXPECT_EQ(c.frames_unrecoverable, pyrowave ? 2u : 3u);  // 6 and 9 (and 5)
++    EXPECT_EQ(c.frames_with_holes, pyrowave ? 1u : 0u);  // 5
++    EXPECT_EQ(c.frames_with_holes_seen, pyrowave ? 2u : 0u);  // 5, and 9 before its block 1 was found lost
++    EXPECT_EQ(c.frames_recovered(), 0u);
++
++    // Frame 12: given up, and reported again under its own key with the same counts (the client
++    // couldn't finish the block, the next packet skipped blocks): dropped on every codec
++    queue.frame = 12;
++    queue.block = 0;
++    queue.lowest = 900;
++    EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++    EXPECT_EQ(tracker.add(queue.payload()), result_e::duplicate);
++    EXPECT_EQ(c.frames_unrecoverable, pyrowave ? 3u : 4u);
++    EXPECT_EQ(c.frames_with_holes, pyrowave ? 1u : 0u);
++    EXPECT_EQ(c.frames_with_holes_seen, pyrowave ? 3u : 0u);
++  }
++}
++
++/// The report a client's queue sends before it has started any block, as the reviewer's live
++/// PyroWave run at 20:4 got it: the session's first frame lost its block 0 whole
++/// (RtpVideoQueue.c, "lost FEC blocks", with RtpvInitializeQueue's zero counts). Rejected before
++/// as "data packet count".
++TEST(PyrovisionFecStatus, TheAllZeroReportOfAQueueThatHasntStartedNamesALostFrame) {
++  std::uint8_t start[payload_size] = {0, 0, 0, 1};
++  start[20] = 1;
++  error_e error = error_e::size;
++  const auto report = parse(std::string_view(reinterpret_cast<const char *>(start), payload_size), &error);
++  ASSERT_TRUE(report);
++  EXPECT_EQ(error, error_e::none);
++  EXPECT_TRUE(queue_start(*report));
++  EXPECT_EQ(classify(*report), block_e::whole);
++
++  tracker_t tracker;
++  tracker.set_pyrowave(true);
++  EXPECT_EQ(tracker.add(std::string_view(reinterpret_cast<const char *>(start), payload_size)), result_e::counted);
++  // It repeats once per frame until a block starts
++  start[3] = 3;
++  EXPECT_EQ(tracker.add(std::string_view(reinterpret_cast<const char *>(start), payload_size)), result_e::counted);
++  const auto &c = tracker.counters();
++  EXPECT_EQ(c.rejected, 0u);
++  EXPECT_EQ(c.blocks_lost, 2u);
++  EXPECT_EQ(c.frames_unrecoverable, 2u);
++  EXPECT_EQ(c.frames_with_holes, 0u);
++  EXPECT_EQ(c.data_missing + c.parity_missing, 0u);
++
++  // Only that shape: no data packets with anything else set is still malformed
++  for (const std::size_t at : {5u, 7u, 9u, 13u, 15u, 17u, 18u}) {
++    std::uint8_t other[payload_size] = {0, 0, 0, 1};
++    other[20] = 1;
++    other[at] = 1;
++    EXPECT_FALSE(parse(std::string_view(reinterpret_cast<const char *>(other), payload_size))) << at;
++  }
++  std::uint8_t two_blocks[payload_size] = {0, 0, 0, 1};
++  two_blocks[20] = 2;
++  error = error_e::none;
++  EXPECT_FALSE(parse(std::string_view(reinterpret_cast<const char *>(two_blocks), payload_size), &error));
++  EXPECT_EQ(error, error_e::data);
++}
++
++TEST(PyrovisionFecStatus, ARepeatAfterARepeatMayNameALaterFrame) {
++  tracker_t tracker;
++  queue_t queue;
++  // Frame 20 rebuilt; frame 21's block 0 never arrives (its block 1 does: the client repeats
++  // frame 20's counts as frame 21 and moves on to frame 22); frames 22-24 never arrive and frame
++  // 25's block 0 doesn't either: the same counts again, as frame 25
++  queue.frame = 20;
++  queue.blocks = 2;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++  queue.frame = 21;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++  queue.frame = 25;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++  EXPECT_EQ(tracker.counters().blocks_recovered, 1u);
++  EXPECT_EQ(tracker.counters().blocks_lost, 2u);
++  EXPECT_EQ(tracker.counters().frames_unrecoverable, 2u);
++
++  // Straight after a block's own report, its counts can only come back as the next block or
++  // block 0 of the next frame: further ahead they are another block's, however alike
++  tracker_t other;
++  queue.frame = 40;
++  queue.lowest = 900;
++  EXPECT_EQ(other.add(queue.payload()), result_e::counted);
++  queue.frame = 44;
++  EXPECT_EQ(other.add(queue.payload()), result_e::counted);
++  EXPECT_EQ(other.counters().blocks_recovered, 2u);
++  EXPECT_EQ(other.counters().blocks_lost, 0u);
++
++  // A given-up block's second report under its own key (the next packet also skipped blocks)
++  // also lets the counts come back a few frames later
++  tracker_t third;
++  queue.frame = 30;
++  queue.lowest = 2000;
++  queue.received_data = 4;
++  queue.received_parity = 1;
++  EXPECT_EQ(third.add(queue.payload()), result_e::counted);
++  EXPECT_EQ(third.add(queue.payload()), result_e::duplicate);
++  queue.frame = 33;
++  EXPECT_EQ(third.add(queue.payload()), result_e::counted);
++  EXPECT_EQ(third.counters().blocks_unrecoverable, 1u);
++  EXPECT_EQ(third.counters().blocks_lost, 1u);
++  EXPECT_EQ(third.counters().frames_unrecoverable, 2u);
++}
++
++TEST(PyrovisionFecStatus, ARepeatWhoseOriginalNeverArrivedCountsAsItsBlock) {
++  // The client drops reports past 8 per 100 ms and the network can lose them: a repeat whose
++  // original didn't arrive reads as an ordinary report of the block it names (documented)
++  tracker_t tracker;
++  queue_t queue;
++  queue.frame = 3;
++  queue.block = 1;
++  queue.blocks = 2;
++  EXPECT_EQ(tracker.add(queue.payload()), result_e::counted);
++  EXPECT_EQ(tracker.counters().blocks_recovered, 1u);
++  EXPECT_EQ(tracker.counters().blocks_lost, 0u);
++}
++
++TEST(PyrovisionFecStatus, TheHostToClientRgbLedTypeIsTheSameNumber) {
++  // Sunshine's RGB LED message (stream.cpp packetTypes[IDX_SET_RGB_LED]) goes the other way;
++  // both are 0x5502, which is why only the receive side may map this handler
++  EXPECT_EQ(packet_type, 0x5502);
++}
+diff --git a/tests/unit/test_pyrovision_fec_status_wiring.py b/tests/unit/test_pyrovision_fec_status_wiring.py
+new file mode 100644
+index 0000000..475da25
+--- /dev/null
++++ b/tests/unit/test_pyrovision_fec_status_wiring.py
+@@ -0,0 +1,85 @@
++#!/usr/bin/env python3
++"""Pyrovision: the client's FEC report (0x5502) reaches its handler, and /api/stats shows it.
++
++Source checks (the control stream and the API are not built into a unit test):
++- moonlight-common-c's SS_FRAME_FEC_STATUS is still the 21-byte packed big-endian struct that
++  src/pyrovision_fec_status.h parses, under SS_FRAME_FEC_PTYPE 0x5502.
++- stream.cpp maps that type on the control stream (client to host) to the session's tracker, and
++  0x5502 from host to client stays the RGB LED message, which is only ever sent.
++- GET /api/stats gives each session's counters as "fec".
++"""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++video_h = read("third-party/moonlight-common-c/src/Video.h")
++check(re.search(r"#define SS_FRAME_FEC_PTYPE 0x5502\b", video_h), "Video.h: SS_FRAME_FEC_PTYPE is 0x5502")
++struct = body(video_h, "typedef struct _SS_FRAME_FEC_STATUS {", "} SS_FRAME_FEC_STATUS")
++fields = re.findall(r"^\s*(uint\d+_t)\s+(\w+);", struct, re.MULTILINE)
++expected = [
++    ("uint32_t", "frameIndex"),
++    ("uint16_t", "highestReceivedSequenceNumber"),
++    ("uint16_t", "nextContiguousSequenceNumber"),
++    ("uint16_t", "missingPacketsBeforeHighestReceived"),
++    ("uint16_t", "totalDataPackets"),
++    ("uint16_t", "totalParityPackets"),
++    ("uint16_t", "receivedDataPackets"),
++    ("uint16_t", "receivedParityPackets"),
++    ("uint8_t", "fecPercentage"),
++    ("uint8_t", "multiFecBlockIndex"),
++    ("uint8_t", "multiFecBlockCount"),
++]
++check(fields == expected, f"Video.h: SS_FRAME_FEC_STATUS has the fields the parser reads, in order (got {fields})")
++packed = body(video_h, "#pragma pack(push, 1)", "#pragma pack(pop)")
++check("_SS_FRAME_FEC_STATUS" in packed, "Video.h: SS_FRAME_FEC_STATUS is packed")
++sizes = {"uint32_t": 4, "uint16_t": 2, "uint8_t": 1}
++header = read("src/pyrovision_fec_status.h")
++size = re.search(r"payload_size = (\d+);", header)
++check(size and int(size.group(1)) == sum(sizes[t] for t, _ in fields),
++      "pyrovision_fec_status.h: payload_size is the struct's packed size")
++check("packet_type = 0x5502;" in header, "pyrovision_fec_status.h: packet_type is 0x5502")
++
++stream = read("src/stream.cpp")
++control = body(stream, "void controlBroadcastThread(control_server_t *server) {", "// This thread handles latency-sensitive control messages")
++handler = body(control, "server->map(pyrovision_fec_status::packet_type,", "server->map(packetTypes[")
++check("session->fec_status.add(payload, &error)" in handler and "std::lock_guard lg {session->fec_status_mutex};" in handler,
++      "stream.cpp: the control stream counts 0x5502 into the session's tracker, under its lock")
++check("session->fec_status.set_pyrowave(session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT);" in handler,
++      "stream.cpp: a PyroWave session's tracker counts frames with a given-up block as shown with holes")
++check("server->map(packetTypes[IDX_SET_RGB_LED]" not in stream, "stream.cpp: the host-to-client RGB LED type is never mapped as a handler")
++check(re.search(r"0x5502,\s*// Set RGB LED", stream) and "packetTypes[IDX_SET_RGB_LED]" in stream,
++      "stream.cpp: the RGB LED message still goes out as 0x5502")
++info = body(stream, "std::vector<session_info_t> get_all_session_info() {", "return result;")
++check("info.fec_status = session->fec_status.counters();" in info, "stream.cpp: the session info carries the FEC counters")
++
++api = read("src/confighttp_pyrovision.cpp")
++stats = body(api, "void getStats(", "void getPendingPairings(")
++check('{"fec", fec_json(info.fec_status)}' in stats, "confighttp_pyrovision.cpp: /api/stats gives each session's fec counters")
++fec_json = body(api, "nlohmann::json fec_json(", "std::string_view codec_api_name(")
++for key in ("blocks_recovered", "blocks_unrecoverable", "blocks_lost", "frames_unrecoverable", "frames_with_holes", "parity_missing"):
++    check(f'{{"{key}", fec.' in fec_json, f"confighttp_pyrovision.cpp: fec gives {key}")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+-- 
+2.56.0
+

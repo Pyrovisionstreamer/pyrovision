@@ -1,0 +1,188 @@
+From a6b694f329f0666e2c9e86534a21cea3bcc4c086 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 22:25:01 +0000
+Subject: [PATCH] input: inputtino's keyboard repeat thread sleeps instead of
+ waking 20 times a second
+
+inputtino's Keyboard::create starts a detached thread that re-presses every held key at
+millis_repress_key, 50 ms by default. The engine passed none, so the thread woke 20 times a
+second for the engine's whole life, with or without a stream: after release 51 the last idle
+poll of the engine. Its re-presses do nothing: the device declares only EV_KEY (no EV_MSC, no
+EV_REP), and the kernel drops a press of a key that is already down, so no reader ever sees one.
+
+input_raw_t now passes keyboard_repress_parked_ms, the largest int: the thread sleeps about 24.8
+days at a time. sleep_for(milliseconds(INT_MAX)) becomes nanosleep({2147483 s, 647 ms}) in
+libstdc++ (__to_timeout_timespec divides the count, it never multiplies a millisecond count),
+about 2.1e15 ns, far inside the kernel's 64-bit nanosecond time, so nothing overflows. The
+thread still exists; a held key's list in it still grows with Sunshine's own repeat (a separate
+finding).
+
+This relies on the keyboard being made once per engine: the thread is detached and holds the
+device, so a keyboard destroyed earlier would stay until the thread's next wake.
+test_pyrovision_keyboard_repeat_parked.py pins that Keyboard::create is called once in src/, in
+input_raw_t's constructor, with the interval, and that input_raw_t is made only by
+platf::input(), which only input::init() calls, once, from main(). Live, the thread's
+voluntary_ctxt_switches in /proc/<pid>/task/<tid>/status guard it.
+---
+ src/platform/linux/input/inputtino_common.h   | 19 +++-
+ tests/CMakeLists.txt                          |  3 +
+ .../test_pyrovision_keyboard_repeat_parked.py | 89 +++++++++++++++++++
+ 3 files changed, 110 insertions(+), 1 deletion(-)
+ create mode 100644 tests/unit/test_pyrovision_keyboard_repeat_parked.py
+
+diff --git a/src/platform/linux/input/inputtino_common.h b/src/platform/linux/input/inputtino_common.h
+index e84299f..2a37497 100644
+--- a/src/platform/linux/input/inputtino_common.h
++++ b/src/platform/linux/input/inputtino_common.h
+@@ -6,6 +6,7 @@
+ 
+ // lib includes
+ #include <boost/locale.hpp>
++#include <limits>
+ #include <mutex>
+ #include <inputtino/input.hpp>
+ #include <libevdev/libevdev.h>
+@@ -87,6 +88,22 @@ namespace platf {
+     bool motion = false;
+   };
+ 
++  /**
++   * Pyrovision: the repeat interval given to inputtino's keyboard. Its detached thread re-presses
++   * every held key at this interval (50 ms by default, so 20 wakeups a second for the engine's
++   * life, with or without a stream). The kernel drops a press of a key that is already down, so
++   * the re-presses never reach a reader: the thread only wakes. With the largest interval the
++   * parameter carries it sleeps about 24.8 days at a time. Nothing overflows: libstdc++'s
++   * sleep_for divides the count into nanosleep({2147483 s, 647 ms}), about 2.1e15 ns, far inside
++   * the kernel's 64-bit nanosecond time.
++   * This relies on the keyboard being created once per engine (input_raw_t, made by
++   * platf::input() at input::init): the thread is detached and holds the device, so a keyboard
++   * destroyed earlier would linger until the thread's next wake. Never create it per session.
++   * Guarded by tests/unit/test_pyrovision_keyboard_repeat_parked.py and, live, by that thread's
++   * voluntary_ctxt_switches in /proc/<pid>/task/<tid>/status (about 0 a second when idle).
++   */
++  inline constexpr int keyboard_repress_parked_ms = std::numeric_limits<int>::max();
++
+   struct input_raw_t {
+     input_raw_t():
+         mouse(inputtino::Mouse::create({
+@@ -100,7 +117,7 @@ namespace platf {
+           .vendor_id = 0xBEEF,
+           .product_id = 0xDEAD,
+           .version = 0x111,
+-        })),
++        }, keyboard_repress_parked_ms)),
+         gamepads(MAX_GAMEPADS) {
+       if (!mouse) {
+         BOOST_LOG(warning) << "Unable to create virtual mouse: " << mouse.getErrorMessage();
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index bd96f84..b708ae6 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1507,6 +1507,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: no automatic reconnect for 30 s after the PC ended a client's stream
+     add_test(NAME regression_reconnect_guard_hooks
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_reconnect_guard_hooks.py")
++    # Pyrovision (0191): inputtino's keyboard repeat thread parked, the keyboard made once per engine
++    add_test(NAME regression_keyboard_repeat_parked
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_keyboard_repeat_parked.py")
+     # Pyrovision (0123): the stream's display held 15 s after a dropped session
+     add_test(NAME regression_display_hold_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_display_hold_wiring.py")
+diff --git a/tests/unit/test_pyrovision_keyboard_repeat_parked.py b/tests/unit/test_pyrovision_keyboard_repeat_parked.py
+new file mode 100644
+index 0000000..6df1f08
+--- /dev/null
++++ b/tests/unit/test_pyrovision_keyboard_repeat_parked.py
+@@ -0,0 +1,89 @@
++#!/usr/bin/env python3
++"""Pyrovision: inputtino's keyboard repeat thread is parked, and the keyboard is made once.
++
++Source checks (the virtual keyboard needs /dev/uinput, so no unit test builds one):
++- Keyboard::create is called in exactly one place in src/, in input_raw_t's constructor, with
++  keyboard_repress_parked_ms (the largest int) as its repeat interval. inputtino's default (50 ms)
++  wakes its detached thread 20 times a second for the engine's life, and its re-presses never
++  reach a reader (the kernel drops a press of a key that is already down).
++- The Linux input_raw_t is constructed only by platf::input(), which only input::init() calls,
++  once, from main(). The detached thread holds the device: a keyboard made per session would
++  linger, after its session, until the thread's next wake (about 24.8 days).
++"""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++SRC = ROOT / "src"
++SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".ipp", ".inl", ".m", ".mm"}
++failures = []
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++def strip_comments(text):
++    """C and C++ comments out (their line breaks kept), string literals kept (enough for these checks)."""
++    pattern = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)
++    return pattern.sub(lambda m: m.group(0) if m.group(0)[0] in "\"'" else " " + "\n" * m.group(0).count("\n"), text)
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++sources = {}
++for path in sorted(SRC.rglob("*")):
++    if path.is_file() and path.suffix in SUFFIXES:
++        sources[path.relative_to(ROOT).as_posix()] = strip_comments(path.read_text(encoding="utf-8", errors="replace"))
++
++COMMON = "src/platform/linux/input/inputtino_common.h"
++common = sources.get(COMMON, "")
++
++# (a) one Keyboard::create, in input_raw_t's constructor, with the parking interval
++creates = [(rel, m.start()) for rel, text in sources.items() for m in re.finditer(r"\bKeyboard\s*::\s*create\s*\(", text)]
++check(len(creates) == 1,
++      "src/: Keyboard::create must be called in exactly one place (input_raw_t's constructor), found: "
++      + ", ".join(f"{rel}:{sources[rel].count(chr(10), 0, at) + 1}" for rel, at in creates))
++check(re.search(r"inline\s+constexpr\s+int\s+keyboard_repress_parked_ms\s*=\s*std::numeric_limits<int>::max\(\);", common),
++      f"{COMMON}: keyboard_repress_parked_ms is the largest int")
++ctor = body(common, "struct input_raw_t {", "~input_raw_t()")
++check(re.search(r"\bkeyboard\(inputtino::Keyboard::create\(\{[^{}]*\},\s*keyboard_repress_parked_ms\s*\)\)", ctor),
++      f"{COMMON}: input_raw_t's constructor creates the keyboard with keyboard_repress_parked_ms as its repeat interval")
++
++# (b) the Linux input_raw_t is made only by platf::input(), which only input::init() calls, once
++made = []
++construct = re.compile(r"\bnew\s+input_raw_t\b|\bmake_(?:unique|shared)\s*<\s*input_raw_t\s*>"
++                       r"|\binput_raw_t\s+[A-Za-z_]\w*\s*[;({=]|\binput_raw_t\s*\{\s*\}|[=(,]\s*input_raw_t\s*\(")
++for rel, text in sources.items():
++    if rel.startswith("src/platform/windows/"):  # its own input_raw_t, no inputtino
++        continue
++    made += [(rel, m.start()) for m in construct.finditer(text)]
++check(len(made) == 1 and made[0][0] == "src/platform/linux/input/inputtino.cpp",
++      "src/: the Linux input_raw_t must be constructed only in platf::input(), found: "
++      + ", ".join(f"{rel}:{sources[rel].count(chr(10), 0, at) + 1}" for rel, at in made))
++platf = sources.get("src/platform/linux/input/inputtino.cpp", "")
++check(re.search(r"input_t\s+input\(\)\s*\{\s*return\s*\{\s*new\s+input_raw_t\(\)\s*\};\s*\}", platf),
++      "inputtino.cpp: platf::input() is where the one input_raw_t is made")
++calls = [(rel, m.start()) for rel, text in sources.items() for m in re.finditer(r"\bplatf::input\s*\(\s*\)", text)]
++init = body(sources.get("src/input.cpp", ""), "std::unique_ptr<platf::deinit_t> init() {", "return std::make_unique<deinit_t>();")
++check(len(calls) == 1 and calls[0][0] == "src/input.cpp" and "platf_input = platf::input();" in init,
++      "src/: platf::input() must be called only by input::init(), found: "
++      + ", ".join(f"{rel}:{sources[rel].count(chr(10), 0, at) + 1}" for rel, at in calls))
++inits = [(rel, m.start()) for rel, text in sources.items() for m in re.finditer(r"\binput::init\s*\(\s*\)", text)]
++check(len(inits) == 1 and inits[0][0] == "src/main.cpp",
++      "src/: input::init() must be called once, from main(), found: "
++      + ", ".join(f"{rel}:{sources[rel].count(chr(10), 0, at) + 1}" for rel, at in inits))
++
++if failures:
++    for failure in failures:
++        print("FAIL:", failure)
++    sys.exit(1)
++print("keyboard repeat parked: OK")
+-- 
+2.56.0
+

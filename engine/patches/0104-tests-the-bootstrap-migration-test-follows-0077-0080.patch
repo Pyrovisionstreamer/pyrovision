@@ -1,0 +1,95 @@
+From 2c08152b8f97d180b0766490e75bc4c108d85b33 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 10:07:11 +0000
+Subject: [PATCH] tests: the bootstrap migration test follows 0077, 0080 and
+ 0086
+
+test_script_bootstrap_migration had fallen behind the step 4 patches (VM 0020 section 0):
+- 0077: only "Pyrovision" is this setup's own product. r18-r24's "Pyrovision Engine" (same
+  UpgradeCode) is removed by the MSI's MajorUpgrade, not by the EXE's cleanup, so it is Unknown
+  here; the default folder is Program Files\Pyrovision. It failed with "Pyrovision Engine is our
+  product".
+- 0080: PreserveCliInstallDirectory is gone (the earlier folder is never passed on, INSTALL_ROOT
+  is refused), so its quiet-upgrade scenarios become one check that the method is gone (they
+  failed with a NullReferenceException).
+- 0086: UninstallInstalledProducts takes UninstallChoices; the rollback harness's stub gets the
+  same signature (CS1501, 9 arguments).
+- 0.2.0's MSI authors no FirewallException (the app makes the rules), so the check expects none.
+---
+ .../tests/rollback_boundary_methods.cs.in     |  2 +-
+ .../tests/test_bootstrap_migration.ps1        | 38 ++++++-------------
+ 2 files changed, 12 insertions(+), 28 deletions(-)
+
+diff --git a/packaging/windows/bootstrapper/tests/rollback_boundary_methods.cs.in b/packaging/windows/bootstrapper/tests/rollback_boundary_methods.cs.in
+index 770cbca..f020e92 100644
+--- a/packaging/windows/bootstrapper/tests/rollback_boundary_methods.cs.in
++++ b/packaging/windows/bootstrapper/tests/rollback_boundary_methods.cs.in
+@@ -36,7 +36,7 @@
+       RollbackRegression.Check(Path.GetDirectoryName(path) == RollbackRegression.Root, "file cleanup stays inside exact test root");
+       File.Delete(path);
+     }
+-    private static InstallerResult UninstallInstalledProducts(string logPhase, bool hiddenWindow, bool requestElevationIfNeeded, bool factoryResetAppData, bool removeVirtualDisplayDriver, bool failWhenMissing, IReadOnlyCollection<InstalledProductKind> uninstallKinds, bool removeVirtualGamepadDriver = false) {
++    private static InstallerResult UninstallInstalledProducts(string logPhase, bool hiddenWindow, bool requestElevationIfNeeded, bool factoryResetAppData, bool removeVirtualDisplayDriver, bool failWhenMissing, IReadOnlyCollection<InstalledProductKind> uninstallKinds, bool removeVirtualGamepadDriver = false, UninstallChoices choices = null) {
+       RollbackRegression.Events.Add("uninstall");
+       RollbackRegression.Check(RollbackRegression.Events.Contains("validate-stash"), "uninstall follows production stash identity validation");
+       var copy = Path.Combine(RollbackRegression.LastRecoveryDirectory, "previous_cached.msi");
+diff --git a/packaging/windows/bootstrapper/tests/test_bootstrap_migration.ps1 b/packaging/windows/bootstrapper/tests/test_bootstrap_migration.ps1
+index c0f755b..48d0571 100644
+--- a/packaging/windows/bootstrapper/tests/test_bootstrap_migration.ps1
++++ b/packaging/windows/bootstrapper/tests/test_bootstrap_migration.ps1
+@@ -115,34 +115,18 @@ internal static class LegacyDispatch {
+       Check((InstallerRunner.InstalledProductKind)kindOf.Invoke(null, new object[] {name}) == InstallerRunner.InstalledProductKind.Unknown, name + " is not our product");
+       Check(InstallerRunner.IsOtherStreamHostName(name), name + " blocks the install");
+     }
+-    Check((InstallerRunner.InstalledProductKind)kindOf.Invoke(null, new object[] {"Pyrovision Engine"}) == InstallerRunner.InstalledProductKind.Vibepollo, "Pyrovision Engine is our product");
++    Check((InstallerRunner.InstalledProductKind)kindOf.Invoke(null, new object[] {"Pyrovision"}) == InstallerRunner.InstalledProductKind.Vibepollo, "Pyrovision is our product");
++    // r18-r24 "Pyrovision Engine" (same UpgradeCode) goes through the MSI's MajorUpgrade, not this cleanup
++    Check((InstallerRunner.InstalledProductKind)kindOf.Invoke(null, new object[] {"Pyrovision Engine"}) == InstallerRunner.InstalledProductKind.Unknown, "Pyrovision Engine is left to the MSI's MajorUpgrade");
+     foreach (var name in new[] {"Pyrovision Engine", "Apollo Justice", "Sunshine Browser", "", null}) {
+       Check(!InstallerRunner.IsOtherStreamHostName(name), (name ?? "(none)") + " does not block the install");
+     }
+-    Check(InstallerRunner.DefaultInstallDirectory.EndsWith(System.IO.Path.Combine("Pyrovision", "Engine"), StringComparison.OrdinalIgnoreCase), "default install folder is Pyrovision\\Engine");
+-    Console.WriteLine("9 other-host dispatch scenarios and 19 product-name checks passed: other hosts are never uninstalled and block the install.");
+-    var root = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "original 2.0.0 host");
+-    OwnProduct = new InstallerRunner.InstalledProductInfo { InstallLocation = root };
+-    var preserve = typeof(InstallerRunner).GetMethod("PreserveCliInstallDirectory", BindingFlags.Static | BindingFlags.NonPublic);
+-    var property = typeof(InstallerRunner).GetMethod("GetPropertyValue", BindingFlags.Static | BindingFlags.NonPublic);
+-    foreach (var operation in new[] {"/i", "/package"}) {
+-      var forwarded = new List<string> { operation, "payload.msi" };
+-      preserve.Invoke(null, new object[] {forwarded});
+-      Check((string)property.Invoke(null, new object[] {forwarded, "INSTALL_ROOT"}) == root, "quiet upgrade preserves 2.0.0 root");
+-      forwarded = new List<string> {operation, "payload.msi", "INSTALL_ROOT=explicit"};
+-      preserve.Invoke(null, new object[] {forwarded});
+-      Check(forwarded.Count == 3 && forwarded[2] == "INSTALL_ROOT=explicit", "caller-selected install root survives");
+-    }
+-    foreach (var operation in new[] {"/x", "/f"}) {
+-      var forwarded = new List<string> {operation, "payload.msi"};
+-      preserve.Invoke(null, new object[] {forwarded});
+-      Check(forwarded.Count == 2, "uninstall and repair args remain unchanged");
+-    }
+-    OwnProduct = null;
+-    var fresh = new List<string> {"/i", "payload.msi"};
+-    preserve.Invoke(null, new object[] {fresh});
+-    Check(fresh.Count == 2, "fresh install retains its default directory");
+-    Console.WriteLine("7 production quiet-upgrade directory scenarios passed (inventory boundary stubbed).");
++    Check(string.Equals(InstallerRunner.DefaultInstallDirectory, System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Pyrovision"), StringComparison.OrdinalIgnoreCase), "default install folder is Program Files\\Pyrovision");
++    Console.WriteLine("9 other-host dispatch scenarios and 20 product-name checks passed: other hosts are never uninstalled and block the install.");
++    // 0080: Pyrovision installs only in Program Files\Pyrovision; the earlier install's folder is never
++    // passed on (PreserveCliInstallDirectory is gone) and INSTALL_ROOT on the command line is refused (87)
++    Check(typeof(InstallerRunner).GetMethod("PreserveCliInstallDirectory", BindingFlags.Static | BindingFlags.NonPublic) == null, "no earlier install folder is passed on");
++    Console.WriteLine("1 install-folder check passed: the earlier folder is never passed on.");
+   }
+ }
+ '@
+@@ -193,6 +177,6 @@ foreach ($id in @('SetStopSvcQuietImmediate','SetStopSvcQuiet','SetStartSvcQuiet
+     if ($id -like 'SetKillProcs*' -and !$value.Contains("(`$d -icontains [IO.Path]::GetDirectoryName(`$_.Path))")) { throw "$id must only stop processes directly in our install folder or its tools folder" }
+ }
+ $firewall = @($custom.SelectNodes("//*[local-name()='FirewallException']"))
+-if ($firewall.Count -ne 2 -or @($firewall | Where-Object { $_.GetAttribute('Profile') -ne 'all' -or $_.GetAttribute('Scope') -ne 'localSubnet' -or -not $_.GetAttribute('Port') -or $_.GetAttribute('Program') -notlike '*sunshine.exe' }).Count -ne 0) { throw 'Firewall rules must be the stream ports for the engine, local subnet, every profile.' }
+-if ((@($firewall | ForEach-Object { $_.GetAttribute('Name') }) -join ',') -ne 'Pyrovision stream TCP,Pyrovision stream UDP') { throw 'The firewall rules must have the names the Host checks for.' }
++# 0.2.0: the app makes the firewall rules (PvFirewall runs pyrovision.exe --admin firewall); the MSI authors none
++if ($firewall.Count -ne 0) { throw 'The MSI must not author FirewallException rules: the app makes them.' }
+ Write-Output 'Existing MSI uninstall/configuration actions and focused upgrade workaround checks passed.'
+-- 
+2.56.0
+

@@ -1,0 +1,179 @@
+From 86948a9853830b7817c5c61bdbc404e45f2d4b10 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:57:14 +0000
+Subject: [PATCH] linux: native compositor capture never probes the portal
+
+With no capture setting, the engine's automatic order only marked Gamescope
+and SteamOS Desktop Mode's KWin as native compositor capture. A wlroots
+desktop (Hyprland) picked wlr but still probed the XDG portal, and that
+probe opens a real RemoteDesktop + ScreenCast session, which can show a
+share dialog at every engine start. A KDE desktop outside SteamOS probed
+the portal before it reached KWin capture at the end of the list.
+
+Now wlr and kwin both count as native compositor capture, so neither
+probes the portal. The KWin check before the portal runs on any KWin, not
+only on SteamOS builds (Sunshine does the same in
+src/platform/linux/misc.cpp at 738edb64). GNOME still gets the portal.
+
+A configured capture method this desktop lacks (for example an old
+"capture = wlr" on KDE) no longer leaves the engine without capture: it
+logs one warning and selects automatically, and from then on the engine
+treats capture as automatic (the setting is cleared in memory only; the
+file is untouched).
+
+test_kmsgrab_initialization compiles init() with fake backends: it now
+also checks wlroots, KWin and GNOME-like sessions, that no native choice
+probes the portal, and the fallback from a missing configured method.
+---
+ src/platform/linux/misc.cpp                   | 27 +++++++++---
+ .../linux/test_kmsgrab_initialization.py      | 43 ++++++++++++++++---
+ 2 files changed, 60 insertions(+), 10 deletions(-)
+
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+index f93a32b..bf6378b 100644
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -1638,6 +1638,8 @@ namespace platf {
+     }
+ #endif
+ 
++    // Runs a second time, as automatic, when a configured method is not available (below).
++  select_sources:
+ #ifdef SUNSHINE_BUILD_GAMESCOPE
+     if ((config::video.capture.empty() || config::video.capture == "gamescope") && gamescope_available()) {
+       sources[source::GAMESCOPE] = true;
+@@ -1658,14 +1660,15 @@ namespace platf {
+       BOOST_LOG(info) << "Preferring KMS for managed virtual-display compatibility and low-latency capture."sv;
+     }
+ #endif
+-#if defined(SUNSHINE_BUILD_STEAMOS) && defined(SUNSHINE_BUILD_KWIN)
+-    // Desktop Mode provides KWin's native screencast interface. Select it
+-    // before portal enumeration, which can open an interactive consent dialog.
+-    // Gaming Mode keeps the Gamescope backend selected above.
++#ifdef SUNSHINE_BUILD_KWIN
++    // KWin provides a native screencast interface on any KDE Wayland session
++    // (SteamOS Desktop Mode included). Select it before portal enumeration,
++    // which can open an interactive consent dialog. Gaming Mode keeps the
++    // Gamescope backend selected above.
+     if (config::video.capture.empty() && sources.none() && verify_kwin()) {
+       sources[source::KWIN] = true;
+       native_compositor_selected = true;
+-      BOOST_LOG(info) << "Using KWin compositor capture for SteamOS Desktop Mode."sv;
++      BOOST_LOG(info) << "Using KWin compositor capture."sv;
+     }
+ #endif
+ #ifdef SUNSHINE_BUILD_CUDA
+@@ -1676,6 +1679,8 @@ namespace platf {
+ #ifdef SUNSHINE_BUILD_WAYLAND
+     if (((config::video.capture.empty() && sources.none()) || config::video.capture == "wlr") && verify_wl()) {
+       sources[source::WAYLAND] = true;
++      // wlroots capture is native: a portal probe would only open a second session.
++      native_compositor_selected = true;
+     }
+ #endif
+ #ifdef SUNSHINE_BUILD_DRM
+@@ -1710,9 +1715,21 @@ namespace platf {
+ #ifdef SUNSHINE_BUILD_KWIN
+     if (((config::video.capture.empty() && sources.none()) || config::video.capture == "kwin") && verify_kwin()) {
+       sources[source::KWIN] = true;
++      native_compositor_selected = true;
+     }
+ #endif
+ 
++    if (sources.none() && !config::video.capture.empty()) {
++      // An old configuration file may name a method this desktop lacks (for
++      // example wlr on KDE). Select automatically instead of failing to start.
++      BOOST_LOG(warning) << "Configured capture method ["sv << config::video.capture
++                         << "] is not available; selecting a capture method automatically"sv;
++      config::video.capture.clear();
++      // Back to the source checks only (not the environment or GBM set-up above). It runs
++      // once more at most: the setting is empty now, so this branch is not taken again.
++      goto select_sources;
++    }
++
+     if (sources.none()) {
+       BOOST_LOG(error) << "Unable to initialize capture method"sv;
+       return nullptr;
+diff --git a/tests/unit/platform/linux/test_kmsgrab_initialization.py b/tests/unit/platform/linux/test_kmsgrab_initialization.py
+index 88ffbf4..8f422a4 100644
+--- a/tests/unit/platform/linux/test_kmsgrab_initialization.py
++++ b/tests/unit/platform/linux/test_kmsgrab_initialization.py
+@@ -50,6 +50,7 @@ using namespace std::literals;
+ #define SUNSHINE_BUILD_DRM
+ #define SUNSHINE_BUILD_WAYLAND
+ #define SUNSHINE_BUILD_KWIN
++#define SUNSHINE_BUILD_PORTAL
+ struct NullLog { template<class T> NullLog& operator<<(const T&) { return *this; } };
+ #define BOOST_LOG(level) NullLog{}
+ namespace video { struct config_t { int dynamicRange=0; bool force_sdr=false; bool prefer_sdr_10bit=false; }; }
+@@ -68,14 +69,14 @@ inline window_system_e window_system;
+ struct display_t { std::string selected_card; int desktop_width=0; };
+ struct adapter_id_t {};
+ struct deinit_t {};
+-namespace source { enum { KMS, WAYLAND, KWIN, MAX_FLAGS }; }
++namespace source { enum { KMS, WAYLAND, KWIN, PORTAL, MAX_FLAGS }; }
+ inline std::bitset<source::MAX_FLAGS> sources;
+ namespace fake {
+-  bool pool=true, kwin=false, kms_available=true, direct_fails=false, all_fail=false, enumeration_throws=false;
++  bool pool=true, kwin=false, wl=false, portal=false, kms_available=true, direct_fails=false, all_fail=false, enumeration_throws=false;
+   std::string virtual_card="card2";
+   mem_type_e last_type=mem_type_e::unknown;
+   std::vector<std::string> cards;
+-  int desktop_width=0, enumerations=0, ram_attempts=0;
++  int desktop_width=0, enumerations=0, ram_attempts=0, portal_probes=0;
+   std::atomic_bool pause_init=false, init_started=false, release_init=false;
+ }
+ namespace linux_private_display {
+@@ -133,8 +134,11 @@ static std::vector<std::string> kms_display_names_unlocked(mem_type_e type) {
+ '''
+ program += query + "\n" + factory + "\n" + verify + r'''
+ std::vector<std::string> wl_display_names() { return {}; }
+-bool verify_wl() { return false; }
+-std::shared_ptr<display_t> wl_display(mem_type_e, const std::string&, const video::config_t&) { return {}; }
++bool verify_wl() { return fake::wl; }
++std::shared_ptr<display_t> wl_display(mem_type_e, const std::string&, const video::config_t&) { auto result=std::make_shared<display_t>(); result->selected_card="wlr"; return result; }
++// Each probe opens a real RemoteDesktop session (and may show a consent dialog) in production.
++bool verify_portal() { ++fake::portal_probes; return fake::portal; }
++std::shared_ptr<display_t> portal_display(mem_type_e, const std::string&, const video::config_t&) { auto result=std::make_shared<display_t>(); result->selected_card="portal"; return result; }
+ bool verify_kwin() { return fake::kwin; }
+ std::shared_ptr<display_t> kwin_display(mem_type_e, const std::string&, const video::config_t&) { auto result=std::make_shared<display_t>(); result->selected_card="kwin"; return result; }
+ bool has_elevated_privileges(bool) { return false; }
+@@ -233,6 +237,35 @@ int main() {
+     });
+   }
+   for (auto& worker : workers) worker.join();
++  // Desktop compositors without a private display pool: a native backend
++  // never probes the portal, and a configured method this desktop lacks
++  // falls back to automatic selection instead of failing.
++  fake::pool=false;
++  fake::kms_available=false;
++  fake::portal=true;
++  const auto desktop = [&](bool wl, bool kwin, const std::string& method, const std::string& expected, int probes) {
++    fake::wl=wl;
++    fake::kwin=kwin;
++    fake::portal_probes=0;
++    config::video.capture=method;
++    auto lifetime=init();
++    assert(lifetime);
++    assert(capture()->selected_card==expected);
++    assert(fake::portal_probes==probes);
++  };
++  desktop(true, false, "", "wlr", 0);  // wlroots (Hyprland)
++  desktop(false, true, "", "kwin", 0);  // KDE Plasma
++  desktop(false, true, "wlr", "kwin", 0);  // an old wlr setting on KDE
++  assert(config::video.capture.empty());
++  desktop(true, false, "kwin", "wlr", 0);  // an old kwin setting on wlroots
++  desktop(false, false, "", "portal", 1);  // GNOME
++  desktop(false, false, "wlr", "portal", 1);
++  desktop(false, false, "portal", "portal", 1);
++  fake::portal=false;
++  fake::wl=false;
++  fake::kwin=false;
++  config::video.capture="wlr";
++  assert(!init());
+   std::cout << "KMS initialization, routing, fallback and concurrency checks passed\n";
+ }
+ '''
+-- 
+2.56.0
+

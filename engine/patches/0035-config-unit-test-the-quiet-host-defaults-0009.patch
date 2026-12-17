@@ -1,0 +1,261 @@
+From 0aadf2527c28392f84d8e2a6c37a320b21586087 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 26 Oct 2026 04:08:01 +0000
+Subject: [PATCH 35/38] config: unit-test the quiet host defaults (0009)
+
+Pyrovision. Patch 0009 turned Lutris off unless configured and made update_check_interval = 0
+also skip the update check that update::on_stream_started forces 3 s into every stream (it
+queried GitHub during each stream); neither had a unit test (docs/design/optimization-plan.md
+section 5: "the update-check gate").
+
+The stream-start gate moves to src/pyrovision_quiet_host.h
+(update_check_on_stream_start, unchanged: any interval but 0 keeps upstream's check), which
+on_stream_started calls. test_component_pyrovision_quiet_host checks it, and that Lutris and
+its auto-sync are off in lutris_t's defaults and when the config sets nothing, while
+lutris_enabled / lutris_auto_sync = on still turn them on (on Linux).
+
+The virtual_display_mode default's platform choice moves there too
+(virtual_display_by_default: per_client on Windows, disabled on Linux), which config.cpp's
+video_t initializer reads. The test reads that initializer from config.cpp (no test
+target links config.cpp) and checks the default it gives on the platform it runs on:
+per_client on Windows, disabled on Linux, the exclusive layout on both.
+
+Not covered: the defaults kept in config.cpp's positional sunshine_t initializer
+(update_check_interval 0, notify_pre_releases off), which no test target can reach without
+scraping that file.
+
+---
+ cmake/compile_definitions/common.cmake    |  1 +
+ src/config.cpp                            | 15 ++--
+ src/pyrovision_quiet_host.h               | 31 ++++++++
+ src/update.cpp                            |  3 +-
+ tests/CMakeLists.txt                      |  5 ++
+ tests/unit/test_pyrovision_quiet_host.cpp | 96 +++++++++++++++++++++++
+ 6 files changed, 140 insertions(+), 11 deletions(-)
+ create mode 100644 src/pyrovision_quiet_host.h
+ create mode 100644 tests/unit/test_pyrovision_quiet_host.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 5e6bf74..48b1a7f 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -140,6 +140,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_control_wake.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_quiet_host.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/config.cpp b/src/config.cpp
+index 99c8254..07e6ff4 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -54,6 +54,7 @@
+ #include "platform/common.h"
+ #include "process.h"
+ #include "process_catalog.h"
++#include "pyrovision_quiet_host.h"
+ #include "rtsp.h"
+ #include "session_history.h"
+ #include "state_storage.h"
+@@ -928,16 +929,10 @@ namespace config {
+     {},  // adapter_pnp_id
+     {},  // output_name
+ 
+-#ifdef _WIN32
+-    // Pyrovision: upstream's per-client virtual display at the client's mode, on its signed
+-    // driver (docs/design/virtual-display-default.md 3.2); Windows 10 still falls back to
+-    // disabled when the config doesn't set it (load_config)
+-    video_t::virtual_display_mode_e::per_client,  // virtual_display_mode
+-#else
+-    // Pyrovision: the engine never creates an output on Linux; the Pyrovision Host makes the
+-    // stream's display (display_prepare_cmd) or the physical output is captured
+-    video_t::virtual_display_mode_e::disabled,  // virtual_display_mode
+-#endif
++    // Pyrovision: per_client on Windows, disabled on Linux (pyrovision_quiet_host.h)
++    pyrovision_quiet_host::virtual_display_by_default ?
++      video_t::virtual_display_mode_e::per_client :
++      video_t::virtual_display_mode_e::disabled,  // virtual_display_mode
+     // exclusive: the PC's own monitors are off while a virtual display streams (the owner's
+     // default, 2026-10-28; the Host's "Keep on" sets extended_isolated)
+     video_t::virtual_display_layout_e::exclusive,  // virtual_display_layout
+diff --git a/src/pyrovision_quiet_host.h b/src/pyrovision_quiet_host.h
+new file mode 100644
+index 0000000..8564c09
+--- /dev/null
++++ b/src/pyrovision_quiet_host.h
+@@ -0,0 +1,31 @@
++/**
++ * @file src/pyrovision_quiet_host.h
++ * @brief Pyrovision: the rules behind patch 0009's quiet host (update checks, virtual display default).
++ */
++#pragma once
++
++namespace pyrovision_quiet_host {
++  /**
++   * Whether a stream start may run its forced update check (3 s in, update::on_stream_started).
++   * update_check_interval = 0, Pyrovision's default and its shipped config, means no update
++   * checks at all, that one included: the engine is updated through its package, and the check
++   * would query GitHub for Nonary/vibepollo releases during every stream.
++   */
++  constexpr bool update_check_on_stream_start(const int update_check_interval_seconds) {
++    return update_check_interval_seconds != 0;
++  }
++
++  /**
++   * Whether virtual_display_mode defaults to per_client (else disabled) when the config doesn't
++   * set it (docs/design/virtual-display-default.md 3.2). Windows: yes, as upstream: a virtual
++   * display at the client's mode on Vibepollo's signed driver (load_config still turns it off
++   * on Windows 10). Linux: no, the engine never creates an output there; the Pyrovision Host
++   * makes the stream's display (display_prepare_cmd) or the physical output is captured.
++   */
++  inline constexpr bool virtual_display_by_default =
++#ifdef _WIN32
++    true;
++#else
++    false;
++#endif
++}  // namespace pyrovision_quiet_host
+diff --git a/src/update.cpp b/src/update.cpp
+index e7859cf..79ece27 100644
+--- a/src/update.cpp
++++ b/src/update.cpp
+@@ -23,6 +23,7 @@
+ #include "nvhttp.h"  // for save_state persistence hooks
+ #include "platform/common.h"
+ #include "process.h"
++#include "pyrovision_quiet_host.h"
+ #include "rtsp.h"  // for session_count
+ #include "system_tray.h"
+ #include "utility.h"
+@@ -246,7 +247,7 @@ namespace update {
+   void on_stream_started() {
+     // Pyrovision: update_check_interval = 0 means no update checks at all. The forced
+     // check below would otherwise contact GitHub 3 s into every stream.
+-    if (config::sunshine.update_check_interval_seconds == 0) {
++    if (!pyrovision_quiet_host::update_check_on_stream_start(config::sunshine.update_check_interval_seconds)) {
+       return;
+     }
+     // Kick a metadata refresh after a small delay but do not auto-execute updates while streaming.
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index ccc6bdd..28540d7 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -931,6 +931,11 @@ sunshine_register_component(NAME test_component_pyrovision_decoder_nudge TEST_SO
+ sunshine_register_component(NAME test_component_pyrovision_gpu_memory TEST_SOURCE unit/test_pyrovision_gpu_memory.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_gpu_memory.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_admission_wait TEST_SOURCE unit/test_pyrovision_admission_wait.cpp)
++sunshine_register_component(NAME test_component_pyrovision_quiet_host TEST_SOURCE unit/test_pyrovision_quiet_host.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/config_lutris.cpp"
++    LINK_LIBRARIES nlohmann_json::nlohmann_json
++    # config.cpp's video_t initializer is read from the source (no test target links config.cpp)
++    DEFINITIONS "PYROVISION_CONFIG_CPP=\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src/config.cpp\"")
+ # A real hook child (sh) and waitid: Linux
+ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     sunshine_register_component(NAME test_component_pyrovision_session_hook TEST_SOURCE unit/test_pyrovision_session_hook.cpp
+diff --git a/tests/unit/test_pyrovision_quiet_host.cpp b/tests/unit/test_pyrovision_quiet_host.cpp
+new file mode 100644
+index 0000000..ba5f1d8
+--- /dev/null
++++ b/tests/unit/test_pyrovision_quiet_host.cpp
+@@ -0,0 +1,96 @@
++/**
++ * @file tests/unit/test_pyrovision_quiet_host.cpp
++ * @brief Patch 0009's quiet host: no update check at stream start, Lutris off unless configured,
++ *        a virtual display by default on Windows only.
++ */
++#include "src/config_lutris.h"
++#include "src/pyrovision_quiet_host.h"
++
++#include <fstream>
++#include <gtest/gtest.h>
++#include <iterator>
++#include <string>
++#include <unordered_map>
++
++TEST(PyrovisionQuietHost, NoUpdateIntervalMeansNoCheckAtStreamStart) {
++  // 0 (the default and the shipped config): not even the forced check 3 s into a stream
++  EXPECT_FALSE(pyrovision_quiet_host::update_check_on_stream_start(0));
++  // An interval set by hand keeps upstream's check
++  EXPECT_TRUE(pyrovision_quiet_host::update_check_on_stream_start(86400));
++  EXPECT_TRUE(pyrovision_quiet_host::update_check_on_stream_start(60));
++}
++
++TEST(PyrovisionQuietHost, LutrisIsOffUnlessConfigured) {
++  const config::lutris_t defaults;
++  EXPECT_FALSE(defaults.enabled);
++  EXPECT_FALSE(defaults.auto_sync);  // auto-sync would add scanned games to the Host's app list
++
++  std::unordered_map<std::string, std::string> nothing_set;
++  const auto parsed = config::parse_lutris(nothing_set);
++  EXPECT_FALSE(parsed.enabled);
++  EXPECT_FALSE(parsed.auto_sync);
++}
++
++TEST(PyrovisionQuietHost, LutrisCanStillBeTurnedOnInTheConfig) {
++  std::unordered_map<std::string, std::string> vars {{"lutris_enabled", "on"}, {"lutris_auto_sync", "on"}};
++  const auto parsed = config::parse_lutris(vars);
++#if defined(__linux__)
++  EXPECT_TRUE(parsed.enabled);
++  EXPECT_TRUE(parsed.auto_sync);
++#else
++  EXPECT_FALSE(parsed.enabled);  // Lutris exists on Linux only
++#endif
++  EXPECT_TRUE(vars.empty());
++}
++
++namespace {
++  /**
++   * The value config.cpp's video_t initializer gives the field commented "// <field>": the
++   * expression between the previous initializer's comma-and-comment and that comment, with a
++   * "pyrovision_quiet_host::virtual_display_by_default ? a : b" choice evaluated for this
++   * platform. Returns the enumerator name ("per_client"), or "" if the source has no such entry.
++   */
++  std::string video_default(const std::string &source, const std::string &field, const std::string &enum_type) {
++    const auto marker = source.find("// " + field + "\n");
++    if (marker == std::string::npos) {
++      return {};
++    }
++    // The expression starts after the end of the previous line that holds an initializer's comment
++    auto start = source.rfind("//", marker - 1);
++    start = source.find('\n', start);
++    std::string expression = source.substr(start, marker - start);
++    const auto question = expression.find('?');
++    if (question != std::string::npos) {
++      EXPECT_NE(expression.find("pyrovision_quiet_host::virtual_display_by_default"), std::string::npos) << expression;
++      const auto colon = expression.find(':', expression.find(enum_type, question) + enum_type.size() + 2);
++      expression = pyrovision_quiet_host::virtual_display_by_default ? expression.substr(question, colon - question) :
++                                                                       expression.substr(colon);
++    }
++    const auto name_at = expression.find(enum_type + "::");
++    if (name_at == std::string::npos) {
++      return {};
++    }
++    auto name = expression.substr(name_at + enum_type.size() + 2);
++    return name.substr(0, name.find_first_not_of("abcdefghijklmnopqrstuvwxyz_"));
++  }
++}  // namespace
++
++TEST(PyrovisionQuietHost, AVirtualDisplayByDefaultOnWindowsOnly) {
++  std::ifstream file(PYROVISION_CONFIG_CPP);
++  ASSERT_TRUE(file.good()) << PYROVISION_CONFIG_CPP;
++  const std::string source {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
++  // What config::video starts with when the config doesn't set the keys
++  const auto mode = video_default(source, "virtual_display_mode", "virtual_display_mode_e");
++  const auto layout = video_default(source, "virtual_display_layout", "virtual_display_layout_e");
++#ifdef _WIN32
++  // Upstream's per_client: a display at the client's mode (load_config still turns it off on
++  // Windows 10), with the PC's monitors off while it streams (exclusive)
++  EXPECT_TRUE(pyrovision_quiet_host::virtual_display_by_default);
++  EXPECT_EQ(mode, "per_client");
++#else
++  // Linux: the Pyrovision Host makes the display (display_prepare_cmd); the engine never does
++  EXPECT_FALSE(pyrovision_quiet_host::virtual_display_by_default);
++  EXPECT_EQ(mode, "disabled");
++#endif
++  EXPECT_EQ(layout, "exclusive");
++}
+-- 
+2.56.0
+

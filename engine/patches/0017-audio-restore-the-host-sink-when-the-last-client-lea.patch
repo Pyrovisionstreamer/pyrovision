@@ -1,0 +1,36 @@
+From 29a2b4784a0a442e048aaa697d7bfb090a32b447 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 22 Oct 2026 15:41:55 +0000
+Subject: [PATCH 17/17] audio: restore the host sink when the last client
+ leaves (Linux)
+
+Retaining the virtual sink while the app runs left the PC silent after every
+Pyrovision stream (the Desktop app never ends), and a reconnect after the user
+switched outputs reclaimed the control without setting the default again, so the
+stream carried silence.
+---
+ src/audio.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/audio.cpp b/src/audio.cpp
+index 89735d0..f3d47af 100644
+--- a/src/audio.cpp
++++ b/src/audio.cpp
+@@ -54,6 +54,14 @@ namespace audio {
+   }
+ 
+   bool retain_audio_control(audio_ctx_t &ctx) {
++#ifdef __linux__
++    // Pyrovision: always give the host its own output back when the last client leaves.
++    // Retaining keeps the virtual sink as the default for as long as the app runs, and
++    // Pyrovision's Desktop app never ends, so the PC stayed silent after every stream.
++    // Once the user switched back to their speakers, a reconnect reclaimed the retained
++    // control without setting the default again and the stream carried silence.
++    return false;
++#endif
+     if (lifecycle::final_owner_release_action(
+           ctx.restore_sink,
+           proc::proc.current_app_id() > 0,
+-- 
+2.56.0
+

@@ -1,0 +1,80 @@
+From be7c155d285adbdff59ba7fa3c9f86903305a531 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 03:00:25 +0000
+Subject: [PATCH] video: one line when a pinned AMD encoder fails (Windows)
+
+Pyrovision's hardware-only engine (0196) on Windows: the probe list is NVENC, Quick Sync,
+AMF (native, then FFmpeg's) and Media Foundation with hardware MFTs only, and the Windows
+FFmpeg is built without x264, x265 and SVT-AV1 (engine/scripts/build-windows.sh). When an
+AMD encoder is pinned (encoder = amdvce, amdvce_legacy or their canonical names) and fails,
+the probe refuses every other encoder, as a pinned native NVENC does on Linux. It now logs
+one stable line for that too (the Host's AMF_PINNED_LINE; its engine check runs on Linux
+only for now, so the Windows Host does not show it yet) and, like the NVENC path, still
+probes and advertises PyroWave (fail_probe instead of upstream's bare return -1). The source
+test covers the Windows list, Media Foundation's hw_encoding, the new line and its fail_probe.
+---
+ src/video.cpp                               |  7 ++++++-
+ tests/unit/test_pyrovision_hardware_only.py | 22 +++++++++++++++++++++
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/src/video.cpp b/src/video.cpp
+index 096a156..03a21ca 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -8459,7 +8459,12 @@ namespace video {
+ #ifdef _WIN32
+         if (amf_selection_policy.fail_closed) {
+           BOOST_LOG(error) << "An AMD implementation was explicitly selected; refusing automatic fallback to another encoder"sv;
+-          return -1;
++          // Pyrovision: one stable line the Host's health check looks for (host/app/core/src/health.rs),
++          // as for a pinned native NVENC on Linux
++          BOOST_LOG(fatal) << "Pyrovision: an AMD encoder is set (encoder = "sv << config::video.encoder
++                           << ") and doesn't work on this PC: H.264, HEVC and AV1 streams can't start"sv;
++          // Pyrovision: probe and advertise PyroWave as the other failure paths do
++          return fail_probe();
+         }
+ #endif
+       }
+diff --git a/tests/unit/test_pyrovision_hardware_only.py b/tests/unit/test_pyrovision_hardware_only.py
+index 0d0591f..55ed350 100644
+--- a/tests/unit/test_pyrovision_hardware_only.py
++++ b/tests/unit/test_pyrovision_hardware_only.py
+@@ -10,6 +10,10 @@ Source checks (the probe isn't built into a unit test):
+   (host/app/core/src/health.rs, NO_HW_ENCODER_LINE), before it falls back to PyroWave only.
+ - When `encoder = nvenc` is pinned and native NVENC fails (the fail-closed return), it logs
+   its own line the Host matches (NVENC_PINNED_LINE).
++- On Windows, the probe list is NVENC, Quick Sync, AMF (native, then FFmpeg's) and Media
++  Foundation, hardware MFTs only (hw_encoding 1), and a pinned AMD encoder that fails (the
++  fail-closed return) logs its own line (the Host's AMF_PINNED_LINE) and still probes PyroWave
++  (fail_probe), as the pinned-NVENC path does.
+ """
+ 
+ import pathlib
+@@ -47,6 +51,24 @@ pinned = "Pyrovision: encoder = nvenc is set and native NVENC doesn't work on th
+ check(video.count(pinned) == 1, "video.cpp: the pinned-NVENC line is missing or repeated")
+ refused = body(video, "Native NVENC was explicitly selected; refusing", "return fail_probe();")
+ check(pinned in refused, "video.cpp: the pinned-NVENC line is not logged where the pin fails closed")
++windows = body(encoders, "#ifdef _WIN32\n    &quicksync,", "#endif")
++check(windows != "", "video.cpp: the Windows encoders were not found in the encoder list")
++for name in ("&quicksync", "&amdvce_experimental", "&amdvce_ffmpeg", "&mediafoundation"):
++    check(name in windows, f"video.cpp: the Windows encoder list lost {name}")
++mf = body(video, "  encoder_t mediafoundation {", "\n  };")
++check(mf.count('{"hw_encoding"s, 1}') == 3, "video.cpp: Media Foundation may pick a software MFT (hw_encoding)")
++amd = 'Pyrovision: an AMD encoder is set (encoder = "sv << config::video.encoder\n'
++check(video.count(amd) == 1, "video.cpp: the pinned-AMD line is missing or repeated")
++check(
++    video.count(") and doesn't work on this PC: H.264, HEVC and AV1 streams can't start") == 1,
++    "video.cpp: the pinned-AMD line lost its end",
++)
++amf_refused = body(video, "An AMD implementation was explicitly selected; refusing", "\n#endif")
++check(amd in amf_refused, "video.cpp: the pinned-AMD line is not logged where the AMD pin fails closed")
++check(
++    "return fail_probe();" in amf_refused and "return -1;" not in amf_refused,
++    "video.cpp: the pinned-AMD failure doesn't probe PyroWave (return fail_probe())",
++)
+ 
+ for failure in failures:
+     print(f"FAIL: {failure}")
+-- 
+2.56.0
+

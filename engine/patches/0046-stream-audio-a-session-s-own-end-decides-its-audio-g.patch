@@ -1,0 +1,459 @@
+From 2958bbb0d5a574f646074d89478899a13fe06381 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 02 Nov 2026 03:52:33 +0000
+Subject: [PATCH] stream, audio: a session's own end decides its audio grace;
+ silent means dropped
+
+Pyrovision. Review of 0045 (2026-11-01).
+
+- The end is per session (HIGH): 0045 kept a global "last end was deliberate" that join()
+  set, but join() runs after the session's audio capture has already let the audio go, so the
+  classification lagged one session. request_stop now publishes the session's end
+  (session_t::pyro_end: dropped or deliberate) under the "first stop owns the reason" CAS,
+  before the shutdown is raised; the session's audio capture reads it on its own thread right
+  before its audio reference goes (a thread-local read by stop_audio_control on that thread).
+  No global.
+- A drop is told by silence (MED): a vanished client arrives as an ENet DISCONNECT about 5 s
+  later, well before the ping timeout, and counted as a quit. control_server_t::iterate keeps
+  when each session last heard its client (session_t::pyro_last_heard_ns, read before it is
+  overwritten); a DISCONNECT after 1 s or more of silence (Moonlight pings every 100 ms) marks
+  the session dropped.
+- Taking over only silent sessions (MED): a reconnect ends the same client's running session
+  only when it has the same remote role and has been silent for 1 s; an identity copied to
+  another device, or a Remote Input/Monitor session of the same identity, streams on (logged).
+  The candidates are found under the session list's lock, their inputs reset and waited for
+  (1 s at most) without it, and stopped under it again if still listed (the comment says why
+  the raw pointers are safe).
+- Startup restore (L2): only with this instance's own saved file, reading the default sink's
+  name with pactl (no audio control, so no other instance's sink-sunshine-* module is adopted
+  or unloaded); target the saved sink, else the configured one, else the first sink that isn't
+  ours; set with pactl.
+- A reclaim after the user changed the default (L3) keeps their new choice as the one to
+  restore later. The desk-sink file is written atomically (L5). The grace's restore thread is
+  joined before the next one and at teardown, never detached (L6).
+- test_stream_disconnect_lifecycle's fixture gets the two session fields and the end enum
+  (request_stop is spliced into it).
+
+Loopback (test instance): a client killed with -9 and not reconnecting: "CLIENT
+DISCONNECTED" 5.8 s later with "The client went silent before it disconnected: a network
+drop"; killed and reconnecting 2 s later: taken over, the same pad (input714); clean stops
+(pvclient's LiStopConnection): DISCONNECT without the drop note, the 0044 grace as before
+(input717 reused, input720 new after the grace). The audio paths are not exercised (the test
+instance doesn't move the default sink).
+
+---
+ src/audio.cpp                                 | 120 ++++++++++++++----
+ src/audio.h                                   |  18 ++-
+ src/stream.cpp                                |  68 ++++++++--
+ .../unit/test_stream_disconnect_lifecycle.py  |   7 +-
+ 4 files changed, 167 insertions(+), 46 deletions(-)
+
+diff --git a/src/audio.cpp b/src/audio.cpp
+index 98c0bbc..df90e6e 100644
+--- a/src/audio.cpp
++++ b/src/audio.cpp
+@@ -4,6 +4,8 @@
+  */
+ #include <algorithm>
+ #include <atomic>
++#include <cstdio>
++#include <cstdlib>
+ #include <filesystem>
+ #include <fstream>
+ #include <mutex>
+@@ -46,8 +48,9 @@ namespace audio {
+   lifecycle::state_t<retained_audio_t> audio_state;
+ 
+ #ifdef __linux__
+-  /// 0045: the last session to end was ended on purpose (no grace for its audio)
+-  static std::atomic_bool last_end_expected {false};
++  /// 0046: the end of the session whose capture thread is letting the audio go (thread-local:
++  /// set by that thread right before its reference goes, read by stop_audio_control on it)
++  static thread_local audio::end_e releasing_end = audio::end_e::unknown;
+ 
+   /// 0045: where the desk's output is kept while the stream sink is the default (crash recovery)
+   static std::filesystem::path desk_sink_file() {
+@@ -58,10 +61,19 @@ namespace audio {
+     if (sink.empty() || sink.rfind("sink-sunshine", 0) == 0) {
+       return;
+     }
++    // 0046: written whole or not at all (temp file, then rename)
+     std::error_code ec;
+     std::filesystem::create_directories(desk_sink_file().parent_path(), ec);
+-    std::ofstream out {desk_sink_file(), std::ios::trunc};
+-    out << sink << '\n';
++    auto temp = desk_sink_file();
++    temp += ".tmp";
++    {
++      std::ofstream out {temp, std::ios::trunc};
++      out << sink << '\n';
++      if (!out) {
++        return;
++      }
++    }
++    std::filesystem::rename(temp, desk_sink_file(), ec);
+   }
+ 
+   static void forget_desk_sink() {
+@@ -94,6 +106,30 @@ namespace audio {
+   // back to their speakers reclaimed the control without setting the default again.
+   static pyrovision_input_grace::generation_t audio_grace;
+ 
++  /// 0046: the grace's restore runs on its own thread (a session command), joined before the
++  /// next one and at teardown, never left detached
++  struct grace_restorer_t {
++    std::mutex mutex;
++    std::thread thread;
++
++    template<class F>
++    void run(F &&f) {
++      std::lock_guard lg {mutex};
++      if (thread.joinable()) {
++        thread.join();
++      }
++      thread = std::thread(std::forward<F>(f));
++    }
++
++    ~grace_restorer_t() {
++      std::lock_guard lg {mutex};
++      if (thread.joinable()) {
++        thread.join();
++      }
++    }
++  };
++  static grace_restorer_t grace_restorer;
++
+   static void restore_after_grace(std::uint64_t generation) {
+     if (!audio_grace.current(generation)) {
+       return;  // reclaimed and retained again since: that retention has its own grace
+@@ -116,8 +152,9 @@ namespace audio {
+ 
+   bool retain_audio_control(audio_ctx_t &ctx) {
+ #ifdef __linux__
+-    // 0045: ended on purpose: the desk's output comes back now, no grace
+-    if (last_end_expected.exchange(false)) {
++    // 0045/0046: the session ended on purpose (its own end, published by its stop): the desk's
++    // output comes back now, no grace
++    if (releasing_end == audio::end_e::deliberate) {
+       return false;
+     }
+     // 0045 (L6): a newer generation before the retention, so an older timer can't take it
+@@ -140,9 +177,9 @@ namespace audio {
+ #ifdef __linux__
+       // the restore runs a session command: off the input worker (the timer only starts it)
+       task_pool.pushDelayed([generation]() {
+-        std::thread([generation]() {
++        grace_restorer.run([generation]() {
+           restore_after_grace(generation);
+-        }).detach();
++        });
+       },
+                             pyrovision_input_grace::grace);
+ #endif
+@@ -181,6 +218,9 @@ namespace audio {
+     auto current = ctx.control ? ctx.control->sink_info() : std::nullopt;
+     const bool still_ours = current && current->host.rfind("sink-sunshine", 0) == 0;
+     ctx.sink_flag->store(still_ours, std::memory_order_release);
++    if (current && !still_ours && !current->host.empty()) {
++      ctx.sink.host = current->host;  // 0046: the user's new choice is what comes back later
++    }
+ #else
+     ctx.sink_flag->store(true, std::memory_order_release);
+ #endif
+@@ -328,6 +368,14 @@ namespace audio {
+     if (!ref) {
+       return;
+     }
++#ifdef __linux__
++    // 0046: runs before `ref` goes (declared after it): this session's own end decides whether
++    // a last release keeps the stream sink for the grace
++    auto publish_end = util::fail_guard([&config]() {
++      releasing_end = config.pyrovision_end ? static_cast<audio::end_e>(config.pyrovision_end->load(std::memory_order_acquire))
++                                            : audio::end_e::unknown;
++    });
++#endif
+ 
+     audio_owner_acquired();
+     auto owner_release = util::fail_guard([]() {
+@@ -493,38 +541,58 @@ namespace audio {
+ #endif
+   }
+ 
+-  void pyrovision_session_ending(bool expected) {
+ #ifdef __linux__
+-    last_end_expected.store(expected);
+-#endif
++  /// 0046: the default sink's name, read with pactl only (no module of any instance touched)
++  static std::string pactl_line(const char *command) {
++    std::string out;
++    if (FILE *p = popen(command, "r")) {
++      char buf[512];
++      if (fgets(buf, sizeof(buf), p)) {
++        out = buf;
++      }
++      pclose(p);
++    }
++    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) {
++      out.pop_back();
++    }
++    return out;
+   }
++#endif
+ 
+   void pyrovision_restore_stale_sink() {
+ #ifdef __linux__
+-    auto control = platf::audio_control();
+-    if (!control) {
+-      return;
+-    }
+-    auto info = control->sink_info();
+-    if (!info || info->host.rfind("sink-sunshine", 0) != 0) {
+-      forget_desk_sink();
+-      return;
+-    }
++    // Only this instance's own evidence counts: the file it wrote when it switched the desk to
++    // its stream sink. Without it another engine may be streaming, and nothing is touched.
+     std::string target;
+     {
+       std::ifstream in {desk_sink_file()};
++      if (!in) {
++        return;
++      }
+       std::getline(in, target);
+     }
++    const auto current = pactl_line("pactl get-default-sink 2>/dev/null");
++    if (current.rfind("sink-sunshine", 0) != 0) {
++      forget_desk_sink();  // the desk has its own output: nothing left over
++      return;
++    }
+     if (target.empty()) {
+       target = config::audio.sink;
+     }
+-    BOOST_LOG(warning) << "The desk's default output is still the stream's ["sv << info->host
+-                       << "] (the engine ended mid-stream): restoring ["sv << target << "]"sv;
+-    if (!target.empty()) {
+-      control->restore_sink(target);
++    if (target.empty()) {
++      // the first sink that isn't one of ours
++      target = pactl_line("pactl list short sinks 2>/dev/null | awk '$2 !~ /^sink-sunshine/ {print $2; exit}'");
++    }
++    if (target.empty() || target.find_first_of("'\"\\$`;|&<>") != std::string::npos) {
++      BOOST_LOG(warning) << "The desk's default output is still the stream's ["sv << current << "], and no output to restore was found"sv;
++      return;
++    }
++    BOOST_LOG(warning) << "The desk's default output is still the stream's ["sv << current
++                       << "] (this engine ended mid-stream): restoring ["sv << target << "]"sv;
++    const auto command = "pactl set-default-sink '" + target + "' 2>/dev/null";
++    if (std::system(command.c_str()) == 0) {
++      forget_desk_sink();
+     }
+-    control->reset_default_device(target);
+-    forget_desk_sink();
+ #endif
+   }
+ 
+diff --git a/src/audio.h b/src/audio.h
+index e4cf49d..9d25835 100644
+--- a/src/audio.h
++++ b/src/audio.h
+@@ -9,6 +9,7 @@
+ #include "thread_safe.h"
+ #include "utility.h"
+ 
++#include <atomic>
+ #include <bitset>
+ 
+ namespace audio {
+@@ -40,6 +41,13 @@ namespace audio {
+ 
+   extern opus_stream_config_t stream_configs[MAX_STREAM_CONFIG];
+ 
++  /// Pyrovision (0046): how a session ended, for its audio (stream.cpp session_t::pyro_end)
++  enum class end_e : int {
++    unknown = 0,
++    deliberate = 1,  ///< a quit, End stream, the Host's Quit, /cancel: the desk's output at once
++    dropped = 2,  ///< a network drop: the stream sink is kept for the reconnect grace
++  };
++
+   struct config_t {
+     enum flags_e : int {
+       HIGH_QUALITY,  ///< High quality audio
+@@ -63,6 +71,9 @@ namespace audio {
+     uint64_t __padding;
+ 
+     bool input_only;
++
++    /// Pyrovision (0046): the session's end (end_e), read when the capture lets the audio go
++    const std::atomic_int *pyrovision_end = nullptr;
+   };
+ 
+   struct audio_ctx_t {
+@@ -99,13 +110,6 @@ namespace audio {
+   /** @brief Mark a newly assigned app as resumable for future disconnects. */
+   void app_started();
+ 
+-  /**
+-   * Pyrovision (0045): a session is ending; @p expected when the user ended it (a quit, the
+-   * Host's Quit, /cancel), false for a drop. The desk's audio comes back at once after an
+-   * expected end; a drop keeps the stream sink for the reconnect grace.
+-   */
+-  void pyrovision_session_ending(bool expected);
+-
+   /**
+    * Pyrovision (0045): at startup, a desk left on one of the engine's virtual sinks (the engine
+    * crashed mid-stream) gets the output it had before back.
+diff --git a/src/stream.cpp b/src/stream.cpp
+index cb98a02..fff7c41 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -649,6 +649,11 @@ namespace stream {
+     /// Pyrovision (0045): ended by a ping timeout or replaced by its own reconnect (a network
+     /// drop), not by a quit: the audio grace applies
+     std::atomic_bool pyro_dropped {false};
++    /// Pyrovision (0046): how this session ended, published by the stop that owns the reason
++    /// (request_stop) before its media threads see the shutdown: audio::end_e
++    std::atomic_int pyro_end {0};
++    /// Pyrovision (0046): when the control stream last heard from the client (steady ns, 0 = never)
++    std::atomic<std::int64_t> pyro_last_heard_ns {0};
+ 
+     safe::mail_t mail;
+ 
+@@ -1211,6 +1216,14 @@ namespace stream {
+         return;
+       }
+ 
++      // Pyrovision (0046): how long the client was silent before this event (Moonlight pings every
++      // 100 ms), read before it is overwritten
++      const auto heard_now = std::chrono::steady_clock::now().time_since_epoch().count();
++      const auto heard_before = session->pyro_last_heard_ns.exchange(heard_now, std::memory_order_acq_rel);
++      const bool was_silent = heard_before == 0 ||
++                              heard_now - heard_before >= std::chrono::duration_cast<std::chrono::steady_clock::duration>(
++                                                            std::chrono::seconds(1)).count();
++
+       session->pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+ 
+       switch (event.type) {
+@@ -1237,6 +1250,12 @@ namespace stream {
+         case ENET_EVENT_TYPE_DISCONNECT:
+           BOOST_LOG(info) << "CLIENT DISCONNECTED"sv;
+           session->client_disconnected.store(true, std::memory_order_release);
++          // Pyrovision (0046): ENet gives up on a vanished peer after about 5 s, well before the
++          // ping timeout: a disconnect after a silence is a network drop, not a quit
++          if (was_silent) {
++            session->pyro_dropped.store(true, std::memory_order_release);
++            BOOST_LOG(info) << "The client went silent before it disconnected: a network drop"sv;
++          }
+           // Pyrovision: a session lingering after its termination lets go of the peer now
+           // (ENet may hand the slot to the next connection); the control thread is the owner here
+           if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING &&
+@@ -3599,6 +3618,8 @@ namespace stream {
+     session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, session->config.audioQosType != 0);
+ 
+     BOOST_LOG(debug) << "Start capturing Audio"sv;
++    // Pyrovision (0046): the capture reads this session's end when it lets the audio go
++    session->config.audio.pyrovision_end = &session->pyro_end;
+     audio::capture(session->mail, session->config.audio, session);
+   }
+ 
+@@ -3988,6 +4009,11 @@ namespace stream {
+       // The first cancellation owns the reason. Publish it and media shutdown
+       // before STOPPING lets the control owner detach this session. In
+       // particular, a later user request must not relabel a transport failure.
++      // Pyrovision (0046): so does this session's end for its audio (read by its capture thread
++      // when it lets the audio go): a drop keeps the grace, anything else is a deliberate end.
++      session.pyro_end.store(static_cast<int>(session.pyro_dropped.load(std::memory_order_acquire) ? audio::end_e::dropped :
++                                                                                                     audio::end_e::deliberate),
++                             std::memory_order_release);
+       input::reset(session.input);
+       session.shutdown_event->raise(true);
+       session.state.store(state_e::STOPPING, std::memory_order_release);
+@@ -4038,10 +4064,6 @@ namespace stream {
+         }
+       });
+ 
+-      // Pyrovision (0045): the desk's audio comes back at once when the stream was ended on
+-      // purpose (a quit, End stream, the Host's Quit, /cancel); only a drop keeps the grace
+-      audio::pyrovision_session_ending(!session.pyro_dropped.load(std::memory_order_acquire));
+-
+       // Release input before any potentially hung capture joins.
+       input::reset(session.input);
+ 
+@@ -4223,26 +4245,50 @@ namespace stream {
+     }
+ 
+     int start(session_t &session, const std::string &addr_string) {
+-      // Pyrovision (0045): the same client reconnecting while its old session still waits for
+-      // its ping timeout (a network drop): end the old one and hand its devices over now
++      // Pyrovision (0045, 0046): the same client reconnecting while its old session still waits
++      // for its ping timeout (a network drop): end the old one and hand its devices over now.
++      // Only a session that is silent (no control packet for 1 s: Moonlight pings every 100 ms)
++      // and has the same role: an identity copied to another device, or a Remote Input/Monitor
++      // session of the same identity, streams on.
++      // Raw session pointers are used only while the session list's lock is held (the control
++      // thread removes a session from the list under that lock before it is joined and freed);
++      // between the two locked phases only the shared input context is used.
+       if (!session.pyro_client_uuid.empty()) {
+         if (auto ref = broadcast.ref()) {
+           std::vector<std::pair<session_t *, std::shared_ptr<input::input_t>>> older;
++          const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
++          const auto silence = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(1)).count();
+           {
+             auto lg = ref->control_server._sessions.lock();
+             for (auto *other : *ref->control_server._sessions) {
+-              if (other && other != &session && other->pyro_client_uuid == session.pyro_client_uuid &&
+-                  other->state.load(std::memory_order_acquire) == session::state_e::RUNNING) {
+-                older.emplace_back(other, other->input);
++              if (!other || other == &session || other->pyro_client_uuid != session.pyro_client_uuid ||
++                  other->remote_role != session.remote_role ||
++                  other->state.load(std::memory_order_acquire) != session::state_e::RUNNING) {
++                continue;
+               }
++              const auto heard = other->pyro_last_heard_ns.load(std::memory_order_acquire);
++              if (heard != 0 && now - heard < silence) {
++                BOOST_LOG(info) << "Client "sv << session.pyro_client_uuid << " has another live session: both stream"sv;
++                continue;
++              }
++              other->pyro_dropped.store(true, std::memory_order_release);
++              older.emplace_back(other, other->input);
+             }
+           }
+           for (auto &[other, other_input] : older) {
+             BOOST_LOG(info) << "Client "sv << session.pyro_client_uuid << " reconnected while its last session waited for "
+                             << "its ping timeout: ending that one and handing its devices over"sv;
+-            other->pyro_dropped.store(true, std::memory_order_release);
++            // bounded: a busy input worker never holds up this start for more than a second
+             input::reset_and_wait(other_input, std::chrono::milliseconds(1000));
+-            session::stop(*other);
++          }
++          if (!older.empty()) {
++            auto lg = ref->control_server._sessions.lock();
++            for (auto &[other, other_input] : older) {
++              const auto &list = *ref->control_server._sessions;
++              if (std::find(list.begin(), list.end(), other) != list.end()) {
++                session::stop(*other);
++              }
++            }
+           }
+         }
+       }
+diff --git a/tests/unit/test_stream_disconnect_lifecycle.py b/tests/unit/test_stream_disconnect_lifecycle.py
+index 01850c0..a36c8e8 100644
+--- a/tests/unit/test_stream_disconnect_lifecycle.py
++++ b/tests/unit/test_stream_disconnect_lifecycle.py
+@@ -53,8 +53,11 @@ def program(root, revision=None):
+                                stream.index("    auto send_termination =")]
+     snippets = {
+         "STATE": block(header, "enum class state_e : int") + ";",
+-        "REASON": block(stream, "enum class stop_reason_e") + ";" if "enum class stop_reason_e" in stream else "",
+-        "REASON_FIELD": "std::atomic<stop_reason_e> stop_reason {stop_reason_e::none};" if "enum class stop_reason_e" in stream else "",
++        "REASON": (block(stream, "enum class stop_reason_e") + ";" if "enum class stop_reason_e" in stream else "")
++                  # Pyrovision 0046: request_stop publishes the session's end for its audio
++                  + ("\n  namespace audio { enum class end_e : int { unknown, deliberate, dropped }; }" if "audio::end_e" in stream else ""),
++        "REASON_FIELD": ("std::atomic<stop_reason_e> stop_reason {stop_reason_e::none};" if "enum class stop_reason_e" in stream else "")
++                        + (" std::atomic_bool pyro_dropped {false}; std::atomic_int pyro_end {0};" if "pyro_end" in stream else ""),
+         "REQUEST_STOP": block(stream, "static void request_stop(session_t &session,") if "static void request_stop(" in stream else "",
+         "WIRE_HEADER": block(stream, "struct control_header_v2") + ";",
+         "WIRE_TERMINATION": block(stream, "struct control_terminate_t") + ";",
+-- 
+2.56.0
+

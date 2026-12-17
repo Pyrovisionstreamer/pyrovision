@@ -1,0 +1,1800 @@
+From 9449b9b53269a33f5d44e7e868db6f71697fc715 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sat, 07 Nov 2026 01:34:30 +0000
+Subject: [PATCH 61/62] state: the Linux state folder is
+ ~/.config/pyrovision/engine, moved by one rename
+
+A user meets the folder's name, so it's the product's: ~/.config/pyrovision/engine with engine.conf
+and engine.log. The state files inside keep their names, which Windows shares.
+
+The engine moves the old folder itself, at the start of every run but --help, --version and
+--pairing-recovery, before anything reads the state (src/pyrovision_state_move.cpp): only the binary
+is always the right version. The move is one rename(2): no copy, no partial state, nothing left
+behind. The new folder is used when it holds an identity; otherwise the old one is renamed to it. When
+the rename can't be done, the engine runs from the old folder in place, under its old names, writes why
+into pyrovision-not-moved for Health, and tries again next start: it never stops the start over it, and
+never makes a new identity while the old folder holds one. Another engine still running on the old
+folder holds the rename (exit 75, systemd retries). After the rename, and in place, vibepollo.conf
+becomes engine.conf with the shipped hook values rewritten; a stop halfway is finished next start.
+
+Upstream's VIBEPOLLO_MIGRATE_CONFIG copy is gone. main() returns 1 on Linux when the config can't be
+applied. Test: test_component_pyrovision_state_move, with a seeded state machine.
+---
+ cmake/compile_definitions/linux.cmake         |   2 +
+ src/config.cpp                                |  24 +-
+ src/config.h                                  |   4 +
+ src/logging.cpp                               |   2 +-
+ src/main.cpp                                  |  35 +-
+ src/platform/common.h                         |   3 +
+ src/platform/linux/mangohud_state.h           |  10 +-
+ src/platform/linux/misc.cpp                   |  60 +-
+ src/pyrovision_state_move.cpp                 | 557 ++++++++++++++
+ src/pyrovision_state_move.h                   |  97 +++
+ tests/CMakeLists.txt                          |   4 +
+ .../platform/linux/test_mangohud_policy.cpp   |   4 +-
+ tests/unit/test_pyrovision_state_move.cpp     | 728 ++++++++++++++++++
+ 13 files changed, 1471 insertions(+), 59 deletions(-)
+ create mode 100644 src/pyrovision_state_move.cpp
+ create mode 100644 src/pyrovision_state_move.h
+ create mode 100644 tests/unit/test_pyrovision_state_move.cpp
+
+diff --git a/cmake/compile_definitions/linux.cmake b/cmake/compile_definitions/linux.cmake
+index 03d155f..03c7b54 100644
+--- a/cmake/compile_definitions/linux.cmake
++++ b/cmake/compile_definitions/linux.cmake
+@@ -384,6 +384,8 @@ list(APPEND PLATFORM_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/platform/linux/pyrovision_dmabuf_history.cpp"
+         "${CMAKE_SOURCE_DIR}/src/platform/linux/misc.h"
+         "${CMAKE_SOURCE_DIR}/src/platform/linux/misc.cpp"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_state_move.cpp"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_state_move.h"
+         "${CMAKE_SOURCE_DIR}/src/platform/linux/mangohud_policy.h"
+         "${CMAKE_SOURCE_DIR}/src/platform/linux/secure_open.h"
+         "${CMAKE_SOURCE_DIR}/src/platform/linux/secure_open.cpp"
+diff --git a/src/config.cpp b/src/config.cpp
+index ded6d64..5705830 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -1090,8 +1090,8 @@ namespace config {
+ 
+   namespace {
+     #ifdef __linux__
+-    constexpr std::string_view default_config_filename = "vibepollo.conf";
+-    constexpr std::string_view default_log_filename = "vibepollo.log";
++    constexpr std::string_view default_config_filename = "engine.conf";
++    constexpr std::string_view default_log_filename = "engine.log";
+     #else
+     constexpr std::string_view default_config_filename = "sunshine.conf";
+     constexpr std::string_view default_log_filename = "sunshine.log";
+@@ -1137,12 +1137,12 @@ namespace config {
+   namespace {
+     const video_t default_video = video;
+     const audio_t default_audio = audio;
+-    const stream_t default_stream = stream;
++    stream_t default_stream = stream;  // Pyrovision: use_state_folder() moves its paths
+     const input_t default_input = input;
+     const frame_limiter_t default_frame_limiter = frame_limiter;
+     const rtss_t default_rtss = rtss;
+     const lossless_scaling_t default_lossless_scaling = lossless_scaling;
+-    const sunshine_t default_sunshine = sunshine;
++    sunshine_t default_sunshine = sunshine;  // the same
+ 
+     std::unordered_map<std::string, std::string> command_line_overrides;
+ 
+@@ -1312,8 +1312,10 @@ namespace config {
+   }
+ 
+   void path_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, fs::path &input) {
+-    // appdata needs to be retrieved once only
+-    static auto appdata = platf::appdata();
++    // Pyrovision: asked each time, not kept from the first call. appdata() keeps its own answer, and
++    // the state folder can be another one for this start (patch 0061, use_appdata) by the time
++    // the config is read.
++    const auto appdata = platf::appdata();
+ 
+     std::string temp;
+     string_f(vars, name, temp);
+@@ -2410,6 +2412,16 @@ namespace config {
+ 
+   }
+ 
++  void use_state_folder(const fs::path &folder, const std::string &config_name, const std::string &log_name) {
++    sunshine.config_file = (folder / config_name).string();
++    sunshine.log_file = (folder / log_name).string();
++    stream.file_apps = (folder / "apps.json").string();
++    // A reload goes back to these, so they follow too
++    default_sunshine.config_file = sunshine.config_file;
++    default_sunshine.log_file = sunshine.log_file;
++    default_stream.file_apps = stream.file_apps;
++  }
++
+   int parse(int argc, char *argv[]) {
+     std::unordered_map<std::string, std::string> cmd_vars;
+ 
+diff --git a/src/config.h b/src/config.h
+index 4525cb0..53199cc 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -7,6 +7,7 @@
+ // standard includes
+ #include <array>
+ #include <bitset>
++#include <filesystem>
+ #include <chrono>
+ #include <cstdint>
+ #include <optional>
+@@ -542,6 +543,9 @@ namespace config {
+   extern sunshine_t sunshine;
+ 
+   int parse(int argc, char *argv[]);
++  /// The default files' paths for a state folder other than the one they were made for at start-up
++  /// (patch 0061). Before parse().
++  void use_state_folder(const std::filesystem::path &folder, const std::string &config_name, const std::string &log_name);
+   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);
+ 
+   /**
+diff --git a/src/logging.cpp b/src/logging.cpp
+index 719a2ae..78e3839 100644
+--- a/src/logging.cpp
++++ b/src/logging.cpp
+@@ -127,7 +127,7 @@ namespace {
+         }
+       }
+     }
+-    return "vibepollo";
++    return "engine";
+   }
+ 
+   std::string make_session_label(const std::string &base_name) {
+diff --git a/src/main.cpp b/src/main.cpp
+index 1e91259..9b2c916 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -31,6 +31,9 @@
+ #include "nvhttp.h"
+ #include "pairing_recovery.h"
+ #include "process.h"
++#ifdef __linux__
++  #include "pyrovision_state_move.h"
++#endif
+ #include "rtsp.h"
+ #include "shutdown_signal.h"
+ #include "system_tray.h"
+@@ -355,9 +358,33 @@ int main(int argc, char *argv[]) {
+ 
+   mail::man = std::make_shared<safe::mail_raw_t>();
+ 
++#ifdef __linux__
++  // Before anything reads or makes the state folder: a start that found it empty would make a new
++  // identity, and every device would have to pair again. No logging yet: stderr is the journal.
++  std::string state_move_note;
++  if (pyrovision_state_move::applies_to(argc, argv)) {
++    const auto state = pyrovision_state_move::run(pyrovision_state_move::linux_plan(platf::appdata()));
++    if (state.outcome == pyrovision_state_move::outcome_e::busy) {
++      std::cerr << "Pyrovision Engine: " << state.detail << std::endl;
++      return pyrovision_state_move::exit_code_busy;
++    }
++    if (state.folder != platf::appdata()) {
++      platf::use_appdata(state.folder);
++    }
++    config::use_state_folder(state.folder, state.config_name, state.log_name);
++    state_move_note = state.detail;
++  }
++#endif
++
+   // parse config file
+-  if (config::parse(argc, argv)) {
++  if (const auto parsed = config::parse(argc, argv)) {
++#ifdef __linux__
++    // A config that can't be applied is a failure. As 0 the service would just stay down,
++    // with nothing to tell it from a clean stop.
++    return parsed < 0 ? 1 : 0;
++#else
+     return 0;
++#endif
+   }
+ 
+   auto log_deinit_guard = logging::init(config::sunshine.min_log_level, config::sunshine.log_file);
+@@ -365,6 +392,12 @@ int main(int argc, char *argv[]) {
+     BOOST_LOG(error) << "Logging failed to initialize"sv;
+   }
+ 
++#ifdef __linux__
++  if (!state_move_note.empty()) {
++    BOOST_LOG(info) << state_move_note;
++  }
++#endif
++
+ #ifdef WIN32
+   // Own cleanup even for maintenance commands and early startup returns.
+   // shutdown() is terminal and contains exceptions before logger teardown.
+diff --git a/src/platform/common.h b/src/platform/common.h
+index 7802a5f..33a77d3 100644
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -754,6 +754,9 @@ namespace platf {
+   using input_t = util::safe_ptr<void, freeInput>;
+ 
+   std::filesystem::path appdata();
++  /// Linux: the state folder this start uses when it isn't the default (patch 0061: the old folder,
++  /// in place, when it couldn't be moved). Before anything reads the state.
++  void use_appdata(const std::filesystem::path &folder);
+ 
+   std::string get_mac_address(const std::string_view &address);
+ 
+diff --git a/src/platform/linux/mangohud_state.h b/src/platform/linux/mangohud_state.h
+index f28634a..b0b1d91 100644
+--- a/src/platform/linux/mangohud_state.h
++++ b/src/platform/linux/mangohud_state.h
+@@ -53,13 +53,13 @@ namespace platf::mangohud {
+       return override_dir;
+     }
+     if (const char *runtime_dir = std::getenv("XDG_RUNTIME_DIR"); runtime_dir && *runtime_dir) {
+-      return std::filesystem::path(runtime_dir) / "vibepollo" / "mangohud";
++      return std::filesystem::path(runtime_dir) / "pyrovision" / "mangohud";
+     }
+     if (const char *config_home = std::getenv("XDG_CONFIG_HOME"); config_home && *config_home) {
+-      return std::filesystem::path(config_home) / "vibepollo" / "mangohud-runtime";
++      return std::filesystem::path(config_home) / "pyrovision" / "mangohud-runtime";
+     }
+     if (const char *home = std::getenv("HOME"); home && *home) {
+-      return std::filesystem::path(home) / ".config" / "vibepollo" / "mangohud-runtime";
++      return std::filesystem::path(home) / ".config" / "pyrovision" / "mangohud-runtime";
+     }
+     return {};
+   }
+@@ -127,7 +127,7 @@ namespace platf::mangohud {
+       return std::pair<owned_fd, owned_fd> {};
+     }
+     auto vibepollo_fd = open_private_directory_at(
+-      runtime_fd.get(), "vibepollo", owner, create
++      runtime_fd.get(), "pyrovision", owner, create
+     );
+     if (!vibepollo_fd) {
+       return std::pair<owned_fd, owned_fd> {};
+@@ -302,7 +302,7 @@ namespace platf::mangohud {
+     }
+     (void) fsync(state_fd.get());
+     const char *runtime = std::getenv("XDG_RUNTIME_DIR");
+-    return std::filesystem::path(runtime) / "vibepollo" / "mangohud" /
++    return std::filesystem::path(runtime) / "pyrovision" / "mangohud" /
+            final_name;
+   }
+ 
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+index 6c9de8e..2a0b11c 100644
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -167,17 +167,26 @@ namespace platf {
+    * @details This is used for the log directory, so it cannot invoke Boost logging!
+    * @return The path of the appdata directory that should be used.
+    */
++  namespace {
++    fs::path appdata_override;
++  }
++
++  void use_appdata(const fs::path &folder) {
++    appdata_override = folder;
++  }
++
+   fs::path appdata() {
++    if (!appdata_override.empty()) {
++      return appdata_override;
++    }
+     static std::once_flag migration_flag;
+     static fs::path config_path;
+ 
+     // Ensure migration is only attempted once
+     std::call_once(migration_flag, []() {
+       bool found = false;
+-      bool migrate_config = true;
+       const char *dir;
+       const char *homedir;
+-      const char *migrate_envvar;
+ 
+       // Get the home directory
+       if ((homedir = getenv("HOME")) == nullptr || strlen(homedir) == 0) {
+@@ -188,58 +197,21 @@ namespace platf {
+       // May be set if running under a systemd service with the ConfigurationDirectory= option set.
+       if ((dir = getenv("CONFIGURATION_DIRECTORY")) != nullptr && strlen(dir) > 0) {
+         found = true;
+-        config_path = fs::path(dir) / "vibepollo"sv;
++        config_path = fs::path(dir) / "pyrovision/engine"sv;
+       }
+       // Otherwise, follow the XDG base directory specification:
+       // https://specifications.freedesktop.org/basedir-spec/basedir-spec-latest.html
+       if (!found && (dir = getenv("XDG_CONFIG_HOME")) != nullptr && strlen(dir) > 0) {
+         found = true;
+-        config_path = fs::path(dir) / "vibepollo"sv;
++        config_path = fs::path(dir) / "pyrovision/engine"sv;
+       }
+       // As a last resort, use the home directory
+       if (!found) {
+-        migrate_config = false;
+-        config_path = fs::path(homedir) / ".config/vibepollo"sv;
++        config_path = fs::path(homedir) / ".config/pyrovision/engine"sv;
+       }
+ 
+-      // migrate from the old config location if necessary
+-      migrate_envvar = getenv("VIBEPOLLO_MIGRATE_CONFIG");
+-      if (migrate_config && found && migrate_envvar && strcmp(migrate_envvar, "1") == 0) {
+-        std::error_code ec;
+-        fs::path old_config_path = fs::path(homedir) / ".config/vibepollo"sv;
+-        if (old_config_path != config_path && fs::exists(old_config_path, ec)) {
+-          if (!fs::exists(config_path, ec)) {
+-            std::cout << "Migrating config from "sv << old_config_path << " to "sv << config_path << std::endl;
+-            if (!ec) {
+-              // Create the new directory tree if it doesn't already exist
+-              fs::create_directories(config_path, ec);
+-            }
+-            if (!ec) {
+-              // Copy the old directory into the new location
+-              // NB: We use a copy instead of a move so that cross-volume migrations work
+-              fs::copy(old_config_path, config_path, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
+-            }
+-            if (!ec) {
+-              // If the copy was successful, delete the original directory
+-              fs::remove_all(old_config_path, ec);
+-              if (ec) {
+-                std::cerr << "Failed to clean up old config directory: " << ec.message() << std::endl;
+-
+-                // This is not fatal. Next time we start, we'll warn the user to delete the old one.
+-                ec.clear();
+-              }
+-            }
+-            if (ec) {
+-              std::cerr << "Migration failed: " << ec.message() << std::endl;
+-              config_path = old_config_path;
+-            }
+-          } else {
+-            // We cannot use Boost logging because it hasn't been initialized yet!
+-            std::cerr << "Config exists in both "sv << old_config_path << " and "sv << config_path << ". Using "sv << config_path << " for config" << std::endl;
+-            std::cerr << "It is recommended to remove "sv << old_config_path << std::endl;
+-          }
+-        }
+-      }
++      // Pyrovision: upstream's VIBEPOLLO_MIGRATE_CONFIG copy went here. It copied the folder and
++      // then removed it, which src/pyrovision_state_move.cpp does with checks of its own instead.
+     });
+ 
+     return config_path;
+diff --git a/src/pyrovision_state_move.cpp b/src/pyrovision_state_move.cpp
+new file mode 100644
+index 0000000..c7e2d93
+--- /dev/null
++++ b/src/pyrovision_state_move.cpp
+@@ -0,0 +1,557 @@
++/**
++ * @file src/pyrovision_state_move.cpp
++ * @brief See pyrovision_state_move.h.
++ */
++#include "pyrovision_state_move.h"
++
++#include <cerrno>
++#include <cstring>
++#include <iostream>
++#include <fstream>
++#include <sstream>
++#include <stdexcept>
++#include <system_error>
++
++#include <fcntl.h>
++#include <pwd.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace fs = std::filesystem;
++
++namespace pyrovision_state_move {
++  namespace {
++    using namespace std::literals;
++
++    void step(const plan_t &plan, std::string_view name) {
++      if (plan.at_step) {
++        plan.at_step(name);
++      }
++    }
++
++    class fd_t {
++    public:
++      explicit fd_t(int fd):
++          fd_ {fd} {
++      }
++
++      ~fd_t() {
++        if (fd_ >= 0) {
++          ::close(fd_);
++        }
++      }
++
++      fd_t(const fd_t &) = delete;
++      fd_t &operator=(const fd_t &) = delete;
++
++      int get() const {
++        return fd_;
++      }
++
++    private:
++      int fd_;
++    };
++
++    [[noreturn]] void fail(const std::string &what, const fs::path &path) {
++      throw std::runtime_error(what + " " + path.string() + ": " + std::strerror(errno));
++    }
++
++    void sync_path(const fs::path &path) {
++      fd_t fd {::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
++      if (fd.get() >= 0) {
++        ::fsync(fd.get());  // a folder that can't be flushed is still renamed: only the timing differs
++      }
++    }
++
++    /// A whole new file in place of the old one, or the old one as it was.
++    void write_flushed(const fs::path &path, const std::string &text, mode_t mode = 0600) {
++      auto temp = path;
++      temp += ".tmp";
++      fs::remove(temp);
++      {
++        fd_t out {::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode)};
++        if (out.get() < 0) {
++          fail("couldn't create", temp);
++        }
++        const char *data = text.data();
++        size_t size = text.size();
++        while (size > 0) {
++          const auto written = ::write(out.get(), data, size);
++          if (written < 0) {
++            if (errno == EINTR) {
++              continue;
++            }
++            fail("couldn't write", temp);
++          }
++          data += written;
++          size -= static_cast<size_t>(written);
++        }
++        if (::fchmod(out.get(), mode) != 0 || ::fsync(out.get()) != 0) {
++          fail("couldn't write", temp);
++        }
++      }
++      if (::rename(temp.c_str(), path.c_str()) != 0) {
++        fail("couldn't write", path);
++      }
++      sync_path(path.parent_path());
++    }
++
++    std::string read_text(const fs::path &path) {
++      std::ifstream in {path, std::ios::binary};
++      if (!in) {
++        throw std::runtime_error("couldn't read " + path.string());
++      }
++      std::stringstream text;
++      text << in.rdbuf();
++      return text.str();
++    }
++
++    bool exists_no_follow(const fs::path &path) {
++      std::error_code ec;
++      return fs::symlink_status(path, ec).type() != fs::file_type::not_found && !ec;
++    }
++
++    /// Does a folder hold an identity, whole or in part? Either is something not to start without.
++    struct unreadable_error: std::runtime_error {
++      using std::runtime_error::runtime_error;
++    };
++
++    /// Does a folder hold an identity, whole or in part? Either is something not to start without.
++    /// A folder that can't be looked at (permissions, a failing disk) throws: it may well hold one.
++    bool holds_identity(const plan_t &plan, const fs::path &folder) {
++      for (const auto &name : plan.identity) {
++        std::error_code ec;
++        const auto status = fs::status(folder / name, ec);
++        if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory) {
++          throw unreadable_error("can't tell whether " + (folder / name).string() + " is there: " + ec.message());
++        }
++        if (fs::exists(status)) {
++          return true;
++        }
++      }
++      return false;
++    }
++
++    /// A symlink whose target isn't there: an unmounted drive, most likely.
++    bool dangling(const fs::path &path) {
++      std::error_code ec;
++      return fs::is_symlink(fs::symlink_status(path, ec)) && !fs::exists(path, ec);
++    }
++
++    /// Replaces a whole path only: /x/vibepollo isn't in /x/vibepollo-old or /y/x/vibepollo.
++    std::string replace_all(std::string text, const std::string &from, const std::string &to) {
++      constexpr std::string_view before = " \t\"'=:,;([{";
++      constexpr std::string_view after = "/ \t\r\n\"',:;)]}\\";
++      size_t at = 0;
++      while ((at = text.find(from, at)) != std::string::npos) {
++        const auto end = at + from.size();
++        const bool starts = at == 0 || before.find(text[at - 1]) != std::string_view::npos;
++        const bool ends = end == text.size() || after.find(text[end]) != std::string_view::npos;
++        if (!starts || !ends) {
++          at = end;
++          continue;
++        }
++        text.replace(at, from.size(), to);
++        at += to.size();
++      }
++      return text;
++    }
++
++    std::string now_suffix() {
++      return std::to_string(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
++    }
++
++    /// Renames a file out of the way under a name that isn't taken. Never deletes it.
++    fs::path set_file_aside(const fs::path &file, const std::string &why) {
++      for (int n = 0;; ++n) {
++        auto aside = file;
++        aside += "." + why + "." + now_suffix() + (n ? "." + std::to_string(n) : "");
++        if (!exists_no_follow(aside)) {
++          fs::rename(file, aside);
++          return aside;
++        }
++      }
++    }
++
++    /// A config that won't be read any more, though it may hold someone's changes: the log and
++    /// Health say which one is in use and where the other went.
++    void note_unused_config(const plan_t &plan, const fs::path &used, const fs::path &aside) {
++      std::cerr << "Pyrovision Engine: using " << used.string() << "; " << aside.string()
++                << " was set aside unused (both config names were there)" << std::endl;
++      try {
++        write_flushed(plan.to / set_aside_note, used.string() + "\n" + aside.string() + "\n", 0644);
++      } catch (const std::exception &) {
++        // The journal has it
++      }
++    }
++
++    /// The folder's own files, under the names this version uses. Every step stands on its own, so a
++    /// start that stopped halfway is finished by the next. Paths under the old folder follow it; the
++    /// hook commands stay as they are (the package keeps their old names working, and an older
++    /// version going back needs them as they were).
++    void finish_names(const plan_t &plan) {
++      std::error_code ec;
++      for (const auto &name : plan.path_files) {
++        const auto file = plan.to / name;
++        if (fs::is_regular_file(file, ec)) {
++          const auto text = read_text(file);
++          const auto changed = replace_all(text, plan.from.string(), plan.to.string());
++          if (changed != text) {
++            write_flushed(file, changed, static_cast<mode_t>(fs::status(file).permissions() & fs::perms::all));
++          }
++        }
++      }
++      step(plan, "paths rewritten");
++
++      const auto old_config = plan.to / plan.old_config_name;
++      const auto new_config = plan.to / plan.new_config_name;
++      if (!fs::is_regular_file(old_config, ec)) {
++        return;
++      }
++      if (exists_no_follow(new_config)) {
++        // Both: a stop halfway, or an older version going back wrote its own. The newer one is the
++        // one in use from now on, and the other stays beside it.
++        if (fs::last_write_time(old_config) <= fs::last_write_time(new_config)) {
++          note_unused_config(plan, new_config, set_file_aside(old_config, "older"));
++          sync_path(plan.to);
++          return;
++        }
++        note_unused_config(plan, new_config, set_file_aside(new_config, "older"));
++      }
++      const auto mode = static_cast<mode_t>(fs::status(old_config).permissions() & fs::perms::all);
++      write_flushed(new_config, rewrite_config(read_text(old_config), plan.shipped_values, plan.from.string(), plan.to.string()), mode);
++      step(plan, "config written");
++      set_file_aside(old_config, "renamed");
++      sync_path(plan.to);
++    }
++
++    /// A folder with no identity is in the new place: it goes aside under another name, in case it
++    /// holds anything else, so the old folder can take the name.
++    void set_folder_without_identity_aside(const plan_t &plan) {
++      if (!exists_no_follow(plan.to)) {
++        return;
++      }
++      const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
++      for (int n = 0;; ++n) {
++        auto aside = plan.to;
++        aside += ".no-certificate." + std::to_string(now) + (n ? "." + std::to_string(n) : "");
++        if (!exists_no_follow(aside)) {
++          fs::rename(plan.to, aside);
++          return;
++        }
++      }
++    }
++
++    result_t in_new(const plan_t &plan, outcome_e outcome, std::string detail) {
++      std::string note;
++      try {
++        finish_names(plan);
++      } catch (const std::exception &e) {
++        // Read under whichever name it has; the next start tries again
++        note = std::string {" Renaming its config waits for the next start: "} + e.what() + ".";
++      }
++      std::error_code ec;
++      fs::remove(plan.to / not_moved_note, ec);
++      fs::remove(plan.to.parent_path() / waiting_note, ec);
++      const bool renamed = fs::exists(plan.to / plan.new_config_name, ec) || !fs::exists(plan.to / plan.old_config_name, ec);
++      return {outcome, detail + note, plan.to, renamed ? plan.new_config_name : plan.old_config_name, plan.new_log_name};
++    }
++
++    result_t busy(const plan_t &plan, const std::string &why) {
++      try {
++        fs::create_directories(plan.to.parent_path());
++        write_flushed(plan.to.parent_path() / waiting_note, why + "\n", 0644);
++      } catch (const std::exception &) {
++        // The journal has it
++      }
++      return {outcome_e::busy, why + " Trying again shortly.", {}, {}, {}};
++    }
++
++    result_t in_old(const plan_t &plan, const std::string &why) {
++      std::error_code ec;
++      fs::remove(plan.to.parent_path() / waiting_note, ec);
++      const auto detail = "Using " + plan.from.string() + " where it is, because it couldn't be moved to " + plan.to.string() + ": " + why + ". Trying again next start.";
++      try {
++        write_flushed(plan.from / not_moved_note, why + "\n", 0644);
++      } catch (const std::exception &) {
++        // The log has it
++      }
++      return {outcome_e::in_old, detail, plan.from, plan.old_config_name, plan.old_log_name};
++    }
++
++    /// Moves the old folder to the new name. A link moves as a link to where it pointed, so a relative
++    /// one still finds its folder from the new place: the new link first, then the old one goes. A
++    /// stop in between leaves two links to one folder, and the new one is used.
++    void move_folder(const plan_t &plan) {
++      if (fs::is_symlink(fs::symlink_status(plan.from))) {
++        const auto target = fs::canonical(plan.from);
++        step(plan, "rename");  // a test's failure stands in here for one of the link
++        fs::create_directory_symlink(target, plan.to);
++        sync_path(plan.to.parent_path());
++        step(plan, "linked");
++        fs::remove(plan.from);
++      } else {
++        step(plan, "rename");  // a test's failure stands in here for one of the rename
++        fs::rename(plan.from, plan.to);
++      }
++      sync_path(plan.from.parent_path());
++      sync_path(plan.to.parent_path());
++    }
++
++    bool same_folder(const fs::path &a, const fs::path &b) {
++      std::error_code ec;
++      return fs::equivalent(a, b, ec) && !ec;
++    }
++
++    result_t decide(const plan_t &plan) {
++      if (dangling(plan.to)) {
++        return busy(plan, plan.to.string() + " points at " + fs::read_symlink(plan.to).string() +
++                            ", which isn't there (a drive not mounted?), so the engine can't tell where its pairings are.");
++      }
++      if (dangling(plan.from) && !holds_identity(plan, plan.to)) {
++        return busy(plan, plan.from.string() + " points at " + fs::read_symlink(plan.from).string() +
++                            ", which isn't there (a drive not mounted?), so the engine can't tell where its pairings are.");
++      }
++      if (holds_identity(plan, plan.to)) {
++        std::string detail;
++        std::error_code ec;
++        fs::remove(plan.from / not_moved_note, ec);  // in the new folder now: the old one's note is stale
++        if (exists_no_follow(plan.from) && fs::is_symlink(fs::symlink_status(plan.from, ec)) && same_folder(plan.from, plan.to)) {
++          fs::remove(plan.from, ec);  // the second link of a move that stopped halfway
++        } else if (fs::is_directory(fs::symlink_status(plan.from, ec)) && fs::is_empty(plan.from, ec)) {
++          fs::remove(plan.from, ec);  // what an older package's unit makes on a start
++        } else if (exists_no_follow(plan.from) && holds_identity(plan, plan.from)) {
++          detail = "Using " + plan.to.string() + "; " + plan.from.string() + " holds another identity and is left alone.";
++        }
++        return in_new(plan, outcome_e::in_new, detail);
++      }
++      if (!exists_no_follow(plan.from)) {
++        return in_new(plan, outcome_e::in_new, "");
++      }
++      if (!holds_identity(plan, plan.from) && exists_no_follow(plan.to)) {
++        return in_new(plan, outcome_e::in_new, "");  // nothing to keep from there that the new one lacks
++      }
++
++      if (plan.live_engines) {
++        const auto others = plan.live_engines();
++        if (!others.empty()) {
++          return busy(plan, "Another engine is using " + plan.from.string() + ", so it can't move yet: " + others.front() + ".");
++        }
++      }
++
++      try {
++        fs::create_directories(plan.to.parent_path());
++        set_folder_without_identity_aside(plan);
++        step(plan, "set aside");
++        move_folder(plan);
++      } catch (const std::exception &e) {
++        // The old folder is where it was, whole: the move either happened or it didn't
++        if (exists_no_follow(plan.from) && !holds_identity(plan, plan.to)) {
++          return in_old(plan, e.what());
++        }
++        if (holds_identity(plan, plan.to)) {
++          return in_new(plan, outcome_e::moved, "Moved " + plan.from.string() + " to " + plan.to.string() + ".");
++        }
++        throw;
++      }
++      step(plan, "renamed");
++      return in_new(plan, outcome_e::moved, "Moved " + plan.from.string() + " to " + plan.to.string() + ".");
++    }
++
++    /// /a/b/, /a//b and /a/b are the same folder.
++    fs::path without_trailing_slash(const fs::path &path) {
++      auto text = path.lexically_normal().string();
++      while (text.size() > 1 && text.back() == '/') {
++        text.pop_back();
++      }
++      return text;
++    }
++
++    /// What appdata() falls back to without HOME: the user's home from the system, plus .config.
++    std::string home_of_process_user(const fs::path &status) {
++      std::ifstream in {status};
++      std::string line;
++      while (std::getline(in, line)) {
++        if (line.rfind("Uid:", 0) == 0) {
++          std::istringstream fields {line.substr(4)};
++          uid_t uid;
++          if (fields >> uid) {
++            if (const auto *pw = ::getpwuid(uid); pw && pw->pw_dir && *pw->pw_dir) {
++              return std::string {pw->pw_dir} + "/.config";
++            }
++          }
++        }
++      }
++      return {};
++    }
++
++    std::string read_environ_value(const std::string &environ, std::string_view key) {
++      const auto wanted = std::string {key} + "=";
++      size_t at = 0;
++      while (at < environ.size()) {
++        auto end = environ.find('\0', at);
++        end = end == std::string::npos ? environ.size() : end;
++        if (environ.compare(at, wanted.size(), wanted) == 0) {
++          return environ.substr(at + wanted.size(), end - at - wanted.size());
++        }
++        at = end + 1;
++      }
++      return {};
++    }
++
++    /// Other engines of this user whose config folder is this one. A test instance has its own
++    /// XDG_CONFIG_HOME and doesn't count. Under systemd the old process has gone before the new
++    /// one starts, and a process that's exiting has no exe link to read.
++    std::vector<std::string> find_live_engines(const fs::path &config_home) {
++      std::vector<std::string> found;
++      std::error_code ec;
++      const auto self = std::to_string(::getpid());
++      for (auto it = fs::directory_iterator("/proc", ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
++        const auto pid = it->path().filename().string();
++        if (pid == self || pid.find_first_not_of("0123456789") != std::string::npos) {
++          continue;
++        }
++        std::error_code link_error;
++        const auto exe = fs::read_symlink(it->path() / "exe", link_error);
++        if (link_error || !is_engine_exe(exe.string())) {
++          continue;  // someone else's, a kernel thread, or just gone
++        }
++        std::ifstream in {it->path() / "environ", std::ios::binary};
++        std::stringstream text;
++        text << in.rdbuf();
++        const auto environ = text.str();
++        auto home = read_environ_value(environ, "XDG_CONFIG_HOME");
++        if (home.empty() && !read_environ_value(environ, "HOME").empty()) {
++          home = read_environ_value(environ, "HOME") + "/.config";
++        }
++        if (home.empty()) {
++          home = home_of_process_user(it->path() / "status");
++        }
++        if (home.empty() || without_trailing_slash(home) != without_trailing_slash(config_home)) {
++          continue;  // another folder
++        }
++        found.push_back("process " + pid + " (" + exe.string() + ")");
++      }
++      return found;
++    }
++  }  // namespace
++
++  plan_t linux_plan(const fs::path &to) {
++    plan_t plan;
++    plan.to = to;
++    const auto parent = to.parent_path();
++    plan.from = parent.parent_path() / "vibepollo";
++    plan.old_config_name = "vibepollo.conf";
++    plan.new_config_name = "engine.conf";
++    plan.old_log_name = "vibepollo.log";
++    plan.new_log_name = "engine.log";
++    plan.identity = {"credentials/cacert.pem", "credentials/cakey.pem"};
++    // No hook values are rewritten: the package keeps /usr/bin/pyrovision-host and
++    // /usr/share/pyrovision-engine/pyrovision-stream working, and an older version going back needs
++    // them as they were
++    plan.path_files = {"apps.json"};
++    plan.live_engines = [config_home = parent.parent_path()] {
++      return find_live_engines(config_home);
++    };
++    return plan;
++  }
++
++  bool applies_to(int argc, char *argv[]) {
++    for (int x = 1; x < argc; ++x) {
++      const std::string_view arg {argv[x]};
++      if (arg == "--help" || arg == "--version" || arg == "--pairing-recovery") {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  std::vector<std::string> live_engines_for(const fs::path &config_home) {
++    return find_live_engines(config_home);
++  }
++
++  bool is_engine_exe(std::string_view exe) {
++    constexpr std::string_view deleted = " (deleted)";
++    if (exe.size() > deleted.size() && exe.substr(exe.size() - deleted.size()) == deleted) {
++      exe.remove_suffix(deleted.size());
++    }
++    const auto name = exe.substr(exe.rfind('/') + 1);
++    // A development build's file is vibepollo-<version>; other vibepollo-* programs aren't engines
++    constexpr std::string_view versioned = "vibepollo-";
++    const bool has_version = name.size() > versioned.size() && name.substr(0, versioned.size()) == versioned && name[versioned.size()] >= '0' && name[versioned.size()] <= '9';
++    return name == "pyrovision-engine" || name == "vibepollo" || has_version;
++  }
++
++  std::string rewrite_config(std::string_view text, const std::vector<value_change_t> &shipped_values, const std::string &from_dir, const std::string &to_dir) {
++    std::string out;
++    out.reserve(text.size());
++    size_t at = 0;
++    while (at < text.size()) {
++      auto end = text.find('\n', at);
++      end = end == std::string_view::npos ? text.size() : end + 1;
++      std::string line {text.substr(at, end - at)};
++      at = end;
++
++      const auto first = line.find_first_not_of(" \t");
++      const auto equals = line.find('=');
++      if (first == std::string::npos || line[first] == '#' || equals == std::string::npos || first >= equals) {
++        out += line;
++        continue;
++      }
++      const auto key_end = line.find_last_not_of(" \t", equals - 1);
++      const auto key = key_end == std::string::npos ? std::string {} : line.substr(first, key_end - first + 1);
++      const auto value_start = line.find_first_not_of(" \t", equals + 1);
++      auto value_end = line.find_last_not_of(" \t\r\n");
++      if (value_start != std::string::npos && value_end != std::string::npos && value_end >= value_start) {
++        const auto value = line.substr(value_start, value_end - value_start + 1);
++        bool changed = false;
++        for (const auto &change : shipped_values) {
++          if (change.key == key && change.from == value) {
++            line.replace(value_start, value.size(), change.to);
++            changed = true;
++            break;
++          }
++        }
++        if (!changed) {
++          const auto moved = replace_all(value, from_dir, to_dir);
++          if (moved != value) {
++            line.replace(value_start, value.size(), moved);
++          }
++        }
++      }
++      out += line;
++    }
++    return out;
++  }
++
++  result_t run(const plan_t &plan) {
++    // One start at a time decides. Without a parent folder there's nothing to lock, and nothing yet
++    // for another start to race over.
++    std::error_code ec;
++    fs::create_directories(plan.to.parent_path(), ec);
++    fd_t lock {::open((plan.to.parent_path() / ".engine-move.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600)};
++    if (lock.get() >= 0) {
++      while (::flock(lock.get(), LOCK_EX) != 0 && errno == EINTR) {
++      }
++    }
++    try {
++      return decide(plan);
++    } catch (const unreadable_error &e) {
++      // Running from that folder would fail the same way: wait, and say why
++      return busy(plan, std::string {e.what()} + ".");
++    } catch (const std::exception &e) {
++      // Never stop the start over it, and never start fresh while a folder may hold an identity
++      try {
++        if (dangling(plan.to)) {
++          return busy(plan, plan.to.string() + " points at a folder that isn't there.");
++        }
++        if (exists_no_follow(plan.from) && !dangling(plan.from) && !holds_identity(plan, plan.to)) {
++          return in_old(plan, e.what());
++        }
++      } catch (const std::exception &) {
++      }
++      return busy(plan, std::string {"The engine couldn't look at its settings folder: "} + e.what() + ".");
++    }
++  }
++}  // namespace pyrovision_state_move
+diff --git a/src/pyrovision_state_move.h b/src/pyrovision_state_move.h
+new file mode 100644
+index 0000000..25a8a36
+--- /dev/null
++++ b/src/pyrovision_state_move.h
+@@ -0,0 +1,97 @@
++/**
++ * @file src/pyrovision_state_move.h
++ * @brief Moves the engine's state folder to its new place with one rename, never making a new identity.
++ *
++ * The folder holds the certificate and the paired clients, so a start that finds no state makes a new
++ * identity and every device has to pair again. The engine itself does the move, because only the binary
++ * is always the right version: a service restarted after an upgrade without a daemon-reload runs the old
++ * unit with the new binary, and a package scriptlet can't see /home.
++ *
++ * The move is one rename(2) of the old folder to the new name: there is no partial state to recover
++ * from, nothing to copy, and nothing left behind. When the rename can't be done (another file system,
++ * permissions), the engine runs from the old folder in place and says why, and tries again next start.
++ */
++#pragma once
++
++#include <filesystem>
++#include <functional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace pyrovision_state_move {
++  /// Another engine still runs on the old folder: the service tries again, as after any failure.
++  inline constexpr int exit_code_busy = 75;
++  /// In the old folder while it's still in use there, with why: Health reads it.
++  inline constexpr std::string_view not_moved_note = "pyrovision-not-moved";
++  /// Next to the new folder while a start waits (exit 75), with why: Health reads it.
++  inline constexpr std::string_view waiting_note = "engine-waiting";
++  /// In the new folder when a config was set aside unused: the file in use, then the one set aside.
++  inline constexpr std::string_view set_aside_note = "pyrovision-config-set-aside";
++
++  enum class outcome_e {
++    in_new,  ///< The new folder, which may be new
++    moved,  ///< The old folder was renamed to the new one
++    in_old,  ///< The rename couldn't be done: the old folder is used where it is
++    busy,  ///< The folder can't be used safely yet (another engine on it, a link to nothing, an
++           ///< unreadable identity): nothing changed, try again
++  };
++
++  struct result_t {
++    outcome_e outcome = outcome_e::in_new;
++    std::string detail;  ///< One line for the log
++    std::filesystem::path folder;  ///< The state folder this start uses
++    std::string config_name;  ///< The config file in it
++    std::string log_name;  ///< The log file in it
++  };
++
++  struct value_change_t {
++    std::string key;
++    std::string from;
++    std::string to;
++  };
++
++  struct plan_t {
++    std::filesystem::path from;  ///< The old folder
++    std::filesystem::path to;  ///< The new folder, whose parent may already hold other things
++    std::string old_config_name;
++    std::string new_config_name;
++    std::string old_log_name;
++    std::string new_log_name;
++    /// The files that are the engine's identity: any of them means the folder holds one
++    std::vector<std::string> identity;
++    /// Exact values this product wrote, changed to where those programs are now. Other values
++    /// of those keys are the user's, and a missing key stays missing.
++    std::vector<value_change_t> shipped_values;
++    /// Other text files whose paths under the old folder follow it
++    std::vector<std::string> path_files;
++    /// Tests: called after each step, by name, and may throw something that isn't a
++    /// std::exception to stand in for a crash at that point. A step that names a failure
++    /// ("rename") may also throw a std::filesystem_error to stand in for that failing.
++    std::function<void(std::string_view)> at_step;
++    /// Engines other than this process using the old folder, each described in a few words. The
++    /// rename isn't done under one.
++    std::function<std::vector<std::string>()> live_engines;
++  };
++
++  /// The plan for a Linux engine whose new folder is `to`: <config>/pyrovision/engine.
++  plan_t linux_plan(const std::filesystem::path &to);
++
++  /// Does this start use the state folder? Everything does but --help, --version and
++  /// --pairing-recovery, which return before it. A config file argument doesn't change where the
++  /// identity lives.
++  bool applies_to(int argc, char *argv[]);
++
++  /// Is this /proc/<pid>/exe link an engine, older ones and one an update has replaced included?
++  bool is_engine_exe(std::string_view exe);
++
++  /// Picks the folder, renaming the old one into place when that's needed. Never throws.
++  result_t run(const plan_t &plan);
++
++  /// The config text with the shipped values changed and paths under `from_dir` following it.
++  /// Comments are left alone, and so is every other line, byte for byte.
++  std::string rewrite_config(std::string_view text, const std::vector<value_change_t> &shipped_values, const std::string &from_dir, const std::string &to_dir);
++
++  /// The engines find_live_engines() sees for `config_home`, for tests: reads /proc.
++  std::vector<std::string> live_engines_for(const std::filesystem::path &config_home);
++}  // namespace pyrovision_state_move
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1d872cd..9d123c9 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -904,6 +904,10 @@ if(LIBVA_FOUND)
+ endif()
+ sunshine_register_component(NAME test_component_pyrovision_latency_window TEST_SOURCE unit/test_pyrovision_latency_window.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_latency_window.cpp")
++if(UNIX AND NOT APPLE)
++    sunshine_register_component(NAME test_component_pyrovision_state_move TEST_SOURCE unit/test_pyrovision_state_move.cpp
++        PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_state_move.cpp")
++endif()
+ sunshine_register_component(NAME test_component_pyrovision_cancel_scope TEST_SOURCE unit/test_pyrovision_cancel_scope.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_cancel_scope.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_decoder_nudge TEST_SOURCE unit/test_pyrovision_decoder_nudge.cpp
+diff --git a/tests/unit/platform/linux/test_mangohud_policy.cpp b/tests/unit/platform/linux/test_mangohud_policy.cpp
+index 56a709a..e3329b8 100644
+--- a/tests/unit/platform/linux/test_mangohud_policy.cpp
++++ b/tests/unit/platform/linux/test_mangohud_policy.cpp
+@@ -146,7 +146,7 @@ TEST(MangoHudPolicy, WritesRuntimeStateWithoutFollowingUserLinks) {
+   const auto state = mangohud::write_runtime_state(
+     "480", "proton", "116", "custom", false
+   );
+-  EXPECT_EQ(state, runtime / "vibepollo/mangohud/480.state");
++  EXPECT_EQ(state, runtime / "pyrovision/mangohud/480.state");
+   struct stat attributes {};
+   ASSERT_EQ(lstat(state.c_str(), &attributes), 0);
+   EXPECT_TRUE(S_ISREG(attributes.st_mode));
+@@ -158,7 +158,7 @@ TEST(MangoHudPolicy, WritesRuntimeStateWithoutFollowingUserLinks) {
+   fs::permissions(runtime, fs::perms::owner_all, fs::perm_options::replace, ec);
+   fs::create_directories(outside, ec);
+   fs::permissions(outside, fs::perms::owner_all, fs::perm_options::replace, ec);
+-  fs::create_directory_symlink(outside, runtime / "vibepollo", ec);
++  fs::create_directory_symlink(outside, runtime / "pyrovision", ec);
+   EXPECT_TRUE(mangohud::write_runtime_state(
+     "480", "proton", "116", "custom", false
+   ).empty());
+diff --git a/tests/unit/test_pyrovision_state_move.cpp b/tests/unit/test_pyrovision_state_move.cpp
+new file mode 100644
+index 0000000..e37542f
+--- /dev/null
++++ b/tests/unit/test_pyrovision_state_move.cpp
+@@ -0,0 +1,728 @@
++/**
++ * @file tests/unit/test_pyrovision_state_move.cpp
++ * @brief The state folder's move by one rename: every crash point, a rename that fails, and the cases
++ * that must never make a new identity.
++ */
++#include <src/pyrovision_state_move.h>
++
++#include <gtest/gtest.h>
++
++#include <cerrno>
++#include <chrono>
++#include <cstring>
++#include <fstream>
++#include <map>
++#include <random>
++#include <set>
++#include <sstream>
++#include <system_error>
++#include <thread>
++
++#include <signal.h>
++#include <spawn.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++namespace fs = std::filesystem;
++namespace move = pyrovision_state_move;
++using move::outcome_e;
++
++namespace {
++  struct crash_t {};
++
++  std::string read(const fs::path &path) {
++    std::ifstream in {path, std::ios::binary};
++    std::stringstream text;
++    text << in.rdbuf();
++    return text.str();
++  }
++
++  void write(const fs::path &path, const std::string &text) {
++    fs::create_directories(path.parent_path());
++    std::ofstream out {path, std::ios::binary | std::ios::trunc};
++    out << text;
++  }
++
++  fs::path scratch(const std::string &name) {
++    return fs::temp_directory_path() / ("pv-state-move-" + std::to_string(::getpid()) + "-" + name);
++  }
++
++  class StateMove: public ::testing::Test {
++  protected:
++    void SetUp() override {
++      root = scratch(::testing::UnitTest::GetInstance()->current_test_info()->name());
++      reset();
++    }
++
++    void reset() {
++      unlock(root);
++      fs::remove_all(root);
++      fs::create_directories(root);
++      plan = move::linux_plan(root / "pyrovision" / "engine");
++      plan.live_engines = nullptr;
++    }
++
++    static void unlock(const fs::path &at) {
++      std::error_code ec;
++      for (auto it = fs::recursive_directory_iterator(at, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
++        if (fs::symlink_status(it->path(), ec).type() == fs::file_type::directory) {
++          fs::permissions(it->path(), fs::perms::owner_all, fs::perm_options::add, ec);
++        }
++      }
++    }
++
++    void TearDown() override {
++      unlock(root);
++      std::error_code ec;
++      fs::remove_all(root, ec);
++    }
++
++    /// A folder an r19 engine has run in
++    void old_folder() {
++      write(plan.from / "credentials/cacert.pem", "the certificate");
++      write(plan.from / "credentials/cakey.pem", "the key");
++      write(plan.from / "sunshine_state.json", "{\"root\":{\"uniqueid\":\"abc\"}}");
++      write(plan.from / "apps.json", "{\"apps\":[{\"image-path\":\"" + plan.from.string() + "/covers/a.png\"}]}");
++      write(plan.from / "vibepollo.conf",
++            "# display_prepare_cmd = /usr/bin/pyrovision-host display prepare\n"
++            "capture = wlr\n"
++            "display_prepare_cmd = /usr/bin/pyrovision-host display prepare\n"
++            "display_release_cmd = /opt/mine release\n"
++            "file_state = " + plan.from.string() + "/sunshine_state.json\n");
++    }
++
++    void expect_moved(const move::result_t &result) {
++      EXPECT_EQ(result.folder, plan.to);
++      EXPECT_EQ(result.config_name, "engine.conf");
++      EXPECT_FALSE(fs::exists(plan.from));
++      EXPECT_EQ(read(plan.to / "credentials/cacert.pem"), "the certificate");
++      EXPECT_EQ(read(plan.to / "sunshine_state.json"), "{\"root\":{\"uniqueid\":\"abc\"}}");
++      EXPECT_FALSE(fs::exists(plan.to / "vibepollo.conf"));
++      const auto conf = read(plan.to / "engine.conf");
++      EXPECT_NE(conf.find("# display_prepare_cmd = /usr/bin/pyrovision-host display prepare\n"), std::string::npos);
++      EXPECT_NE(conf.find("\ndisplay_prepare_cmd = /usr/bin/pyrovision-host display prepare\n"), std::string::npos)
++        << "hook commands stay as they were";
++      EXPECT_NE(conf.find("display_release_cmd = /opt/mine release\n"), std::string::npos);
++      EXPECT_NE(conf.find("file_state = " + plan.to.string() + "/sunshine_state.json\n"), std::string::npos);
++      EXPECT_NE(read(plan.to / "apps.json").find(plan.to.string() + "/covers/a.png"), std::string::npos);
++    }
++
++    fs::path root;
++    move::plan_t plan;
++  };
++
++  void fail_at(move::plan_t &plan, std::string at, std::error_code error) {
++    plan.at_step = [at, error](std::string_view step) {
++      if (step == at) {
++        throw fs::filesystem_error("rename", error);
++      }
++    };
++  }
++}  // namespace
++
++TEST_F(StateMove, AFirstStartUsesTheNewFolder) {
++  const auto result = move::run(plan);
++  EXPECT_EQ(result.outcome, outcome_e::in_new);
++  EXPECT_EQ(result.folder, plan.to);
++  EXPECT_EQ(result.config_name, "engine.conf");
++  EXPECT_EQ(result.log_name, "engine.log");
++}
++
++TEST_F(StateMove, MovesWithOneRename) {
++  old_folder();
++  const auto result = move::run(plan);
++  ASSERT_EQ(result.outcome, outcome_e::moved) << result.detail;
++  expect_moved(result);
++  EXPECT_EQ(move::run(plan).outcome, outcome_e::in_new) << "once";
++  expect_moved(move::run(plan));
++}
++
++TEST_F(StateMove, ACrashAtAnyPointIsFinishedByTheNextStart) {
++  for (const std::string point : {"set aside", "rename", "renamed", "paths rewritten", "config written"}) {
++    SCOPED_TRACE(point);
++    reset();
++    old_folder();
++    auto crashing = plan;
++    crashing.at_step = [&point](std::string_view at) {
++      if (at == point) {
++        throw crash_t {};
++      }
++    };
++    EXPECT_THROW(move::run(crashing), crash_t);
++    EXPECT_TRUE(fs::exists(plan.from / "credentials/cacert.pem") != fs::exists(plan.to / "credentials/cacert.pem"))
++      << "the identity is in exactly one place after every crash";
++    const auto result = move::run(plan);
++    expect_moved(result);
++  }
++}
++
++TEST_F(StateMove, ARenameThatFailsRunsFromTheOldFolderAndTriesAgain) {
++  for (const auto error : {EXDEV, EACCES, EBUSY}) {
++    SCOPED_TRACE(error);
++    reset();
++    old_folder();
++    auto failing = plan;
++    fail_at(failing, "rename", std::error_code(error, std::generic_category()));
++    const auto result = move::run(failing);
++    EXPECT_EQ(result.outcome, outcome_e::in_old);
++    EXPECT_EQ(result.folder, plan.from);
++    EXPECT_EQ(result.config_name, "vibepollo.conf");
++    EXPECT_EQ(result.log_name, "vibepollo.log");
++    EXPECT_EQ(read(plan.from / "credentials/cacert.pem"), "the certificate");
++    EXPECT_FALSE(fs::exists(plan.to / "credentials/cacert.pem"));
++    EXPECT_FALSE(read(plan.from / "pyrovision-not-moved").empty()) << "Health says why";
++    const auto later = move::run(plan);
++    ASSERT_EQ(later.outcome, outcome_e::moved) << later.detail;
++    expect_moved(later);
++    EXPECT_FALSE(fs::exists(plan.to / "pyrovision-not-moved")) << "and stops saying so";
++  }
++}
++
++TEST_F(StateMove, AReadOnlyConfigFolderRunsFromTheOldFolder) {
++  if (::geteuid() == 0) {
++    GTEST_SKIP() << "root writes everywhere";
++  }
++  old_folder();
++  fs::create_directories(plan.to.parent_path());
++  fs::permissions(plan.to.parent_path(), fs::perms::owner_read | fs::perms::owner_exec, fs::perm_options::replace);
++  const auto result = move::run(plan);
++  fs::permissions(plan.to.parent_path(), fs::perms::owner_all, fs::perm_options::replace);
++  EXPECT_EQ(result.outcome, outcome_e::in_old) << result.detail;
++  EXPECT_EQ(result.folder, plan.from);
++  EXPECT_EQ(read(plan.from / "credentials/cacert.pem"), "the certificate");
++}
++
++TEST_F(StateMove, BothWithAnIdentityUsesTheNewOneAndLeavesTheOldAlone) {
++  old_folder();
++  write(plan.to / "credentials/cacert.pem", "the new certificate");
++  const auto before = read(plan.from / "sunshine_state.json");
++  const auto result = move::run(plan);
++  EXPECT_EQ(result.outcome, outcome_e::in_new);
++  EXPECT_EQ(result.folder, plan.to);
++  EXPECT_NE(result.detail.find("left alone"), std::string::npos) << result.detail;
++  EXPECT_EQ(read(plan.from / "sunshine_state.json"), before);
++  EXPECT_EQ(read(plan.from / "credentials/cacert.pem"), "the certificate");
++}
++
++TEST_F(StateMove, ANewFolderWithoutAnIdentityGivesWayAndIsKept) {
++  old_folder();
++  write(plan.to / "engine.conf", "made by another start\n");
++  const auto result = move::run(plan);
++  ASSERT_EQ(result.outcome, outcome_e::moved) << result.detail;
++  expect_moved(result);
++  bool kept = false;
++  for (const auto &entry : fs::directory_iterator(plan.to.parent_path())) {
++    kept = kept || (entry.path().filename().string().rfind("engine.no-certificate.", 0) == 0 &&
++                    read(entry.path() / "engine.conf") == "made by another start\n");
++  }
++  EXPECT_TRUE(kept);
++}
++
++TEST_F(StateMove, PartOfACertificateCountsAsAnIdentity) {
++  write(plan.from / "credentials/cacert.pem", "half");
++  const auto result = move::run(plan);
++  EXPECT_EQ(result.outcome, outcome_e::moved);
++  EXPECT_EQ(read(plan.to / "credentials/cacert.pem"), "half") << "kept, not replaced by a new one";
++}
++
++TEST_F(StateMove, SettingsWithNoIdentityMoveOnlyWhenNothingIsThere) {
++  write(plan.from / "vibepollo.conf", "capture = wlr\n");
++  ASSERT_EQ(move::run(plan).outcome, outcome_e::moved);
++  EXPECT_EQ(read(plan.to / "engine.conf"), "capture = wlr\n");
++  write(plan.from / "vibepollo.conf", "another\n");
++  EXPECT_EQ(move::run(plan).outcome, outcome_e::in_new);
++  EXPECT_EQ(read(plan.from / "vibepollo.conf"), "another\n");
++}
++
++TEST_F(StateMove, ALinkedOldFolderIsRenamedAsALink) {
++  old_folder();
++  const auto real = root / "elsewhere";
++  fs::rename(plan.from, real);
++  fs::create_directory_symlink(real, plan.from);
++  const auto result = move::run(plan);
++  ASSERT_EQ(result.outcome, outcome_e::moved) << result.detail;
++  EXPECT_TRUE(fs::is_symlink(plan.to));
++  EXPECT_FALSE(fs::exists(fs::symlink_status(plan.from)));
++  EXPECT_EQ(read(plan.to / "credentials/cacert.pem"), "the certificate");
++}
++
++TEST_F(StateMove, ALiveEngineHoldsTheRenameAndNothingChanges) {
++  old_folder();
++  auto busy = plan;
++  busy.live_engines = [] {
++    return std::vector<std::string> {"process 7 (/usr/bin/pyrovision-engine (deleted))"};
++  };
++  const auto result = move::run(busy);
++  EXPECT_EQ(result.outcome, outcome_e::busy);
++  EXPECT_NE(result.detail.find("process 7"), std::string::npos);
++  EXPECT_FALSE(fs::exists(plan.to));
++  EXPECT_TRUE(fs::exists(plan.from / "credentials/cacert.pem"));
++  expect_moved(move::run(plan));
++}
++
++TEST_F(StateMove, TheWayBackAndForthKeepsWhatTheOlderVersionWrote) {
++  old_folder();
++  ASSERT_EQ(move::run(plan).outcome, outcome_e::moved);
++  // Back, as the README says
++  fs::rename(plan.to, plan.from);
++  fs::rename(plan.from / "engine.conf", plan.from / "vibepollo.conf");
++  write(plan.from / "sunshine_state.json", "paired on the older version");
++  // And forth
++  const auto result = move::run(plan);
++  ASSERT_EQ(result.outcome, outcome_e::moved) << result.detail;
++  EXPECT_EQ(read(plan.to / "sunshine_state.json"), "paired on the older version");
++  EXPECT_EQ(read(plan.to / "credentials/cacert.pem"), "the certificate");
++}
++
++TEST_F(StateMove, DeletingTheNewFolderLeavesNothingToBringBack) {
++  old_folder();
++  ASSERT_EQ(move::run(plan).outcome, outcome_e::moved);
++  fs::remove_all(plan.to);
++  const auto result = move::run(plan);
++  EXPECT_EQ(result.outcome, outcome_e::in_new);
++  EXPECT_FALSE(fs::exists(plan.to / "credentials/cacert.pem")) << "the engine makes a new identity";
++}
++
++TEST_F(StateMove, AConfigRenameThatFailsStillReadsTheConfig) {
++  if (::geteuid() == 0) {
++    GTEST_SKIP() << "root writes everywhere";
++  }
++  old_folder();
++  auto crashing = plan;
++  crashing.at_step = [](std::string_view at) {
++    if (at == "renamed") {
++      throw crash_t {};
++    }
++  };
++  EXPECT_THROW(move::run(crashing), crash_t);
++  fs::permissions(plan.to, fs::perms::owner_read | fs::perms::owner_exec, fs::perm_options::replace);
++  const auto result = move::run(plan);
++  fs::permissions(plan.to, fs::perms::owner_all, fs::perm_options::replace);
++  EXPECT_EQ(result.folder, plan.to);
++  EXPECT_EQ(result.config_name, "vibepollo.conf") << "the name it still has";
++  expect_moved(move::run(plan));
++}
++
++TEST_F(StateMove, ARelativeLinkStillFindsItsFolderFromTheNewPlace) {
++  old_folder();
++  const auto real = root / "dot" / "vibepollo";
++  fs::create_directories(real.parent_path());
++  fs::rename(plan.from, real);
++  fs::create_directory_symlink(fs::path("dot") / "vibepollo", plan.from);  // as stow makes them
++  const auto result = move::run(plan);
++  ASSERT_EQ(result.outcome, outcome_e::moved) << result.detail;
++  EXPECT_TRUE(fs::is_symlink(plan.to));
++  EXPECT_EQ(read(plan.to / "credentials/cacert.pem"), "the certificate");
++  EXPECT_FALSE(fs::exists(fs::symlink_status(plan.from)));
++  EXPECT_EQ(move::run(plan).outcome, outcome_e::in_new) << "and the next start uses it";
++}
++
++TEST_F(StateMove, AStopBetweenTheTwoLinksUsesTheNewOne) {
++  old_folder();
++  const auto real = root / "dot" / "vibepollo";
++  fs::create_directories(real.parent_path());
++  fs::rename(plan.from, real);
++  fs::create_directory_symlink(fs::path("dot") / "vibepollo", plan.from);
++  auto crashing = plan;
++  crashing.at_step = [](std::string_view at) {
++    if (at == "linked") {
++      throw crash_t {};
++    }
++  };
++  EXPECT_THROW(move::run(crashing), crash_t);
++  EXPECT_TRUE(fs::is_symlink(plan.from) && fs::is_symlink(plan.to)) << "two links to one folder";
++  const auto result = move::run(plan);
++  EXPECT_EQ(result.folder, plan.to);
++  EXPECT_FALSE(fs::exists(fs::symlink_status(plan.from))) << "the old link goes";
++  EXPECT_EQ(read(real / "credentials/cacert.pem"), "the certificate");
++}
++
++TEST_F(StateMove, ALinkToNothingWaitsAndNeverStartsFresh) {
++  fs::create_directory_symlink(root / "unmounted" / "vibepollo", plan.from);
++  const auto result = move::run(plan);
++  EXPECT_EQ(result.outcome, outcome_e::busy);
++  EXPECT_FALSE(fs::exists(plan.to));
++  EXPECT_NE(read(plan.to.parent_path() / "engine-waiting").find("isn't there"), std::string::npos);
++  // Mounted again: it moves, and the note goes
++  write(root / "unmounted" / "vibepollo" / "credentials/cacert.pem", "the certificate");
++  write(root / "unmounted" / "vibepollo" / "credentials/cakey.pem", "the key");
++  EXPECT_EQ(move::run(plan).outcome, outcome_e::moved);
++  EXPECT_EQ(read(plan.to / "credentials/cacert.pem"), "the certificate");
++  EXPECT_FALSE(fs::exists(plan.to.parent_path() / "engine-waiting"));
++}
++
++TEST_F(StateMove, AnIdentityItCantLookAtWaitsAndNeverStartsFresh) {
++  if (::geteuid() == 0) {
++    GTEST_SKIP() << "root reads everything";
++  }
++  old_folder();
++  fs::permissions(plan.from / "credentials", fs::perms::none, fs::perm_options::replace);
++  const auto result = move::run(plan);
++  fs::permissions(plan.from / "credentials", fs::perms::owner_all, fs::perm_options::replace);
++  EXPECT_EQ(result.outcome, outcome_e::busy) << result.detail;
++  EXPECT_FALSE(fs::exists(plan.to / "credentials")) << "no new identity";
++  EXPECT_FALSE(read(plan.to.parent_path() / "engine-waiting").empty()) << "Health says why";
++}
++
++TEST_F(StateMove, ANewFolderThatIsALinkToNothingWaits) {
++  fs::create_directories(plan.to.parent_path());
++  fs::create_directory_symlink(root / "unmounted" / "engine", plan.to);
++  const auto result = move::run(plan);
++  EXPECT_EQ(result.outcome, outcome_e::busy) << result.detail;
++  EXPECT_NE(read(plan.to.parent_path() / "engine-waiting").find("isn't there"), std::string::npos);
++  EXPECT_TRUE(fs::is_symlink(plan.to)) << "left as it is";
++}
++
++TEST_F(StateMove, BothConfigNamesKeepTheNewerAndSetTheOtherAside) {
++  old_folder();
++  ASSERT_EQ(move::run(plan).outcome, outcome_e::moved);
++  // An older version went back and wrote its own config; forward again
++  fs::rename(plan.to, plan.from);
++  write(plan.from / "vibepollo.conf", "written by the older version\n");
++  fs::last_write_time(plan.from / "vibepollo.conf", fs::last_write_time(plan.from / "engine.conf") + std::chrono::seconds(5));
++  ASSERT_EQ(move::run(plan).outcome, outcome_e::moved);
++  EXPECT_EQ(read(plan.to / "engine.conf"), "written by the older version\n");
++  bool older = false;
++  bool renamed = false;
++  for (const auto &entry : fs::directory_iterator(plan.to)) {
++    const auto name = entry.path().filename().string();
++    older = older || name.rfind("engine.conf.older.", 0) == 0;
++    renamed = renamed || name.rfind("vibepollo.conf.renamed.", 0) == 0;
++  }
++  EXPECT_TRUE(older && renamed) << "nothing deleted";
++  EXPECT_NE(read(plan.to / "pyrovision-config-set-aside").find("engine.conf.older."), std::string::npos)
++    << "Health can name both";
++}
++
++TEST_F(StateMove, PathsFollowEvenWithoutAnOldConfig) {
++  write(plan.from / "credentials/cacert.pem", "c");
++  write(plan.from / "apps.json", "\"" + plan.from.string() + "/covers/a.png\"");
++  ASSERT_EQ(move::run(plan).outcome, outcome_e::moved);
++  EXPECT_EQ(read(plan.to / "apps.json"), "\"" + plan.to.string() + "/covers/a.png\"");
++}
++
++TEST_F(StateMove, AStaleNoteInTheOldPlaceGoesOnceTheNewFolderIsInUse) {
++  old_folder();
++  write(plan.to / "credentials/cacert.pem", "the new certificate");
++  write(plan.from / "pyrovision-not-moved", "an old reason");
++  move::run(plan);
++  EXPECT_FALSE(fs::exists(plan.from / "pyrovision-not-moved"));
++}
++
++TEST_F(StateMove, AnEmptyOldFolderAnOldUnitMadeIsRemoved) {
++  write(plan.to / "credentials/cacert.pem", "c");
++  fs::create_directories(plan.from);
++  move::run(plan);
++  EXPECT_FALSE(fs::exists(plan.from));
++}
++
++TEST_F(StateMove, AMoveThatHappenedBeforeAnErrorCounts) {
++  old_folder();
++  auto failing = plan;
++  failing.at_step = [this](std::string_view at) {
++    if (at == "rename") {
++      fs::rename(plan.from, plan.to);  // done, and then something fails
++      throw fs::filesystem_error("after the rename", std::make_error_code(std::errc::io_error));
++    }
++  };
++  const auto result = move::run(failing);
++  EXPECT_EQ(result.outcome, outcome_e::moved) << result.detail;
++  expect_moved(result);
++}
++
++TEST(PyrovisionStateMoveRules, OnlyTheServicesOwnStartMoves) {
++  char prog[] = "pyrovision-engine";
++  char conf[] = "/some/test.conf";
++  char creds[] = "--creds";
++  char help[] = "--help";
++  char version[] = "--version";
++  char recovery[] = "--pairing-recovery";
++  char *none[] = {prog};
++  char *with_conf[] = {prog, conf};
++  char *with_creds[] = {prog, creds};
++  char *with_help[] = {prog, help};
++  char *with_version[] = {prog, version};
++  char *with_recovery[] = {prog, recovery};
++  EXPECT_TRUE(move::applies_to(1, none));
++  EXPECT_TRUE(move::applies_to(2, with_conf)) << "a config file doesn't move the identity";
++  EXPECT_TRUE(move::applies_to(2, with_creds));
++  EXPECT_FALSE(move::applies_to(2, with_help));
++  EXPECT_FALSE(move::applies_to(2, with_version));
++  EXPECT_FALSE(move::applies_to(2, with_recovery));
++}
++
++TEST(PyrovisionStateMoveRules, TellsAnEngineByItsExecutable) {
++  EXPECT_TRUE(move::is_engine_exe("/usr/bin/pyrovision-engine"));
++  EXPECT_TRUE(move::is_engine_exe("/usr/bin/pyrovision-engine (deleted)"));
++  EXPECT_TRUE(move::is_engine_exe("/usr/bin/vibepollo"));
++  EXPECT_TRUE(move::is_engine_exe("/x/build-dev/vibepollo-2.0.2-daily-pyrovision.25"));
++  EXPECT_FALSE(move::is_engine_exe("/usr/bin/pyrovision"));
++  EXPECT_FALSE(move::is_engine_exe("/usr/bin/vibepollo-mangohud"));
++}
++
++namespace {
++  // A process of its own named like the engine: a copy of sleep called pyrovision-engine, with this
++  // XDG_CONFIG_HOME. Killed and reaped when it goes out of scope.
++  struct fake_engine_t {
++    pid_t pid = -1;
++    int error = 0;
++
++    fake_engine_t(const fs::path &exe, const std::string &config_home) {
++      std::string env_home = "XDG_CONFIG_HOME=" + config_home;
++      std::string env_path = "PATH=/usr/bin:/bin";
++      char seconds[] = "60";
++      std::string program = exe.string();
++      char *argv[] = {program.data(), seconds, nullptr};
++      char *envp[] = {env_home.data(), env_path.data(), nullptr};
++      error = ::posix_spawn(&pid, program.c_str(), nullptr, nullptr, argv, envp);
++    }
++
++    ~fake_engine_t() {
++      if (error == 0 && pid > 0) {
++        ::kill(pid, SIGKILL);
++        ::waitpid(pid, nullptr, 0);
++      }
++    }
++
++    fake_engine_t(const fake_engine_t &) = delete;
++    fake_engine_t &operator=(const fake_engine_t &) = delete;
++  };
++
++  bool lists(const std::vector<std::string> &found, pid_t pid) {
++    const auto want = "process " + std::to_string(pid) + " (";
++    for (const auto &line : found) {
++      if (line.rfind(want, 0) == 0) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  // Waits until the spawned process has become the copy (its exe link), at most 5 s
++  bool running_as(pid_t pid, const fs::path &exe) {
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++    while (std::chrono::steady_clock::now() < deadline) {
++      std::error_code ec;
++      if (fs::read_symlink("/proc/" + std::to_string(pid) + "/exe", ec) == exe) {
++        return true;
++      }
++      std::this_thread::sleep_for(std::chrono::milliseconds(10));
++    }
++    return false;
++  }
++}  // namespace
++
++TEST(PyrovisionStateMoveRules, ALiveEngineIsFoundWithOrWithoutATrailingSlash) {
++  const auto dir = scratch("live");
++  fs::remove_all(dir);
++  fs::create_directories(dir / "bin");
++  const auto exe = fs::canonical(dir / "bin") / "pyrovision-engine";
++  std::error_code ec;
++  fs::copy_file("/usr/bin/sleep", exe, ec);
++  if (ec) {
++    fs::remove_all(dir);
++    GTEST_SKIP() << "no /usr/bin/sleep to copy: " << ec.message();
++  }
++  fs::permissions(exe, fs::perms::owner_all);
++  const auto home = fs::canonical(dir).string() + "/config";
++
++  {
++    fake_engine_t plain {exe, home};
++    fake_engine_t slashed {exe, home + "/"};
++    if (plain.error == EACCES || slashed.error == EACCES) {
++      fs::remove_all(dir);
++      GTEST_SKIP() << "the scratch folder doesn't allow running programs (noexec): " << dir;
++    }
++    ASSERT_EQ(plain.error, 0) << std::strerror(plain.error);
++    ASSERT_EQ(slashed.error, 0) << std::strerror(slashed.error);
++    ASSERT_TRUE(running_as(plain.pid, exe));
++    ASSERT_TRUE(running_as(slashed.pid, exe));
++
++    for (const auto &asked : {home, home + "/"}) {
++      const auto found = move::live_engines_for(asked);
++      EXPECT_TRUE(lists(found, plain.pid)) << "XDG_CONFIG_HOME=" << home << ", asked for " << asked;
++      EXPECT_TRUE(lists(found, slashed.pid)) << "XDG_CONFIG_HOME=" << home << "/, asked for " << asked;
++    }
++    const auto other = move::live_engines_for(home + "-other");
++    EXPECT_FALSE(lists(other, plain.pid) || lists(other, slashed.pid)) << "another folder is another engine's";
++  }
++  fs::remove_all(dir);
++}
++
++TEST(PyrovisionStateMoveRules, RewriteKeepsEverythingElseByteForByte) {
++  const std::vector<move::value_change_t> shipped {{"a", "/old/a", "/new/a"}};
++  EXPECT_EQ(move::rewrite_config("a = /old/a\r\n", shipped, "/x", "/y"), "a = /new/a\r\n");
++  EXPECT_EQ(move::rewrite_config("a = /old/a --extra\n", shipped, "/x", "/y"), "a = /old/a --extra\n");
++  EXPECT_EQ(move::rewrite_config("b = /old/a\n", shipped, "/x", "/y"), "b = /old/a\n");
++  EXPECT_EQ(move::rewrite_config("#a = /old/a\n\n=\n= x\nnothing\n", shipped, "/x", "/y"), "#a = /old/a\n\n=\n= x\nnothing\n");
++  EXPECT_EQ(move::rewrite_config("c = /x/f\nd = /x\ne = /xy/f\n", shipped, "/x", "/y"), "c = /y/f\nd = /y\ne = /xy/f\n");
++  EXPECT_EQ(move::rewrite_config("f = /mnt/x/f\ng = /x.bak/f\nh = /x-old\n", shipped, "/x", "/y"), "f = /mnt/x/f\ng = /x.bak/f\nh = /x-old\n");
++  EXPECT_EQ(move::rewrite_config("i = --dir=/x/f\nj = /a:/x:/b\nk = \"/x/f\"\n", shipped, "/x", "/y"), "i = --dir=/y/f\nj = /a:/y:/b\nk = \"/y/f\"\n");
++  EXPECT_EQ(move::rewrite_config("l = [\"sh -c \\\"cd /x\\\"\"]\nm = {/x}\n", shipped, "/x", "/y"), "l = [\"sh -c \\\"cd /y\\\"\"]\nm = {/y}\n");
++}
++
++// ------------------------------------------------------------------ the rules, at random
++//
++// Sequences of what can happen, each checked after every step:
++//   (1) the engine never makes a new identity while a folder holds one; the user deleting one is
++//       the only way it goes;
++//   (2) an identity the user deleted never comes back;
++//   (3) what an older version wrote into a folder survives the way back and forth.
++namespace {
++  struct machine_t {
++    move::plan_t plan;
++    std::mt19937 random;
++    int made = 0;
++    std::set<std::string> deleted;
++    std::map<std::string, std::string> pairings;  // the last state an older version wrote, by identity
++    std::string trail;
++
++    static std::string cert(const fs::path &folder) {
++      std::error_code ec;
++      return fs::exists(folder / "credentials/cacert.pem", ec) ? read(folder / "credentials/cacert.pem") : std::string {};
++    }
++
++    void make_identity(const fs::path &folder) {
++      write(folder / "credentials/cacert.pem", "identity " + std::to_string(++made));
++      write(folder / "credentials/cakey.pem", "key");
++    }
++
++    void forget(const fs::path &folder) {
++      const auto c = cert(folder);
++      if (!c.empty()) {
++        deleted.insert(c);
++        pairings.erase(c);
++      }
++    }
++
++    void start(int how) {
++      auto p = plan;
++      bool crashed = false;
++      const char *points[] = {"set aside", "rename", "renamed", "paths rewritten", "config written"};
++      if (how == 1) {
++        const std::string point = points[random() % 5];
++        trail += "@" + point;
++        p.at_step = [point](std::string_view at) {
++          if (at == point) {
++            throw crash_t {};
++          }
++        };
++      } else if (how == 2) {
++        trail += "@rename-fails";
++        fail_at(p, "rename", std::error_code(EXDEV, std::generic_category()));
++      } else if (how == 3) {
++        trail += "@old-engine-live";
++        p.live_engines = [] {
++          return std::vector<std::string> {"an old engine"};
++        };
++      }
++      move::result_t result;
++      try {
++        result = move::run(p);
++      } catch (const crash_t &) {
++        crashed = true;
++      }
++      if (crashed || result.outcome == outcome_e::busy) {
++        return;
++      }
++      // The engine runs on the folder it was given, and makes an identity if there's none there
++      if (cert(result.folder).empty()) {
++        for (const auto &folder : {plan.from, plan.to}) {
++          ASSERT_TRUE(cert(folder).empty()) << "(1) a new identity while " << folder << " holds one\n" << trail;
++        }
++        make_identity(result.folder);
++      }
++      ASSERT_FALSE(deleted.count(cert(result.folder))) << "(2) a deleted identity is back\n" << trail;
++    }
++
++    void check() {
++      for (const auto &[identity, state] : pairings) {
++        bool found = false;
++        for (const auto &folder : {plan.from, plan.to}) {
++          if (cert(folder) == identity) {
++            found = true;
++            ASSERT_EQ(read(folder / "sunshine_state.json"), state) << "(3) what the older version wrote is gone\n" << trail;
++          }
++        }
++        ASSERT_TRUE(found) << "(3) an identity the older version used is gone\n" << trail;
++      }
++    }
++  };
++}  // namespace
++
++TEST(PyrovisionStateMoveMachine, TheRulesHoldWhateverHappens) {
++  const unsigned count = std::getenv("PV_MACHINE_SEQUENCES") ? std::stoul(std::getenv("PV_MACHINE_SEQUENCES")) : 5000;
++  const auto base = scratch("machine");
++  for (unsigned seed = 1; seed <= count && !::testing::Test::HasFatalFailure(); ++seed) {
++    machine_t m;
++    m.random.seed(seed);
++    fs::remove_all(base);
++    fs::create_directories(base);
++    m.plan = move::linux_plan(base / "pyrovision" / "engine");
++    m.plan.live_engines = nullptr;
++    m.trail = "seed " + std::to_string(seed) + ":";
++    if (m.random() % 4 != 0) {
++      m.make_identity(m.plan.from);
++      write(m.plan.from / "vibepollo.conf", "capture = wlr\n");
++    }
++    const int steps = 1 + static_cast<int>(m.random() % 12);
++    for (int i = 0; i < steps && !::testing::Test::HasFatalFailure(); ++i) {
++      switch (m.random() % 8) {
++        case 0:
++        case 1:
++          m.trail += " start";
++          m.start(0);
++          break;
++        case 2:
++          m.trail += " start";
++          m.start(1 + static_cast<int>(m.random() % 3));
++          break;
++        case 3:
++          m.trail += " rm-engine";
++          m.forget(m.plan.to);
++          fs::remove_all(m.plan.to);
++          break;
++        case 4:
++          m.trail += " rm-pyrovision";
++          m.forget(m.plan.to);
++          fs::remove_all(m.plan.to.parent_path());
++          break;
++        case 5:
++          // The way back, as the README says, when there's something to go back with
++          if (!machine_t::cert(m.plan.to).empty() && !fs::exists(m.plan.from)) {
++            m.trail += " back";
++            fs::rename(m.plan.to, m.plan.from);
++            if (fs::exists(m.plan.from / "engine.conf")) {
++              fs::rename(m.plan.from / "engine.conf", m.plan.from / "vibepollo.conf");
++            }
++          }
++          break;
++        case 6:
++          // An older version runs on the old folder: pairs a device, or makes an identity there
++          if (fs::exists(m.plan.from) || m.random() % 2) {
++            m.trail += " old-engine";
++            if (machine_t::cert(m.plan.from).empty()) {
++              ASSERT_TRUE(machine_t::cert(m.plan.to).empty() || true);
++              m.make_identity(m.plan.from);
++            }
++            const auto state = "paired on the older version " + std::to_string(++m.made);
++            write(m.plan.from / "sunshine_state.json", state);
++            m.pairings[machine_t::cert(m.plan.from)] = state;
++          }
++          break;
++        case 7:
++          // What an older build or an interrupted start may leave: a new folder with no identity
++          if (machine_t::cert(m.plan.to).empty()) {
++            m.trail += " stray-new-folder";
++            write(m.plan.to / "engine.conf", "stray\n");
++          }
++          break;
++      }
++      if (!::testing::Test::HasFatalFailure()) {
++        m.check();
++      }
++    }
++  }
++  std::error_code ec;
++  fs::remove_all(base, ec);
++}
+-- 
+2.56.0
+

@@ -1,0 +1,123 @@
+From 01723c0b5610ea693d11116a9b4693ee33a0a0d6 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 21 Oct 2026 20:23:54 +0000
+Subject: [PATCH 08/13] build: make the product name configurable
+
+Add a SUNSHINE_PRODUCT_NAME cache option (default: the project name) for
+the name shown in the logs and --version, the tray tooltip and the page
+title of both web UIs, so a downstream build can rebrand without renaming
+the binary, service, FQDN or config directory. The PROJECT_NAME
+definition moves from build_version.cmake to options.cmake, which runs
+after it, so it takes the option's value. The web builds get the name
+through the environment and put it into the page title (and the v2 UI's
+apple-mobile-web-app-title).
+
+Vibepollo's version handling needs no change: BUILD_VERSION may carry a
+SemVer pre-release suffix (2.0.2-daily.d20261019.1.6.g7ff7975-pyrovision.1)
+and the release date comes from RELEASE_DATE or the checkout's git.
+
+---
+ cmake/prep/build_version.cmake                    |  1 -
+ cmake/prep/options.cmake                          |  7 +++++++
+ cmake/targets/web.cmake                           |  2 ++
+ .../common/assets/web-legacy/vite.config.ts       |  9 ++++++++-
+ src_assets/common/assets/web/vite.config.ts       | 15 ++++++++++++++-
+ 5 files changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/cmake/prep/build_version.cmake b/cmake/prep/build_version.cmake
+index 198c70c..fbf94a1 100644
+--- a/cmake/prep/build_version.cmake
++++ b/cmake/prep/build_version.cmake
+@@ -298,7 +298,6 @@ message("RC_VERSION_BUILD: ${RC_VERSION_BUILD}")
+ message("RC_VERSION_REVISION: ${RC_VERSION_REVISION}")
+ 
+ list(APPEND SUNSHINE_DEFINITIONS PROJECT_FQDN="${PROJECT_FQDN}")
+-list(APPEND SUNSHINE_DEFINITIONS PROJECT_NAME="${PROJECT_NAME}")
+ list(APPEND SUNSHINE_DEFINITIONS PROJECT_VERSION="${PROJECT_VERSION_FULL}")
+ list(APPEND SUNSHINE_DEFINITIONS PROJECT_VERSION_MAJOR="${PROJECT_VERSION_MAJOR}")
+ list(APPEND SUNSHINE_DEFINITIONS PROJECT_VERSION_MINOR="${PROJECT_VERSION_MINOR}")
+diff --git a/cmake/prep/options.cmake b/cmake/prep/options.cmake
+index 0d8fcf0..e0def60 100644
+--- a/cmake/prep/options.cmake
++++ b/cmake/prep/options.cmake
+@@ -7,6 +7,13 @@ set(SUNSHINE_PUBLISHER_ISSUE_URL "https://github.com/Nonary/Vibepollo/issues"
+         CACHE STRING "The URL of the publisher's support site or issue tracker.
+         If you provide a modified version of Sunshine, we kindly request that you use your own url.")
+ 
++# The name shown in the logs, the tray tooltip and the web UI page title. A downstream
++# build can rebrand without renaming the binary, service or FQDN. (The definition is made
++# here, after build_version.cmake, so it takes the option's value.)
++set(SUNSHINE_PRODUCT_NAME "${PROJECT_NAME}"
++        CACHE STRING "The product name shown in the logs, the tray and the web UI title.")
++list(APPEND SUNSHINE_DEFINITIONS PROJECT_NAME="${SUNSHINE_PRODUCT_NAME}")
++
+ option(BUILD_DOCS "Build documentation" OFF)
+ option(BUILD_TESTS "Build unit tests." ON)
+ option(BUILD_WERROR "Enable -Werror flag." OFF)
+diff --git a/cmake/targets/web.cmake b/cmake/targets/web.cmake
+index e033f01..878911a 100644
+--- a/cmake/targets/web.cmake
++++ b/cmake/targets/web.cmake
+@@ -43,10 +43,12 @@ if(SUNSHINE_NPM_EXECUTABLE)
+         COMMAND "${CMAKE_COMMAND}" -E chdir "${SUNSHINE_LEGACY_WEB_SOURCE_DIR}"
+                 "${CMAKE_COMMAND}" -E env
+                 "SUNSHINE_LEGACY_WEB_OUTPUT_DIR=${SUNSHINE_LEGACY_WEB_OUTPUT_DIR}"
++                "SUNSHINE_PRODUCT_NAME=${SUNSHINE_PRODUCT_NAME}"
+                 "${SUNSHINE_NPM_EXECUTABLE}" run build
+         COMMAND "${SUNSHINE_NPM_EXECUTABLE}" ci --ignore-scripts --no-audit --no-fund --prefer-offline
+         COMMAND "${CMAKE_COMMAND}" -E env
+                 "SUNSHINE_WEB_OUTPUT_DIR=${SUNSHINE_WEB_OUTPUT_DIR}"
++                "SUNSHINE_PRODUCT_NAME=${SUNSHINE_PRODUCT_NAME}"
+                 "${SUNSHINE_NPM_EXECUTABLE}" run build
+         COMMAND "${CMAKE_COMMAND}" -E touch "${SUNSHINE_WEB_STAMP}"
+         WORKING_DIRECTORY "${SUNSHINE_WEB_SOURCE_DIR}"
+diff --git a/src_assets/common/assets/web-legacy/vite.config.ts b/src_assets/common/assets/web-legacy/vite.config.ts
+index 358f061..72a97f5 100644
+--- a/src_assets/common/assets/web-legacy/vite.config.ts
++++ b/src_assets/common/assets/web-legacy/vite.config.ts
+@@ -42,7 +42,14 @@ function resolveAssetsDstPath(): string {
+ const assetsSrcPath = CONFIG_DIR;
+ const assetsDstPath = resolveAssetsDstPath();
+ 
+-const header = fs.readFileSync(resolve(assetsSrcPath, 'template_header.html'), 'utf-8');
++// The product name comes from the SUNSHINE_PRODUCT_NAME cmake option
++const productName = (process.env.SUNSHINE_PRODUCT_NAME || 'Vibepollo').replace(
++  /[&<>"]/g,
++  (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c] as string,
++);
++const header = fs
++  .readFileSync(resolve(assetsSrcPath, 'template_header.html'), 'utf-8')
++  .replace('<title>Vibepollo</title>', `<title>${productName}</title>`);
+ 
+ function getManualChunk(id: string): string | undefined {
+   const normalized = id.replace(/\\/g, '/');
+diff --git a/src_assets/common/assets/web/vite.config.ts b/src_assets/common/assets/web/vite.config.ts
+index 55b261e..5aaf4f6 100644
+--- a/src_assets/common/assets/web/vite.config.ts
++++ b/src_assets/common/assets/web/vite.config.ts
+@@ -6,8 +6,21 @@ import { defineConfig } from 'vite';
+ 
+ const configuredOutputDirectory = process.env.SUNSHINE_WEB_OUTPUT_DIR;
+ 
++// The product name comes from the SUNSHINE_PRODUCT_NAME cmake option
++const productName = (process.env.SUNSHINE_PRODUCT_NAME || 'Vibepollo').replace(
++  /[&<>"]/g,
++  (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c] as string,
++);
++const productNamePlugin = {
++  name: 'product-name',
++  transformIndexHtml: (html: string) =>
++    html
++      .replace('<title>Vibepollo</title>', `<title>${productName}</title>`)
++      .replace('name="apple-mobile-web-app-title" content="Vibepollo"', `name="apple-mobile-web-app-title" content="${productName}"`),
++};
++
+ export default defineConfig({
+-  plugins: [vue()],
++  plugins: [vue(), productNamePlugin],
+   base: '/v2/',
+   resolve: {
+     dedupe: ['vue', 'vue-i18n'],
+-- 
+2.56.0
+

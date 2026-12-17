@@ -1,0 +1,65 @@
+From e03ca51212d9c8d93fc8813a44c048fa6eb91c04 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 22 Oct 2026 00:20:08 +0000
+Subject: [PATCH 12/13] video: trust a fresh negative probe result for codecs
+ that are only wanted when available
+
+With av1_mode (or hevc_mode) at 0, auto, every launch wants AV1. A GPU without
+AV1 encoding, such as an RTX 30-series card, leaves a cached negative, and the
+probe cache never trusts a negative codec result, so every connect re-ran the
+whole encoder probe, including the PyroWave probe (0.3 to 0.4 s per connect on
+the Pyrovision desk). A negative for a codec that is only wanted when
+available, from the same adapter and configuration within the last 30 minutes,
+now counts as a cache hit. A codec the configuration explicitly requires
+(mode 2 or 3) keeps the upstream rule and is always probed again.
+
+---
+ src/video.cpp | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/src/video.cpp b/src/video.cpp
+index c61c8b1..d1f70ba 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -406,6 +406,8 @@ namespace video {
+       bool hevc_hdr_supported = false;
+       bool av1_passed = false;
+       bool av1_hdr_supported = false;
++      /// When the cached successful probe ran (to age out trusted "auto" negatives).
++      std::chrono::steady_clock::time_point probed_at {};
+       advertised_encoder_capabilities_t advertised_capabilities;
+ #ifdef _WIN32
+       std::optional<LUID> pending_virtual_display_adapter_hint;
+@@ -767,7 +769,20 @@ namespace video {
+         const bool hevc_supported = state.hevc_passed && (!want_hevc_hdr || state.hevc_hdr_supported);
+         const bool av1_supported = state.av1_passed && (!want_av1_hdr || state.av1_hdr_supported);
+ 
+-        if ((want_hevc && !hevc_supported) || (want_av1 && !av1_supported)) {
++        const bool hevc_gap = want_hevc && !hevc_supported;
++        const bool av1_gap = want_av1 && !av1_supported;
++        if (hevc_gap || av1_gap) {
++          // Pyrovision: a codec the config only wants when available (mode 0, auto) and that
++          // this same adapter could not provide a moment ago is absent, not flaky: AV1 on an
++          // RTX 30-series GPU. Re-probing for it on every launch also re-ran the PyroWave probe
++          // (0.3-0.4 s per connect). Trust such a negative for 30 minutes; a codec the config
++          // explicitly requires keeps upstream's rule below.
++          constexpr auto auto_negative_ttl = std::chrono::minutes {30};
++          const bool only_auto_gaps = (!hevc_gap || config::video.hevc_mode == 0) &&
++                                      (!av1_gap || config::video.av1_mode == 0);
++          if (only_auto_gaps && std::chrono::steady_clock::now() - state.probed_at < auto_negative_ttl) {
++            return true;
++          }
+           // Never trust a cached negative codec result; force a fresh probe.
+           return false;
+         }
+@@ -814,6 +829,7 @@ namespace video {
+         state.hevc_hdr_supported = hevc_hdr_supported;
+         state.av1_passed = av1_passed;
+         state.av1_hdr_supported = av1_hdr_supported;
++        state.probed_at = std::chrono::steady_clock::now();
+         state.advertised_capabilities = advertised_capabilities;
+         // Clear failure tracking on success
+         state.failure_cache_key.reset();
+-- 
+2.56.0
+

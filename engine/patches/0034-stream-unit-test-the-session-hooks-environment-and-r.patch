@@ -1,0 +1,283 @@
+From 62cce107edc58813a6e310c51e0590bacaa40383 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 26 Oct 2026 04:07:19 +0000
+Subject: [PATCH 34/37] stream: unit-test the session hooks' environment and
+ reaping (0007)
+
+Pyrovision. Patch 0007's session_connect_cmd / session_disconnect_cmd had no unit test: the
+environment it builds and the thread that reaps the hook sat inside stream.cpp's
+run_session_hook, which no test target can compile (docs/design/optimization-plan.md section
+5 lists "hook reaping").
+
+The environment (SUNSHINE_SESSION_EVENT, SUNSHINE_CLIENT_NAME, SUNSHINE_CLIENT_ADDRESS,
+SUNSHINE_APP_NAME over the engine's own), the client name rule (the history's name, else the
+device's) and the background wait move to src/pyrovision_session_hook.{h,cpp} unchanged, and
+run_session_hook calls them; when and how the hook is started (platf::run_command at the first
+connect and the last disconnect) is as before.
+
+test_component_pyrovision_session_hook (Linux): the four variables replace inherited values
+and leave the rest; the client name rule; and a real child (sh, started with the hook's
+environment as platf::run_command starts one) writes what it was told and is reaped by
+reap_in_background: waitid with WNOWAIT, which never reaps itself, sees it gone (ECHILD) rather
+than left as a zombie.
+
+---
+ cmake/compile_definitions/common.cmake      |  2 +
+ src/pyrovision_session_hook.cpp             | 30 +++++++
+ src/pyrovision_session_hook.h               | 35 +++++++++
+ src/stream.cpp                              | 18 ++---
+ tests/CMakeLists.txt                        |  6 ++
+ tests/unit/test_pyrovision_session_hook.cpp | 86 +++++++++++++++++++++
+ 6 files changed, 168 insertions(+), 9 deletions(-)
+ create mode 100644 src/pyrovision_session_hook.cpp
+ create mode 100644 src/pyrovision_session_hook.h
+ create mode 100644 tests/unit/test_pyrovision_session_hook.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 3d4b136..5e6bf74 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -138,6 +138,8 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_admission_wait.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_control_wake.cpp"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_control_wake.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.cpp"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_session_hook.h"
+         "${CMAKE_SOURCE_DIR}/src/confighttp.h"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/webrtc_stream.h"
+diff --git a/src/pyrovision_session_hook.cpp b/src/pyrovision_session_hook.cpp
+new file mode 100644
+index 0000000..1a7e7a1
+--- /dev/null
++++ b/src/pyrovision_session_hook.cpp
+@@ -0,0 +1,30 @@
++/**
++ * @file src/pyrovision_session_hook.cpp
++ * @brief Pyrovision: the session hooks' environment and the wait that reaps them (patch 0007).
++ */
++#include "pyrovision_session_hook.h"
++
++#include <system_error>
++#include <thread>
++#include <utility>
++
++namespace pyrovision_session_hook {
++  boost_process_shim::environment environment(boost_process_shim::environment base, const facts_t &facts) {
++    base["SUNSHINE_SESSION_EVENT"] = facts.event;
++    base["SUNSHINE_CLIENT_NAME"] = facts.client_name;
++    base["SUNSHINE_CLIENT_ADDRESS"] = facts.client_address;
++    base["SUNSHINE_APP_NAME"] = facts.app_name;
++    return base;
++  }
++
++  std::string client_name(const std::string &history_device_name, const std::string &device_name) {
++    return !history_device_name.empty() ? history_device_name : device_name;
++  }
++
++  void reap_in_background(boost_process_shim::child child) {
++    std::thread([child = std::move(child)]() mutable {
++      std::error_code ec;
++      child.wait(ec);
++    }).detach();
++  }
++}  // namespace pyrovision_session_hook
+diff --git a/src/pyrovision_session_hook.h b/src/pyrovision_session_hook.h
+new file mode 100644
+index 0000000..e6f0dee
+--- /dev/null
++++ b/src/pyrovision_session_hook.h
+@@ -0,0 +1,35 @@
++/**
++ * @file src/pyrovision_session_hook.h
++ * @brief Pyrovision: the session hooks' environment and the wait that reaps them (patch 0007).
++ */
++#pragma once
++
++#include "boost_process_shim.h"
++
++#include <string>
++
++namespace pyrovision_session_hook {
++  /// What a session_connect_cmd / session_disconnect_cmd is told about its session.
++  struct facts_t {
++    std::string event;  ///< connect or disconnect
++    std::string client_name;
++    std::string client_address;
++    std::string app_name;  ///< the session's app, noted when it started (a quit has stopped it by the end)
++  };
++
++  /**
++   * The hook's environment: base (the engine's own) plus SUNSHINE_SESSION_EVENT,
++   * SUNSHINE_CLIENT_NAME, SUNSHINE_CLIENT_ADDRESS and SUNSHINE_APP_NAME, which replace any
++   * inherited value.
++   */
++  boost_process_shim::environment environment(boost_process_shim::environment base, const facts_t &facts);
++
++  /// SUNSHINE_CLIENT_NAME: the name the session history uses, else the device's own.
++  std::string client_name(const std::string &history_device_name, const std::string &device_name);
++
++  /**
++   * Waits for child on a thread of its own and forgets it. The hook's exit code is ignored, but
++   * a child nobody waits for would stay behind as a zombie of the engine.
++   */
++  void reap_in_background(boost_process_shim::child child);
++}  // namespace pyrovision_session_hook
+diff --git a/src/stream.cpp b/src/stream.cpp
+index da1b51a..cf6d0b2 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -57,6 +57,7 @@ extern "C" {
+ #include "pyrowave_protocol.h"
+ #include "pyrovision_control_wake.h"
+ #include "pyrovision_decoder_nudge.h"
++#include "pyrovision_session_hook.h"
+ #include "remote_display_topology.h"
+ #include "rtsp.h"
+ #include "rtsp_pending_policy.h"
+@@ -3760,14 +3761,16 @@ namespace stream {
+         return;
+       }
+ 
+-      bp::environment env = bp::this_process::env();
+-      env["SUNSHINE_SESSION_EVENT"] = std::string {event};
++      pyrovision_session_hook::facts_t facts {
++        .event = std::string {event},
++        .client_address = session.control.expected_peer_address,
++        .app_name = session.app_name,
++      };
+       {
+         std::lock_guard lg {session.metadata_mutex};
+-        env["SUNSHINE_CLIENT_NAME"] = !session.history_device_name.empty() ? session.history_device_name : session.device_name;
++        facts.client_name = pyrovision_session_hook::client_name(session.history_device_name, session.device_name);
+       }
+-      env["SUNSHINE_CLIENT_ADDRESS"] = session.control.expected_peer_address;
+-      env["SUNSHINE_APP_NAME"] = session.app_name;
++      const auto env = pyrovision_session_hook::environment(bp::this_process::env(), facts);
+ 
+       boost::filesystem::path working_dir {platf::appdata().string()};
+       std::error_code ec;
+@@ -3780,10 +3783,7 @@ namespace stream {
+       BOOST_LOG(info) << "Running session "sv << event << " command ["sv << cmd << ']';
+       // Wait for it on a thread of its own: its exit code is ignored, but a detached child
+       // that nobody waits for stays behind as a zombie of the engine
+-      std::thread([child = std::move(child)]() mutable {
+-        std::error_code wait_ec;
+-        child.wait(wait_ec);
+-      }).detach();
++      pyrovision_session_hook::reap_in_background(std::move(child));
+     }
+ 
+     inline bool send(session_t &session, const std::string_view &payload) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index f059cd5..ccc6bdd 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -931,6 +931,12 @@ sunshine_register_component(NAME test_component_pyrovision_decoder_nudge TEST_SO
+ sunshine_register_component(NAME test_component_pyrovision_gpu_memory TEST_SOURCE unit/test_pyrovision_gpu_memory.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_gpu_memory.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_admission_wait TEST_SOURCE unit/test_pyrovision_admission_wait.cpp)
++# A real hook child (sh) and waitid: Linux
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    sunshine_register_component(NAME test_component_pyrovision_session_hook TEST_SOURCE unit/test_pyrovision_session_hook.cpp
++        PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_session_hook.cpp"
++        LINK_LIBRARIES Boost::process)
++endif()
+ # Real ENet hosts on loopback: the project's enet library (absent when tests/ is configured alone)
+ if(TARGET enet)
+     sunshine_register_component(NAME test_component_pyrovision_control_wake TEST_SOURCE unit/test_pyrovision_control_wake.cpp
+diff --git a/tests/unit/test_pyrovision_session_hook.cpp b/tests/unit/test_pyrovision_session_hook.cpp
+new file mode 100644
+index 0000000..aff3e7f
+--- /dev/null
++++ b/tests/unit/test_pyrovision_session_hook.cpp
+@@ -0,0 +1,86 @@
++/**
++ * @file tests/unit/test_pyrovision_session_hook.cpp
++ * @brief Patch 0007's session hooks: what their environment says, and that a finished hook is reaped.
++ */
++#include "src/pyrovision_session_hook.h"
++
++#include <cerrno>
++#include <chrono>
++#include <filesystem>
++#include <fstream>
++#include <gtest/gtest.h>
++#include <iterator>
++#include <signal.h>
++#include <string>
++#include <sys/wait.h>
++#include <thread>
++#include <unistd.h>
++#include <utility>
++#include <vector>
++
++namespace {
++  using namespace std::chrono_literals;
++
++  const pyrovision_session_hook::facts_t disconnect {
++    .event = "disconnect",
++    .client_name = "Living room TV",
++    .client_address = "192.0.2.10",  // documentation range (RFC 5737)
++    .app_name = "Desktop",
++  };
++
++  /// Looks without reaping (WNOWAIT): true once the child is gone, which only another waiter can do.
++  bool reaped(const pid_t pid) {
++    siginfo_t info {};
++    if (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) == -1) {
++      return errno == ECHILD;
++    }
++    return false;  // still running (si_pid 0), or exited and not reaped yet: a zombie
++  }
++}  // namespace
++
++TEST(PyrovisionSessionHook, TheEnvironmentNamesTheEventClientAndApp) {
++  boost_process_shim::environment base;
++  base["PATH"] = "/usr/bin:/bin";
++  base["SUNSHINE_APP_NAME"] = "inherited";
++  auto env = pyrovision_session_hook::environment(base, disconnect);
++  EXPECT_EQ(env["SUNSHINE_SESSION_EVENT"].to_string(), "disconnect");
++  EXPECT_EQ(env["SUNSHINE_CLIENT_NAME"].to_string(), "Living room TV");
++  EXPECT_EQ(env["SUNSHINE_CLIENT_ADDRESS"].to_string(), "192.0.2.10");
++  EXPECT_EQ(env["SUNSHINE_APP_NAME"].to_string(), "Desktop");  // replaces what the engine inherited
++  EXPECT_EQ(env["PATH"].to_string(), "/usr/bin:/bin");          // the engine's own environment stays
++  EXPECT_EQ(std::distance(env.begin(), env.end()), 5);
++  EXPECT_EQ(base["SUNSHINE_APP_NAME"].to_string(), "inherited");  // the engine's copy is untouched
++}
++
++TEST(PyrovisionSessionHook, TheClientNameIsTheHistorysElseTheDevices) {
++  EXPECT_EQ(pyrovision_session_hook::client_name("Living room TV", "Moonlight"), "Living room TV");
++  EXPECT_EQ(pyrovision_session_hook::client_name("", "Moonlight"), "Moonlight");
++  EXPECT_EQ(pyrovision_session_hook::client_name("", ""), "");
++}
++
++TEST(PyrovisionSessionHook, AFinishedHookIsReapedAndSawItsEnvironment) {
++  const auto out = std::filesystem::path(testing::TempDir()) /
++                   ("pyrovision-session-hook-" + std::to_string(::getpid()) + ".txt");
++  std::filesystem::remove(out);
++  auto env = pyrovision_session_hook::environment(boost_process_shim::environment::current(), disconnect);
++  env["PYROVISION_HOOK_OUT"] = out.string();
++  // A hook as platf::run_command starts it (no shell of its own; the command here is sh)
++  boost::process::v2::process proc(
++    boost::asio::system_executor(), "/bin/sh",
++    std::vector<std::string> {"-c", "printf '%s|%s|%s|%s' \"$SUNSHINE_SESSION_EVENT\" \"$SUNSHINE_CLIENT_NAME\" "
++                                    "\"$SUNSHINE_CLIENT_ADDRESS\" \"$SUNSHINE_APP_NAME\" > \"$PYROVISION_HOOK_OUT\""},
++    env.to_process_environment()
++  );
++  const pid_t pid = proc.id();
++  ASSERT_GT(pid, 0);
++  pyrovision_session_hook::reap_in_background(boost_process_shim::child {std::move(proc)});
++  const auto deadline = std::chrono::steady_clock::now() + 10s;
++  while (!reaped(pid) && std::chrono::steady_clock::now() < deadline) {
++    std::this_thread::sleep_for(10ms);
++  }
++  EXPECT_TRUE(reaped(pid)) << "the hook stayed behind as a zombie of the engine (or never ended)";
++  std::ifstream file(out);
++  const std::string text {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
++  EXPECT_EQ(text, "disconnect|Living room TV|192.0.2.10|Desktop");
++  std::filesystem::remove(out);
++}
+-- 
+2.56.0
+

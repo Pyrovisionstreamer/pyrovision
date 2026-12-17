@@ -1,0 +1,348 @@
+From 244693d15aed30dc770512b05014c82138cbdbbc Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 04 Nov 2026 05:44:51 +0000
+Subject: [PATCH 3/5] PyroWave: prefer Qualcomm's driver over Dozen; log the
+ decode device
+
+On Snapdragon, Qualcomm's Vulkan driver and Microsoft's Dozen (Vulkan on D3D12)
+can both expose the renderer's adapter (same LUID), and the first that
+initialised was used. Dozen crashed at its first compute decode on an Adreno
+X1-85 (our probe). Device selection now tries VK_DRIVER_ID_QUALCOMM_PROPRIETARY
+first and VK_DRIVER_ID_MESA_DOZEN last, otherwise the loader's order. This is
+insurance for machines where Dozen enumerates first: on the tester's laptop
+Qualcomm is already device 0. Decode and calibration both use
+pyrowave_create_device_by_compat.
+
+At session start the decoder logs the chosen Vulkan device, its driver name,
+info, id and version, and the decode path (fragment or compute), via the new
+pyrowave_device_get_info. Vendored change recorded as
+pyrowave/patches/0013-prefer-vendor-driver-device-info.patch.
+---
+ .../video/pyrowave/pyrowavedecoder.cpp        |  12 ++
+ pyrowave/VENDOR.txt                           |   4 +
+ ...013-prefer-vendor-driver-device-info.patch | 136 ++++++++++++++++++
+ pyrowave/pyrowave/pyrowave.h                  |  15 ++
+ pyrowave/pyrowave/pyrowave_c.cpp              |  57 +++++++-
+ pyrowave/vendor-pyrowave.ps1                  |   4 +
+ 6 files changed, 225 insertions(+), 3 deletions(-)
+ create mode 100644 pyrowave/patches/0013-prefer-vendor-driver-device-info.patch
+
+diff --git a/app/streaming/video/pyrowave/pyrowavedecoder.cpp b/app/streaming/video/pyrowave/pyrowavedecoder.cpp
+index 8d5071ab..27a43e46 100644
+--- a/app/streaming/video/pyrowave/pyrowavedecoder.cpp
++++ b/app/streaming/video/pyrowave/pyrowavedecoder.cpp
+@@ -408,6 +408,18 @@ bool PyroWaveDecoder::initialize(const Config& config, IPyroWaveSurfacePool* poo
+     decoderInfo.height = config.height;
+     decoderInfo.chroma = config.chroma444 ? PYROWAVE_CHROMA_SUBSAMPLING_444 : PYROWAVE_CHROMA_SUBSAMPLING_420;
+     decoderInfo.fragment_path = pyrowave_decoder_device_prefers_fragment_path(impl->device);
++
++    // Which of several Vulkan drivers for the adapter decodes (e.g. Qualcomm's own
++    // or Microsoft's Dozen on Snapdragon), and how
++    pyrowave_device_info usedDevice = {};
++    pyrowave_device_get_info(impl->device, &usedDevice);
++    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                "PyroWave Vulkan device: %s (%04x:%04x), driver %s %s (id %u, version 0x%08x), %s decode path",
++                usedDevice.device_name, usedDevice.vendor_id, usedDevice.device_id,
++                usedDevice.driver_name, usedDevice.driver_info,
++                usedDevice.driver_id, usedDevice.driver_version,
++                decoderInfo.fragment_path ? "fragment" : "compute");
++
+     // Keep PyroWave's default graphics queue. A separate compute queue still
+     // competes for shader cores with the compositor after our Present returns.
+     // In the Deck 4K capture, delayed Wayland presentations tracked completion
+diff --git a/pyrowave/VENDOR.txt b/pyrowave/VENDOR.txt
+index 3b3eed82..761afa52 100644
+--- a/pyrowave/VENDOR.txt
++++ b/pyrowave/VENDOR.txt
+@@ -23,3 +23,7 @@ retains the ordinary native-size contract by omitting the varying-size flag.
+ 
+ Local patch 0012-msvc-arm64-neon.patch gives Granite's SIMD code NEON on MSVC
+ ARM64, which defines neither __ARM_NEON nor __aarch64__ (simd_headers.hpp only).
++
++Local patch 0013-prefer-vendor-driver-device-info.patch makes device selection by
++LUID try Qualcomm's own driver first and Microsoft's Dozen last (both expose the
++same Snapdragon adapter), and adds pyrowave_device_get_info for logging.
+diff --git a/pyrowave/patches/0013-prefer-vendor-driver-device-info.patch b/pyrowave/patches/0013-prefer-vendor-driver-device-info.patch
+new file mode 100644
+index 00000000..62a4b6ba
+--- /dev/null
++++ b/pyrowave/patches/0013-prefer-vendor-driver-device-info.patch
+@@ -0,0 +1,136 @@
++From: Pyrovision
++Subject: [PATCH] Prefer the vendor driver over Dozen; report the chosen device
++
++Several Vulkan drivers can expose one adapter (same LUID): on Snapdragon both
++Qualcomm's driver and Microsoft's Dozen (Vulkan on D3D12) do, and Dozen crashed at
++its first compute decode on an Adreno X1-85. pyrowave_create_device_by_compat now
++tries VK_DRIVER_ID_QUALCOMM_PROPRIETARY first and VK_DRIVER_ID_MESA_DOZEN last,
++otherwise in the loader's order. pyrowave_device_get_info reports the chosen
++device and driver for the caller's log.
++
++New code (c) 2026 Pyrovision Inc., MIT.
++
++diff --git a/pyrowave.h b/pyrowave.h
++index 21a8a702..693b523d 100644
++--- a/pyrowave.h
+++++ b/pyrowave.h
++@@ -212,6 +212,21 @@ pyrowave_device_confirm_interop_support(pyrowave_device device);
++ PYROWAVE_PUBLIC_API bool
++ pyrowave_device_confirm_d3d11_interop_support(pyrowave_device device, VkFormat format, const char **reason);
++ 
+++// The physical device and driver the device was created on, for logging.
+++typedef struct pyrowave_device_info
+++{
+++	char device_name[256];
+++	char driver_name[256];
+++	char driver_info[256];
+++	uint32_t vendor_id;
+++	uint32_t device_id;
+++	uint32_t driver_id;      // VkDriverId
+++	uint32_t driver_version; // VkPhysicalDeviceProperties::driverVersion, vendor encoded
+++} pyrowave_device_info;
+++
+++PYROWAVE_PUBLIC_API void
+++pyrowave_device_get_info(pyrowave_device device, pyrowave_device_info *info);
+++
++ // All encoders and decoders must have been destroyed before destroying the device.
++ PYROWAVE_PUBLIC_API void pyrowave_device_destroy(pyrowave_device device);
++ ////
++diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
++index 0a13acd5..262ca155 100644
++--- a/pyrowave_c.cpp
+++++ b/pyrowave_c.cpp
++@@ -13,7 +13,9 @@
++ #include "slangmosh_scaler.hpp"
++ #include "scaler.hpp"
++ 
+++#include <algorithm>
++ #include <chrono>
+++#include <cstring>
++ 
++ using namespace Granite;
++ using namespace Vulkan;
++@@ -103,6 +105,17 @@ pyrowave_result pyrowave_create_device_by_compat(
++ 
++ 	VkPhysicalDevice selected_gpu = VK_NULL_HANDLE;
++ 
+++	// Several Vulkan drivers can expose the same adapter (same LUID), e.g. Qualcomm's
+++	// own driver and Microsoft's Dozen (Vulkan on D3D12) on Snapdragon. Try the
+++	// vendor's own driver first and Dozen last; Dozen crashed at its first compute
+++	// decode on an Adreno X1-85.
+++	struct Candidate
+++	{
+++		VkPhysicalDevice gpu;
+++		int rank;
+++	};
+++	std::vector<Candidate> candidates;
+++
++ 	for (auto &gpu : gpus)
++ 	{
++ 		VkPhysicalDeviceProperties props = {};
++@@ -111,7 +124,8 @@ pyrowave_result pyrowave_create_device_by_compat(
++ 		if (props.apiVersion < VK_API_VERSION_1_2)
++ 			continue;
++ 
++-		VkPhysicalDeviceIDProperties ids = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+++		VkPhysicalDeviceDriverProperties driver = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+++		VkPhysicalDeviceIDProperties ids = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES, &driver };
++ 		VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &ids };
++ 		vkGetPhysicalDeviceProperties2(gpu, &props2);
++ 
++@@ -129,9 +143,23 @@ pyrowave_result pyrowave_create_device_by_compat(
++ 		if (device_luid && memcmp(device_luid, ids.deviceLUID, VK_LUID_SIZE) != 0)
++ 			continue;
++ 
++-		if (dev->context.init_device(gpu, VK_NULL_HANDLE, nullptr, 0, CONTEXT_CREATION_ENABLE_VIDEO_FEATURE_ONLY_BIT))
+++		int rank = 1;
+++		if (driver.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY)
+++			rank = 0;
+++		else if (driver.driverID == VK_DRIVER_ID_MESA_DOZEN)
+++			rank = 2;
+++		candidates.push_back({ gpu, rank });
+++	}
+++
+++	// Stable: devices of the same rank keep the loader's order, as before.
+++	std::stable_sort(candidates.begin(), candidates.end(),
+++	                 [](const Candidate &a, const Candidate &b) { return a.rank < b.rank; });
+++
+++	for (auto &candidate : candidates)
+++	{
+++		if (dev->context.init_device(candidate.gpu, VK_NULL_HANDLE, nullptr, 0, CONTEXT_CREATION_ENABLE_VIDEO_FEATURE_ONLY_BIT))
++ 		{
++-			selected_gpu = gpu;
+++			selected_gpu = candidate.gpu;
++ 			break;
++ 		}
++ 	}
++@@ -156,6 +184,29 @@ pyrowave_result pyrowave_create_default_device(pyrowave_device *device)
++ 	return pyrowave_create_device_by_compat(0, 0, nullptr, nullptr, nullptr, device);
++ }
++ 
+++void pyrowave_device_get_info(pyrowave_device device, pyrowave_device_info *info)
+++{
+++	*info = {};
+++	VkPhysicalDevice gpu = device->context.get_gpu();
+++	if (gpu == VK_NULL_HANDLE)
+++		return;
+++
+++	VkPhysicalDeviceDriverProperties driver = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+++	VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver };
+++	vkGetPhysicalDeviceProperties2(gpu, &props2);
+++
+++	static_assert(sizeof(info->device_name) >= VK_MAX_PHYSICAL_DEVICE_NAME_SIZE, "device name size");
+++	static_assert(sizeof(info->driver_name) >= VK_MAX_DRIVER_NAME_SIZE, "driver name size");
+++	static_assert(sizeof(info->driver_info) >= VK_MAX_DRIVER_INFO_SIZE, "driver info size");
+++	memcpy(info->device_name, props2.properties.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE);
+++	memcpy(info->driver_name, driver.driverName, VK_MAX_DRIVER_NAME_SIZE);
+++	memcpy(info->driver_info, driver.driverInfo, VK_MAX_DRIVER_INFO_SIZE);
+++	info->vendor_id = props2.properties.vendorID;
+++	info->device_id = props2.properties.deviceID;
+++	info->driver_id = uint32_t(driver.driverID);
+++	info->driver_version = props2.properties.driverVersion;
+++}
+++
++ static std::mutex global_device_lock;
++ 
++ pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info, pyrowave_device *out_device)
+diff --git a/pyrowave/pyrowave/pyrowave.h b/pyrowave/pyrowave/pyrowave.h
+index 21a8a702..693b523d 100644
+--- a/pyrowave/pyrowave/pyrowave.h
++++ b/pyrowave/pyrowave/pyrowave.h
+@@ -212,6 +212,21 @@ pyrowave_device_confirm_interop_support(pyrowave_device device);
+ PYROWAVE_PUBLIC_API bool
+ pyrowave_device_confirm_d3d11_interop_support(pyrowave_device device, VkFormat format, const char **reason);
+ 
++// The physical device and driver the device was created on, for logging.
++typedef struct pyrowave_device_info
++{
++	char device_name[256];
++	char driver_name[256];
++	char driver_info[256];
++	uint32_t vendor_id;
++	uint32_t device_id;
++	uint32_t driver_id;      // VkDriverId
++	uint32_t driver_version; // VkPhysicalDeviceProperties::driverVersion, vendor encoded
++} pyrowave_device_info;
++
++PYROWAVE_PUBLIC_API void
++pyrowave_device_get_info(pyrowave_device device, pyrowave_device_info *info);
++
+ // All encoders and decoders must have been destroyed before destroying the device.
+ PYROWAVE_PUBLIC_API void pyrowave_device_destroy(pyrowave_device device);
+ ////
+diff --git a/pyrowave/pyrowave/pyrowave_c.cpp b/pyrowave/pyrowave/pyrowave_c.cpp
+index 0a13acd5..262ca155 100644
+--- a/pyrowave/pyrowave/pyrowave_c.cpp
++++ b/pyrowave/pyrowave/pyrowave_c.cpp
+@@ -13,7 +13,9 @@
+ #include "slangmosh_scaler.hpp"
+ #include "scaler.hpp"
+ 
++#include <algorithm>
+ #include <chrono>
++#include <cstring>
+ 
+ using namespace Granite;
+ using namespace Vulkan;
+@@ -103,6 +105,17 @@ pyrowave_result pyrowave_create_device_by_compat(
+ 
+ 	VkPhysicalDevice selected_gpu = VK_NULL_HANDLE;
+ 
++	// Several Vulkan drivers can expose the same adapter (same LUID), e.g. Qualcomm's
++	// own driver and Microsoft's Dozen (Vulkan on D3D12) on Snapdragon. Try the
++	// vendor's own driver first and Dozen last; Dozen crashed at its first compute
++	// decode on an Adreno X1-85.
++	struct Candidate
++	{
++		VkPhysicalDevice gpu;
++		int rank;
++	};
++	std::vector<Candidate> candidates;
++
+ 	for (auto &gpu : gpus)
+ 	{
+ 		VkPhysicalDeviceProperties props = {};
+@@ -111,7 +124,8 @@ pyrowave_result pyrowave_create_device_by_compat(
+ 		if (props.apiVersion < VK_API_VERSION_1_2)
+ 			continue;
+ 
+-		VkPhysicalDeviceIDProperties ids = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
++		VkPhysicalDeviceDriverProperties driver = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
++		VkPhysicalDeviceIDProperties ids = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES, &driver };
+ 		VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &ids };
+ 		vkGetPhysicalDeviceProperties2(gpu, &props2);
+ 
+@@ -129,9 +143,23 @@ pyrowave_result pyrowave_create_device_by_compat(
+ 		if (device_luid && memcmp(device_luid, ids.deviceLUID, VK_LUID_SIZE) != 0)
+ 			continue;
+ 
+-		if (dev->context.init_device(gpu, VK_NULL_HANDLE, nullptr, 0, CONTEXT_CREATION_ENABLE_VIDEO_FEATURE_ONLY_BIT))
++		int rank = 1;
++		if (driver.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY)
++			rank = 0;
++		else if (driver.driverID == VK_DRIVER_ID_MESA_DOZEN)
++			rank = 2;
++		candidates.push_back({ gpu, rank });
++	}
++
++	// Stable: devices of the same rank keep the loader's order, as before.
++	std::stable_sort(candidates.begin(), candidates.end(),
++	                 [](const Candidate &a, const Candidate &b) { return a.rank < b.rank; });
++
++	for (auto &candidate : candidates)
++	{
++		if (dev->context.init_device(candidate.gpu, VK_NULL_HANDLE, nullptr, 0, CONTEXT_CREATION_ENABLE_VIDEO_FEATURE_ONLY_BIT))
+ 		{
+-			selected_gpu = gpu;
++			selected_gpu = candidate.gpu;
+ 			break;
+ 		}
+ 	}
+@@ -156,6 +184,29 @@ pyrowave_result pyrowave_create_default_device(pyrowave_device *device)
+ 	return pyrowave_create_device_by_compat(0, 0, nullptr, nullptr, nullptr, device);
+ }
+ 
++void pyrowave_device_get_info(pyrowave_device device, pyrowave_device_info *info)
++{
++	*info = {};
++	VkPhysicalDevice gpu = device->context.get_gpu();
++	if (gpu == VK_NULL_HANDLE)
++		return;
++
++	VkPhysicalDeviceDriverProperties driver = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
++	VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver };
++	vkGetPhysicalDeviceProperties2(gpu, &props2);
++
++	static_assert(sizeof(info->device_name) >= VK_MAX_PHYSICAL_DEVICE_NAME_SIZE, "device name size");
++	static_assert(sizeof(info->driver_name) >= VK_MAX_DRIVER_NAME_SIZE, "driver name size");
++	static_assert(sizeof(info->driver_info) >= VK_MAX_DRIVER_INFO_SIZE, "driver info size");
++	memcpy(info->device_name, props2.properties.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE);
++	memcpy(info->driver_name, driver.driverName, VK_MAX_DRIVER_NAME_SIZE);
++	memcpy(info->driver_info, driver.driverInfo, VK_MAX_DRIVER_INFO_SIZE);
++	info->vendor_id = props2.properties.vendorID;
++	info->device_id = props2.properties.deviceID;
++	info->driver_id = uint32_t(driver.driverID);
++	info->driver_version = props2.properties.driverVersion;
++}
++
+ static std::mutex global_device_lock;
+ 
+ pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info, pyrowave_device *out_device)
+diff --git a/pyrowave/vendor-pyrowave.ps1 b/pyrowave/vendor-pyrowave.ps1
+index 2a3310bc..6eb9886b 100644
+--- a/pyrowave/vendor-pyrowave.ps1
++++ b/pyrowave/vendor-pyrowave.ps1
+@@ -145,6 +145,10 @@ retains the ordinary native-size contract by omitting the varying-size flag.
+ 
+ Local patch 0012-msvc-arm64-neon.patch gives Granite's SIMD code NEON on MSVC
+ ARM64, which defines neither __ARM_NEON nor __aarch64__ (simd_headers.hpp only).
++
++Local patch 0013-prefer-vendor-driver-device-info.patch makes device selection by
++LUID try Qualcomm's own driver first and Microsoft's Dozen last (both expose the
++same Snapdragon adapter), and adds pyrowave_device_get_info for logging.
+ "@ | Set-Content -Encoding utf8 (Join-Path (Split-Path $Destination) "VENDOR.txt")
+ 
+ Write-Host "PyroWave vendored into $Destination"
+-- 
+2.56.0.windows.4
+

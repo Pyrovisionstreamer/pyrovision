@@ -1,0 +1,172 @@
+From 4324fd9fbe0454792bbe7493554dec754f9201c5 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 25 Oct 2026 01:36:12 +0000
+Subject: [PATCH 30/30] stream: keep the control peer briefly after a graceful
+ termination too
+
+Pyrovision. Upstream's graceful stop (session::graceful_stop: POST /api/clients/disconnect,
+which the Pyrovision Host uses to end one device's stream, a revoked view permission, and
+nvhttp's disconnect_client, e.g. a Quit while another client streams) sends the extended
+termination 0x80030023, flushes it and calls enet_peer_disconnect_now right behind it. The
+disconnect can arrive in the same receive on the client, whose ENet then resets the peer and
+drops the queued packet: moonlight-common-c logs "Control stream received unexpected disconnect
+event" and reports -1 instead of a graceful end (0). Patch 0027 fixed the same race for its
+error termination with a 300 ms linger; this gives graceful stops that linger.
+
+Measured on the test instance first (research/vram/r13-term/termtest.sh: the headless client
+built against the TV's moonlight-common-c with PVCLIENT_LOG=1, HEVC 720p60, ended 3 s into the
+stream):
+- POST /api/clients/disconnect {uuid}: 13 of 25 streams ended with -1.
+- POST /api/apps/close: 25 of 25 ended gracefully. That path (the control thread's "app
+  terminated" branch) sends the packet and disconnects only on the next pass, after a service
+  call, so the packet is out first. It is unchanged.
+
+Change: 0027's block in controlBroadcastThread now takes graceful stops as well. It sends
+upstream's packet (send_termination) with a flush, records termination_sent_at and keeps the
+peer for termination_linger (0027's error_termination_linger, renamed; 300 ms) or until the
+client disconnects (0027's CLIENT DISCONNECTED handling releases the peer). The STOPPING branch
+then skips its graceful send when the packet already went out, so it is sent once. The 3 s wait
+for a control stream that hasn't connected yet stays for error stops only: a graceful stop
+without a peer ends as before. A lingering (or waiting) session now counts as draining, so the
+control server stays up for it when no app runs; before, its loop could end meanwhile and send
+a lingering error stop a second, graceful termination.
+
+test_stream_disconnect_lifecycle compiles the STOPPING branch: its fixture session gains the
+termination_sent_at field (never set there; the linger block isn't imported), and its 20 cases
+pass unchanged.
+
+After, with the same script on the dev build with this patch:
+- POST /api/clients/disconnect: 30 of 30 ended gracefully (0). A second before sample on the
+  installed release 12 (patches 0001-0029) had 14 of 25 at -1, so 27 of 50 before.
+- POST /api/apps/close: 25 of 25 still graceful.
+- The client disconnects as soon as it reads the packet (CLIENT DISCONNECTED in every run),
+  which ends the linger, so /api/clients/disconnect (which joins the session) answers as
+  before: p50 274 -> 279 ms, longest 332 -> 341 ms.
+- 0027's error path (research/vram/oomtest.sh retain, encode): 0x8007000E delivered, and the
+  next session in the same process streamed.
+---
+ src/stream.cpp                                | 46 ++++++++++++-------
+ .../test_stream_disconnect_lifecycle.cpp.in   |  4 ++
+ 2 files changed, 33 insertions(+), 17 deletions(-)
+
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 2d10511..8515291 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -599,11 +599,12 @@ namespace stream {
+   /// Pyrovision: an error stop waits this long for a control stream that hasn't connected yet,
+   /// so the client still gets its termination code
+   constexpr auto error_termination_grace = std::chrono::seconds(3);
+-  /// Pyrovision: after an error termination is sent, the control peer is kept this long (or until
+-  /// the client disconnects, which Moonlight does as soon as it reads the code). A disconnect
+-  /// right behind the packet can arrive in the same receive and make the client's ENet drop the
+-  /// packet ("unexpected disconnect", -1): seen in 2 of 3 fast failures on loopback.
+-  constexpr auto error_termination_linger = std::chrono::milliseconds(300);
++  /// Pyrovision: after an error or graceful termination is sent, the control peer is kept this
++  /// long (or until the client disconnects, which Moonlight does as soon as it reads the code). A
++  /// disconnect right behind the packet can arrive in the same receive and make the client's ENet
++  /// drop the packet ("unexpected disconnect", -1): seen on loopback in 2 of 3 fast encoder
++  /// failures and in 13 of 25 graceful stops (/api/clients/disconnect).
++  constexpr auto termination_linger = std::chrono::milliseconds(300);
+ 
+   struct session_t {
+     std::shared_ptr<void> display_power_guard;
+@@ -710,7 +711,8 @@ namespace stream {
+     /// Pyrovision: the extended termination code of an error stop, and when it stopped
+     std::atomic<std::uint32_t> termination_code {0};
+     std::atomic<std::chrono::steady_clock::rep> error_stop_at {0};
+-    /// Pyrovision, control thread only: when the error termination went out
++    /// Pyrovision, control thread only: when the error or graceful termination went out (before
++    /// the STOPPING branch, which then doesn't send the graceful one again)
+     std::optional<std::chrono::steady_clock::time_point> termination_sent_at;
+ 
+     // Real-time performance counters (updated by broadcast/control threads)
+@@ -1202,7 +1204,7 @@ namespace stream {
+         case ENET_EVENT_TYPE_DISCONNECT:
+           BOOST_LOG(info) << "CLIENT DISCONNECTED"sv;
+           session->client_disconnected.store(true, std::memory_order_release);
+-          // Pyrovision: a session lingering after its error termination lets go of the peer now
++          // Pyrovision: a session lingering after its termination lets go of the peer now
+           // (ENet may hand the slot to the next connection); the control thread is the owner here
+           if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING &&
+               session->termination_sent_at && session->control.peer == event.peer) {
+@@ -1896,26 +1898,36 @@ namespace stream {
+           auto session = *pos;
+           haptics_client |= (session->config.mlFeatureFlags & ML_FF_HAPTICS_PCM) != 0;
+ 
+-          // Pyrovision: an error stop (session::error_stop) sends its code first, then keeps the
+-          // peer for error_termination_linger or until the client disconnects; one whose control
+-          // stream hasn't connected yet waits for it (error_termination_grace). Then the
+-          // STOPPING branch below ends it as any other stop.
+-          if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING &&
+-              session->stop_reason.load(std::memory_order_relaxed) == stop_reason_e::error) {
++          // Pyrovision: an error stop (session::error_stop) or a graceful one (session::graceful_stop)
++          // sends its termination first (the error's own code, or upstream's 0x80030023), then
++          // keeps the peer for termination_linger or until the client disconnects; an error stop
++          // whose control stream hasn't connected yet waits for it (error_termination_grace). Then
++          // the STOPPING branch below ends it as any other stop. A lingering session keeps the
++          // control server alive.
++          const auto stopping_reason = session->state.load(std::memory_order_acquire) == session::state_e::STOPPING ?
++                                         session->stop_reason.load(std::memory_order_relaxed) :
++                                         stop_reason_e::none;
++          if (stopping_reason == stop_reason_e::error || stopping_reason == stop_reason_e::graceful) {
+             if (!session->termination_sent_at && session->control.peer) {
+-              send_error_termination(session);
++              if (stopping_reason == stop_reason_e::error) {
++                send_error_termination(session);
++              } else {
++                send_termination(session);
++              }
+               server->flush();
+               session->termination_sent_at = now;
++              has_game_session_pending_or_draining = true;
+               ++pos;
+               continue;
+             }
+             const bool waiting_for_peer =
+-              !session->termination_sent_at &&
++              stopping_reason == stop_reason_e::error && !session->termination_sent_at &&
+               now.time_since_epoch().count() - session->error_stop_at.load(std::memory_order_relaxed) <
+                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(error_termination_grace).count();
+             const bool lingering = session->termination_sent_at && session->control.peer &&
+-                                   now - *session->termination_sent_at < error_termination_linger;
++                                   now - *session->termination_sent_at < termination_linger;
+             if (waiting_for_peer || lingering) {
++              has_game_session_pending_or_draining = true;
+               ++pos;
+               continue;
+             }
+@@ -1950,7 +1962,7 @@ namespace stream {
+               // The control owner alone touches the peer and encryption state.
+               // disconnect_now discards queued application packets before its
+               // own flush, so attempt the termination send first.
+-              if (session->stop_reason.load(std::memory_order_relaxed) == stop_reason_e::graceful) {
++              if (session->stop_reason.load(std::memory_order_relaxed) == stop_reason_e::graceful && !session->termination_sent_at) {
+                 send_termination(session);
+                 server->flush();
+               }
+diff --git a/tests/unit/test_stream_disconnect_lifecycle.cpp.in b/tests/unit/test_stream_disconnect_lifecycle.cpp.in
+index 99bb85f..0d8dafc 100644
+--- a/tests/unit/test_stream_disconnect_lifecycle.cpp.in
++++ b/tests/unit/test_stream_disconnect_lifecycle.cpp.in
+@@ -4,6 +4,7 @@
+ #include <array>
+ #include <atomic>
+ #include <bit>
++#include <chrono>
+ #include <cstdint>
+ #include <cstring>
+ #include <functional>
+@@ -202,6 +203,9 @@ namespace stream {
+   struct session_t {
+     state_t state;
+     /* PRODUCTION_REASON_FIELD */
++    // Pyrovision: set by the control thread when the termination already went out before the
++    // STOPPING branch (its own linger, not imported here), so it stays unset in these cases
++    std::optional<std::chrono::steady_clock::time_point> termination_sent_at;
+     int input = 1;
+     event_t shutdown_storage;
+     event_t *shutdown_event = &shutdown_storage;
+-- 
+2.56.0
+

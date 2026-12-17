@@ -1,0 +1,303 @@
+From 67af8322c85ed0a3f8c868a8beafc730aae65773 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 09 Nov 2026 01:21:07 +0000
+Subject: [PATCH] packaging: the split-encode migration keeps the engine's
+ choice; config lines count as the engine reads them
+
+Review of 0095: the engine prefers nvenc_split_encode to the legacy
+nvenc_force_split_encode whatever their order (nv::normalize_split_encode_alias),
+but Update-SplitFrameEncodingInConfig renamed a legacy line in place, and
+0095's keep-first dedupe then kept the renamed line: force=enabled above
+split=disabled became enabled after the upgrade. 0095's message said the
+split-encode rename could add a second line, and that keeping the first was
+always the engine's reading; with the legacy key it wasn't. Now, with a
+modern line (one with a value), the legacy lines are removed instead of
+renamed, the JSON migration's rule (Test-SplitFrameEncodingKeyCollision).
+
+Lines count as the engine's parse_option reads them: the key case-sensitive
+after spaces or tabs, then '=' and a value (a key with nothing after '=' is
+skipped by the engine, so the dedupe neither keeps nor removes it;
+Get-ConfigKeyLinePattern). Set-SunshineConfigOption and the legacy rename are
+case-sensitive and stay within one line ([ \t], not \s, which crossed blank
+lines); a value's trailing spaces before a comment stay. The dedupe's and the
+removal's messages use Write-Host (Write-Output inside a function called in
+an if was its result, never logged).
+
+New test test_installer_config_repeats.py (ctest
+regression_installer_config_repeats): the script's own patterns drive a model
+of its steps, and a model of the engine's parser reads every fixture before
+and after (same values, one line per key, idempotent). It fails on 0095's
+behaviour.
+---
+ .../misc/migration/installer-migrations.ps1   |  48 +++++--
+ tests/CMakeLists.txt                          |   3 +
+ tests/unit/test_installer_config_repeats.py   | 133 ++++++++++++++++++
+ 3 files changed, 175 insertions(+), 9 deletions(-)
+ create mode 100644 tests/unit/test_installer_config_repeats.py
+
+diff --git a/src_assets/windows/misc/migration/installer-migrations.ps1 b/src_assets/windows/misc/migration/installer-migrations.ps1
+index ea27379..ba9d08e 100644
+--- a/src_assets/windows/misc/migration/installer-migrations.ps1
++++ b/src_assets/windows/misc/migration/installer-migrations.ps1
+@@ -47,6 +47,15 @@ function Convert-InstallerBooleanValue {
+     }
+ }
+ 
++# Pyrovision: a line that sets a key as the engine reads it (config.cpp parse_option): the key,
++# case-sensitive, after spaces or tabs, then '=' and a value. A key with nothing after '=' is
++# skipped by the engine, so it is no line of that key here either. Never \s, which crosses lines.
++$script:ConfigKeyLineStart = '^[ \t]*'
++$script:ConfigKeyLineEnd = '[ \t]*=[ \t]*[^ \t\r\n]'
++function Get-ConfigKeyLinePattern([string]$Name) {
++    return $script:ConfigKeyLineStart + [System.Text.RegularExpressions.Regex]::Escape($Name) + $script:ConfigKeyLineEnd
++}
++
+ function Set-SunshineConfigOption {
+     param(
+         [Parameter(Mandatory = $true)]
+@@ -71,7 +80,9 @@ function Set-SunshineConfigOption {
+     }
+ 
+     $original = Read-Utf8TextFile -Path $ConfigPath
+-    $pattern = '(?im)^(\s*)' + [System.Text.RegularExpressions.Regex]::Escape($Name) + '(\s*=\s*)([^#;\r\n]*)(\s*(?:[#;].*)?)$'
++    # Pyrovision: case-sensitive (the engine's keys are), and within one line ([ \t], not \s, which
++    # crossed blank lines; the lookahead leaves a CRLF's \r in place).
++    $pattern = '(?m)^([ \t]*)' + [System.Text.RegularExpressions.Regex]::Escape($Name) + '([ \t]*=[ \t]*)([^#;\r\n]*?)([ \t]*(?:[#;][^\r\n]*)?)(?=\r?$)'
+     # Pyrovision: whether the key is there decides whether a line is added, not whether the
+     # replace changed the text. A value already right changes nothing, and that read as "not
+     # found", so every install added the line again (a VM had four).
+@@ -108,8 +119,8 @@ function Set-SunshineConfigOption {
+ # Pyrovision: the keys this script writes, each kept once. The setter above added a line at
+ # every install while the value was already right; the repeats go and the FIRST one stays: the
+ # engine's parse_config (config.cpp) keeps the first line of a key (unordered_map::emplace
+-# ignores later ones), and the setter's replace updates the first match too. Keys are matched
+-# case-sensitively and after leading spaces, as the engine reads them.
++# ignores later ones), and the setter's replace updates the first match too. A line counts as the
++# engine reads it (Get-ConfigKeyLinePattern): a key with no value is neither kept nor removed.
+ $script:ManagedConfigKeys = @('dd_use_sunshine_virtual_display_driver', 'nvenc_split_encode')
+ 
+ function Remove-DuplicateConfigKeys {
+@@ -129,8 +140,7 @@ function Remove-DuplicateConfigKeys {
+     $first = @{}
+     for ($i = 0; $i -lt $lines.Count; $i++) {
+         foreach ($name in $Names) {
+-            if (-not $first.ContainsKey($name) -and
+-                $lines[$i] -cmatch ('^[ \t]*' + [System.Text.RegularExpressions.Regex]::Escape($name) + '[ \t]*=')) {
++            if (-not $first.ContainsKey($name) -and $lines[$i] -cmatch (Get-ConfigKeyLinePattern $name)) {
+                 $first[$name] = $i
+             }
+         }
+@@ -140,8 +150,7 @@ function Remove-DuplicateConfigKeys {
+     for ($i = 0; $i -lt $lines.Count; $i++) {
+         $drop = $false
+         foreach ($name in $Names) {
+-            if ($first.ContainsKey($name) -and $first[$name] -ne $i -and
+-                $lines[$i] -cmatch ('^[ \t]*' + [System.Text.RegularExpressions.Regex]::Escape($name) + '[ \t]*=')) {
++            if ($first.ContainsKey($name) -and $first[$name] -ne $i -and $lines[$i] -cmatch (Get-ConfigKeyLinePattern $name)) {
+                 $drop = $true
+             }
+         }
+@@ -151,7 +160,8 @@ function Remove-DuplicateConfigKeys {
+         return $false
+     }
+     Write-Utf8TextFile -Path $ConfigPath -Value $kept.ToString()
+-    Write-Output "Removed $removed repeated line(s) of $($Names -join ', ') from $ConfigPath (the first of each stays: the one the engine reads)"
++    # Write-Host: output of a function called in an if is its result, not the log
++    Write-Host "Removed $removed repeated line(s) of $($Names -join ', ') from $ConfigPath (the first of each stays: the one the engine reads)"
+     return $true
+ }
+ 
+@@ -225,6 +235,15 @@ function Convert-LegacySplitEncodeValue {
+     }
+ }
+ 
++# Pyrovision: the engine prefers nvenc_split_encode to the legacy nvenc_force_split_encode
++# whatever their order (config.cpp nv::normalize_split_encode_alias). With a modern line, the legacy
++# lines go instead of being renamed (a renamed line above it would win the first-line dedupe and
++# flip the setting), the rule the JSON migration's Test-SplitFrameEncodingKeyCollision follows.
++# Case-sensitive, within one line, as the engine reads them.
++$script:SplitEncodeModernLine = '(?m)^[ \t]*nvenc_split_encode[ \t]*=[ \t]*[^ \t\r\n]'
++$script:SplitEncodeLegacyLine = '(?m)^[ \t]*nvenc_force_split_encode[ \t]*=[^\r\n]*(?:\r?\n|$)'
++$script:SplitEncodeLegacyRename = '(?m)^([ \t]*)nvenc_force_split_encode([ \t]*=[ \t]*)([^#;\r\n]+?)([ \t]*(?:[#;][^\r\n]*)?)(?=\r?$)'
++
+ function Update-SplitFrameEncodingInConfig {
+     param(
+         [Parameter(Mandatory = $true)]
+@@ -240,9 +259,20 @@ function Update-SplitFrameEncodingInConfig {
+         return $false
+     }
+ 
++    if ([System.Text.RegularExpressions.Regex]::IsMatch($original, $script:SplitEncodeModernLine)) {
++        $updated = [System.Text.RegularExpressions.Regex]::Replace($original, $script:SplitEncodeLegacyLine, '')
++        if ($updated -ceq $original) {
++            return $false
++        }
++        Write-Utf8TextFile -Path $ConfigPath -Value $updated
++        # Write-Host: output of a function called in an if is its result, not the log
++        Write-Host "Removed nvenc_force_split_encode from $ConfigPath (nvenc_split_encode is set, and the engine uses it)"
++        return $true
++    }
++
+     $updated = [System.Text.RegularExpressions.Regex]::Replace(
+         $original,
+-        '(?im)^(\s*)nvenc_force_split_encode(\s*=\s*)([^#;\r\n]+?)(\s*(?:[#;].*)?)$',
++        $script:SplitEncodeLegacyRename,
+         {
+             param($match)
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 0836d24..f0e9f4e 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1392,6 +1392,9 @@ endif()
+ if(Python3_Interpreter_FOUND)
+     add_test(NAME regression_windows_installer_policy
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_windows_installer_policy.py")
++    # Pyrovision: the installer's config migrations leave what the engine reads unchanged.
++    add_test(NAME regression_installer_config_repeats
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_installer_config_repeats.py")
+     # Pyrovision (0053): what the engine tells clients and users, and quiet permission denials.
+     if(WIN32)
+         # Pyrovision (0055): every script parses in Windows PowerShell (one that doesn't fails whole).
+diff --git a/tests/unit/test_installer_config_repeats.py b/tests/unit/test_installer_config_repeats.py
+new file mode 100644
+index 0000000..ad30aae
+--- /dev/null
++++ b/tests/unit/test_installer_config_repeats.py
+@@ -0,0 +1,133 @@
++#!/usr/bin/env python3
++"""Pyrovision: the installer's config migrations (installer-migrations.ps1) never change what the
++engine reads. No PowerShell here: the script's own regular expressions (read from it; .NET and
++Python agree on these) drive a model of its steps, and a model of the engine's parser
++(config.cpp parse_option, parse_config's first-line emplace, nv::normalize_split_encode_alias)
++reads the file before and after. The same rules run on Windows in VM 0020 K1."""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++SCRIPT = (ROOT / "src_assets" / "windows" / "misc" / "migration" / "installer-migrations.ps1").read_text(encoding="utf-8")
++failures = []
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++def ps_var(name):
++    found = re.search(r"^\$script:" + name + r" = '((?:[^']|'')*)'$", SCRIPT, re.M)
++    if not found:
++        raise SystemExit(f"installer-migrations.ps1 has no $script:{name}")
++    return found.group(1).replace("''", "'")
++
++
++KEY_START, KEY_END = ps_var("ConfigKeyLineStart"), ps_var("ConfigKeyLineEnd")
++MODERN, LEGACY, RENAME = ps_var("SplitEncodeModernLine"), ps_var("SplitEncodeLegacyLine"), ps_var("SplitEncodeLegacyRename")
++MANAGED = re.findall(r"'([^']+)'", re.search(r"^\$script:ManagedConfigKeys = @\((.*)\)$", SCRIPT, re.M).group(1))
++SETTER = re.search(r"\$pattern = '\(\?m\)\^\(\[ \\t\]\*\)' \+ \[System\.Text\.RegularExpressions\.Regex\]::Escape\(\$Name\) \+ '([^']*)'", SCRIPT)
++check(SETTER is not None, "the setter's pattern is case-sensitive and within one line")
++
++
++def engine_reads(text):
++    """config.cpp: per line, leading whitespace skipped, '#' starts a comment, key = text before
++    '=' (trailing spaces/tabs trimmed), a line with no '=' or no value is skipped, the first line
++    of a key wins; then the legacy split key yields to the modern one."""
++    values = {}
++    for raw in text.split("\n"):
++        line = raw.rstrip("\r").lstrip(" \t\r\n\v\f")
++        code = line.split("#", 1)[0].rstrip(" \t")
++        if "=" not in code or code.startswith("="):
++            continue
++        key, _, rest = code.partition("=")
++        key = key.rstrip(" \t")
++        value_start = line[line.index("=") + 1:].lstrip(" \t")
++        if value_start == "":
++            continue
++        key = re.sub(r"^[^A-Za-z0-9_]+", "", key)
++        values.setdefault(key, rest.strip(" \t"))
++    if "nvenc_force_split_encode" in values:
++        legacy = values.pop("nvenc_force_split_encode")
++        values.setdefault("nvenc_split_encode", legacy)
++    return values
++
++
++def setter(text, name, value):
++    pattern = r"(?m)^([ \t]*)" + re.escape(name) + SETTER.group(1)
++    if re.search(pattern, text):
++        return re.sub(pattern, lambda m: m.group(1) + name + m.group(2) + value + m.group(4), text, count=1)
++    separator = "" if text == "" or text.endswith(("\n", "\r")) else "\r\n"
++    return text + separator + f"{name} = {value}\r\n"
++
++
++def split_migration(text):
++    if re.search(MODERN, text):
++        return re.sub(LEGACY, "", text)
++    return re.sub(RENAME, lambda m: m.group(1) + "nvenc_split_encode" + m.group(2) + m.group(3) + m.group(4), text)
++
++
++def dedupe(text):
++    lines = re.split(r"(?<=\n)", text)
++    first = {}
++    for i, line in enumerate(lines):
++        for name in MANAGED:
++            if name not in first and re.search(KEY_START + re.escape(name) + KEY_END, line):
++                first[name] = i
++    return "".join(line for i, line in enumerate(lines)
++                   if not any(name in first and first[name] != i and re.search(KEY_START + re.escape(name) + KEY_END, line)
++                              for name in MANAGED))
++
++
++def upgrade(text, driver=None):
++    """The script's order: the driver preference (only when the setup chose one), the split
++    migration, then the dedupe."""
++    if driver is not None:
++        text = setter(text, "dd_use_sunshine_virtual_display_driver", driver)
++    return dedupe(split_migration(text))
++
++
++cases = {
++    # Review of 0089: the modern line wins in the engine whatever the order; the legacy one
++    # above it must not be renamed into first place
++    "legacy above modern": "a = 1\r\nnvenc_force_split_encode = enabled\r\nb = 2\r\nnvenc_split_encode = disabled\r\n",
++    "modern above legacy": "nvenc_split_encode = disabled\nnvenc_force_split_encode = enabled\n",
++    "legacy only, twice": "nvenc_force_split_encode = enabled\nnvenc_force_split_encode = disabled\n",
++    "modern without a value": "nvenc_split_encode =\nnvenc_force_split_encode = enabled\n",
++    "four driver lines, first differs": "dd_use_sunshine_virtual_display_driver = true\r\n" + "dd_use_sunshine_virtual_display_driver = false\r\n" * 3,
++    "a valueless line first": "dd_use_sunshine_virtual_display_driver =\ndd_use_sunshine_virtual_display_driver = false\ndd_use_sunshine_virtual_display_driver = true\n",
++    "other case is another key": "DD_USE_SUNSHINE_VIRTUAL_DISPLAY_DRIVER = x\ndd_use_sunshine_virtual_display_driver = true\ndd_use_sunshine_virtual_display_driver = false\n",
++    "comments and indents": "  dd_use_sunshine_virtual_display_driver\t= true # mine\n# dd_use_sunshine_virtual_display_driver = false\ndd_use_sunshine_virtual_display_driver = false\n",
++    "no final newline": "x = 1\nnvenc_split_encode = disabled\nnvenc_force_split_encode = enabled",
++}
++for label, text in cases.items():
++    after = upgrade(text)
++    check(engine_reads(after) == engine_reads(text), f"{label}: the engine reads {engine_reads(after)} after, {engine_reads(text)} before")
++    for name in MANAGED:
++        valued = [l for l in after.split("\n") if re.search(KEY_START + re.escape(name) + KEY_END, l)]
++        check(len(valued) <= 1, f"{label}: {name} on {len(valued)} lines")
++    check("nvenc_force_split_encode" not in after, f"{label}: the legacy key is gone")
++    check(upgrade(after) == after, f"{label}: a second run changes nothing")
++
++check(engine_reads(upgrade(cases["legacy above modern"]))["nvenc_split_encode"] == "disabled",
++      "force=enabled above split=disabled stays disabled")
++# The setter: one line, the first one, case-sensitive, never across lines
++text = "dd_use_sunshine_virtual_display_driver = false\r\ndd_use_sunshine_virtual_display_driver = false\r\n"
++after = upgrade(text, "true")
++check(after == "dd_use_sunshine_virtual_display_driver = true\r\n", f"the choice replaces the first line, the repeat goes: {after!r}")
++check(upgrade(after, "true") == after, "the same choice again changes nothing")
++text = "DD_USE_SUNSHINE_VIRTUAL_DISPLAY_DRIVER = false\n"
++check(engine_reads(upgrade(text, "true"))["dd_use_sunshine_virtual_display_driver"] == "true"
++      and "DD_USE_SUNSHINE_VIRTUAL_DISPLAY_DRIVER = false" in upgrade(text, "true"), "another case is left, ours added")
++text = "\n\ndd_use_sunshine_virtual_display_driver = false\n"
++check(upgrade(text, "true") == "\n\ndd_use_sunshine_virtual_display_driver = true\n", "blank lines above stay")
++text = "dd_use_sunshine_virtual_display_driver = false # chosen\r\nx = 1\r\n"
++check(upgrade(text, "true") == "dd_use_sunshine_virtual_display_driver = true # chosen\r\nx = 1\r\n", "a comment and CRLF stay")
++
++if failures:
++    print("\n".join(failures))
++    sys.exit(1)
++print("Installer config migrations: the engine reads the same before and after")
+-- 
+2.56.0
+

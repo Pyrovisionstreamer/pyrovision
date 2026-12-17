@@ -1,0 +1,1368 @@
+From 28f649fa826101546179e96ccead3a83f94eb68a Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 05:21:34 +0000
+Subject: [PATCH] linux, stream: the stream's display stays 15 s after a
+ dropped session
+
+Pyrovision (owner decision 2026-11-09, "Hold 15 s"). display_release_cmd
+(0038) gave a stream's display back dd_config_revert_delay (3 s) after every
+stream end. After a network drop the Pyrovision TV's automatic recovery (N7)
+resumes within about 10 s, so the desk monitors had woken and programs had
+moved home before the stream came back.
+
+When the session whose end ends the stream (the last RTSP session to end:
+join() records its 0047 kind and its client with the display owner, and the
+finalization that schedules the release takes them) ended dropped (the
+client went silent, or its own reconnect replaced it), the app still runs
+and 0122's guard doesn't refuse that client's automatic reconnect, the
+display is held: the release and the backend's own scheduled reverts that follow it
+(the paused app's, the stream end's) wait until 15 s after the stream end,
+or the revert delay if that is longer (display_owner_t::session_ended and
+stream_ended, release_hold and held_delay in
+src/pyrovision_display_command.{h,cpp}; 15 s as for the client's gamepads
+and audio, under the Host's own 20 s screen_grace). With no app left a
+reconnect's resume has nothing to resume, so there is no hold: this also
+covers a Quit or /api/apps/close racing the dropped session's teardown,
+which ends the app before the finalization while the engine's cleanup skips
+its immediate revert. Nor when the PC has just ended that client's stream
+(0122's window is open: a Host Disconnect that came while the dropped
+session's join still ran found no session and no hold yet). A new stream's prepare within the hold keeps the
+display, as within the delay before, and forgets a recorded kind its stream
+never finalized; a later finalization with nothing recorded (a WebRTC
+stream's end) keeps the hold and the kind. An explicit restore (the engine's
+immediate revert: the cleanup after a /cancel or an /api/apps/close, an
+unpair), an app's end (process.cpp cancels the scheduled revert first),
+engine shutdown and /api/clients/disconnect for the client the hold is for
+(the one whose session dropped) with nothing left to stop (its network
+dropped; 0122 refuses its automatic reconnect) end the hold, so they release as without it. Every other end
+kind keeps its timing exactly: deliberate, client_left and unknown after
+the revert delay, or at once where the immediate revert comes first, as
+before. ping_timeout is unchanged.
+
+The release command also gets PYROVISION_DISPLAY_END_KIND, the lowercase
+kind_e name (pyrovision_session_end::name) of the stream's last session:
+deliberate, client_left, dropped, or unknown when no session ended since the
+display was prepared (a launch aborted before its session). A client's own
+Quit usually reads client_left (its connection closes before the Quit
+arrives). Documented with the other variables in docs/configuration.md.
+
+Known limits: with dd_config_revert_delay = 0 and
+dd_config_revert_on_disconnect enabled (neither the default) the stream
+end's immediate revert still releases at once after a drop; an app that
+exited by itself just before a drop counts as running until it is reaped
+(proc_t::running()), so its display can be held up to 15 s.
+
+Windows is unchanged: its virtual display has no revert delay keyed off a
+session's end (dd_config_revert_delay isn't read there).
+
+Tests: test_component_pyrovision_display_command (26 new: the variable per
+kind and over an inherited value; the hold per kind, 15 s by default; the
+held delay's rule and rounding; a drop holds the stream end's two schedules
+until the hold's end, once; every other end keeps its delay; the last
+record decides; a reconnect within the hold keeps the display, and one that
+drops again is held again; no hold without a running app; the review's
+race of a close with a dropped session's teardown; a stream end with
+nothing recorded keeps the hold and the kind; a new prepare forgets a
+recorded end; the Host's Disconnect releases a held display at once,
+changes nothing without a hold or after the hold ended, and ends a hold
+only for the client whose session dropped; a Disconnect during the dropped
+session's join isn't held (the review's race 2); another client's refused
+reconnect keeps the hold; an explicit restore (also while busy) and
+an app's end are never held; a busy stream at the hold's end still waits;
+no hold for a display a launch is preparing, or without a display; another
+output or shutdown releases the old display with its kind);
+test_component_pyrovision_session_end (the names); and
+regression_display_hold_wiring (source check: join() records only the last
+session's kind and client, on Linux, inside if (last_rtsp_session), before its
+finalization; the finalization's Linux branch passes whether the app still
+runs, after its early returns and before the backend's scheduled and
+immediate reverts; the glue records, marks the stream end before the
+schedule, ends a client's hold and asks 0122's guard; /api/clients/disconnect ends it only
+when nothing was left to stop; an app's end cancels the scheduled revert;
+the command backend's revert releases at once).
+---
+ docs/configuration.md                         |  20 +-
+ src/confighttp.cpp                            |  10 +-
+ src/platform/linux/display_backend.cpp        |  16 +-
+ src/platform/linux/display_backend.h          |  20 +-
+ src/pyrovision_display_command.cpp            | 108 +++-
+ src/pyrovision_display_command.h              |  83 ++-
+ src/pyrovision_session_end.h                  |  19 +
+ src/stream.cpp                                |  12 +-
+ tests/CMakeLists.txt                          |   3 +
+ .../unit/test_pyrovision_display_command.cpp  | 529 ++++++++++++++++++
+ .../test_pyrovision_display_hold_wiring.py    | 122 ++++
+ tests/unit/test_pyrovision_session_end.cpp    |  11 +
+ 12 files changed, 927 insertions(+), 26 deletions(-)
+ create mode 100644 tests/unit/test_pyrovision_display_hold_wiring.py
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 9237ec7..db54f2a 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -335,9 +335,23 @@ editing the `conf` file in a text editor. Use the examples as reference.
+         <td colspan="2">
+             Linux only. A command run in the background when the last client leaves (after
+             `dd_config_revert_delay`; a new stream within that delay keeps the display), and when the
+-            engine stops, once for each display the prepare command named. Its exit code is ignored, and
+-            it gets 6 seconds. The environment has `PYROVISION_DISPLAY_OUTPUT` (the name the prepare
+-            command printed), `PYROVISION_DISPLAY_CLIENT_UUID` and `PYROVISION_DISPLAY_CLIENT_NAME`.
++            engine stops, once for each display the prepare command named. When the last session of
++            the stream dropped (the client went silent: a network drop) and the app still runs, it
++            runs 15 seconds after the stream ended instead, or after `dd_config_revert_delay` if that
++            is longer, so a client that reconnects within that time finds its display; a Quit,
++            `/api/apps/close`, `/api/clients/disconnect` for that client (also one just before the
++            stream ended) or the app's end during that time release it as before. With
++            `dd_config_revert_delay = 0` and `dd_config_revert_on_disconnect` enabled (neither is the
++            default) the stream end's immediate revert releases it at once even after a drop. Its exit code is ignored, and it gets 6 seconds. The
++            environment has `PYROVISION_DISPLAY_OUTPUT` (the name the prepare command printed),
++            `PYROVISION_DISPLAY_CLIENT_UUID`, `PYROVISION_DISPLAY_CLIENT_NAME` and
++            `PYROVISION_DISPLAY_END_KIND`: how the last session of the stream ended, `deliberate` (ended
++            on the PC's side: `/api/apps/close`, `/api/clients/disconnect`, the app's end, an error,
++            the engine stopping, or a client's Quit that reaches the PC while its stream still runs),
++            `client_left` (the client closed its connection; also a client's own Quit, whose
++            connection usually closes before its Quit arrives, which then releases the display at
++            once), `dropped` (the client went silent) or `unknown` (no session ended since the display
++            was prepared, e.g. a launch that failed before its stream started).
+         </td>
+     </tr>
+     <tr>
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 81d0cd5..9f57051 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -828,7 +828,15 @@ namespace confighttp {
+       // Pyrovision: the client's automatic reconnect must not undo this (pyrovision_reconnect_guard.h),
+       // even when its stream is away right now (a dropped network): no session to stop then
+       pyrovision_reconnect_guard::registry().ended(pyrovision_reconnect_guard::end_e::disconnect, uuid, std::chrono::steady_clock::now());
+-      output_tree["status"] = nvhttp::disconnect_client(uuid);
++      const bool disconnected = nvhttp::disconnect_client(uuid);
++#ifdef __linux__
++      // Pyrovision (0123): nothing left to stop (its network dropped): the display held for its
++      // reconnect, which the guard above now refuses, goes at once
++      if (!disconnected) {
++        platf::linux_display::end_display_hold(uuid);
++      }
++#endif
++      output_tree["status"] = disconnected;
+       send_response(response, output_tree);
+     } catch (std::exception &e) {
+       BOOST_LOG(warning) << "DisconnectClient: "sv << e.what();
+diff --git a/src/platform/linux/display_backend.cpp b/src/platform/linux/display_backend.cpp
+index 603f2dc..4cfd0f6 100644
+--- a/src/platform/linux/display_backend.cpp
++++ b/src/platform/linux/display_backend.cpp
+@@ -7,6 +7,7 @@
+ #include "src/config.h"
+ #include "src/logging.h"
+ #include "src/pyrovision_display_command.h"
++#include "src/pyrovision_reconnect_guard.h"
+ #include "src/rtsp.h"
+ #include "src/stream.h"
+ #include "src/webrtc_stream.h"
+@@ -105,6 +106,10 @@ namespace platf::linux_display {
+         .warning = [](const std::string &text) {
+           BOOST_LOG(warning) << text;
+         },
++        // 0123: a client whose stream the PC just ended (0122) won't reconnect by itself
++        .reconnect_refused = [](const std::string &client_uuid) {
++          return pyrovision_reconnect_guard::registry().refuses(client_uuid, true, std::chrono::steady_clock::now());
++        },
+       }};
+       return owner;
+     }
+@@ -207,10 +212,19 @@ namespace platf::linux_display {
+     display_owner().release_at_shutdown(std::chrono::seconds(7));
+   }
+ 
+-  void schedule_display_release(const std::chrono::milliseconds delay) {
++  void last_session_ended(const pyrovision_session_end::kind_e end, const std::string &client_uuid) {
++    display_owner().session_ended(end, client_uuid);
++  }
++
++  void schedule_display_release(const std::chrono::milliseconds delay, const bool app_running) {
++    display_owner().stream_ended(app_running);
+     display_owner().schedule_release(delay, "stream end");
+   }
+ 
++  void end_display_hold(const std::string &client_uuid) {
++    (void) display_owner().end_hold(client_uuid);
++  }
++
+   bool is_prepared_output(const std::string &name) {
+     return display_owner().is_owned_output(name);
+   }
+diff --git a/src/platform/linux/display_backend.h b/src/platform/linux/display_backend.h
+index 773c3f6..e51daa1 100644
+--- a/src/platform/linux/display_backend.h
++++ b/src/platform/linux/display_backend.h
+@@ -4,6 +4,8 @@
+  */
+ #pragma once
+ 
++#include "src/pyrovision_session_end.h"
++
+ #include <chrono>
+ #include <display_device/types.h>
+ #include <optional>
+@@ -66,10 +68,22 @@ namespace platf::linux_display {
+   void release_display_at_shutdown();
+ 
+   /**
+-   * The last session ended. Runs display_release_cmd for the display display_prepare_cmd
+-   * named, if any, after delay, unless a new stream comes first.
++   * The RTSP session whose end leaves none running ended this way, for this paired client
++   * (patch 0123): recorded for the stream end's release; a new stream's prepare forgets it.
+    */
+-  void schedule_display_release(std::chrono::milliseconds delay);
++  void last_session_ended(pyrovision_session_end::kind_e end, const std::string &client_uuid);
++
++  /**
++   * The last session ended. Runs display_release_cmd for the display display_prepare_cmd
++   * named, if any, after delay, unless a new stream comes first. After a dropped session while
++   * the app still runs (app_running; patch 0123) the display is held 15 s at least: this
++   * release and the backend's own scheduled reverts that follow wait for the hold's end; an
++   * explicit revert, an app's end, a new stream or end_display_hold() ends it.
++   */
++  void schedule_display_release(std::chrono::milliseconds delay, bool app_running);
++
++  /// The PC disconnected this client with nothing of it left to stop: a hold for its display ends now.
++  void end_display_hold(const std::string &client_uuid);
+ 
+   /// Whether name is the output display_prepare_cmd named for the stream (video.cpp's refusal).
+   bool is_prepared_output(const std::string &name);
+diff --git a/src/pyrovision_display_command.cpp b/src/pyrovision_display_command.cpp
+index 26a2742..a8ca2ff 100644
+--- a/src/pyrovision_display_command.cpp
++++ b/src/pyrovision_display_command.cpp
+@@ -127,14 +127,22 @@ namespace pyrovision_display_command {
+     };
+   }
+ 
+-  variables_t release_variables(const std::string &output_name, const std::string &client_uuid, const std::string &client_name) {
++  variables_t release_variables(const std::string &output_name, const std::string &client_uuid, const std::string &client_name, const pyrovision_session_end::kind_e end_kind) {
+     return {
+       {"PYROVISION_DISPLAY_OUTPUT", output_name},
+       {"PYROVISION_DISPLAY_CLIENT_UUID", client_uuid},
+       {"PYROVISION_DISPLAY_CLIENT_NAME", client_name},
++      {"PYROVISION_DISPLAY_END_KIND", pyrovision_session_end::name(end_kind)},
+     };
+   }
+ 
++  std::chrono::milliseconds held_delay(const std::chrono::milliseconds delay, const std::optional<std::chrono::steady_clock::time_point> hold_until, const std::chrono::steady_clock::time_point now) {
++    if (!hold_until || *hold_until <= now) {
++      return delay;
++    }
++    return std::max(delay, std::chrono::ceil<std::chrono::milliseconds>(*hold_until - now));
++  }
++
+   std::vector<std::string> environment(const char *const *base, const variables_t &variables) {
+     std::vector<std::string> env;
+     for (auto entry = base; entry && *entry; ++entry) {
+@@ -451,10 +459,11 @@ namespace pyrovision_display_command {
+     return in_flight_;
+   }
+ 
+-  display_owner_t::display_owner_t(hooks_t hooks, const std::chrono::milliseconds busy_retry, const std::chrono::milliseconds in_flight_limit):
++  display_owner_t::display_owner_t(hooks_t hooks, const std::chrono::milliseconds busy_retry, const std::chrono::milliseconds in_flight_limit, const std::chrono::milliseconds hold):
+       hooks_ {std::move(hooks)},
+       busy_retry_ {busy_retry},
+-      in_flight_limit_ {in_flight_limit} {}
++      in_flight_limit_ {in_flight_limit},
++      hold_ {hold} {}
+ 
+   display_owner_t::~display_owner_t() = default;
+ 
+@@ -479,12 +488,13 @@ namespace pyrovision_display_command {
+     std::lock_guard lock {mutex_};
+     std::optional<owned_t> display;
+     display.swap(owned_);
++    hold_until_.reset();  // the display goes: nothing left to hold
+     return display;
+   }
+ 
+   void display_owner_t::start_release(owned_t display, const std::string &reason) {
+-    info("Display release command for " + display.output_name + " (" + reason + ").");
+-    releases_.start([this, vars = release_variables(display.output_name, display.client_uuid, display.client_name)] {
++    info("Display release command for " + display.output_name + " (" + reason + "; end kind " + pyrovision_session_end::name(display.end_kind) + ").");
++    releases_.start([this, vars = release_variables(display.output_name, display.client_uuid, display.client_name, display.end_kind)] {
+       if (hooks_.release) {
+         hooks_.release(vars);
+       }
+@@ -497,6 +507,7 @@ namespace pyrovision_display_command {
+       info("Display prepare command: not asked for client '" + launch.request.client_name + "': " + describe(skip) + '.');
+       if (skip == skip_e::opted_out || skip == skip_e::explicit_output) {
+         // The first session of a stream wants a monitor: an earlier stream's display goes now
++        // (take_owned ends a hold)
+         releases_.cancel();
+         if (auto old = take_owned()) {
+           start_release(std::move(*old), "the new stream streams a monitor");
+@@ -513,6 +524,8 @@ namespace pyrovision_display_command {
+     {
+       std::lock_guard lock {mutex_};
+       in_flight_since_ = std::chrono::steady_clock::now();
++      hold_until_.reset();  // a new stream: the old one's hold and recorded end are over (0123)
++      recorded_end_.reset();
+     }
+     const auto &request = launch.request;
+     info("Display prepare command: asking for " + std::to_string(request.width) + 'x' + std::to_string(request.height) + '@' +
+@@ -531,7 +544,7 @@ namespace pyrovision_display_command {
+         if (owned_ && owned_->output_name != answer.output_name) {
+           old.swap(owned_);
+         }
+-        owned_ = owned_t {answer.output_name, request.client_uuid, request.client_name};
++        owned_ = owned_t {answer.output_name, request.client_uuid, request.client_name, pyrovision_session_end::kind_e::unknown};
+       }
+     }
+     if (old) {
+@@ -581,23 +594,100 @@ namespace pyrovision_display_command {
+ 
+   void display_owner_t::release(const std::string &reason) {
+     releases_.cancel();
++    {
++      // An explicit restore (a Quit, /api/apps/close, an unpair, a failed launch): never held
++      std::lock_guard lock {mutex_};
++      hold_until_.reset();
++    }
+     gated_release(reason);
+   }
+ 
+-  void display_owner_t::schedule_release(const std::chrono::milliseconds delay, const std::string &reason) {
++  void display_owner_t::schedule_release(std::chrono::milliseconds delay, const std::string &reason) {
++    auto why = reason;
+     {
+       std::lock_guard lock {mutex_};
+       if (!owned_ || in_flight_locked()) {
+         return;  // checked again when it fires
+       }
++      // Patch 0123: after a dropped session nothing scheduled goes before the hold's end
++      const auto held = held_delay(delay, hold_until_, std::chrono::steady_clock::now());
++      if (held != delay) {
++        why += "; held " + std::to_string(held.count()) + " ms for a reconnect after a dropped session";
++        delay = held;
++      }
+     }
+-    releases_.schedule(delay, [this, reason] {
+-      gated_release(reason);
++    releases_.schedule(delay, [this, why] {
++      gated_release(why);
+     });
+   }
+ 
+   void display_owner_t::cancel_scheduled() {
+     releases_.cancel();
++    std::lock_guard lock {mutex_};
++    hold_until_.reset();
++  }
++
++  void display_owner_t::session_ended(const pyrovision_session_end::kind_e kind, const std::string &client_uuid) {
++    std::lock_guard lock {mutex_};
++    recorded_end_ = kind;
++    recorded_client_ = client_uuid;
++  }
++
++  void display_owner_t::stream_ended(const bool app_running) {
++    std::string note;
++    std::optional<pyrovision_session_end::kind_e> kind;
++    std::string client;
++    {
++      std::lock_guard lock {mutex_};
++      kind = recorded_end_;
++      client = recorded_client_.empty() && owned_ ? owned_->client_uuid : recorded_client_;
++      recorded_end_.reset();
++    }
++    // Outside the lock: the guard has its own
++    const bool refused = kind && release_hold(*kind, hold_).count() > 0 && app_running && hooks_.reconnect_refused &&
++                         hooks_.reconnect_refused(client);
++    {
++      std::lock_guard lock {mutex_};
++      if (!kind) {
++        return;  // no RTSP session ended since the last stream end: the kind and a hold stay
++      }
++      hold_until_.reset();
++      if (!owned_ || in_flight_locked()) {
++        return;  // no display, or the one a launch in flight prepared for the next stream
++      }
++      owned_->end_kind = *kind;
++      if (const auto hold = release_hold(*kind, hold_); hold.count() > 0) {
++        if (!app_running) {
++          note = "no app runs, so nothing to resume: " + owned_->output_name + " isn't held";
++        } else if (refused) {
++          note = "the PC ended that client's stream (its automatic reconnect is refused): " + owned_->output_name + " isn't held";
++        } else {
++          hold_until_ = std::chrono::steady_clock::now() + hold;
++          hold_client_ = client;
++          note = owned_->output_name + " stays at least " + std::to_string(hold.count()) + " ms for a reconnect";
++        }
++      }
++    }
++    if (!note.empty()) {
++      info("Display release: the last session dropped; " + note + '.');
++    }
++  }
++
++  bool display_owner_t::end_hold(const std::string &client_uuid) {
++    {
++      std::lock_guard lock {mutex_};
++      if (!hold_until_ || *hold_until_ <= std::chrono::steady_clock::now() || !owned_ || client_uuid.empty() ||
++          hold_client_ != client_uuid) {
++        return false;
++      }
++    }
++    release("the PC disconnected the client it was held for");
++    return true;
++  }
++
++  std::chrono::milliseconds display_owner_t::hold_remaining() {
++    std::lock_guard lock {mutex_};
++    return held_delay(std::chrono::milliseconds {0}, hold_until_, std::chrono::steady_clock::now());
+   }
+ 
+   void display_owner_t::release_at_shutdown(const std::chrono::milliseconds wait) {
+diff --git a/src/pyrovision_display_command.h b/src/pyrovision_display_command.h
+index 4734d90..74b51f9 100644
+--- a/src/pyrovision_display_command.h
++++ b/src/pyrovision_display_command.h
+@@ -12,6 +12,8 @@
+  */
+ #pragma once
+ 
++#include "pyrovision_session_end.h"
++
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstddef>
+@@ -34,6 +36,26 @@ namespace pyrovision_display_command {
+   /// How much of a command's stdout and stderr is kept (each); the rest is read and dropped.
+   inline constexpr std::size_t max_output_bytes = 4096;
+ 
++  /**
++   * How long the display stays after a stream whose last session dropped, at least (patch 0123,
++   * owner decision 2026-11-09): the client's reconnect grace, as for its gamepads and audio
++   * (pyrovision_input_grace.h, pyrovision_session_end.h audio_grace). A reconnect within it
++   * finds its display; the Pyrovision Host's own fallback (screen_grace, 20 s) comes later.
++   */
++  inline constexpr std::chrono::milliseconds reconnect_hold {15s};
++
++  /// The hold a stream end of this kind puts on the release: reconnect_hold after a drop, none
++  /// after any other end (deliberate, client_left, unknown keep the stream end's own delay).
++  constexpr std::chrono::milliseconds release_hold(const pyrovision_session_end::kind_e kind, const std::chrono::milliseconds hold = reconnect_hold) {
++    return kind == pyrovision_session_end::kind_e::dropped ? hold : std::chrono::milliseconds {0};
++  }
++
++  /**
++   * The delay of a release scheduled at now while a hold lasts until hold_until: the later of
++   * the two, rounded up to whole milliseconds (never before the hold's end).
++   */
++  std::chrono::milliseconds held_delay(std::chrono::milliseconds delay, std::optional<std::chrono::steady_clock::time_point> hold_until, std::chrono::steady_clock::time_point now);
++
+   /// What the prepare command is told about the session (its environment, see prepare_variables).
+   struct request_t {
+     int width = 0;  ///< the client's mode=, after a per-client display_mode override
+@@ -74,8 +96,13 @@ namespace pyrovision_display_command {
+    */
+   variables_t prepare_variables(const request_t &request);
+ 
+-  /// The release command's variables: PYROVISION_DISPLAY_OUTPUT (what prepare named), _CLIENT_UUID, _CLIENT_NAME.
+-  variables_t release_variables(const std::string &output_name, const std::string &client_uuid, const std::string &client_name);
++  /**
++   * The release command's variables: PYROVISION_DISPLAY_OUTPUT (what prepare named), _CLIENT_UUID,
++   * _CLIENT_NAME, and _END_KIND: how the last session of the stream that had the display ended
++   * (deliberate, client_left, dropped; unknown when none ended since the prepare, e.g. a launch
++   * aborted before its session, or a kind the engine couldn't tell). Patch 0123.
++   */
++  variables_t release_variables(const std::string &output_name, const std::string &client_uuid, const std::string &client_name, pyrovision_session_end::kind_e end_kind = pyrovision_session_end::kind_e::unknown);
+ 
+   /**
+    * A child's environment as NAME=value strings: base (the engine's own, a null-terminated
+@@ -156,9 +183,9 @@ namespace pyrovision_display_command {
+ 
+   /**
+    * Releases in flight and a scheduled release. The engine's stream end schedules the release
+-   * (dd_config_revert_delay, 3 s by default), a new stream cancels it, and a prepare waits for
+-   * a release still running, so a quick reconnect never has its new display taken away by the
+-   * old stream's release.
++   * (dd_config_revert_delay, 3 s by default; 15 s after a dropped session, display_owner_t's
++   * hold), a new stream cancels it, and a prepare waits for a release still running, so a quick
++   * reconnect never has its new display taken away by the old stream's release.
+    */
+   class releases_t {
+   public:
+@@ -196,6 +223,9 @@ namespace pyrovision_display_command {
+     std::function<bool()> busy;
+     std::function<void(const std::string &)> info;
+     std::function<void(const std::string &)> warning;
++    /// Whether the PC lately ended this client's stream, so its automatic reconnect is refused
++    /// (0122's guard): nothing to hold its display for (patch 0123). Unset: never.
++    std::function<bool(const std::string &)> reconnect_refused;
+   };
+ 
+   /**
+@@ -210,11 +240,19 @@ namespace pyrovision_display_command {
+    * - release() (the backend's revert) and schedule_release() (its scheduled revert, the stream
+    *   end): skipped while a launch is in flight; while busy() they wait and try again (a new
+    *   stream cancels them, as it cancels the scheduled revert).
++   * - session_ended() and stream_ended() (patch 0123): the stream's last session ended this
++   *   way, then the stream ended. The release command is told the kind, and after a drop, while
++   *   the app still runs (a reconnect can resume it) and the PC hasn't just ended that client's
++   *   stream (reconnect_refused), the display is held: every release
++   *   scheduled while the hold lasts waits for its end. A new stream's prepare,
++   *   cancel_scheduled() (an app's end), release() (an explicit restore: a Quit,
++   *   /api/apps/close, an unpair) and end_hold() (the PC disconnecting that client) end the
++   *   hold, so a deliberate end is never held.
+    * - release_at_shutdown(): releases whatever is owned and waits for it.
+    */
+   class display_owner_t {
+   public:
+-    explicit display_owner_t(hooks_t hooks, std::chrono::milliseconds busy_retry = 1s, std::chrono::milliseconds in_flight_limit = 60s);
++    explicit display_owner_t(hooks_t hooks, std::chrono::milliseconds busy_retry = 1s, std::chrono::milliseconds in_flight_limit = 60s, std::chrono::milliseconds hold = reconnect_hold);
+     display_owner_t(const display_owner_t &) = delete;
+     display_owner_t &operator=(const display_owner_t &) = delete;
+     ~display_owner_t();
+@@ -225,9 +263,34 @@ namespace pyrovision_display_command {
+     void launch_ended(bool raised);
+     /// Gives the owned display back now, unless a launch is in flight; retried while busy().
+     void release(const std::string &reason);
+-    /// The same after delay; replaces an earlier scheduled release.
++    /// The same after delay (or at a hold's end, if later); replaces an earlier scheduled release.
+     void schedule_release(std::chrono::milliseconds delay, const std::string &reason);
++    /// Forgets the scheduled release and ends a hold.
+     void cancel_scheduled();
++    /**
++     * The last session of the stream ended this way (the session whose end leaves none running;
++     * a later one replaces it), for client_uuid (its paired client; empty: the display's).
++     * Recorded for the stream end that follows; a new stream's prepare forgets it.
++     */
++    void session_ended(pyrovision_session_end::kind_e kind, const std::string &client_uuid = {});
++    /**
++     * The stream ended (its finalization; call it before the stream end's schedule_release).
++     * Takes the recorded kind: the owned display's release will say so, and a drop holds the
++     * display for the reconnect hold from now if app_running (with no app a reconnect can't
++     * resume anything) and its client's automatic reconnect isn't refused (the PC ended its
++     * stream: a Disconnect that came during the dropped session's teardown). Nothing recorded
++     * (another transport's end, a later finalization): the kind and a hold stay as they are. No
++     * hold either while a launch is in flight (the display is the next stream's then).
++     */
++    void stream_ended(bool app_running);
++    /**
++     * The PC ended this client's stream with nothing of it left to stop (the Host's Disconnect
++     * after its network dropped): a hold for its display ends and the display goes now. False
++     * when no hold is on, or the hold is for another client (the one whose session dropped).
++     */
++    bool end_hold(const std::string &client_uuid);
++    /// How much of a hold is left (0 without one).
++    std::chrono::milliseconds hold_remaining();
+     /// Releases the owned display regardless of in-flight launches or sessions, and waits.
+     void release_at_shutdown(std::chrono::milliseconds wait);
+ 
+@@ -241,6 +304,7 @@ namespace pyrovision_display_command {
+       std::string output_name;
+       std::string client_uuid;
+       std::string client_name;
++      pyrovision_session_end::kind_e end_kind = pyrovision_session_end::kind_e::unknown;  ///< its stream's last session (0123)
+     };
+ 
+     bool in_flight_locked() const;
+@@ -253,9 +317,14 @@ namespace pyrovision_display_command {
+     hooks_t hooks_;
+     std::chrono::milliseconds busy_retry_;
+     std::chrono::milliseconds in_flight_limit_;
++    std::chrono::milliseconds hold_;
+     std::mutex mutex_;
+     std::optional<owned_t> owned_;
+     std::optional<std::chrono::steady_clock::time_point> in_flight_since_;
++    std::optional<std::chrono::steady_clock::time_point> hold_until_;  ///< after a drop (0123)
++    std::optional<pyrovision_session_end::kind_e> recorded_end_;  ///< session_ended(), for stream_ended()
++    std::string recorded_client_;  ///< its client
++    std::string hold_client_;  ///< the client a hold is for
+     releases_t releases_;  // last: its threads end before the members above go
+   };
+ }  // namespace pyrovision_display_command
+diff --git a/src/pyrovision_session_end.h b/src/pyrovision_session_end.h
+index e4ee7b9..02f3fa0 100644
+--- a/src/pyrovision_session_end.h
++++ b/src/pyrovision_session_end.h
+@@ -12,6 +12,10 @@
+  *   /cancel, which restores at once.
+  * - dropped: the client went silent (a ping timeout, an ENet disconnect after a silence) or
+  *   was replaced by its own reconnect: the full reconnect grace.
++ *
++ * The stream's display (display_release_cmd, Linux) stays at least 15 s after a stream whose
++ * last session dropped and keeps the revert delay after any other end (patch 0123,
++ * pyrovision_display_command.h release_hold).
+  */
+ #pragma once
+ 
+@@ -36,6 +40,21 @@ namespace pyrovision_session_end {
+     return kind_e::client_left;
+   }
+ 
++  /// The kind's name, as display_release_cmd gets it in PYROVISION_DISPLAY_END_KIND (patch 0123)
++  inline const char *name(kind_e kind) {
++    switch (kind) {
++      case kind_e::deliberate:
++        return "deliberate";
++      case kind_e::client_left:
++        return "client_left";
++      case kind_e::dropped:
++        return "dropped";
++      case kind_e::unknown:
++      default:
++        return "unknown";
++    }
++  }
++
+   /// How long the stream sink stays the default after the last session ended this way
+   inline std::chrono::seconds audio_grace(kind_e kind) {
+     switch (kind) {
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 9003d48..a875326 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -3948,8 +3948,11 @@ namespace stream {
+ #elif defined(__linux__)
+       // Pyrovision: display_prepare_cmd's display goes after the revert delay also when the
+       // app keeps running (a pause; Pyrovision's Desktop never ends), which keeps upstream's
+-      // private display for a resume: a resume prepares a display again
+-      platf::linux_display::schedule_display_release(config::video.dd.config_revert_delay);
++      // private display for a resume: a resume prepares a display again. After a stream whose
++      // last session dropped, 15 s at least while the app still runs (0123: with no app a
++      // reconnect has nothing to resume, and a Quit that ended the app during the dropped
++      // session's teardown must not wait), which the scheduled reverts below keep
++      platf::linux_display::schedule_display_release(config::video.dd.config_revert_delay, is_paused);
+       if (delay_virtual_display_cleanup_due_to_pause) {
+         BOOST_LOG(info) << "Linux private display: stream paused; scheduling output restore in "
+                         << paused_timeout_secs << "s.";
+@@ -4275,6 +4278,11 @@ namespace stream {
+       }
+ #endif
+       if (last_rtsp_session) {
++#ifdef __linux__
++        // Pyrovision (0123): the session whose end ends the stream decides how long its display
++        // stays (the finalization below, or a later one if this one is deferred)
++        platf::linux_display::last_session_ended(static_cast<pyrovision_session_end::kind_e>(session.pyro_end.load(std::memory_order_acquire)), session.device_uuid);
++#endif
+         webrtc_stream::set_rtsp_sessions_active(false);
+         const bool rtsp_pending = rtsp_stream::has_pending_launch_or_startup();
+         const bool webrtc_active =
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 569fe0b..554b160 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1430,6 +1430,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: no automatic reconnect for 30 s after the PC ended a client's stream
+     add_test(NAME regression_reconnect_guard_hooks
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_reconnect_guard_hooks.py")
++    # Pyrovision (0123): the stream's display held 15 s after a dropped session
++    add_test(NAME regression_display_hold_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_display_hold_wiring.py")
+     # Pyrovision (0121): PyroWave's rate control counts only the saving an RDOperation carries
+     add_test(NAME regression_pyrowave_rdo_saving_clamp
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrowave_rdo_saving_clamp.py")
+diff --git a/tests/unit/test_pyrovision_display_command.cpp b/tests/unit/test_pyrovision_display_command.cpp
+index c3a4b19..a9bef40 100644
+--- a/tests/unit/test_pyrovision_display_command.cpp
++++ b/tests/unit/test_pyrovision_display_command.cpp
+@@ -1,9 +1,11 @@
+ /**
+  * @file tests/unit/test_pyrovision_display_command.cpp
+  * @brief Patch 0038: the virtual display command backend (display_prepare_cmd / display_release_cmd).
++ *        Patch 0123: the display held 15 s after a dropped session, and the release told the end.
+  */
+ #include "src/pyrovision_display_command.h"
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <mutex>
+ #include <optional>
+@@ -118,9 +120,60 @@ TEST(PyrovisionDisplayCommand, TheReleaseIsToldWhatPrepareNamed) {
+   EXPECT_EQ(value(env, "PYROVISION_DISPLAY_OUTPUT"), "PYRO-1");
+   EXPECT_EQ(value(env, "PYROVISION_DISPLAY_CLIENT_UUID"), "UUID");
+   EXPECT_EQ(value(env, "PYROVISION_DISPLAY_CLIENT_NAME"), "Living room TV");
++  EXPECT_EQ(value(env, "PYROVISION_DISPLAY_END_KIND"), "unknown");  // no session ended (0123)
+   EXPECT_EQ(value(env, "PYROVISION_DISPLAY_WIDTH"), "<unset>");
+ }
+ 
++TEST(PyrovisionDisplayCommand, TheReleaseIsToldHowTheLastSessionEnded) {
++  using kind = pyrovision_session_end::kind_e;
++  const std::pair<kind, const char *> kinds[] = {
++    {kind::deliberate, "deliberate"},
++    {kind::client_left, "client_left"},
++    {kind::dropped, "dropped"},
++    {kind::unknown, "unknown"},
++    {static_cast<kind>(7), "unknown"},  // a value the engine doesn't know
++  };
++  for (const auto &[end, name] : kinds) {
++    const auto env = env_with(pdc::release_variables("PYRO-1", "UUID", "TV", end));
++    EXPECT_EQ(value(env, "PYROVISION_DISPLAY_END_KIND"), name);
++    EXPECT_EQ(value(env, "PYROVISION_DISPLAY_OUTPUT"), "PYRO-1");
++  }
++  // An inherited value never reaches the command
++  static const char *const base[] = {"PYROVISION_DISPLAY_END_KIND=dropped", nullptr};
++  const auto env = pdc::environment(base, pdc::release_variables("PYRO-1", "UUID", "TV", kind::deliberate));
++  EXPECT_EQ(value(env, "PYROVISION_DISPLAY_END_KIND"), "deliberate");
++}
++
++TEST(PyrovisionDisplayCommand, OnlyADropHoldsTheDisplayFifteenSeconds) {
++  using kind = pyrovision_session_end::kind_e;
++  EXPECT_EQ(pdc::reconnect_hold, 15s);  // the reconnect grace of the gamepads and the audio
++  EXPECT_EQ(pdc::release_hold(kind::dropped), 15s);
++  EXPECT_EQ(pdc::release_hold(kind::deliberate), 0ms);  // the stream end's own delay
++  EXPECT_EQ(pdc::release_hold(kind::client_left), 0ms);
++  EXPECT_EQ(pdc::release_hold(kind::unknown), 0ms);
++  EXPECT_EQ(pdc::release_hold(kind::dropped, 250ms), 250ms);
++  EXPECT_EQ(pdc::release_hold(kind::client_left, 250ms), 0ms);
++  // The audio grace of the same ends, for comparison (0047): only the display's deliberate
++  // and client_left differ (they keep dd_config_revert_delay)
++  EXPECT_EQ(std::chrono::duration_cast<std::chrono::milliseconds>(pyrovision_session_end::audio_grace(kind::dropped)), pdc::release_hold(kind::dropped));
++}
++
++TEST(PyrovisionDisplayCommand, AHeldReleaseWaitsForTheLaterOfItsDelayAndTheHold) {
++  const auto now = std::chrono::steady_clock::now();
++  EXPECT_EQ(pdc::held_delay(3s, std::nullopt, now), 3s);  // no hold: today's delay
++  EXPECT_EQ(pdc::held_delay(3s, now + 15s, now), 15s);  // the revert delay inside the hold
++  EXPECT_EQ(pdc::held_delay(0ms, now + 15s, now), 15s);  // dd_config_revert_delay = 0
++  EXPECT_EQ(pdc::held_delay(30s, now + 15s, now), 30s);  // a longer delay stays
++  EXPECT_EQ(pdc::held_delay(3s, now + 15s, now + 14s), 3s);  // late in the hold: the delay
++  EXPECT_EQ(pdc::held_delay(3s, now + 15s, now + 13s), 3s);
++  EXPECT_EQ(pdc::held_delay(1s, now + 15s, now + 13s), 2s);
++  EXPECT_EQ(pdc::held_delay(3s, now, now), 3s);  // over
++  EXPECT_EQ(pdc::held_delay(3s, now - 1s, now), 3s);
++  // Never early: a part of a millisecond rounds up
++  EXPECT_EQ(pdc::held_delay(0ms, now + 1500us, now), 2ms);
++  EXPECT_EQ(pdc::held_delay(0ms, now + 1ns, now), 1ms);
++}
++
+ namespace {
+   pdc::launch_t launch(const bool no_active, const bool disabled, const bool explicit_output) {
+     pdc::launch_t l;
+@@ -540,3 +593,479 @@ TEST(PyrovisionDisplayOwner, AnInFlightLaunchIsForgottenAfterItsLimit) {
+   std::lock_guard lock {mutex};
+   EXPECT_EQ(released.size(), 1u);
+ }
++
++// ---- Patch 0123: the display held after a dropped session; the release told how it ended ----
++
++namespace {
++  using kind_e = pyrovision_session_end::kind_e;
++
++  /// display_owner_t with stand-in commands and a short hold; records every release.
++  struct held_fixture_t {
++    struct release_t {
++      std::string output;
++      std::string end_kind;
++      std::chrono::steady_clock::time_point at;
++    };
++
++    std::mutex mutex;
++    std::vector<release_t> released;
++    std::string answer = "PYRO-1";
++    std::atomic<bool> busy {false};
++    std::vector<std::string> refused;  // clients whose automatic reconnect 0122's guard refuses
++    pdc::display_owner_t owner;
++
++    explicit held_fixture_t(const std::chrono::milliseconds hold):
++        owner {pdc::hooks_t {
++                 .prepare = [this](const pdc::variables_t &) {
++                   pdc::result_t result;
++                   result.outcome = pdc::result_t::outcome_e::exited;
++                   result.exit_code = 0;
++                   std::lock_guard lock {mutex};
++                   result.out = answer + "\n";
++                   return result;
++                 },
++                 .release = [this](const pdc::variables_t &variables) {
++                   release_t r {{}, "<unset>", std::chrono::steady_clock::now()};
++                   for (const auto &[name, value] : variables) {
++                     if (name == "PYROVISION_DISPLAY_OUTPUT") {
++                       r.output = value;
++                     } else if (name == "PYROVISION_DISPLAY_END_KIND") {
++                       r.end_kind = value;
++                     }
++                   }
++                   std::lock_guard lock {mutex};
++                   released.push_back(r);
++                 },
++                 .busy = [this] {
++                   return busy.load();
++                 },
++                 .reconnect_refused = [this](const std::string &client) {
++                   std::lock_guard lock {mutex};
++                   return std::find(refused.begin(), refused.end(), client) != refused.end();
++                 },
++               },
++               20ms,
++               60s,
++               hold} {}
++
++    void refuse(const std::string &client) {
++      std::lock_guard lock {mutex};
++      refused.push_back(client);
++    }
++
++    std::vector<release_t> releases() {
++      std::lock_guard lock {mutex};
++      return released;
++    }
++
++    /// A first session's stream on the display, raised and streaming
++    void stream() {
++      ASSERT_EQ(owner.prepare(launch(true, false, false)), answer);
++      owner.launch_ended(true);
++    }
++
++    /// join() of the last session, then its finalization (no schedules)
++    void ended(const kind_e kind, const bool app_running = true, const std::string &client = {}) {
++      owner.session_ended(kind, client);
++      owner.stream_ended(app_running);
++    }
++
++    /// join() of the last session, then finalize_shared_runtime_if_idle on Linux: with
++    /// Pyrovision's Desktop still running (paused, dd_paused_virtual_display_timeout_secs 7200)
++    /// schedule_display_release(revert delay, true), then the command backend's schedule_revert,
++    /// min(7200 s, revert delay); with no app, the same with false and "stream-end delay"
++    void stream_end(const kind_e kind, const std::chrono::milliseconds revert_delay, const bool app_running = true, const std::string &client = {}) {
++      ended(kind, app_running, client);
++      owner.schedule_release(revert_delay, "stream end");
++      owner.schedule_release(std::min<std::chrono::milliseconds>(7200s, revert_delay), app_running ? "paused-session timeout" : "stream-end delay");
++    }
++
++    bool released_one() {
++      return eventually([&] {
++        return !releases().empty();
++      });
++    }
++  };
++}  // namespace
++
++TEST(PyrovisionDisplayHold, AfterADropTheReleaseWaitsForTheHold) {
++  held_fixture_t f {600ms};
++  f.stream();
++  const auto ended = std::chrono::steady_clock::now();
++  f.stream_end(kind_e::dropped, 30ms);  // the revert delay (3 s in the engine) inside the hold
++  EXPECT_GT(f.owner.hold_remaining(), 500ms);
++  std::this_thread::sleep_for(300ms);  // ten times the revert delay: still held
++  EXPECT_TRUE(f.releases().empty());
++  EXPECT_TRUE(f.owner.owns());
++  ASSERT_TRUE(f.released_one());
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  const auto releases = f.releases();
++  ASSERT_EQ(releases.size(), 1u);  // once, though two schedules came
++  EXPECT_EQ(releases[0].output, "PYRO-1");
++  EXPECT_EQ(releases[0].end_kind, "dropped");
++  EXPECT_GE(releases[0].at - ended, 600ms);  // never before the hold's end
++  EXPECT_FALSE(f.owner.owns());
++  EXPECT_EQ(f.owner.hold_remaining(), 0ms);
++}
++
++TEST(PyrovisionDisplayHold, EveryOtherEndKeepsItsDelay) {
++  for (const auto kind : {kind_e::deliberate, kind_e::client_left, kind_e::unknown}) {
++    held_fixture_t f {30s};  // a hold would outlast eventually()'s 10 s
++    f.stream();
++    const auto ended = std::chrono::steady_clock::now();
++    f.stream_end(kind, 50ms);
++    EXPECT_EQ(f.owner.hold_remaining(), 0ms);
++    ASSERT_TRUE(f.released_one()) << pyrovision_session_end::name(kind) << " was held";
++    ASSERT_TRUE(f.owner.wait_idle(5s));
++    const auto releases = f.releases();
++    ASSERT_EQ(releases.size(), 1u);
++    EXPECT_EQ(releases[0].end_kind, pyrovision_session_end::name(kind));
++    EXPECT_GE(releases[0].at - ended, 50ms);  // the revert delay, as before
++  }
++}
++
++TEST(PyrovisionDisplayHold, TheDefaultHoldIsFifteenSeconds) {
++  held_fixture_t f {pdc::reconnect_hold};
++  f.stream();
++  f.ended(kind_e::dropped);
++  EXPECT_GT(f.owner.hold_remaining(), 14s);
++  EXPECT_LE(f.owner.hold_remaining(), 15s);
++  f.ended(kind_e::deliberate);  // a later stream end with its own record decides
++  EXPECT_EQ(f.owner.hold_remaining(), 0ms);
++}
++
++TEST(PyrovisionDisplayHold, TheLastSessionsEndDecides) {
++  // Two records before the stream end's finalization (the engine records the session whose end
++  // leaves none running; a deferred finalization takes the latest): the later one counts
++  {
++    held_fixture_t f {30s};
++    f.stream();
++    f.owner.session_ended(kind_e::dropped);
++    f.stream_end(kind_e::deliberate, 20ms);
++    ASSERT_TRUE(f.released_one());
++    ASSERT_TRUE(f.owner.wait_idle(5s));
++    EXPECT_EQ(f.releases().at(0).end_kind, "deliberate");
++  }
++  // And the other way round: the drop ends it, the display is held
++  {
++    held_fixture_t f {400ms};
++    f.stream();
++    f.owner.session_ended(kind_e::client_left);
++    const auto ended = std::chrono::steady_clock::now();
++    f.stream_end(kind_e::dropped, 20ms);
++    ASSERT_TRUE(f.released_one());
++    ASSERT_TRUE(f.owner.wait_idle(5s));
++    EXPECT_EQ(f.releases().at(0).end_kind, "dropped");
++    EXPECT_GE(f.releases().at(0).at - ended, 400ms);
++  }
++}
++
++TEST(PyrovisionDisplayHold, AReconnectWithinTheHoldKeepsTheDisplay) {
++  held_fixture_t f {400ms};
++  f.stream();
++  f.stream_end(kind_e::dropped, 20ms);
++  std::this_thread::sleep_for(100ms);
++  // The TV's automatic recovery: /resume within the hold prepares the same display
++  f.stream();
++  EXPECT_EQ(f.owner.hold_remaining(), 0ms);  // a new stream ends the hold
++  std::this_thread::sleep_for(700ms);  // past the old hold
++  EXPECT_TRUE(f.releases().empty());
++  EXPECT_TRUE(f.owner.owns());
++  // That stream is quit: released after its own delay, told it was deliberate
++  f.stream_end(kind_e::deliberate, 20ms);
++  ASSERT_TRUE(f.released_one());
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_EQ(f.releases()[0].end_kind, "deliberate");
++}
++
++TEST(PyrovisionDisplayHold, AReconnectThatDropsAgainIsHeldAgain) {
++  held_fixture_t f {400ms};
++  f.stream();
++  f.stream_end(kind_e::dropped, 20ms);
++  f.stream();  // reconnected
++  std::this_thread::sleep_for(200ms);
++  const auto ended = std::chrono::steady_clock::now();
++  f.stream_end(kind_e::dropped, 20ms);  // and dropped again: a fresh hold from this end
++  ASSERT_TRUE(f.released_one());
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_GE(f.releases()[0].at - ended, 400ms);
++}
++
++TEST(PyrovisionDisplayHold, AnExplicitRestoreIsNeverHeld) {
++  // A Quit (/cancel) or /api/apps/close after the drop: the engine's cleanup reverts at once
++  held_fixture_t f {30s};
++  f.stream();
++  f.stream_end(kind_e::dropped, 20ms);
++  f.owner.release("immediate restore");
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_EQ(f.releases()[0].end_kind, "dropped");  // the last session's end, as it was
++  EXPECT_EQ(f.owner.hold_remaining(), 0ms);
++}
++
++TEST(PyrovisionDisplayHold, AnExplicitRestoreWhileBusyEndsTheHoldToo) {
++  held_fixture_t f {30s};
++  f.stream();
++  f.stream_end(kind_e::dropped, 20ms);
++  f.busy = true;  // something still stopping: the restore waits for it, not for the hold
++  f.owner.release("immediate restore");
++  EXPECT_EQ(f.owner.hold_remaining(), 0ms);
++  std::this_thread::sleep_for(100ms);
++  EXPECT_TRUE(f.releases().empty());
++  f.busy = false;
++  ASSERT_TRUE(f.released_one());
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  EXPECT_EQ(f.releases().size(), 1u);
++}
++
++TEST(PyrovisionDisplayHold, AnAppsEndIsNeverHeld) {
++  // process.cpp: the app ended (it quit, or was closed) after the drop: cancel_scheduled_revert,
++  // then schedule_revert(dd_config_revert_delay, "app-end delay")
++  held_fixture_t f {30s};
++  f.stream();
++  f.stream_end(kind_e::dropped, 20ms);
++  f.owner.cancel_scheduled();
++  EXPECT_EQ(f.owner.hold_remaining(), 0ms);
++  const auto ended = std::chrono::steady_clock::now();
++  f.owner.schedule_release(50ms, "app-end delay");
++  ASSERT_TRUE(f.released_one());
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_GE(f.releases()[0].at - ended, 50ms);
++}
++
++TEST(PyrovisionDisplayHold, ABusyStreamAtTheHoldsEndStillWaits) {
++  held_fixture_t f {200ms};
++  f.stream();
++  f.stream_end(kind_e::dropped, 20ms);
++  f.busy = true;  // e.g. a WebRTC capture
++  std::this_thread::sleep_for(500ms);
++  EXPECT_TRUE(f.releases().empty());
++  f.busy = false;  // retried every 20 ms here (1 s in the engine)
++  ASSERT_TRUE(f.released_one());
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  EXPECT_EQ(f.releases().size(), 1u);
++}
++
++TEST(PyrovisionDisplayHold, NoHoldForADisplayALaunchIsPreparing) {
++  // An app replacement: the new launch prepared the display; the old stream's end mustn't hold
++  // or label it
++  held_fixture_t f {30s};
++  f.stream();
++  f.stream_end(kind_e::client_left, 10s);  // the previous stream ended (its kind on the display)
++  ASSERT_EQ(f.owner.prepare(launch(true, false, false)), "PYRO-1");  // in flight, the same output
++  f.ended(kind_e::dropped);  // the old stream's last session, during the launch
++  EXPECT_EQ(f.owner.hold_remaining(), 0ms);
++  f.owner.launch_ended(false);  // aborted: released at once
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_EQ(f.releases()[0].end_kind, "unknown");  // no session of the new stream ended
++}
++
++TEST(PyrovisionDisplayHold, NothingToHoldWithoutADisplay) {
++  held_fixture_t f {30s};
++  f.ended(kind_e::dropped);  // display_prepare_cmd unset, or it fell back
++  EXPECT_EQ(f.owner.hold_remaining(), 0ms);
++  f.owner.schedule_release(10ms, "stream end");
++  std::this_thread::sleep_for(50ms);
++  EXPECT_TRUE(f.releases().empty());
++}
++
++TEST(PyrovisionDisplayHold, AnotherDisplayOrAFallbackReleasesTheOldOneWithItsEnd) {
++  held_fixture_t f {30s};
++  f.stream();
++  f.stream_end(kind_e::dropped, 20ms);
++  {
++    std::lock_guard lock {f.mutex};
++    f.answer = "PYRO-2";
++  }
++  // A reconnect at another size gets another output: the old one goes now, told it dropped
++  ASSERT_EQ(f.owner.prepare(launch(true, false, false)), "PYRO-2");
++  f.owner.launch_ended(true);
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_EQ(f.releases()[0].output, "PYRO-1");
++  EXPECT_EQ(f.releases()[0].end_kind, "dropped");
++  // Shutdown during PYRO-2's hold: released, told how its stream ended
++  f.stream_end(kind_e::dropped, 20ms);
++  EXPECT_GT(f.owner.hold_remaining(), 20s);
++  f.owner.release_at_shutdown(5s);
++  ASSERT_EQ(f.releases().size(), 2u);
++  EXPECT_EQ(f.releases()[1].output, "PYRO-2");
++  EXPECT_EQ(f.releases()[1].end_kind, "dropped");
++  EXPECT_EQ(f.owner.hold_remaining(), 0ms);  // nothing left to hold
++}
++
++TEST(PyrovisionDisplayHold, NoHoldWithoutARunningApp) {
++  // The app ended with the stream: a reconnect's resume has nothing to resume (503), so a hold
++  // would only delay the release
++  held_fixture_t f {30s};
++  f.stream();
++  const auto ended = std::chrono::steady_clock::now();
++  f.stream_end(kind_e::dropped, 50ms, false);
++  EXPECT_EQ(f.owner.hold_remaining(), 0ms);
++  ASSERT_TRUE(f.released_one());
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_EQ(f.releases()[0].end_kind, "dropped");  // still told how it ended
++  EXPECT_GE(f.releases()[0].at - ended, 50ms);
++}
++
++TEST(PyrovisionDisplayHold, ACloseDuringADroppedSessionsTeardownIsNotHeld) {
++  // The review's race (0123 round 2): the ping timeout takes the session off the list; an
++  // /api/apps/close (or /cancel) comes before its join: terminate_sessions finds nothing, the app
++  // ends (process.cpp: cancel_scheduled_revert, then schedule_revert(revert delay, "app-end
++  // delay")), nvhttp's cleanup skips its immediate revert (the teardown is still running), and
++  // only then does the join's finalization run, with no app left
++  held_fixture_t f {30s};
++  f.stream();
++  const auto closed = std::chrono::steady_clock::now();
++  f.busy = true;  // the dropped session's teardown
++  f.owner.cancel_scheduled();
++  f.owner.schedule_release(50ms, "app-end delay");
++  f.stream_end(kind_e::dropped, 50ms, false);
++  EXPECT_EQ(f.owner.hold_remaining(), 0ms);
++  f.busy = false;  // the join is done
++  ASSERT_TRUE(f.released_one()) << "held for the reconnect hold";
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_EQ(f.releases()[0].end_kind, "dropped");
++  EXPECT_GE(f.releases()[0].at - closed, 50ms);  // the usual revert delay, as before 0123
++}
++
++TEST(PyrovisionDisplayHold, AStreamEndWithNothingRecordedKeepsTheHoldAndItsKind) {
++  // A later finalization with no RTSP session ended since (a WebRTC stream ending during the
++  // hold): the hold and the kind stay
++  held_fixture_t f {600ms};
++  f.stream();
++  const auto ended = std::chrono::steady_clock::now();
++  f.stream_end(kind_e::dropped, 20ms);
++  f.owner.stream_ended(true);
++  f.owner.stream_ended(false);
++  f.owner.schedule_release(20ms, "stream end");
++  EXPECT_GT(f.owner.hold_remaining(), 300ms);
++  ASSERT_TRUE(f.released_one());
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_EQ(f.releases()[0].end_kind, "dropped");
++  EXPECT_GE(f.releases()[0].at - ended, 600ms);
++}
++
++TEST(PyrovisionDisplayHold, ANewPrepareForgetsARecordedEnd) {
++  // The dropped stream's finalization was deferred (its kind still recorded); the TV's resume
++  // prepares the display again, then its launch times out and that finalization runs: no stale
++  // drop, no hold, told unknown (no session of the new launch ended)
++  held_fixture_t f {30s};
++  f.stream();
++  f.owner.session_ended(kind_e::dropped);
++  f.stream();
++  f.owner.stream_ended(true);
++  EXPECT_EQ(f.owner.hold_remaining(), 0ms);
++  f.owner.schedule_release(20ms, "stream end");
++  ASSERT_TRUE(f.released_one()) << "held by a stale drop";
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_EQ(f.releases()[0].end_kind, "unknown");
++}
++
++TEST(PyrovisionDisplayHold, TheHostsDisconnectOfTheHeldClientReleasesAtOnce) {
++  // confighttp's /api/clients/disconnect when the client has no session left (its network
++  // dropped): 0122 refuses its automatic reconnect, so the hold would only delay the release
++  held_fixture_t f {30s};
++  f.stream();
++  f.stream_end(kind_e::dropped, 20ms);
++  EXPECT_FALSE(f.owner.end_hold("ANOTHER-CLIENT"));  // the display isn't that client's
++  EXPECT_FALSE(f.owner.end_hold(""));
++  std::this_thread::sleep_for(50ms);
++  EXPECT_TRUE(f.releases().empty());
++  EXPECT_TRUE(f.owner.end_hold(laptop().client_uuid));
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_EQ(f.releases()[0].end_kind, "dropped");
++  EXPECT_EQ(f.owner.hold_remaining(), 0ms);
++  EXPECT_FALSE(f.owner.end_hold(laptop().client_uuid));  // nothing held any more
++}
++
++TEST(PyrovisionDisplayHold, TheHostsDisconnectWithoutAHoldChangesNothing) {
++  // A clean leave's release keeps its own delay; a Disconnect then doesn't hurry it
++  held_fixture_t f {30s};
++  f.stream();
++  const auto ended = std::chrono::steady_clock::now();
++  f.stream_end(kind_e::client_left, 100ms);
++  EXPECT_FALSE(f.owner.end_hold(laptop().client_uuid));
++  ASSERT_TRUE(f.released_one());
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_GE(f.releases()[0].at - ended, 100ms);
++}
++
++TEST(PyrovisionDisplayHold, ADisconnectDuringTheDroppedSessionsJoinIsNotHeld) {
++  // The review's race 2 (0123 round 3): a ping timeout, and the dropped session's join is still
++  // running when the Host's Disconnect comes: the route opens 0122's window for the client, finds
++  // no session (disconnect_client false) and no hold yet (end_hold does nothing); then the join's
++  // finalization, with Desktop still running, must not hold for a reconnect the guard refuses
++  held_fixture_t f {30s};
++  f.stream();
++  const auto tv = laptop().client_uuid;
++  const auto disconnected = std::chrono::steady_clock::now();
++  f.busy = true;  // the join
++  f.refuse(tv);  // confighttp: registry().ended(disconnect, uuid) before disconnect_client
++  EXPECT_FALSE(f.owner.end_hold(tv));  // no hold yet
++  f.stream_end(kind_e::dropped, 50ms, true, tv);
++  EXPECT_EQ(f.owner.hold_remaining(), 0ms);
++  f.busy = false;
++  ASSERT_TRUE(f.released_one()) << "held for a reconnect the guard refuses";
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_EQ(f.releases()[0].end_kind, "dropped");
++  EXPECT_GE(f.releases()[0].at - disconnected, 50ms);  // the usual revert delay
++}
++
++TEST(PyrovisionDisplayHold, AnotherClientsRefusedReconnectKeepsTheHold) {
++  held_fixture_t f {30s};
++  f.stream();
++  f.refuse("ANOTHER-CLIENT");
++  f.stream_end(kind_e::dropped, 20ms, true, laptop().client_uuid);
++  EXPECT_GT(f.owner.hold_remaining(), 20s);
++  // and without a recorded client the display's own client is asked
++  held_fixture_t g {30s};
++  g.stream();
++  g.refuse(laptop().client_uuid);
++  g.stream_end(kind_e::dropped, 20ms);
++  EXPECT_EQ(g.owner.hold_remaining(), 0ms);
++}
++
++TEST(PyrovisionDisplayHold, TheHoldIsForTheClientWhoseSessionDropped) {
++  // The laptop prepared the display, a second device joined and was the last to drop: the
++  // Host's Disconnect of that device ends the hold, the laptop's doesn't
++  held_fixture_t f {30s};
++  f.stream();
++  f.stream_end(kind_e::dropped, 20ms, true, "SECOND-DEVICE");
++  EXPECT_FALSE(f.owner.end_hold(laptop().client_uuid));
++  std::this_thread::sleep_for(50ms);
++  EXPECT_TRUE(f.releases().empty());
++  EXPECT_TRUE(f.owner.end_hold("SECOND-DEVICE"));
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_EQ(f.releases()[0].end_kind, "dropped");
++}
++
++TEST(PyrovisionDisplayHold, AHoldThatEndedDoesntCountForALaterDisconnect) {
++  // A hold for the TV, the TV reconnects (the prepare ends the hold) and later leaves cleanly:
++  // the Host's Disconnect then leaves that release to its own delay
++  held_fixture_t f {30s};
++  f.stream();
++  const auto tv = laptop().client_uuid;
++  f.stream_end(kind_e::dropped, 20ms, true, tv);
++  f.stream();  // reconnected
++  const auto ended = std::chrono::steady_clock::now();
++  f.stream_end(kind_e::client_left, 100ms, true, tv);
++  EXPECT_FALSE(f.owner.end_hold(tv));
++  ASSERT_TRUE(f.released_one());
++  ASSERT_TRUE(f.owner.wait_idle(5s));
++  ASSERT_EQ(f.releases().size(), 1u);
++  EXPECT_GE(f.releases()[0].at - ended, 100ms);
++  EXPECT_EQ(f.releases()[0].end_kind, "client_left");
++}
+diff --git a/tests/unit/test_pyrovision_display_hold_wiring.py b/tests/unit/test_pyrovision_display_hold_wiring.py
+new file mode 100644
+index 0000000..8246d7b
+--- /dev/null
++++ b/tests/unit/test_pyrovision_display_hold_wiring.py
+@@ -0,0 +1,122 @@
++#!/usr/bin/env python3
++"""Pyrovision (0123): the stream's display held 15 s after a dropped session.
++
++Source checks of the wiring the unit test can't reach (display_owner_t's own rules, the hold
++per end kind and PYROVISION_DISPLAY_END_KIND are test_component_pyrovision_display_command):
++- join() records the end kind of the RTSP session whose end makes the running count 0 (the last
++  session decides) with the display owner, before the finalization that schedules the release;
++- the finalization's Linux branch schedules the release with whether the app still runs (no hold
++  without one: a Quit that ended the app during a dropped session's teardown, the review's race)
++  after its early returns and before the backend's own scheduled reverts and its immediate
++  revert, which the hold then covers;
++- schedule_display_release marks the stream end before it schedules the release;
++- /api/clients/disconnect of a client with nothing left to stop ends its display's hold, and a
++  drop is never held for a client whose automatic reconnect 0122's guard refuses (a Disconnect
++  that came during the dropped session's teardown: the review's race 2);
++- an app's end (process.cpp) cancels the scheduled revert, which ends the hold, before its own
++  schedule, and the command backend's revert (the explicit restore of a Quit, /api/apps/close or
++  an unpair) releases at once, so a deliberate end is never held;
++- nothing else schedules the stream end's display release.
++"""
++
++import pathlib
++import re
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++stream = read("src/stream.cpp")
++
++join = body(stream, "    void join(session_t &session, const bool lifecycle_lock_held) {", '      BOOST_LOG(info) << "Session ended"sv;')
++check(join != "", "stream.cpp: join() found")
++last = join.find("const bool last_rtsp_session = --running_sessions == 0;")
++gate = join.find("      if (last_rtsp_session) {\n", join.find("run_session_hook(config::sunshine.session_disconnect_cmd"))
++record = ("platf::linux_display::last_session_ended(static_cast<pyrovision_session_end::kind_e>(session.pyro_end.load(std::memory_order_acquire)), "
++          "session.device_uuid);")
++store = join.find(record)
++finalize = join.find('session::finalize_shared_runtime_if_idle("rtsp_session_end", finalize_context);')
++check(0 <= last < gate < store < finalize,
++      "stream.cpp: join() records the ending session's kind inside if (last_rtsp_session), before its finalization")
++check(stream.count("last_session_ended(") == 1, "stream.cpp: only the last session's end is recorded")
++check(not re.search(r"\n      \}\n", join[gate:store]), "stream.cpp: the record is in the if (last_rtsp_session) block")
++check(join.rfind("#ifdef __linux__", gate, store) > gate and "#endif" not in join[join.rfind("#ifdef __linux__", gate, store):store],
++      "stream.cpp: the record is Linux's (the display commands are)")
++
++finalizer = body(stream, "    bool finalize_shared_runtime_if_idle(\n", "    state_e state(session_t &session) {")
++check(finalizer != "", "stream.cpp: finalize_shared_runtime_if_idle() found")
++armed = finalizer.find("if (!shared_runtime_cleanup_armed) {")
++owned = finalizer.find("if (capture_runtime_owned || topology.has_live_managed_client_identity()) {")
++paused = finalizer.find("const bool is_paused = proc::proc.current_app_id() > 0;")
++linux = finalizer.find("#elif defined(__linux__)", owned)
++scheduled = finalizer.find("platf::linux_display::schedule_display_release(config::video.dd.config_revert_delay, is_paused);", linux)
++end_of_linux = finalizer.find("#else", linux)
++section = finalizer[linux:end_of_linux]
++reverts = [linux + m.start() for m in re.finditer(r"platf::linux_display::backend\(\)\.(schedule_revert|revert)\(", section)]
++check(0 <= armed < owned < paused < linux < scheduled < end_of_linux,
++      "stream.cpp: the finalization's Linux branch schedules the release with whether the app still runs, after its early returns")
++check(len(reverts) == 3 and all(scheduled < r for r in reverts),
++      "stream.cpp: the stream end is marked before the backend's scheduled reverts and its immediate revert")
++check(stream.count("schedule_display_release(") == 1, "stream.cpp: one stream-end release")
++
++backend = read("src/platform/linux/display_backend.cpp")
++glue = body(backend, "  void last_session_ended(const pyrovision_session_end::kind_e end, const std::string &client_uuid) {", "  bool is_prepared_output(")
++check("display_owner().session_ended(end, client_uuid);" in body(glue, "  void last_session_ended(", "  void schedule_display_release("),
++      "display_backend.cpp: last_session_ended records the kind and the client with the display owner")
++owner = body(backend, "    pyrovision_display_command::display_owner_t &display_owner() {", "      return owner;")
++check(re.search(r"\.reconnect_refused = \[\]\(const std::string &client_uuid\) \{\s*return pyrovision_reconnect_guard::registry\(\)"
++                r"\.refuses\(client_uuid, true, std::chrono::steady_clock::now\(\)\);", owner),
++      "display_backend.cpp: the display owner asks 0122's guard whether the client's automatic reconnect is refused")
++release = body(glue, "  void schedule_display_release(const std::chrono::milliseconds delay, const bool app_running) {", "  void end_display_hold(")
++check(0 <= release.find("display_owner().stream_ended(app_running);") < release.find('display_owner().schedule_release(delay, "stream end");'),
++      "display_backend.cpp: schedule_display_release marks the stream end before it schedules the release")
++check("display_owner().end_hold(client_uuid);" in body(backend, "  void end_display_hold(const std::string &client_uuid) {", "  bool is_prepared_output("),
++      "display_backend.cpp: end_display_hold ends the owner's hold for that client")
++command = body(backend, "    class command_backend_t final : public backend_t {", "  webrtc_display_scope_t::webrtc_display_scope_t() {")
++revert = body(command, "      bool revert() const override {", "      bool reset_persistence() const override")
++check('display_owner().release("immediate restore");' in revert, "display_backend.cpp: an explicit revert releases at once (not held)")
++cancel = body(command, "      void cancel_scheduled_revert() const override {", "    private:")
++check("display_owner().cancel_scheduled();" in cancel, "display_backend.cpp: cancelling the scheduled revert reaches the owner (ends a hold)")
++schedule = body(command, "      void schedule_revert(std::chrono::milliseconds delay, std::string reason) const override {",
++                "      void cancel_scheduled_revert() const override {")
++check("display_owner().schedule_release(std::min(delay, config::video.dd.config_revert_delay), reason);" in schedule,
++      "display_backend.cpp: the backend's scheduled revert goes through schedule_release (held after a drop)")
++for path in ("src/nvhttp.cpp", "src/rtsp.cpp", "src/process.cpp", "src/webrtc_stream.cpp", "src/main.cpp", "src/confighttp.cpp"):
++    text = read(path)
++    check("schedule_display_release(" not in text and "last_session_ended(" not in text, path + ": no other stream end or record")
++
++config = read("src/confighttp.cpp")
++disconnect = body(config, "  void disconnectClient(resp_https_t response, req_https_t request) {", "  void updateClient(")
++called = disconnect.find("const bool disconnected = nvhttp::disconnect_client(uuid);")
++ended = disconnect.find("platf::linux_display::end_display_hold(uuid);")
++check(0 <= called < disconnect.find("if (!disconnected) {", called) < ended < disconnect.find('output_tree["status"] = disconnected;'),
++      "confighttp.cpp: /api/clients/disconnect ends the display's hold only when the client had nothing left to stop")
++check(disconnect.rfind("#ifdef __linux__", 0, ended) > called, "confighttp.cpp: the hold's end is Linux's")
++check(config.count("end_display_hold(") == 1, "confighttp.cpp: one hold end")
++
++process = read("src/process.cpp")
++app_end = body(process, "#elif defined(__linux__)\n      platf::linux_display::backend().cancel_scheduled_revert();",
++               '          "app-end delay"')
++check(app_end != "" and "platf::linux_display::backend().schedule_revert(" in app_end,
++      "process.cpp: an app's end cancels the scheduled revert (ending a hold) before its own schedule")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+diff --git a/tests/unit/test_pyrovision_session_end.cpp b/tests/unit/test_pyrovision_session_end.cpp
+index 4712786..a583247 100644
+--- a/tests/unit/test_pyrovision_session_end.cpp
++++ b/tests/unit/test_pyrovision_session_end.cpp
+@@ -38,3 +38,14 @@ TEST(PyrovisionSessionEnd, EachEndsAudioGrace) {
+   EXPECT_EQ(e::audio_grace(e::kind_e::dropped), seconds(15));
+   EXPECT_EQ(e::audio_grace(e::kind_e::unknown), seconds(15));
+ }
++
++TEST(PyrovisionSessionEnd, EachKindsNameForTheDisplayRelease) {
++  // display_release_cmd's PYROVISION_DISPLAY_END_KIND (0123): the lowercase kind_e names
++  EXPECT_STREQ(e::name(e::kind_e::deliberate), "deliberate");
++  EXPECT_STREQ(e::name(e::kind_e::client_left), "client_left");
++  EXPECT_STREQ(e::name(e::kind_e::dropped), "dropped");
++  EXPECT_STREQ(e::name(e::kind_e::unknown), "unknown");
++  EXPECT_STREQ(e::name(static_cast<e::kind_e>(0)), "unknown");  // a session that never stopped
++  EXPECT_STREQ(e::name(static_cast<e::kind_e>(-1)), "unknown");
++  EXPECT_STREQ(e::name(static_cast<e::kind_e>(4)), "unknown");
++}
+-- 
+2.56.0
+

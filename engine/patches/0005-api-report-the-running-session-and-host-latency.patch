@@ -1,0 +1,402 @@
+From 4f03dc498bbf330626e66db04d215a099c45dc0d Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 21 Oct 2026 20:17:23 +0000
+Subject: [PATCH 05/13] api: report the running session and host latency
+
+Add GET /api/session: the running app, the display capture last opened
+(null when no stream), the encoder in use, and per connected client its
+name, address, state, resolution, fps, encoder bitrate, codec (h264, hevc,
+av1 or pyrowave), HDR and 4:4:4. It reuses stream::get_all_session_info(),
+which Vibepollo's /api/rtsp/sessions already builds, and adds the client
+address to it. /api/rtsp/sessions itself is unchanged; this endpoint keeps
+the shape the Pyrovision Host reads and the lowercase codec names.
+
+Add GET /api/stats: the frames sent in the last 5 seconds and their
+capture-to-send host latency (min/avg/max, rounded to 0.01 ms), plus total
+frames sent and the encoder name. Vibepollo only keeps the latest frame's
+latency per session. This records the same per-frame figure the client
+shows as host processing latency, in the video broadcast thread that serves
+H.264, HEVC, AV1 and PyroWave alike, so API clients need no debug logging
+to read it. Every frame counts, including the repeats of a static picture
+that wlr capture sends at its minimum rate (about 20 per second here); they
+carry no capture time, so host_latency_ms covers the others and is null
+when there are none. A stream that is alive but idle thus keeps raising
+frames_sent, which the Host uses to confirm a source switch.
+
+Both use the no-cleanup session snapshots Vibepollo's status endpoints use,
+so they never join stream teardown on the HTTPS event loop.
+
+---
+ src/confighttp.cpp            |  4 ++
+ src/confighttp_pyrovision.cpp | 93 +++++++++++++++++++++++++++++++++++
+ src/stream.cpp                | 58 ++++++++++++++++++++++
+ src/stream.h                  | 20 ++++++++
+ src/video.cpp                 | 23 +++++++++
+ src/video.h                   | 12 +++++
+ 6 files changed, 210 insertions(+)
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 1017e53..7976ecd 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -622,6 +622,8 @@ namespace confighttp {
+   // Pyrovision Engine endpoints, implemented in confighttp_pyrovision.cpp.
+   void getDisplays(resp_https_t response, req_https_t request);
+   void switchDisplay(resp_https_t response, req_https_t request);
++  void getSession(resp_https_t response, req_https_t request);
++  void getStats(resp_https_t response, req_https_t request);
+ 
+   // Steam provider endpoints are available on every supported host. The
+   // handlers remain provider-local in confighttp_steam.cpp.
+@@ -6342,6 +6344,8 @@ namespace confighttp {
+     // Wayland output discovery is a compositor round trip; keep it off the HTTPS event loop.
+     register_blocking_api_route("^/api/displays$", "GET", getDisplays);
+     register_blocking_api_route("^/api/display$", "POST", switchDisplay);
++    register_api_route("^/api/session$", "GET", getSession);
++    register_api_route("^/api/stats$", "GET", getStats);
+     register_api_route("^/api/steam/status$", "GET", getSteamStatus);
+     register_api_route("^/api/steam/games$", "GET", getSteamGames);
+     register_api_route("^/api/steam/force_sync$", "POST", postSteamForceSync);
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index cb7ef6f..e8ef41c 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -8,6 +8,7 @@
+ 
+ // standard includes
+ #include <algorithm>
++#include <cmath>
+ #include <sstream>
+ #include <string>
+ #include <string_view>
+@@ -19,7 +20,9 @@
+ // local includes
+ #include "confighttp.h"
+ #include "globals.h"
++#include "process.h"
+ #include "rtsp.h"
++#include "stream.h"
+ #include "video.h"
+ #include "webrtc_stream.h"
+ 
+@@ -31,6 +34,27 @@ namespace confighttp {
+   void send_response(resp_https_t response, const nlohmann::json &output_tree);
+   void bad_request(resp_https_t response, req_https_t request, const std::string &error_message = "Bad Request");
+ 
++  namespace {
++    /**
++     * @brief The codec name the Pyrovision Host expects (lowercase, no punctuation).
++     * @param video_format The stream's video format: 0 H.264, 1 HEVC, 2 AV1, 3 PyroWave.
++     */
++    std::string_view codec_api_name(int video_format) {
++      switch (video_format) {
++        case 0:
++          return "h264";
++        case 1:
++          return "hevc";
++        case 2:
++          return "av1";
++        case 3:
++          return "pyrowave";
++        default:
++          return "unknown";
++      }
++    }
++  }  // namespace
++
+   /**
+    * @brief List the displays available for capture.
+    * @param response The HTTP response object.
+@@ -108,4 +132,73 @@ namespace confighttp {
+       bad_request(response, request, e.what());
+     }
+   }
++
++  /**
++   * @brief Describe the running stream: app, captured display, encoder and connected clients.
++   * @param response The HTTP response object.
++   * @param request The HTTP request object.
++   *
++   * @api_examples{/api/session| GET| null}
++   */
++  void getSession(resp_https_t response, req_https_t request) {
++    if (!authenticate(response, request)) {
++      return;
++    }
++
++    nlohmann::json output_tree;
++    output_tree["status"] = true;
++
++    const bool app_running = proc::proc.current_app_id() > 0;
++    output_tree["app"] = app_running ? nlohmann::json {{"id", proc::proc.current_app_id()}, {"name", proc::proc.get_last_run_app_name()}} : nlohmann::json(nullptr);
++    output_tree["encoder"] = video::active_encoder_name();
++
++    const auto sessions = stream::get_all_session_info();
++    output_tree["display"] = sessions.empty() ? nlohmann::json(nullptr) : nlohmann::json(video::current_display_name());
++
++    output_tree["sessions"] = nlohmann::json::array();
++    for (const auto &info : sessions) {
++      output_tree["sessions"].push_back({
++        {"client_name", info.device_name},
++        {"client_address", info.client_address},
++        {"state", info.state},
++        {"width", info.width},
++        {"height", info.height},
++        {"fps", info.fps},
++        {"encoder_bitrate_kbps", info.encoder_bitrate_kbps},
++        {"codec", codec_api_name(info.video_format)},
++        {"hdr", info.hdr},
++        {"yuv444", info.yuv444},
++      });
++    }
++    send_response(response, output_tree);
++  }
++
++  /**
++   * @brief Report recent host processing latency (capture to send) and frame counts.
++   * @details `frames` counts every frame sent in the window, including the repeats of a static
++   *          picture that the capture backend sends at its minimum rate; `host_latency_ms` covers
++   *          the frames that carry a capture time and is null when there are none.
++   * @param response The HTTP response object.
++   * @param request The HTTP request object.
++   *
++   * @api_examples{/api/stats| GET| null}
++   */
++  void getStats(resp_https_t response, req_https_t request) {
++    if (!authenticate(response, request)) {
++      return;
++    }
++
++    const auto stats = stream::latency_stats();
++    const auto round2 = [](double ms) {
++      return std::round(ms * 100.) / 100.;
++    };
++    nlohmann::json output_tree;
++    output_tree["status"] = true;
++    output_tree["window_ms"] = stats.window_ms;
++    output_tree["frames"] = stats.frames;
++    output_tree["frames_sent"] = stats.frames_sent;
++    output_tree["host_latency_ms"] = stats.timed_frames == 0 ? nlohmann::json(nullptr) : nlohmann::json {{"min", round2(stats.min_ms)}, {"avg", round2(stats.avg_ms)}, {"max", round2(stats.max_ms)}};
++    output_tree["encoder"] = video::active_encoder_name();
++    send_response(response, output_tree);
++  }
+ }  // namespace confighttp
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 20d8014..e2c9598 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -12,6 +12,7 @@
+ #include <condition_variable>
+ #include <cstdint>
+ #include <cstring>
++#include <deque>
+ #include <fstream>
+ #include <future>
+ #include <limits>
+@@ -909,6 +910,9 @@ namespace stream {
+         info.device_name = !session->history_device_name.empty() ? session->history_device_name : session->device_name;
+         info.stream_gpu_model = session->stream_gpu_model;
+       }
++      if (session->video.peer.port() != 0) {
++        info.client_address = session->video.peer.address().to_string();
++      }
+       info.width = session->config.monitor.width;
+       info.height = session->config.monitor.height;
+       info.fps = session->stream_fps;
+@@ -2079,6 +2083,58 @@ namespace stream {
+     }
+   }
+ 
++  namespace {
++    constexpr auto latency_window = 5s;
++
++    std::mutex latency_mutex;
++    // (send time, latency in 1/10 ms); no latency for a repeat of a static picture, which has no capture time
++    std::deque<std::pair<std::chrono::steady_clock::time_point, std::optional<std::uint16_t>>> latency_samples;
++    std::uint64_t frames_sent_total = 0;
++
++    void drop_old_latency_samples(std::chrono::steady_clock::time_point now) {
++      while (!latency_samples.empty() && now - latency_samples.front().first > latency_window) {
++        latency_samples.pop_front();
++      }
++    }
++
++    void record_frame_sent(std::optional<std::uint16_t> latency) {
++      const auto now = std::chrono::steady_clock::now();
++      std::lock_guard lock {latency_mutex};
++      ++frames_sent_total;
++      latency_samples.emplace_back(now, latency);
++      drop_old_latency_samples(now);
++    }
++  }  // namespace
++
++  latency_stats_t latency_stats() {
++    std::lock_guard lock {latency_mutex};
++    drop_old_latency_samples(std::chrono::steady_clock::now());
++
++    latency_stats_t stats {};
++    stats.window_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(latency_window).count());
++    stats.frames = latency_samples.size();
++    stats.frames_sent = frames_sent_total;
++
++    std::uint16_t lo = std::numeric_limits<std::uint16_t>::max();
++    std::uint16_t hi = 0;
++    double sum = 0;
++    for (const auto &[time, latency] : latency_samples) {
++      if (!latency) {
++        continue;
++      }
++      lo = std::min(lo, *latency);
++      hi = std::max(hi, *latency);
++      sum += *latency;
++      ++stats.timed_frames;
++    }
++    if (stats.timed_frames > 0) {
++      stats.min_ms = lo / 10.;
++      stats.max_ms = hi / 10.;
++      stats.avg_ms = sum / stats.timed_frames / 10.;
++    }
++    return stats;
++  }
++
+   void videoBroadcastThread(udp::socket &sock) {
+     auto shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
+     auto packets = mail::man->queue<video::packet_t>(mail::video_packets);
+@@ -2229,9 +2285,11 @@ namespace stream {
+         uint16_t latency = duration_to_latency(std::chrono::steady_clock::now() - *host_processing_timestamp);
+         frame_header.frame_processing_latency = latency;
+         frame_processing_latency_logger.collect_and_log(latency / 10.);
++        record_frame_sent(latency);
+         session->stats.last_encode_latency_us10.store(latency, std::memory_order_relaxed);
+       } else {
+         frame_header.frame_processing_latency = 0;
++        record_frame_sent(std::nullopt);
+         session->stats.last_encode_latency_us10.store(0, std::memory_order_relaxed);
+       }
+ 
+diff --git a/src/stream.h b/src/stream.h
+index 21b4cce..f28d72a 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -145,6 +145,7 @@ namespace stream {
+   struct session_info_t {
+     std::string uuid;
+     std::string device_name;
++    std::string client_address;  // Address of the client's video channel, or empty before it connects
+     int width;
+     int height;
+     int fps;
+@@ -172,6 +173,25 @@ namespace stream {
+ 
+   std::vector<session_info_t> get_all_session_info();
+ 
++  /**
++   * @brief Host processing latency over a recent window of video frames.
++   */
++  struct latency_stats_t {
++    int window_ms;  ///< Length of the window the figures cover.
++    std::size_t frames;  ///< Frames sent within the window, repeats of a static picture included.
++    std::size_t timed_frames;  ///< Of those, the frames that carry a capture time; the figures below cover them.
++    double min_ms;  ///< Lowest capture-to-send latency within the window.
++    double avg_ms;  ///< Mean capture-to-send latency within the window.
++    double max_ms;  ///< Highest capture-to-send latency within the window.
++    std::uint64_t frames_sent;  ///< Frames sent since the engine started.
++  };
++
++  /**
++   * @brief Report recent host processing latency, the figure Moonlight shows as host latency.
++   * @return Frame counts and latency figures for the last few seconds; zero frames when idle.
++   */
++  latency_stats_t latency_stats();
++
+   void request_idr_for_all_sessions();
+ 
+   /**
+diff --git a/src/video.cpp b/src/video.cpp
+index 310f38d..c61c8b1 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -2649,6 +2649,16 @@ namespace video {
+   };
+ 
+   static encoder_t *chosen_encoder;
++
++  namespace {
++    std::mutex current_display_mutex;
++    std::string current_display;  ///< Display the stream capture last opened.
++
++    void set_current_display(const std::string &name) {
++      std::lock_guard lock {current_display_mutex};
++      current_display = name;
++    }
++  }  // namespace
+ #ifdef _WIN32
+   // A transient native initialization failure during startup probing does not
+   // permanently opt later streams out of the preferred implementation.
+@@ -2704,6 +2714,16 @@ namespace video {
+     return platf::display_infos(encoder ? encoder->platform_formats->dev_type : platf::mem_type_e::unknown);
+   }
+ 
++  std::string current_display_name() {
++    std::lock_guard lock {current_display_mutex};
++    return current_display;
++  }
++
++  std::string active_encoder_name() {
++    const auto *encoder = chosen_encoder;
++    return encoder ? std::string {encoder->name} : std::string {};
++  }
++
+ #ifdef _WIN32
+   encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(const LUID &adapter_luid) {
+     auto &state = encoder_probe_cache_state();
+@@ -3153,6 +3173,7 @@ namespace video {
+       return;
+     }
+ 
++    set_current_display(display_names[display_p]);
+     display_wp = disp;
+ 
+     constexpr auto capture_buffer_size = 12;
+@@ -3521,6 +3542,7 @@ namespace video {
+               // reset_display() will sleep between retries
+               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], producer_config);
+               if (disp) {
++                set_current_display(display_names[display_p]);
+                 if (!exact_output) {
+                   proc::proc.display_name = display_names[display_p];
+                 }
+@@ -5930,6 +5952,7 @@ namespace video {
+       // reset_display() will sleep between retries
+       reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config);
+       if (disp) {
++        set_current_display(display_names[display_p]);
+         break;
+       }
+       wait_before_display_retry(display_retry_failures);
+diff --git a/src/video.h b/src/video.h
+index be21bb4..e3b3340 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -459,6 +459,18 @@ namespace video {
+    */
+   std::vector<platf::display_info_t> display_infos();
+ 
++  /**
++   * @brief Name of the display the stream capture last opened.
++   * @return Display name as accepted by the display switch API, or empty before any stream.
++   */
++  std::string current_display_name();
++
++  /**
++   * @brief Name of the encoder chosen by the last encoder probe.
++   * @return Encoder name such as `nvenc`, or empty before the probe.
++   */
++  std::string active_encoder_name();
++
+   struct advertised_encoder_capabilities_t {
+     int hevc_mode = 0;
+     int av1_mode = 0;
+-- 
+2.56.0
+

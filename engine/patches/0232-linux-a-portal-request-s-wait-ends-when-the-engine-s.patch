@@ -1,0 +1,82 @@
+From a627b389790dc50b3211d80dccf55c46af3a3b2a Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:13:00 +0000
+Subject: [PATCH] linux: a portal request's wait ends when the engine stops
+
+The XDG portal capture (portalgrab.cpp) waits for each request's Response
+signal in g_main_loop_run(). The engine opens the portal on the main
+thread, first in platf::init() (portal_display_names) and again in the
+start-up encoder probe, so a SIGTERM during the wait left main blocked
+there: the shutdown watchdog then logged "10 seconds passed, yet
+Pyrovision Engine is still running: forcing shutdown" and raised SIGTRAP,
+and the engine died with a core dump instead of stopping (GNOME and KDE
+VMs and the GNOME CI job, 2026-11-29; backtrace: g_main_loop_run <-
+dbus_t::create_portal_session <- connect_to_portal <- portal_display_names
+<- platf::init <- main).
+
+Patch 0231 bounds the wait and checks the engine's shutdown event (and the
+background request's stop token) once a second. On top of it: the check
+runs every 100 ms, and the wait is not entered at all once the engine is
+stopping. A request dropped because the engine stops is logged at info and
+closed (org.freedesktop.portal.Request.Close, no reply awaited) so the
+portal can take its dialog down; the caller sees no answer, as before.
+Answered requests and timeouts are unchanged.
+---
+ src/platform/linux/portalgrab.cpp | 22 ++++++++++++++++++----
+ 1 file changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/src/platform/linux/portalgrab.cpp b/src/platform/linux/portalgrab.cpp
+index eef949e..34d9c31 100644
+--- a/src/platform/linux/portalgrab.cpp
++++ b/src/platform/linux/portalgrab.cpp
+@@ -678,9 +678,13 @@ namespace portal {
+       const std::stop_token *stop_token;
+     };
+ 
++    static bool response_wait_stop_requested(const response_wait_stop_t *ctx) {
++      return (ctx->shutdown_event && ctx->shutdown_event->peek()) || (ctx->stop_token && ctx->stop_token->stop_requested());
++    }
++
+     static gboolean response_wait_check_stop_cb(gpointer user_data) {
+       auto *ctx = static_cast<response_wait_stop_t *>(user_data);
+-      if ((ctx->shutdown_event && ctx->shutdown_event->peek()) || (ctx->stop_token && ctx->stop_token->stop_requested())) {
++      if (response_wait_stop_requested(ctx)) {
+         g_main_loop_quit(ctx->loop);
+         return G_SOURCE_REMOVE;
+       }
+@@ -708,11 +712,16 @@ namespace portal {
+       }
+ 
+       response_wait_stop_t stop {response->loop, mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr, response_wait_stop_token};
+-      GSource *stop_source = g_timeout_source_new_seconds(1);
++      // Pyrovision 0232: checked every 100 ms, and the wait is not entered once the engine is
++      // stopping: a stop while main waited here (platf::init, the encoder probe) left it blocked
++      // until the shutdown watchdog raised SIGTRAP and dumped core.
++      GSource *stop_source = g_timeout_source_new(100);
+       g_source_set_callback(stop_source, response_wait_check_stop_cb, &stop, nullptr);
+       g_source_attach(stop_source, context);
+ 
+-      g_main_loop_run(response->loop);
++      if (!response_wait_stop_requested(&stop)) {
++        g_main_loop_run(response->loop);
++      }
+ 
+       // Both sources point at this frame or at the loop: never leave them for the next wait
+       g_source_destroy(stop_source);
+@@ -726,7 +735,12 @@ namespace portal {
+         response->subscription_id = 0;
+       }
+ 
+-      if (!response->response) {
++      if (!response->response && response_wait_stop_requested(&stop)) {
++        // Pyrovision 0232: close the dropped request so the portal takes its dialog down; no
++        // reply is awaited
++        BOOST_LOG(info) << "[portalgrab] Engine stopping: dropped the portal request "sv << response->request_path << " without its answer"sv;
++        g_dbus_connection_call(response->conn, PORTAL_NAME, response->request_path.c_str(), REQUEST_IFACE, "Close", nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, -1, nullptr, nullptr, nullptr);
++      } else if (!response->response) {
+         BOOST_LOG(warning) << "[portalgrab] No answer from the portal for "sv << response->request_path
+                            << (timeout_seconds > 0 ? std::format(" within {} s", timeout_seconds) : std::string {" before the engine stopped"});
+       }
+-- 
+2.56.0
+

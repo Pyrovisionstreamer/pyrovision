@@ -1,0 +1,702 @@
+#!/bin/bash
+# Pyrovision Engine beside steam-headless in one command (docs/design/engine-container.md §5.2),
+# optionally with the headless Host for the Pyrovision TV app (--host-bin). Run as root from a
+# copy of the release (tag or source bundle), the engine package alone in a folder.
+#
+#   pyrovision-sidecar install <pyrovision-*.pkg.tar.zst> --sha256 HEX [--steam-container NAME]
+#                      [--host-bin PATH [--screen WxH[@RATE]]] [--dry-run] [--yes]
+#       asks for "yes" (--yes skips it), checks the PC, gives the input devices to group input
+#       (udev rule), loads uinput and uhid at each boot (modules-load.d), builds the image
+#       pyrovision-engine:local and starts (or replaces) the container pyrovision-engine with
+#       --restart unless-stopped. --sha256 is required, except with --dry-run, which prints every
+#       changing command and runs none. If Sunshine holds the engine's ports, it uses 48989.
+#       --host-bin: pyrovision-headless, executable by the container's user, mounted read-only
+#       and run beside the engine (TCP 47970 must be free). --screen sets its PYROVISION_SCREEN
+#       when the container can't read X. A Host that doesn't answer leaves the engine working
+#       for Moonlight (exit 0).
+#   pyrovision-sidecar pair <PIN> [--name NAME]   pair Moonlight (the 4 digits it shows)
+#   pyrovision-sidecar tv list | tv approve <code> | tv deny <code>
+#       the Pyrovision TV app's pairing requests (the 4 digits it shows), with --host-bin only.
+#       Exit codes as in usage() below.
+#   pyrovision-sidecar status | logs [--follow] | stop | start
+#       start loads and checks uinput and uhid first; stop lasts across reboots until start.
+#   pyrovision-sidecar remove [--purge]
+#       removes the container and the image; --purge also removes the config volume (pairings),
+#       the input rule and the boot file.
+#
+# It writes only /etc/udev/rules.d/60-pyrovision-input.rules, /etc/modules-load.d/pyrovision.conf
+# and Docker objects named pyrovision-*. It never changes steam-headless's container and reads
+# only its named settings with docker inspect (the rest can hold passwords).
+#
+# Test hooks (scripts/ci/test-pyrovision-sidecar.py): PYROVISION_SIDECAR_RULES (the rule's path),
+# PYROVISION_SIDECAR_MODULES (the boot file's path),
+# PYROVISION_SIDECAR_WAIT (seconds to wait for the engine, default 180),
+# PYROVISION_SIDECAR_HOST_LOOKS (Host status checks after install, 2 s apart, default 5).
+set -euo pipefail
+
+here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+me=$0
+rules=${PYROVISION_SIDECAR_RULES:-/etc/udev/rules.d/60-pyrovision-input.rules}
+# Read at boot by systemd-modules-load: the modules' add events apply the rule before Docker
+# starts the container (https://www.freedesktop.org/software/systemd/man/latest/modules-load.d.html)
+modules=${PYROVISION_SIDECAR_MODULES:-/etc/modules-load.d/pyrovision.conf}
+wait_s=${PYROVISION_SIDECAR_WAIT:-180}
+host_looks=${PYROVISION_SIDECAR_HOST_LOOKS:-5}
+name=pyrovision-engine
+image=pyrovision-engine:local
+volume=pyrovision-config
+alt_port=48989
+# The mounted Host's path in the container (pyrovision-container) and its link's port
+host_path=/opt/pyrovision-host/pyrovision-headless
+link_port=47970
+# Exactly the two lines of engine-container.md §5.2 (engine/packaging/arch/60-pyrovision.rules
+# without TAG+="uaccess")
+rule1='KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", GROUP="input", MODE="0660"'
+rule2='KERNEL=="uhid", GROUP="input", MODE="0660"'
+
+dry=0 yes=0 die_rc=1
+say() { echo "$*"; }
+die() { echo "Stopped: $*" >&2; exit "$die_rc"; }
+usage() {
+  cat >&2 <<'EOF'
+Usage:
+  pyrovision-sidecar install <package .pkg.tar.zst> --sha256 HEX [--steam-container NAME]
+                     [--host-bin PATH [--screen WxH[@RATE]]] [--dry-run] [--yes]
+  pyrovision-sidecar pair <PIN> [--name NAME]
+  pyrovision-sidecar tv list | tv approve <code> | tv deny <code>
+  pyrovision-sidecar status | logs [--follow] | stop | start | remove [--purge]
+tv exits with the Host's answer (0 done, 1 refused or no Host running, 2 its usage), or 2 for
+this usage, or 3 when this script refused (not root, no Docker, no container, the container
+stopped, no Host mounted, a code that isn't 4 digits).
+EOF
+  exit 2
+}
+
+# Runs a changing command, or prints it with --dry-run
+x() {
+  if ((dry)); then
+    printf 'would run:'
+    printf ' %q' "$@"
+    printf '\n'
+    return 0
+  fi
+  "$@"
+}
+
+need_root() { [[ $(id -u) == 0 ]] || die "run this as root (sudo -i first)."; }
+
+need_docker() {
+  command -v docker >/dev/null || die "Docker is not installed."
+  docker info >/dev/null 2>&1 || die "Docker does not answer. Run: systemctl start docker"
+}
+
+exists() { docker inspect --type container "$name" >/dev/null 2>&1; }
+need_container() { exists || die "no $name container. Run install first."; }
+
+# ---------------------------------------------------------------------------------- install
+
+pkg='' sha='' sha_msg='' steam='' ss_out='' host_bin='' screen=''
+gpu=() steam_x='' puid=99 pgid=100 display=':55' sunshine_env='' gid='' port=''
+
+check_package() {
+  [[ -f $pkg && -r $pkg ]] || die "can't read the package $pkg. Check the path."
+  local base dir others
+  base=$(basename -- "$pkg")
+  [[ $base == pyrovision-*.pkg.tar.zst ]] || die "$base is not a pyrovision-*.pkg.tar.zst package."
+  dir=$(cd "$(dirname -- "$pkg")" && pwd)
+  # The build sends the whole folder to Docker and its cache: nothing else (like /root/.ssh) may
+  # go along
+  others=$(find "$dir" -mindepth 1 -maxdepth 1 ! -name "$base" | wc -l)
+  ((others == 0)) || die "$dir holds other files. Put the package in a folder of its own: mkdir -p /root/pyrovision-pkg && mv $pkg /root/pyrovision-pkg/"
+  pkg_dir=$dir
+  if [[ -z $sha ]]; then
+    sha_msg="Note: no --sha256 given, so the package is not checked."
+  else
+    [[ ${sha,,} =~ ^[0-9a-f]{64}$ ]] || die "--sha256 takes 64 hex characters."
+    local got
+    got=$(sha256sum -- "$pkg" | cut -d' ' -f1)
+    [[ $got == "${sha,,}" ]] || die "the package's sha256 is wrong. Download it again."
+    sha_msg=''
+  fi
+}
+
+# Runs before anything changes
+check_host_flags() {
+  if [[ -n $screen ]]; then
+    [[ -n $host_bin ]] || die "--screen is for the Pyrovision Host. Add --host-bin <path of pyrovision-headless>."
+    # The Host's limits (it refuses the whole value otherwise): sides 1 to 16384, rate 1 to 1000
+    local w h r
+    [[ $screen =~ ^([0-9]{1,5})[xX]([0-9]{1,5})(@([0-9]{1,4})(\.[0-9]{1,3})?)?$ ]] ||
+      die "--screen takes WIDTHxHEIGHT or WIDTHxHEIGHT@RATE, like 1920x1080@60."
+    w=$((10#${BASH_REMATCH[1]})) h=$((10#${BASH_REMATCH[2]})) r=${BASH_REMATCH[4]}
+    ((w >= 1 && w <= 16384 && h >= 1 && h <= 16384)) || die "--screen: each side is 1 to 16384."
+    if [[ -n $r ]]; then
+      r=$((10#$r))
+      ((r >= 1 && r <= 1000)) && { ((r < 1000)) || [[ ${BASH_REMATCH[5]} =~ ^\.?0*$ ]]; } ||
+        die "--screen: the rate is 1 to 1000."
+    fi
+  fi
+  [[ -z $host_bin ]] && return 0
+  # Any execute bit on a regular file (root's -x passes anything)
+  local mode
+  [[ -f $host_bin ]] && mode=$(stat -L -c %a -- "$host_bin" 2>/dev/null) && (((8#$mode & 8#111) != 0)) ||
+    die "--host-bin $host_bin is not an executable file. Give the path of pyrovision-headless."
+  host_bin=$(readlink -f -- "$host_bin")
+  [[ $host_bin != *[:,]* ]] || die "--host-bin: Docker can't mount a path with ':' or ','. Move the file."
+}
+
+# The container runs the Host as steam-headless's PUID/PGID. Owner and mode only hint whether
+# that user can run it (groups, ACLs, user namespaces and rootless Docker change the answer), so
+# a note, not a stop; install's final Host check tells.
+check_host_access() {
+  [[ -z $host_bin ]] && return 0
+  local uid gid mode m need=5
+  read -r uid gid mode < <(stat -L -c '%u %g %a' -- "$host_bin") || die "can't read the mode of $host_bin."
+  m=$((8#$mode))
+  if [[ $uid == "$puid" ]]; then
+    need=$((5 << 6))
+  elif [[ $gid == "$pgid" ]]; then
+    need=$((5 << 3))
+  fi
+  (((m & need) == need)) && return 0
+  say "Note: by its owner ($uid:$gid) and mode ($mode), $host_bin looks not runnable by the container's user ($puid:$pgid). Groups, ACLs or user namespaces may still allow it; the end of install shows whether the Host answers. If it doesn't: chmod 755 $host_bin, then run install again."
+}
+
+check_gpu() {
+  local runtimes cdi_dirs d
+  # shellcheck disable=SC2016  # a Go template, for docker
+  runtimes=$(docker info --format '{{range $k, $v := .Runtimes}}{{$k}} {{end}}' 2>/dev/null) || runtimes=''
+  if [[ " $runtimes " == *" nvidia "* ]]; then
+    gpu=(--runtime nvidia)
+    gpu_what="NVIDIA runtime"
+    return 0
+  fi
+  # Else the GPU by CDI, from specs in Docker's CDI folders
+  cdi_dirs=$(docker info --format '{{range .CDISpecDirs}}{{.}} {{end}}' 2>/dev/null) || cdi_dirs=''
+  for d in $cdi_dirs; do
+    if grep -qs 'nvidia.com/gpu' "$d"/*.yaml "$d"/*.json 2>/dev/null; then
+      gpu=(--device nvidia.com/gpu=all)
+      gpu_what="NVIDIA by CDI"
+      return 0
+    fi
+  done
+  die "Docker can't give the GPU. Install the NVIDIA Container Toolkit, then run: nvidia-ctk runtime configure --runtime=docker && systemctl restart docker"
+}
+
+# --steam-container, or the one container whose name, compose service or image says steam-headless
+find_steam() {
+  if [[ -z $steam ]]; then
+    local line n img svc key found=()
+    while IFS='|' read -r n img svc; do
+      [[ $n == pyrovision-* ]] && continue
+      for key in "$n" "$img" "$svc"; do
+        key=${key,,}
+        key=${key//[-_]/}
+        if [[ $key == *steamheadless* ]]; then
+          found+=("$n")
+          break
+        fi
+      done
+    done < <(docker ps -a --format '{{.Names}}|{{.Image}}|{{.Label "com.docker.compose.service"}}')
+    ((${#found[@]})) || die "no steam-headless container found. Run: docker ps -a  Then add: --steam-container <its name>"
+    ((${#found[@]} == 1)) || die "several steam-headless containers (${found[*]}). Add: --steam-container <name>"
+    steam=${found[0]}
+  fi
+  local running
+  running=$(docker inspect --type container --format '{{.State.Running}}' "$steam" 2>/dev/null) \
+    || die "no container named $steam. Run: docker ps -a"
+  [[ $running == true ]] || die "$steam is not running. Start it, then run install again."
+
+  # Its mounts and only the named environment settings (the rest can hold passwords)
+  local kind a b
+  while IFS='|' read -r kind a b; do
+    case $kind in
+      M)
+        a=${a%/}
+        [[ $a == /tmp/.X11-unix ]] && steam_x=${b%/}
+        ;;
+      E)
+        case $a in
+          PUID=*) puid=${a#PUID=} ;;
+          PGID=*) pgid=${a#PGID=} ;;
+          DISPLAY=*) display=${a#DISPLAY=} ;;
+          ENABLE_SUNSHINE=*) sunshine_env=${a#ENABLE_SUNSHINE=} ;;
+        esac
+        ;;
+    esac
+  done < <(docker inspect --type container \
+    --format '{{range .Mounts}}M|{{.Destination}}|{{.Source}}{{"\n"}}{{end}}{{range .Config.Env}}E|{{.}}{{"\n"}}{{end}}' \
+    "$steam")
+  [[ -n $steam_x ]] || die "$steam shares no X socket folder. Add this volume to it: \${SHARED_SOCKETS_DIR}/.X11-unix:/tmp/.X11-unix"
+  [[ -d $steam_x ]] || die "the X socket folder $steam_x is not on this PC."
+  [[ $puid =~ ^[0-9]+$ && $pgid =~ ^[0-9]+$ ]] || die "$steam has PUID '$puid', PGID '$pgid': not numbers."
+  [[ $display =~ ^:([0-9]+)(\.[0-9]+)?$ ]] || die "$steam has DISPLAY '$display', not a local display like :55."
+  x_socket="$steam_x/X${BASH_REMATCH[1]}"
+  # The config volume keeps its first install's owner; a new PUID could not write it
+  local mp owner
+  if mp=$(docker volume inspect --format '{{.Mountpoint}}' "$volume" 2>/dev/null) && [[ -n $mp ]]; then
+    owner=$(stat -c %u "$mp" 2>/dev/null) || owner=''
+    [[ -z $owner || $owner == "$puid" ]] ||
+      die "$steam now has PUID $puid, but the volume $volume belongs to uid $owner. Run: $me remove --purge  (pairings are lost), then install again."
+  fi
+}
+
+setup_input() {
+  local want have='' changed=0
+  boot_msg="Boot file: already in place."
+  [[ -f $modules ]] && have=$(<"$modules")
+  if [[ $have != $'uinput\nuhid' ]]; then
+    if ((dry)); then
+      printf 'would run: printf %q > %q\n' 'uinput\nuhid\n' "$modules"
+      boot_msg="Boot file: would be written."
+    else
+      printf 'uinput\nuhid\n' >"$modules"
+      boot_msg="Boot file written: $modules (loads uinput and uhid at each boot)."
+    fi
+  fi
+  have=''
+  want=$(printf '%s\n' "$rule1" "$rule2")
+  [[ -f $rules ]] && have=$(<"$rules")
+  if [[ $have != "$want" ]]; then
+    if ((dry)); then
+      printf 'would run: printf %q %q %q > %q\n' '%s\n' "$rule1" "$rule2" "$rules"
+    else
+      printf '%s\n' "$rule1" "$rule2" >"$rules"
+    fi
+    changed=1
+  fi
+  load_input "$changed" || changed=1
+  if ((dry)); then
+    input_msg="Input rule: would be written and applied."
+    ((changed)) || input_msg="Input rule: already in place."
+    gid=$(stat -c %g /dev/uinput 2>/dev/null) || gid='<gid of /dev/uinput>'
+    return 0
+  fi
+  gid=$(stat -c %g /dev/uinput)
+  if ((changed)); then input_msg="Input rule written and applied: $rules"
+  else input_msg="Input rule: already in place."; fi
+}
+
+# Loads uinput and uhid every time: /dev/uhid exists from boot as a root-only static node, and
+# only the module's add event applies the rule. Returns 1 when it had to reload udev.
+load_input() {
+  local reload=$1 dev
+  for dev in uinput uhid; do
+    x modprobe "$dev" || die "modprobe $dev failed. Reboot the PC, then try again."
+  done
+  if ((reload)) || ! input_ok; then
+    x udevadm control --reload
+    x udevadm trigger --sysname-match=uinput --sysname-match=uhid
+    x udevadm settle --timeout=10 || true
+    reload=1
+  fi
+  ((dry)) || input_ok || die "/dev/uinput or /dev/uhid is not crw-rw---- group input. Reboot the PC, then try again."
+  ((reload == 0))
+}
+
+input_ok() {
+  local dev got
+  for dev in uinput uhid; do
+    got=$(stat -c '%A %G' "/dev/$dev" 2>/dev/null) || return 1
+    [[ $got == 'crw-rw---- input' ]] || return 1
+  done
+}
+
+# The engine's ports from base B (Containerfile's EXPOSE, base 47989; the API B+1 on loopback):
+# TCP B-5, B, B+1, B+21 and UDP B+9 to B+21
+ports_of() {
+  local b=$1 p
+  echo "tcp $((b - 5))"; echo "tcp $b"; echo "tcp $((b + 1))"; echo "tcp $((b + 21))"
+  for ((p = b + 9; p <= b + 21; p++)); do echo "udp $p"; done
+}
+
+# Ports of base $1 held by a program other than our engine (per ss -p)
+busy_ports() {
+  local want proto lport users out=''
+  want=$(ports_of "$1")
+  while read -r proto lport users; do
+    lport=${lport##*:}
+    grep -qx "$proto $lport" <<<"$want" || continue
+    [[ $users == *'"pyrovision-eng'* ]] && continue
+    out+=" $proto/$lport"
+  done < <(awk '{print $1, $5, $7}' <<<"$ss_out")
+  echo "${out# }"
+}
+
+choose_port() {
+  local busy
+  ss_out=$(ss -Hlntup) || die "ss can't list the ports in use. Run: ss -Hlntup"
+  busy=$(busy_ports 47989)
+  clash=''
+  if [[ -n $busy ]]; then
+    clash="$busy in use"
+  elif [[ ${sunshine_env,,} == true ]]; then
+    clash="ENABLE_SUNSHINE=true in $steam"
+  fi
+  if [[ -z $clash ]]; then
+    port=''
+    return 0
+  fi
+  busy=$(busy_ports "$alt_port")
+  [[ -z $busy ]] || die "the engine's ports are taken at 47989 and $alt_port ($busy). Set ENABLE_SUNSHINE=false in $steam, restart it, then run install again."
+  port=$alt_port
+}
+
+# Host-side pids of our container (docker top) while it runs; else nothing
+own_pids() {
+  local running
+  running=$(docker inspect --type container --format '{{.State.Running}}' "$name" 2>/dev/null) || return 0
+  [[ $running == true ]] || return 0
+  docker top "$name" -eo pid 2>/dev/null | awk 'NR > 1 && $1 ~ /^[0-9]+$/ {print $1}' || true
+}
+
+# With a Host: is its link port held by anything but our running container (a re-install
+# replaces it only later)? Judged by the listener's pid (ss -p), never its name: a
+# pyrovision-headless elsewhere is a clash, and so is no pid or no container.
+check_link_port() {
+  [[ -z $host_bin ]] && return 0
+  local proto lport users who='' pids p ours='' foreign
+  while read -r proto lport users; do
+    [[ $proto == tcp && ${lport##*:} == "$link_port" ]] || continue
+    [[ -n $ours ]] || ours=" $(own_pids | tr '\n' ' ') "
+    pids=$(grep -o 'pid=[0-9]*' <<<"$users" | cut -d= -f2) || pids=''
+    foreign=0
+    [[ -n $pids ]] || foreign=1
+    for p in $pids; do
+      [[ $ours == *" $p "* ]] || foreign=1
+    done
+    ((foreign)) || continue
+    who=$(sed -n 's/.*(("\([^"]*\)".*/\1/p' <<<"$users")
+    die "TCP $link_port, the Pyrovision Host's link, is in use${who:+ by $who}. Stop that program (a Pyrovision Host on the desktop, or in another container?), then run install again. If it is this engine's own Host, run: $me stop, then install again."
+  done < <(awk '{print $1, $5, $7}' <<<"$ss_out")
+  return 0
+}
+
+build_image() {
+  local args=(docker buildx build --load -f "$here/Containerfile"
+    --build-context "package=$pkg_dir"
+    --build-arg "PUID=$puid" --build-arg "PGID=$pgid"
+    --progress plain -t "$image" "$here")
+  if ((dry)); then
+    x "${args[@]}"
+    return 0
+  fi
+  # A dot a minute; the last lines only on failure
+  printf 'Building the image (up to 15 minutes), a dot a minute: '
+  local line last=() t0=$SECONDS dots=0 rc=1
+  while IFS= read -r line; do
+    if [[ $line == __pv_build_rc=* ]]; then rc=${line#__pv_build_rc=}; continue; fi
+    last+=("$line")
+    ((${#last[@]} > 12)) && last=("${last[@]:1}")
+    while (((SECONDS - t0) / 60 > dots)); do printf '.'; dots=$((dots + 1)); done
+  done < <("${args[@]}" 2>&1; echo "__pv_build_rc=$?")
+  printf '\n'
+  if [[ $rc != 0 ]]; then
+    printf '%s\n' "${last[@]}" >&2
+    die "the image did not build (the last lines are above). Run install again; if it fails again, send these lines."
+  fi
+}
+
+start_container() {
+  local replaced=0
+  if exists; then
+    if ((dry)); then x docker rm -f "$name"; else docker rm -f "$name" >/dev/null; fi
+    replaced=1
+  fi
+  local args=(docker run -d --name "$name" "${gpu[@]}" --network host --ipc host
+    -v "$steam_x:/tmp/.X11-unix"
+    -v "$volume:/config"
+    --device /dev/uinput --device /dev/uhid --group-add "$gid"
+    --restart unless-stopped)
+  [[ -n $port ]] && args+=(-e "PYROVISION_ENGINE_PORT=$port")
+  [[ $display != ':55' ]] && args+=(-e "DISPLAY=$display")
+  [[ -n $host_bin ]] && args+=(-v "$host_bin:$host_path:ro")
+  [[ -n $screen ]] && args+=(-e "PYROVISION_SCREEN=$screen")
+  args+=("$image")
+  if ((dry)); then
+    x "${args[@]}"
+  else
+    "${args[@]}" >/dev/null || die "docker run failed. Run: $me logs"
+  fi
+  ((replaced)) && container_msg="Container replaced: $name" || container_msg="Container started: $name"
+}
+
+wait_engine() {
+  local n running
+  for ((n = 0; n < wait_s; n += 2)); do
+    # The engine answering is enough: a Host not answering yet restarts on its own (status
+    # then exits 1, after its engine line)
+    local out
+    if out=$(docker exec "$name" pyrovision-container status 2>&1) || [[ $out == *"engine: answers on"* ]]; then
+      return 0
+    fi
+    running=$(docker inspect --type container --format '{{.State.Running}}' "$name" 2>/dev/null) || running=false
+    [[ $running == true ]] || die "the engine stopped. Run: $me logs"
+    sleep 2
+  done
+  die "the engine did not answer in $wait_s s. Run: $me logs"
+}
+
+# Does the mounted Host answer? Only then does the container's status print "Host:" (its exit
+# code is 0 even for a Host it can't run). The Host starts after the engine, so a few looks 2 s
+# apart. host_line keeps the container's last fixed line on the Host.
+host_line=''
+host_answers() {
+  local n out
+  for ((n = 0; n < host_looks; n++)); do
+    ((n == 0)) || sleep 2
+    out=$(docker exec "$name" pyrovision-container status 2>&1) || true
+    grep -qx 'pyrovision-container: Host:' <<<"$out" && return 0
+    host_line=$(sed -n '/^pyrovision-container: Host: /{s/^pyrovision-container: //p;q;}' <<<"$out")
+  done
+  return 1
+}
+
+lan_address() {
+  local a
+  a=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}') || a=''
+  echo "${a:-<this PC address>}"
+}
+
+notice() {
+  cat <<EOF
+Pyrovision sidecar setup, as root: adds the udev rule $rules (game pads to group input)
+and $modules (uinput and uhid at boot), builds $image, starts $name${host_bin:+ with the Pyrovision Host $host_bin} (also after each reboot).
+steam-headless is not changed. Undo: $me remove --purge
+EOF
+  ((dry || yes)) && return 0
+  [[ -t 0 ]] || die "nothing typed. Run it in a terminal, or add --yes."
+  local answer=''
+  read -r -p 'Type yes to go on: ' answer || true
+  [[ $answer == yes ]] || die "not confirmed. Nothing was changed."
+}
+
+install() {
+  while (($#)); do
+    case $1 in
+      --sha256) (($# >= 2)) || usage; sha=$2; shift 2 ;;
+      --steam-container) (($# >= 2)) || usage; steam=$2; shift 2 ;;
+      --host-bin) (($# >= 2)) || usage; host_bin=$2; shift 2 ;;
+      --screen) (($# >= 2)) || usage; screen=$2; shift 2 ;;
+      --dry-run) dry=1; shift ;;
+      --yes) yes=1; shift ;;
+      -*) usage ;;
+      *) [[ -z $pkg ]] || usage; pkg=$1; shift ;;
+    esac
+  done
+  [[ -n $pkg ]] || usage
+  ((dry)) || [[ -n $sha ]] ||
+    die "add --sha256 <the package's hash>. Your install line on the Pyrovision page has it."
+  check_host_flags
+  notice
+  need_root
+  need_docker
+  docker buildx version >/dev/null 2>&1 || die "Docker has no buildx. Install the docker-buildx-plugin package."
+  [[ -f $here/Containerfile ]] || die "no Containerfile next to this script. Run it from the release's folder."
+  check_package
+  check_gpu
+  find_steam
+  check_host_access
+  ((dry)) && say "Dry run: nothing is changed."
+  say "Checks passed: Docker, GPU ($gpu_what), steam-headless ($steam)."
+  [[ -n $sha_msg ]] && say "$sha_msg"
+  setup_input
+  say "$boot_msg"
+  say "$input_msg"
+  ((dry)) || say "Input devices ready: group input (gid $gid)."
+  choose_port
+  check_link_port
+  [[ -n $port ]] && say "Sunshine uses the usual ports ($clash). Pyrovision uses port $port."
+  [[ -S $x_socket ]] || say "Note: no X socket $x_socket yet. The engine waits for it."
+  build_image
+  ((dry)) || say "Image built: $image"
+  start_container
+  if ((dry)); then
+    say "would wait up to $wait_s s for: docker exec $name pyrovision-container status"
+    return 0
+  fi
+  say "$container_msg"
+  say "Waiting for the engine (up to $(((wait_s + 59) / 60)) minutes)."
+  wait_engine
+  say "The engine is up."
+  local addr
+  addr=$(lan_address)
+  if [[ -n $port ]]; then
+    say "Next: in Moonlight on the Shield, add the PC by hand: $addr:$port"
+    say "To use the usual port: set ENABLE_SUNSHINE=false in $steam, restart it, run install again."
+  else
+    say "Next: in Moonlight on the Shield, add the PC by hand: $addr"
+  fi
+  say "Select the PC. Moonlight shows 4 digits. Within a minute, run: $me pair <PIN>"
+  [[ -n $host_bin ]] || return 0
+  if host_answers; then
+    say "Pyrovision TV app: pick this PC, or enter its address: $addr"
+    say "The app shows 4 digits. Run: $me tv approve <code>  (requests: $me tv list)"
+  else
+    say "The Pyrovision Host is not answering yet, so the Pyrovision TV app can't pair now. The container says: ${host_line:-no Host line}"
+    if [[ $host_line == *'no answer'* ]]; then
+      say "It starts the Host again on its own. Look with: $me status  and  $me logs"
+    else
+      say "Look with: $me status  and  $me logs  Once the file is fixed, run install again."
+    fi
+    say "Once status shows the Host's answer: pick this PC in the Pyrovision TV app ($addr), then run: $me tv approve <code>"
+  fi
+}
+
+# ---------------------------------------------------------------------------------- the rest
+
+pair() {
+  local pin='' client=Shield
+  while (($#)); do
+    case $1 in
+      --name) (($# >= 2)) || usage; client=$2; shift 2 ;;
+      -*) usage ;;
+      *) [[ -z $pin ]] || usage; pin=$1; shift ;;
+    esac
+  done
+  [[ $pin =~ ^[0-9]{4}$ ]] || die "the PIN is the 4 digits Moonlight shows, like: $me pair 1234"
+  [[ $client =~ ^[A-Za-z0-9\ ._-]{1,64}$ ]] || die "--name takes letters, digits, spaces, '.', '_' and '-'."
+  need_root
+  need_docker
+  need_container
+  local answer
+  answer=$(docker exec "$name" pyrovision-container pin "$pin" "$client" 2>&1) ||
+    die "the engine did not take the PIN. Run: $me status"
+  # The engine answers {"status":false} when no pairing request waits (patch 0006, savePin)
+  [[ $answer =~ \"status\"[[:space:]]*:[[:space:]]*true ]] ||
+    die "no pairing request is waiting. In Moonlight, select the PC again, then run pair with the new PIN within a minute."
+  say "PIN sent. Moonlight should now show the PC as paired. Start Desktop or a game."
+}
+
+# The host file mounted as the container's Host, or nothing
+host_source() {
+  local mounts line
+  mounts=$(docker inspect --type container --format '{{range .Mounts}}{{.Destination}}|{{.Source}}{{"\n"}}{{end}}' "$name") ||
+    return 1
+  while IFS= read -r line; do
+    [[ ${line%%|*} == "$host_path" ]] && { echo "${line#*|}"; return 0; }
+  done <<<"$mounts"
+  return 0
+}
+
+# The TV app's pairing requests via the container's Host (pyrovision-headless pair). Moonlight
+# uses `pair <PIN>`.
+tv() {
+  # Own refusals exit 3: 0, 1 and 2 are the Host's answers
+  die_rc=3
+  case ${1:-} in
+    list) (($# == 1)) || usage ;;
+    approve | deny)
+      (($# == 2)) || usage
+      [[ $2 =~ ^[0-9]{4}$ ]] || die "the code is the 4 digits the Pyrovision TV app shows, like: $me tv $1 1234"
+      ;;
+    *) usage ;;
+  esac
+  need_root
+  need_docker
+  need_container
+  local src
+  src=$(host_source) || src=''
+  [[ -n $src ]] || die "no Pyrovision Host in $name. Run install again with --host-bin <path of pyrovision-headless>."
+  local running rc=0
+  running=$(docker inspect --type container --format '{{.State.Running}}' "$name" 2>/dev/null) || running=false
+  [[ $running == true ]] || die "$name is stopped, so its Host can't answer. Run: $me start"
+  docker exec "$name" pyrovision-container pair "$@" || rc=$?
+  ((rc == 0)) && return 0
+  echo "The Pyrovision Host did not do it (exit $rc, its answer is above). Check with: $me status" >&2
+  exit "$rc"
+}
+
+status() {
+  need_root
+  need_docker
+  if [[ -f $rules ]]; then say "Input rule: $rules"; else say "Input rule: missing (run install)."; fi
+  if [[ -f $modules ]]; then say "Boot file: $modules"; else say "Boot file: missing (run install)."; fi
+  if ! exists; then
+    say "Container: none (run install)."
+    return 1
+  fi
+  local state p
+  state=$(docker inspect --type container --format '{{.State.Status}}' "$name")
+  p=$(docker inspect --type container --format '{{range .Config.Env}}{{println .}}{{end}}' "$name" |
+    sed -n 's/^PYROVISION_ENGINE_PORT=//p')
+  say "Container: $name, $state. Port: ${p:-47989}."
+  local src
+  if src=$(host_source) && [[ -n $src ]]; then
+    say "Pyrovision Host: mounted from $src"
+  else
+    say "Pyrovision Host: not mounted (install --host-bin adds it, for the Pyrovision TV app)"
+  fi
+  [[ $state == running ]] || return 1
+  docker exec "$name" pyrovision-container status
+}
+
+logs() {
+  need_root
+  need_docker
+  need_container
+  case ${1:-} in
+    '') docker logs --tail 100 "$name" ;;
+    --follow) docker logs --tail 100 --follow "$name" ;;
+    *) usage ;;
+  esac
+}
+
+# Loads and checks uinput and uhid again (the boot file loads them too), then starts the
+# container and waits for the engine
+start() {
+  need_root
+  need_docker
+  need_container
+  [[ -f $rules ]] || die "the input rule $rules is missing. Run install again."
+  load_input 0 || true
+  # An older install's container has no restart policy
+  docker update --restart unless-stopped "$name" >/dev/null || die "docker update failed. Run install again."
+  docker start "$name" >/dev/null || die "docker start failed. Run: $me logs"
+  say "Waiting for the engine (up to $(((wait_s + 59) / 60)) minutes)."
+  wait_engine
+  say "The engine is up. Check with: $me status"
+}
+
+remove() {
+  local purge=0
+  case ${1:-} in
+    '') ;;
+    --purge) purge=1 ;;
+    *) usage ;;
+  esac
+  need_root
+  need_docker
+  exists && docker rm -f "$name" >/dev/null
+  docker image inspect "$image" >/dev/null 2>&1 && docker image rm "$image" >/dev/null
+  say "Removed the container $name and the image $image."
+  if ((purge)); then
+    docker volume inspect "$volume" >/dev/null 2>&1 && docker volume rm "$volume" >/dev/null
+    if [[ -f $rules ]]; then
+      rm -f -- "$rules"
+      udevadm control --reload || true
+    fi
+    rm -f -- "$modules"
+    say "Removed the volume $volume (pairings), the input rule and the boot file."
+    say "/dev/uinput and /dev/uhid keep group input until the next reboot."
+  else
+    local kept="the volume $volume (pairings)"
+    [[ -f $rules ]] && kept+=", the input rule $rules"
+    [[ -f $modules ]] && kept+=", the boot file $modules"
+    say "Kept $kept."
+    say "To remove them too: $me remove --purge"
+  fi
+}
+
+case ${1:-} in
+  install) shift; install "$@" ;;
+  pair) shift; pair "$@" ;;
+  tv) shift; tv "$@" ;;
+  status) shift; (($# == 0)) || usage; status ;;
+  logs) shift; logs "$@" ;;
+  stop) shift; (($# == 0)) || usage; need_root; need_docker; need_container
+    docker stop "$name" >/dev/null; say "The engine is stopped." ;;
+  start) shift; (($# == 0)) || usage; start ;;
+  remove) shift; (($# <= 1)) || usage; remove "$@" ;;
+  *) usage ;;
+esac

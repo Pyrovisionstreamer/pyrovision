@@ -1,0 +1,131 @@
+From 361d244653e0225b63439c6c259a8fe49fb9e35e Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 23:42:58 +0000
+Subject: [PATCH] tests: session controller success deadlines no longer race a
+ loaded runner
+
+test_session_controller.sh gave calls that must succeed wall-clock deadlines of
+SECONDS + 1, 2, 4 and 5. Bash's SECONDS counts whole wall-clock seconds, so
+SECONDS + 4 leaves between 3 and 4 seconds, and the delayed-registration
+cleanup case needs 13 enumerations with 0.1 s sleeps and several forks each.
+On a loaded CI runner (ctest -j on a shared machine) that outlasted the budget
+and the test failed with "generation-scoped delayed-registration cleanup
+failed" after about 3.4 s (Pyrovision CI, 2026-11-11 and 2026-11-16); under a
+6 % CPU quota it fails 22 runs in 24. The late-broker case (stop_broker_instances,
+the same ten-clean-pass shape with SECONDS + 5) races the same way.
+
+Those calls (stop_host, both stop_session_generation_apps successes, the
+process-free failed unit, stop_broker_instances and the batched
+collect_stopped_broker_instances calls that must succeed) now get
+SECONDS + 60: they return as soon as they succeed, so the budget costs nothing
+on a pass. The negative cases keep their short deadlines; the deadline itself
+stays covered by the virtual-clock wedged-cleanup case and
+test_session_command_timeout.sh.
+
+The batched-broker and late-broker subshells ended in a bare ")", and the
+script runs without -e, so a fail_test inside them only left the subshell and
+the test still passed. They now end in ") || fail_test ..." like the other
+subshell cases. The controller is unchanged.
+---
+ .../platform/linux/test_session_controller.sh | 27 +++++++++++--------
+ 1 file changed, 16 insertions(+), 11 deletions(-)
+
+diff --git a/tests/unit/platform/linux/test_session_controller.sh b/tests/unit/platform/linux/test_session_controller.sh
+index ee65e3e..e5db819 100644
+--- a/tests/unit/platform/linux/test_session_controller.sh
++++ b/tests/unit/platform/linux/test_session_controller.sh
+@@ -526,7 +526,12 @@ bounded_system_systemctl() {
+     *) return 1 ;;
+   esac
+ }
+-stop_host "$((SECONDS + 2))" || fail_test 'bounded host stop did not reach cgroup-empty state'
++# Deadlines of calls that must succeed are generous: Bash's SECONDS counts whole
++# wall-clock seconds, so SECONDS + N leaves between N - 1 and N seconds, and on a
++# loaded CI runner the polling loops (0.1 s sleeps plus several forks a pass) can
++# outlast a few seconds. The calls return as soon as they succeed, so a long
++# budget costs nothing; deadline handling is tested with a virtual clock below.
++stop_host "$((SECONDS + 60))" || fail_test 'bounded host stop did not reach cgroup-empty state'
+ mapfile -t mock_system_systemctl_calls <"$mock_system_systemctl_calls_file"
+ [[ "${mock_system_systemctl_calls[*]}" == \
+    "show $host_service --property=LoadState --property=ActiveState --property=SubState --property=MainPID --property=ControlGroup --no-block stop $host_service show $host_service --property=LoadState --property=ActiveState --property=SubState --property=MainPID --property=ControlGroup" ]] ||
+@@ -596,7 +601,7 @@ mock_app_list_outputs=(
+   $'vibepollo-app-42-202.service loaded activating start second\n'
+   '' '' '' '' '' '' '' '' '' '' '' ''
+ )
+-stop_session_generation_apps desktop 1000 1000 /run/user/1000 42 "$((SECONDS + 4))" ||
++stop_session_generation_apps desktop 1000 1000 /run/user/1000 42 "$((SECONDS + 60))" ||
+   fail_test 'generation-scoped delayed-registration cleanup failed'
+ [[ "${mock_stopped_units[*]}" == 'vibepollo-app-42-101.service vibepollo-app-42-202.service' ]] ||
+   fail_test "unexpected application units stopped: ${mock_stopped_units[*]}"
+@@ -613,7 +618,7 @@ mock_app_list_outputs=(
+   $'vibepollo-app-42-707-2.service loaded activating start retry-two\n'
+   '' '' '' '' '' '' '' '' '' '' '' ''
+ )
+-stop_session_generation_apps desktop 1000 1000 /run/user/1000 42 "$((SECONDS + 4))" ||
++stop_session_generation_apps desktop 1000 1000 /run/user/1000 42 "$((SECONDS + 60))" ||
+   fail_test 'generation-scoped Steam retry cleanup failed'
+ [[ "${mock_stopped_units[*]}" == 'vibepollo-app-42-707-1.service vibepollo-app-42-707-2.service' ]] ||
+   fail_test "unexpected Steam retry units stopped: ${mock_stopped_units[*]}"
+@@ -621,7 +626,7 @@ stop_session_generation_apps desktop 1000 1000 /run/user/1000 42 "$((SECONDS + 4
+ # A failed unit counts as stopped only with MainPID zero and an empty/absent
+ # cgroup; a contradictory failed state remains unsafe.
+ mock_set_app_state vibepollo-app-42-303.service failed
+-session_app_unit_is_stopped "$((SECONDS + 1))" desktop 1000 1000 /run/user/1000 \
++session_app_unit_is_stopped "$((SECONDS + 60))" desktop 1000 1000 /run/user/1000 \
+   vibepollo-app-42-303.service || fail_test 'process-free failed unit was rejected'
+ mock_set_app_state vibepollo-app-42-303.service failed-running
+ if session_app_unit_is_stopped "$((SECONDS + 1))" desktop 1000 1000 /run/user/1000 \
+@@ -704,7 +709,7 @@ done
+     batch_units+=("$unit")
+     batch_output+="Id=$unit"$'\nLoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\nControlGroup=\n\n'
+   done
+-  collect_stopped_broker_instances stopped "$((SECONDS + 5))" "${batch_units[@]}" ||
++  collect_stopped_broker_instances stopped "$((SECONDS + 60))" "${batch_units[@]}" ||
+     fail_test 'batched stopped brokers were rejected'
+   ((${#stopped[@]} == 47)) || fail_test 'batch omitted stopped brokers'
+   [[ $(/usr/bin/wc -l <"$batch_calls") == 1 ]] || fail_test 'broker batch made more than one query'
+@@ -716,7 +721,7 @@ done
+     $'LoadState=loaded\nActiveState=inactive\nSubState=dead\nControlGroup=' \
+     $'LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\nMainPID=1234\nControlGroup='; do
+     batch_output="Id=$unit"$'\n'"$unsafe_properties"
+-    collect_stopped_broker_instances stopped "$((SECONDS + 5))" "$unit" ||
++    collect_stopped_broker_instances stopped "$((SECONDS + 60))" "$unit" ||
+       fail_test 'valid batch identity was not parsed'
+     ((${#stopped[@]} == 0)) || fail_test 'unsafe broker state counted as stopped'
+   done
+@@ -734,7 +739,7 @@ done
+   # An empty list needs no query and must clear results from a previous pass.
+   : >"$batch_calls"
+   stopped[$unit]=1
+-  collect_stopped_broker_instances stopped "$((SECONDS + 5))" || fail_test 'empty batch failed'
++  collect_stopped_broker_instances stopped "$((SECONDS + 60))" || fail_test 'empty batch failed'
+   [[ ! -s "$batch_calls" && ${#stopped[@]} == 0 ]] || fail_test 'empty batch retained stale results'
+ 
+   # A failed bulk query must use the existing per-unit absence proof.
+@@ -742,9 +747,9 @@ done
+     shift
+     case "$1" in show) return 1 ;; is-active) return 4 ;; *) return 1 ;; esac
+   }
+-  collect_stopped_broker_instances stopped "$((SECONDS + 5))" "$unit" || fail_test 'vanished broker fallback failed'
++  collect_stopped_broker_instances stopped "$((SECONDS + 60))" "$unit" || fail_test 'vanished broker fallback failed'
+   [[ ${stopped[$unit]:-} == 1 ]] || fail_test 'proven absent broker was not collected'
+-)
++) || fail_test 'batched broker collection regression'
+ 
+ # A late broker still resets the ten-pass clean window, and each pass queries
+ # all observed units again instead of trusting an earlier stopped snapshot.
+@@ -778,9 +783,9 @@ done
+       fi
+     done
+   }
+-  stop_broker_instances "$((SECONDS + 5))" || fail_test 'late broker cleanup failed'
++  stop_broker_instances "$((SECONDS + 60))" || fail_test 'late broker cleanup failed'
+   ((broker_pass == 13 && broker_stops == 1)) || fail_test 'late broker did not reset the clean window'
+-)
++) || fail_test 'late broker regression'
+ 
+ /usr/bin/bash "$(/usr/bin/dirname "${BASH_SOURCE[0]}")/test_session_command_timeout.sh" \
+   "$controller_source" || fail_test 'session command timeout regression'
+-- 
+2.56.0
+

@@ -1,0 +1,976 @@
+From 85b2ac606f92e53bf348ce9daaa54a8633dfb839 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:31:44 +0000
+Subject: [PATCH 200/203] linux: the render device follows the streamed output,
+ chosen once per capture
+
+With two GPUs (a desktop CPU's iGPU left on beside the card, both amdgpu) the
+engine took adapter_name verbatim, else the lowest card with any connected
+connector, else the literal /dev/dri/renderD128, and chose again at every
+lookup, so the wlr buffer ring and the encoder could land on two GPUs.
+
+The choice now (render_device.h choose_render_device, sysfs metadata only):
+adapter_name if set (a by-path link is followed; a bare renderD/cardN on a PC
+with more than one GPU logs how to pin by-path); else the render node of the
+compositor's linux-dmabuf main device (wlr and portal: the compositor copies
+or hands over frames from the GPU it renders with); else the card with the
+streamed output's connector, the boot display (boot_vga) with a connected
+output, the first card with one, the boot display's node, the first GPU's
+node. Never a made-up node: empty when the PC has none (PyroWave then refuses
+a DMA-BUF capture instead of taking any GPU). Cards sort by number.
+
+The choice is kept: a wlr capture chooses at init with the main device of its
+own feedback (after the second roundtrip, one more if the feedback hasn't
+come), before its encoder opens the device and before the first frame makes
+the ring, and hands that node to GBM, VA-API and PyroWave; the portal chooses
+at init and opens it for VA-API; the encoder probe chooses again first (with
+a bounded Wayland query for the main device). One line when it changes:
+"render device: /dev/dri/renderD129 (0000:03:00.0, 1002:7550; reason:
+compositor main device)" (PCI ids, not a marketing name).
+
+Tests: test_render_device two-GPU cases (boot_vga, the output's card, nothing
+connected, the main device through /sys/dev/char, adapter_name by-path and
+bare, card number order, the log line).
+
+---
+ src/platform/common.h                         |  20 ++
+ src/platform/linux/misc.cpp                   |  68 +++-
+ src/platform/linux/pipewire.cpp               |  19 +-
+ src/platform/linux/pyrowave_encode.cpp        |  11 +
+ src/platform/linux/render_device.h            | 299 ++++++++++++++++++
+ src/platform/linux/wayland.cpp                |   7 +-
+ src/platform/linux/wayland.h                  |   5 +-
+ src/platform/linux/wayland_observation.h      |   5 +-
+ src/platform/linux/wlgrab.cpp                 |  49 ++-
+ src/video.cpp                                 |   5 +
+ .../platform/linux/test_render_device.cpp     | 180 ++++++++++-
+ .../linux/test_wayland_observation.cpp        |  10 +
+ 12 files changed, 663 insertions(+), 15 deletions(-)
+
+diff --git a/src/platform/common.h b/src/platform/common.h
+index 6d04abf..447db81 100644
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -1124,6 +1124,26 @@ namespace platf {
+ 
+   /** Resolve the render device path used for hardware encoding. */
+   std::string resolve_render_device();
++#ifdef __linux__
++  /**
++   * Pyrovision 0200: choose the render device again (adapter_name, else the compositor's main
++   * device, asked of the Wayland compositor with a bounded wait, else the streamed output's GPU)
++   * and keep it as the one resolve_render_device() returns. For the encoder probe and a capture
++   * that starts; never per frame or per lookup. @p wayland_display: the compositor a capture
++   * connects to when it isn't $WAYLAND_DISPLAY's (gamescope's nested display); nullptr: that one.
++   */
++  std::string refresh_render_device(const char *wayland_display = nullptr);
++  /**
++   * Pyrovision 0200: the same with the main device a wlr capture already read from its own
++   * linux-dmabuf feedback (major:minor as a dev_t; empty when the compositor sent none).
++   */
++  std::string render_device_for_compositor(std::optional<std::uint64_t> main_device);
++  /**
++   * Pyrovision 0200: the Wayland compositor's linux-dmabuf main device (bounded, one connection);
++   * @p display_name as wl_display_connect takes it, nullptr: $WAYLAND_DISPLAY.
++   */
++  std::optional<std::uint64_t> wayland_compositor_main_device(const char *display_name = nullptr);
++#endif
+   bool has_elevated_privileges(bool all_caps = true);
+   [[nodiscard]] bool drop_elevated_privileges(bool all_caps = true);
+   [[nodiscard]] bool drop_effective_elevated_privileges(bool all_caps = true);
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+index a79a75e..209751d 100644
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -26,6 +26,7 @@
+ #include <pwd.h>
+ #include <sys/resource.h>  // For setpriority
+ #include <sys/socket.h>
++#include <sys/sysmacros.h>  // major, minor (Pyrovision 0200)
+ 
+ #if !defined(__FreeBSD__)
+   #include <sys/capability.h>
+@@ -1803,12 +1804,69 @@ namespace platf {
+ #endif
+   }
+ 
+-  std::string resolve_render_device() {
+-    if (!config::video.adapter_name.empty()) {
+-      return config::video.adapter_name;
++  namespace {
++    // Pyrovision 0200: the render device is chosen once and kept (a capture that starts or the
++    // encoder probe chooses again), so its buffers and the encoder can't land on two GPUs when a
++    // monitor comes or goes between two lookups (drm_topology::kept_choice_t)
++    struct render_device_state_t {
++      std::mutex mutex;
++      drm_topology::kept_choice_t kept;
++    };
++
++    render_device_state_t &render_device_state() {
++      static render_device_state_t state;
++      return state;
+     }
+-    auto detected = find_render_node_with_display();
+-    return detected.empty() ? "/dev/dri/renderD128" : detected;
++
++    std::string keep_render_device(std::optional<std::uint64_t> main_device) {
++      drm_topology::request_t request;
++      request.adapter_name = config::video.adapter_name;
++      if (main_device) {
++        request.compositor_device = std::pair {std::uint32_t(major(dev_t(*main_device))), std::uint32_t(minor(dev_t(*main_device)))};
++      }
++      request.output_name = config::get_active_output_name();
++      auto choice = drm_topology::choose_render_device(request);
++      auto path = choice.path;
++
++      auto &state = render_device_state();
++      std::lock_guard lock(state.mutex);
++      // One line when the choice changes (a capture that reinitializes chooses again)
++      if (state.kept.keep(std::move(choice), std::move(request.adapter_name))) {
++        BOOST_LOG(info) << state.kept.logged;
++        if (!state.kept.current->warning.empty()) {
++          BOOST_LOG(warning) << state.kept.current->warning;
++        }
++      }
++      return path;
++    }
++  }  // namespace
++
++  std::string refresh_render_device(const char *wayland_display) {
++    std::optional<std::uint64_t> main_device;
++#ifdef SUNSHINE_BUILD_WAYLAND
++    // adapter_name wins anyway: no Wayland connection for it. A capture that names its own
++    // compositor (gamescope's nested display) asks that one, Wayland session or not.
++    if (config::video.adapter_name.empty() && (wayland_display || window_system == window_system_e::WAYLAND)) {
++      main_device = wayland_compositor_main_device(wayland_display);
++    }
++#endif
++    return keep_render_device(main_device);
++  }
++
++  std::string render_device_for_compositor(std::optional<std::uint64_t> main_device) {
++    return keep_render_device(main_device);
++  }
++
++  std::string resolve_render_device() {
++    {
++      auto &state = render_device_state();
++      std::lock_guard lock(state.mutex);
++      if (auto kept = state.kept.kept(config::video.adapter_name)) {
++        return *kept;
++      }
++    }
++    // The first lookup, or adapter_name changed since (the config was applied)
++    return refresh_render_device();
+   }
+ 
+ #if !defined(__FreeBSD__)
+diff --git a/src/platform/linux/pipewire.cpp b/src/platform/linux/pipewire.cpp
+index 0a34990..1a2f30d 100644
+--- a/src/platform/linux/pipewire.cpp
++++ b/src/platform/linux/pipewire.cpp
+@@ -3,6 +3,8 @@
+  * @brief Shared classes for pipewire-based capture methods.
+  */
+ // standard includes
++#include <cstring>
++#include <fcntl.h>
+ #include <fstream>
+ 
+ // lib includes
+@@ -785,6 +787,10 @@ namespace pipewire {
+       if (get_dmabuf_modifiers() < 0) {
+         return -1;
+       }
++      // Pyrovision 0200: the render device follows the compositor's main device (the portal's
++      // frames come from the GPU it renders with; gamescope's from its nested display's);
++      // chosen once here, before the encoder opens it
++      render_device = platf::refresh_render_device(wayland_display_name());
+ 
+       int pipewire_fd = -1;
+       auto pipewire_node = PW_ID_ANY;  // Default for invalid stream from pipewire docs
+@@ -927,6 +933,9 @@ namespace pipewire {
+       img->sequence = 0;
+       img->serial = std::numeric_limits<decltype(img->serial)>::max();
+       img->data = nullptr;
++      // Pyrovision 0200: PyroWave imports the frames on the node chosen at init, not on the
++      // process-wide choice a later encoder probe replaces
++      img->capture_render_device = render_device;
+       std::fill_n(img->sd.fds, 4, -1);
+ 
+       return img;
+@@ -1006,7 +1015,14 @@ namespace pipewire {
+     std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_encode_device(platf::pix_fmt_e pix_fmt) override {
+ #ifdef SUNSHINE_BUILD_VAAPI
+       if (mem_type == platf::mem_type_e::vaapi) {
+-        return va::make_avcodec_encode_device(width, height, n_dmabuf_infos > 0);
++        // Pyrovision 0200: the node chosen at init
++        file_t file = ::open(render_device.c_str(), O_RDWR);
++        if (file.el < 0) {
++          char string[1024];
++          BOOST_LOG(error) << "Couldn't open "sv << render_device << ": " << strerror_r(errno, string, sizeof(string));
++          return nullptr;
++        }
++        return va::make_avcodec_encode_device(width, height, std::move(file), 0, 0, n_dmabuf_infos > 0);
+       }
+ #endif
+ 
+@@ -1193,6 +1209,7 @@ namespace pipewire {
+     }
+ 
+     platf::mem_type_e mem_type;
++    std::string render_device;  ///< Pyrovision 0200: chosen at init
+     wl::display_t wl_display;
+     std::array<struct dmabuf_format_info_t, MAX_DMABUF_FORMATS> dmabuf_infos;
+     int n_dmabuf_infos {0};
+diff --git a/src/platform/linux/pyrowave_encode.cpp b/src/platform/linux/pyrowave_encode.cpp
+index 3addf1a..c6dbdf4 100644
+--- a/src/platform/linux/pyrowave_encode.cpp
++++ b/src/platform/linux/pyrowave_encode.cpp
+@@ -140,6 +140,12 @@ namespace pyrowave::host {
+             BOOST_LOG(error) << "PyroWave: plane allocation failed (VK_ERROR_OUT_OF_DEVICE_MEMORY, injected)";
+             return -1;
+           }
++          // Pyrovision 0200: no render node at all (the engine no longer makes up renderD128):
++          // with an empty node the core would take any GPU, which can't import a DMA-BUF capture
++          if (config.render_device.empty() && config.render_device_required) {
++            BOOST_LOG(error) << "PyroWave: no DRM render node for the capture";
++            return -1;
++          }
+           core = linux_gpu::core_t::create(config, detail);
+           if (!core) {
+             BOOST_LOG(error) << "PyroWave: " << detail;
+@@ -235,6 +241,11 @@ namespace pyrowave::host {
+     auto config = core_config(p);
+     // Pyrovision: as the session will (encode()): X11's capture is in RAM
+     config.render_device_required = !platf::pyrowave_capture_in_ram();
++    // Pyrovision 0200: as encode(): no node, no DMA-BUF capture to import
++    if (config.render_device.empty() && config.render_device_required) {
++      detail = "no DRM render node for the capture";
++      return false;
++    }
+     auto core = linux_gpu::core_t::create(config, detail);
+     if (!core) {
+       return false;
+diff --git a/src/platform/linux/render_device.h b/src/platform/linux/render_device.h
+index e58ba2d..658ef8d 100644
+--- a/src/platform/linux/render_device.h
++++ b/src/platform/linux/render_device.h
+@@ -5,10 +5,13 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <cstdint>
+ #include <filesystem>
+ #include <fstream>
++#include <optional>
+ #include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ namespace platf::drm_topology {
+@@ -73,4 +76,300 @@ namespace platf::drm_topology {
+     }
+     return {};
+   }
++
++  // Pyrovision 0200: the render device follows the streamed output. Every function below reads
++  // sysfs metadata and stat()s nodes only (never opens a GPU), and takes its roots so the unit
++  // tests can build a fake topology.
++
++  /// Where the topology is read: /sys/class/drm, /dev/dri and /sys/dev/char (major:minor links).
++  struct roots_t {
++    std::filesystem::path drm_class = "/sys/class/drm";
++    std::filesystem::path dri = "/dev/dri";
++    std::filesystem::path dev_char = "/sys/dev/char";
++  };
++
++  /// One physical GPU: a cardN whose device has a render node that exists in dri.
++  struct gpu_t {
++    std::string card;  ///< "card1"
++    unsigned index = 0;  ///< 1
++    std::filesystem::path render;  ///< dri / "renderD128"
++    std::string pci;  ///< "0000:0a:00.0" (empty when sysfs has no PCI slot)
++    std::string ids;  ///< "1002:7550" (vendor:device; empty when unknown)
++    bool boot_vga = false;  ///< the firmware's boot display (device/boot_vga = 1)
++    std::vector<std::string> connectors;  ///< "DP-1", "HDMI-A-1"
++    std::vector<std::string> connected;  ///< those whose status is "connected"
++  };
++
++  inline std::string first_word(const std::filesystem::path &file) {
++    std::ifstream in(file);
++    std::string value;
++    in >> value;
++    return value;
++  }
++
++  /// "0x1002" -> "1002"
++  inline std::string pci_hex(const std::filesystem::path &file) {
++    auto value = first_word(file);
++    if (value.starts_with("0x") || value.starts_with("0X")) {
++      value.erase(0, 2);
++    }
++    return value;
++  }
++
++  /// PCI_SLOT_NAME from a device's uevent ("0000:0a:00.0"), empty when there is none.
++  inline std::string pci_slot(const std::filesystem::path &device) {
++    std::ifstream uevent(device / "uevent");
++    std::string line;
++    while (std::getline(uevent, line)) {
++      if (line.starts_with("PCI_SLOT_NAME=")) {
++        return line.substr(14);
++      }
++    }
++    return {};
++  }
++
++  inline std::string pci_ids(const std::filesystem::path &device) {
++    const auto vendor = pci_hex(device / "vendor");
++    const auto product = pci_hex(device / "device");
++    return vendor.empty() || product.empty() ? std::string {} : vendor + ':' + product;
++  }
++
++  /// The render node (dri / renderD*) of a sysfs device directory, empty when none exists.
++  inline std::filesystem::path render_node_of(const std::filesystem::path &device, const std::filesystem::path &dri) {
++    namespace fs = std::filesystem;
++    std::error_code ec;
++    std::vector<fs::path> renderers;
++    for (fs::directory_iterator it(device / "drm", ec), end; !ec && it != end; it.increment(ec)) {
++      const auto name = it->path().filename().string();
++      if (numbered_node(name, "renderD")) {
++        renderers.push_back(dri / name);
++      }
++    }
++    std::ranges::sort(renderers);
++    for (const auto &renderer : renderers) {
++      if (fs::exists(renderer, ec) && !ec) {
++        return renderer;
++      }
++    }
++    return {};
++  }
++
++  /// The physical GPUs, by card number (card2 before card10); virtual cards (no render node) are left out.
++  inline std::vector<gpu_t> physical_gpus(const roots_t &roots = {}) {
++    namespace fs = std::filesystem;
++    std::error_code ec;
++    std::vector<std::string> names;
++    for (fs::directory_iterator it(roots.drm_class, ec), end; !ec && it != end; it.increment(ec)) {
++      names.push_back(it->path().filename().string());
++    }
++    if (ec) {
++      return {};
++    }
++    std::ranges::sort(names);
++    std::vector<gpu_t> gpus;
++    for (const auto &name : names) {
++      if (!numbered_node(name, "card")) {
++        continue;
++      }
++      const auto device = roots.drm_class / name / "device";
++      gpu_t gpu;
++      gpu.card = name;
++      gpu.index = unsigned(std::stoul(name.substr(4)));
++      gpu.render = render_node_of(device, roots.dri);
++      if (gpu.render.empty()) {
++        continue;
++      }
++      gpu.pci = pci_slot(device);
++      gpu.ids = pci_ids(device);
++      gpu.boot_vga = first_word(device / "boot_vga") == "1";
++      const auto prefix = name + '-';
++      for (const auto &connector : names) {
++        if (connector.starts_with(prefix) && connector.size() > prefix.size()) {
++          gpu.connectors.push_back(connector.substr(prefix.size()));
++          if (first_word(roots.drm_class / connector / "status") == "connected") {
++            gpu.connected.push_back(gpu.connectors.back());
++          }
++        }
++      }
++      gpus.push_back(std::move(gpu));
++    }
++    std::ranges::stable_sort(gpus, {}, &gpu_t::index);
++    return gpus;
++  }
++
++  /// The render node of the DRM device major:minor (a primary or a render node, such as the
++  /// compositor's linux-dmabuf main_device), through /sys/dev/char; empty when unknown.
++  inline std::filesystem::path render_node_for_device(std::uint32_t major, std::uint32_t minor, const roots_t &roots = {}) {
++    const auto node = roots.dev_char / (std::to_string(major) + ':' + std::to_string(minor));
++    return render_node_of(node / "device", roots.dri);
++  }
++
++  /// What the choice is made from.
++  struct request_t {
++    std::string adapter_name;  ///< the config's adapter_name (empty: automatic)
++    std::optional<std::pair<std::uint32_t, std::uint32_t>> compositor_device;  ///< linux-dmabuf main_device
++    std::string output_name;  ///< the streamed output's connector name ("DP-1"; empty: none set)
++  };
++
++  struct choice_t {
++    std::string path;  ///< the node to open; empty when this PC has no render node at all
++    std::string reason;
++    std::string pci;  ///< of the chosen GPU, when known
++    std::string ids;
++    std::string warning;  ///< a configuration to fix (a bare node name on a PC with two GPUs)
++  };
++
++  inline choice_t choice_of(const gpu_t &gpu, std::string reason) {
++    return choice_t {gpu.render.string(), std::move(reason), gpu.pci, gpu.ids, {}};
++  }
++
++  /// The GPU that scans out the streamed output, from the topology alone (steps 4 to 7 of
++  /// choose_render_device, then the first GPU).
++  inline choice_t output_render_device(std::string_view output_name, const std::vector<gpu_t> &gpus) {
++    if (!output_name.empty()) {
++      for (const auto &gpu : gpus) {
++        if (std::ranges::find(gpu.connectors, output_name) != gpu.connectors.end()) {
++          return choice_of(gpu, "output " + std::string(output_name));
++        }
++      }
++    }
++    const auto boot = std::ranges::find_if(gpus, &gpu_t::boot_vga);
++    if (boot != gpus.end() && !boot->connected.empty()) {
++      return choice_of(*boot, "boot display with a connected output");
++    }
++    for (const auto &gpu : gpus) {
++      if (!gpu.connected.empty()) {
++        return choice_of(gpu, "first GPU with a connected output");
++      }
++    }
++    if (boot != gpus.end()) {
++      return choice_of(*boot, "boot display, no connected output");
++    }
++    if (!gpus.empty()) {
++      return choice_of(gpus.front(), "first GPU, no connected output");
++    }
++    return {};
++  }
++
++  /// "/dev/dri/by-path/pci-0000:03:00.0-render" -> "0000:03:00.0"
++  inline std::string by_path_pci(std::string_view path) {
++    const auto slash = path.rfind('/');
++    auto name = slash == std::string_view::npos ? path : path.substr(slash + 1);
++    if (!name.starts_with("pci-")) {
++      return {};
++    }
++    name.remove_prefix(4);
++    for (std::string_view suffix : {"-render", "-card"}) {
++      if (name.ends_with(suffix)) {
++        return std::string(name.substr(0, name.size() - suffix.size()));
++      }
++    }
++    return {};
++  }
++
++  /// The sysfs device of a node path (through a by-path link too), empty when unknown.
++  inline std::filesystem::path device_of_node(const std::string &path, const roots_t &roots = {}) {
++    namespace fs = std::filesystem;
++    std::error_code ec;
++    auto resolved = fs::canonical(path, ec);
++    const auto name = (ec ? fs::path(path) : resolved).filename().string();
++    if (!numbered_node(name, "renderD") && !numbered_node(name, "card")) {
++      return {};
++    }
++    const auto device = roots.drm_class / name / "device";
++    return fs::exists(device, ec) && !ec ? device : fs::path {};
++  }
++
++  /// The ordered choice (the first that applies wins):
++  /// (1) adapter_name if set, verbatim (a by-path link is followed by open()); a bare renderD/cardN
++  ///     name on a PC with more than one GPU gets a warning, as those numbers can change between boots;
++  /// (2, 3) the render node of the compositor's linux-dmabuf main device (wlr and portal: the
++  ///     compositor copies or hands over frames from the GPU it renders with, so the buffers
++  ///     must live there);
++  /// (4) to (7) output_render_device(): the output's card, the boot display with a connected
++  ///     output, the first GPU with one, the boot display's node; then the first GPU's node.
++  /// Never a node number made up: empty when the PC has no render node.
++  inline choice_t choose_render_device(const request_t &request, const roots_t &roots = {}) {
++    const auto gpus = physical_gpus(roots);
++    if (!request.adapter_name.empty()) {
++      choice_t choice {request.adapter_name, "adapter_name", by_path_pci(request.adapter_name), {}, {}};
++      if (const auto device = device_of_node(request.adapter_name, roots); !device.empty()) {
++        if (choice.pci.empty()) {
++          choice.pci = pci_slot(device);
++        }
++        choice.ids = pci_ids(device);
++      }
++      const auto slash = request.adapter_name.rfind('/');
++      const auto name = request.adapter_name.substr(slash == std::string::npos ? 0 : slash + 1);
++      std::error_code ec;
++      if (request.adapter_name.starts_with('/') && !std::filesystem::exists(request.adapter_name, ec)) {
++        // Kept as set (the config wins), but said at once: a by-path pin goes stale when the
++        // card's PCI address changes (another board or slot), and the capture fails later
++        choice.warning = "adapter_name = " + request.adapter_name + " does not exist (a by-path link goes stale when the GPU's PCI address changes): " +
++                         "see ls -l /dev/dri/by-path, or remove adapter_name to follow the streamed output";
++      } else if ((numbered_node(name, "renderD") || numbered_node(name, "card")) && gpus.size() > 1) {
++        choice.warning = "adapter_name = " + request.adapter_name + " names a node number, and this PC has " +
++                         std::to_string(gpus.size()) + " GPUs whose numbers can change between boots: use /dev/dri/by-path/pci-" +
++                         (choice.pci.empty() ? std::string("<address>") : choice.pci) + "-render (ls -l /dev/dri/by-path)";
++      }
++      return choice;
++    }
++    if (request.compositor_device) {
++      const auto node = render_node_for_device(request.compositor_device->first, request.compositor_device->second, roots);
++      if (!node.empty()) {
++        for (const auto &gpu : gpus) {
++          if (gpu.render.filename() == node.filename()) {
++            return choice_of(gpu, "compositor main device");
++          }
++        }
++        return choice_t {node.string(), "compositor main device", {}, {}, {}};
++      }
++    }
++    return output_render_device(request.output_name, gpus);
++  }
++
++  /// The log line: "render device: /dev/dri/renderD129 (0000:03:00.0, 1002:7550; reason: compositor main device)".
++  inline std::string describe(const choice_t &choice) {
++    if (choice.path.empty()) {
++      return "render device: none (this PC has no DRM render node)";
++    }
++    std::string text = "render device: " + choice.path + " (";
++    if (!choice.pci.empty()) {
++      text += choice.pci + ", ";
++    }
++    if (!choice.ids.empty()) {
++      text += choice.ids + "; ";
++    } else if (!choice.pci.empty()) {
++      text.replace(text.size() - 2, 2, "; ");
++    }
++    return text + "reason: " + choice.reason + ')';
++  }
++
++  /// Pyrovision 0200: the choice the engine keeps (the capture's buffers and the encoder use one
++  /// node, even when a monitor comes or goes between two lookups). Replaced whole by a capture that
++  /// starts or the encoder probe, never cleared; the caller holds the lock.
++  struct kept_choice_t {
++    std::optional<choice_t> current;
++    std::string adapter_name;  ///< the adapter_name current was chosen with
++    std::string logged;  ///< describe() of the last choice logged
++
++    /// Keeps @p choice (made with @p with_adapter_name); true when its log line differs from the
++    /// last one logged (log describe(*current) and its warning then: one line per change)
++    bool keep(choice_t choice, std::string with_adapter_name) {
++      auto line = describe(choice);
++      const bool changed = line != logged;
++      logged = std::move(line);
++      adapter_name = std::move(with_adapter_name);
++      current = std::move(choice);
++      return changed;
++    }
++
++    /// The kept node; nullopt before the first choice or once adapter_name changed (choose again)
++    std::optional<std::string> kept(std::string_view with_adapter_name) const {
++      if (current && adapter_name == with_adapter_name) {
++        return current->path;
++      }
++      return std::nullopt;
++    }
++  };
+ }  // namespace platf::drm_topology
+diff --git a/src/platform/linux/wayland.cpp b/src/platform/linux/wayland.cpp
+index b7b54ca..6179812 100644
+--- a/src/platform/linux/wayland.cpp
++++ b/src/platform/linux/wayland.cpp
+@@ -83,8 +83,8 @@ namespace wl {
+     wl_display_roundtrip(display_internal.get());
+   }
+ 
+-  int display_t::init_until(std::chrono::steady_clock::time_point deadline, const std::function<bool()> &allowed) {
+-    display_internal.reset(platf::wayland_observation::connect_until(deadline, allowed));
++  int display_t::init_until(std::chrono::steady_clock::time_point deadline, const std::function<bool()> &allowed, const char *display_name) {
++    display_internal.reset(platf::wayland_observation::connect_until(deadline, allowed, display_name));
+     return display_internal ? 0 : -1;
+   }
+ 
+@@ -373,7 +373,8 @@ namespace wl {
+       return true;
+     }
+ 
+-    auto render_path = platf::resolve_render_device();
++    // Pyrovision 0200: the node the capture chose at init, which its encoder opens too
++    auto render_path = render_device.empty() ? platf::resolve_render_device() : render_device;
+     int drm_fd = open(render_path.c_str(), O_RDWR);
+     if (drm_fd < 0) {
+       BOOST_LOG(error) << "[wayland] Failed to open DRM render node: "sv << render_path;
+diff --git a/src/platform/linux/wayland.h b/src/platform/linux/wayland.h
+index 727de79..18c3d3d 100644
+--- a/src/platform/linux/wayland.h
++++ b/src/platform/linux/wayland.h
+@@ -93,6 +93,9 @@ namespace wl {
+     /// Pyrovision 0150: the next request asks for the next frame that differs (copy_with_damage)
+     /// rather than for a frame now (copy)
+     bool with_damage {false};
++    /// Pyrovision 0200: the render node the capture chose at init (its encoder opens the same);
++    /// empty: platf::resolve_render_device()
++    std::string render_device;
+ 
+   private:
+     /**
+@@ -308,7 +311,7 @@ namespace wl {
+      */
+     int init(const char *display_name = nullptr);
+ 
+-    int init_until(std::chrono::steady_clock::time_point deadline, const std::function<bool()> &allowed);
++    int init_until(std::chrono::steady_clock::time_point deadline, const std::function<bool()> &allowed, const char *display_name = nullptr);
+ 
+     // Roundtrip with Wayland connection
+     void roundtrip();
+diff --git a/src/platform/linux/wayland_observation.h b/src/platform/linux/wayland_observation.h
+index 7a68daa..21b5873 100644
+--- a/src/platform/linux/wayland_observation.h
++++ b/src/platform/linux/wayland_observation.h
+@@ -12,9 +12,10 @@
+ #include <unistd.h>
+ 
+ namespace platf::wayland_observation {
+-  inline wl_display *connect_until(std::chrono::steady_clock::time_point deadline, const std::function<bool()> &allowed) {
++  /// @p display_name: as wl_display_connect takes it (a name in $XDG_RUNTIME_DIR or a path); nullptr: $WAYLAND_DISPLAY
++  inline wl_display *connect_until(std::chrono::steady_clock::time_point deadline, const std::function<bool()> &allowed, const char *display_name = nullptr) {
+     if (!wayland::observation_allowed(deadline, allowed)) return nullptr;
+-    const char *name = std::getenv("WAYLAND_DISPLAY");
++    const char *name = display_name ? display_name : std::getenv("WAYLAND_DISPLAY");
+     if (!name || !*name) {
+       errno = ENOENT;
+       return nullptr;
+diff --git a/src/platform/linux/wlgrab.cpp b/src/platform/linux/wlgrab.cpp
+index 567a23b..bf11124 100644
+--- a/src/platform/linux/wlgrab.cpp
++++ b/src/platform/linux/wlgrab.cpp
+@@ -4,6 +4,9 @@
+  */
+ // standard includes
+ #include <atomic>
++#include <cstring>
++#include <fcntl.h>
++#include <functional>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <thread>
+@@ -77,6 +80,17 @@ namespace wl {
+       }
+       display.roundtrip();
+ 
++      // Pyrovision 0200: the render device follows the compositor's main device (its GPU copies
++      // the frames into the capture's buffers). The default feedback asked for while binding
++      // linux-dmabuf in the first roundtrip has arrived by the second; one more if it hasn't.
++      // Chosen here, before the encoder opens its device and before the first frame makes the
++      // buffer ring (init_gbm), so both use this node.
++      if (interface[wl::interface_t::LINUX_DMABUF] && !interface.dmabuf_modifiers.main_device) {
++        display.roundtrip();
++      }
++      render_device = platf::render_device_for_compositor(interface.dmabuf_modifiers.main_device);
++      dmabuf.render_device = render_device;
++
+       // Match by xdg_output name first (stable across hotplug, e.g. "eDP-1", "HEADLESS-2"),
+       // then by numeric index for backward compatibility with existing configs. Pyrovision: a
+       // name that matches nothing is refused instead of streaming the first output
+@@ -354,6 +368,8 @@ namespace wl {
+     wl::display_t display;
+     interface_t interface;
+     dmabuf_t dmabuf;
++    /// Pyrovision 0200: the render node chosen at init (buffer ring, VA-API, PyroWave)
++    std::string render_device;
+ 
+     wl_output *output;
+   };
+@@ -484,6 +500,8 @@ namespace wl {
+       img->sequence = 0;
+       img->serial = std::numeric_limits<decltype(img->serial)>::max();
+       img->data = nullptr;
++      // Pyrovision 0200: PyroWave imports the ring's buffers on the node they were made on
++      img->capture_render_device = render_device;
+ 
+       // File descriptors aren't open
+       std::fill_n(img->sd.fds, 4, -1);
+@@ -494,7 +512,14 @@ namespace wl {
+     std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_encode_device(platf::pix_fmt_e pix_fmt) override {
+ #ifdef SUNSHINE_BUILD_VAAPI
+       if (mem_type == platf::mem_type_e::vaapi) {
+-        return va::make_avcodec_encode_device(width, height, 0, 0, true);
++        // Pyrovision 0200: the node the buffer ring is made on, chosen at init
++        file_t file = ::open(render_device.c_str(), O_RDWR);
++        if (file.el < 0) {
++          char string[1024];
++          BOOST_LOG(error) << "Couldn't open "sv << render_device << ": " << strerror_r(errno, string, sizeof(string));
++          return nullptr;
++        }
++        return va::make_avcodec_encode_device(width, height, std::move(file), 0, 0, true);
+       }
+ #endif
+ 
+@@ -553,6 +578,28 @@ namespace platf {
+     return wlr;
+   }
+ 
++  std::optional<std::uint64_t> wayland_compositor_main_device(const char *display_name) {
++    // Pyrovision 0200: one connection with a bounded wait; nothing when there is no compositor
++    // or it sends no default feedback (linux-dmabuf before version 4)
++    const auto deadline = std::chrono::steady_clock::now() + 1s;
++    const std::function<bool()> allowed = [] {
++      return true;
++    };
++    wl::display_t display;
++    if (display.init_until(deadline, allowed, display_name)) {
++      return std::nullopt;
++    }
++    wl::interface_t interface;
++    interface.listen(display.registry(), true);
++    // The registry binds linux-dmabuf and asks for the default feedback; the next roundtrip brings it
++    for (int roundtrips = 0; roundtrips < 3 && !interface.dmabuf_modifiers.main_device; ++roundtrips) {
++      if (!display.roundtrip_until(deadline, allowed)) {
++        return std::nullopt;
++      }
++    }
++    return interface.dmabuf_modifiers.main_device;
++  }
++
+   static std::vector<std::string> wl_display_names_impl(
+     std::optional<std::chrono::steady_clock::time_point> deadline,
+     const std::function<bool()> &allowed
+diff --git a/src/video.cpp b/src/video.cpp
+index 03a21ca..3aa8c3c 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -8237,6 +8237,11 @@ namespace video {
+ 
+   int probe_encoders() {
+     std::lock_guard<std::mutex> lock(encoder_probe_mutex);
++#ifdef __linux__
++    // Pyrovision 0200: choose the render device again (the compositor's main device, a monitor
++    // that came or went) before the probe's cache key and its displays use it
++    platf::refresh_render_device();
++#endif
+     const auto probe_target = resolve_probe_target();
+     const auto &required_adapter = probe_target.required_adapter;
+     const auto cache_key = build_probe_cache_key(&probe_target);
+diff --git a/tests/unit/platform/linux/test_render_device.cpp b/tests/unit/platform/linux/test_render_device.cpp
+index 807dad5..467911e 100644
+--- a/tests/unit/platform/linux/test_render_device.cpp
++++ b/tests/unit/platform/linux/test_render_device.cpp
+@@ -24,9 +24,9 @@ namespace {
+       }
+     }
+ 
+-    void card(const char *name, const char *status, const char *render = nullptr) {
++    void card(const char *name, const char *status, const char *render = nullptr, const char *connector_name = "DP-1") {
+       std::filesystem::create_directories(root / "class" / name / "device/drm");
+-      const auto connector = root / "class" / (std::string(name) + "-DP-1");
++      const auto connector = root / "class" / (std::string(name) + "-" + connector_name);
+       std::filesystem::create_directories(connector);
+       std::ofstream(connector / "status") << status << '\n';
+       if (render) {
+@@ -39,6 +39,40 @@ namespace {
+     std::string discover() {
+       return platf::drm_topology::find_render_node_with_display(root / "class", root / "dri");
+     }
++
++    // Pyrovision 0200: a physical card as sysfs shows it (PCI slot, ids, boot_vga), its render
++    // node's class entry, and the /sys/dev/char links of both nodes
++    void gpu(const char *name, const char *status, const char *render, const char *connector_name, const char *pci, const char *device_id, bool boot_vga, unsigned card_minor, unsigned render_minor) {
++      card(name, status, render, connector_name);
++      const auto device = root / "class" / name / "device";
++      std::ofstream(device / "uevent") << "DRIVER=amdgpu\nPCI_SLOT_NAME=" << pci << '\n';
++      std::ofstream(device / "vendor") << "0x1002\n";
++      std::ofstream(device / "device") << device_id << '\n';
++      std::ofstream(device / "boot_vga") << (boot_vga ? 1 : 0) << '\n';
++      std::filesystem::create_directories(root / "class" / render);
++      std::filesystem::create_directory_symlink(device, root / "class" / render / "device");
++      std::filesystem::create_directories(root / "dev-char");
++      std::filesystem::create_directory_symlink(root / "class" / name, root / "dev-char" / ("226:" + std::to_string(card_minor)));
++      std::filesystem::create_directory_symlink(root / "class" / render, root / "dev-char" / ("226:" + std::to_string(render_minor)));
++    }
++
++    // the dev PC with the iGPU on: card1 the RX 9000-series GPU, card2 the 9800X3D's Raphael iGPU
++    void two_gpus(const char *dgpu_status, const char *igpu_status, bool igpu_boot_vga) {
++      gpu("card1", dgpu_status, "renderD128", "DP-1", "0000:03:00.0", "0x7550", !igpu_boot_vga, 1, 128);
++      gpu("card2", igpu_status, "renderD129", "HDMI-A-1", "0000:7c:00.0", "0x13c0", igpu_boot_vga, 2, 129);
++    }
++
++    platf::drm_topology::roots_t roots() const {
++      return {root / "class", root / "dri", root / "dev-char"};
++    }
++
++    platf::drm_topology::choice_t choose(platf::drm_topology::request_t request = {}) const {
++      return platf::drm_topology::choose_render_device(request, roots());
++    }
++
++    std::string node(const char *render) const {
++      return (root / "dri" / render).string();
++    }
+   };
+ }  // namespace
+ 
+@@ -62,3 +96,145 @@ TEST_F(RenderDevice, MissingTopologyOrDeviceDoesNotInventARenderer) {
+   EXPECT_TRUE(discover().empty());
+   EXPECT_TRUE(platf::drm_topology::find_render_node_with_display(root / "missing", root / "dri").empty());
+ }
++
++// Pyrovision 0200: two physical GPUs (PLAN.md section 4)
++TEST_F(RenderDevice, TwoConnectedGpusTakeTheBootDisplay) {
++  two_gpus("connected", "connected", true);
++  const auto choice = choose();
++  EXPECT_EQ(choice.path, node("renderD129"));
++  EXPECT_EQ(choice.reason, "boot display with a connected output");
++  EXPECT_EQ(choice.pci, "0000:7c:00.0");
++  // The boot display on the card: the card
++  std::filesystem::remove_all(root);
++  SetUp();
++  two_gpus("connected", "connected", false);
++  EXPECT_EQ(choose().path, node("renderD128"));
++}
++
++TEST_F(RenderDevice, TheStreamedOutputsCardWins) {
++  two_gpus("connected", "connected", false);
++  platf::drm_topology::request_t request;
++  request.output_name = "HDMI-A-1";
++  auto choice = choose(request);
++  EXPECT_EQ(choice.path, node("renderD129"));
++  EXPECT_EQ(choice.reason, "output HDMI-A-1");
++  // A name no card has (a headless output, PYRO-1): the next rule
++  request.output_name = "PYRO-1";
++  EXPECT_EQ(choose(request).path, node("renderD128"));
++}
++
++TEST_F(RenderDevice, NoConnectedOutputTakesTheBootDisplayNotANumber) {
++  two_gpus("disconnected", "disconnected", true);
++  auto choice = choose();
++  EXPECT_EQ(choice.path, node("renderD129"));
++  EXPECT_EQ(choice.reason, "boot display, no connected output");
++  // No boot display either: the first GPU's node that exists, never a made-up renderD128
++  std::filesystem::remove_all(root);
++  SetUp();
++  card("card3", "disconnected", "renderD130");
++  card("card4", "disconnected", "renderD131");
++  EXPECT_EQ(choose().path, node("renderD130"));
++  // No render node at all: empty
++  std::filesystem::remove_all(root);
++  SetUp();
++  card("card0", "connected");
++  EXPECT_TRUE(choose().path.empty());
++  EXPECT_EQ(platf::drm_topology::describe(choose()), "render device: none (this PC has no DRM render node)");
++}
++
++TEST_F(RenderDevice, CompositorMainDeviceWinsOverOutputs) {
++  two_gpus("connected", "disconnected", true);
++  platf::drm_topology::request_t request;
++  request.output_name = "DP-1";
++  request.compositor_device = std::pair {226u, 2u};  // the iGPU's primary node
++  auto choice = choose(request);
++  EXPECT_EQ(choice.path, node("renderD129"));
++  EXPECT_EQ(choice.reason, "compositor main device");
++  EXPECT_EQ(choice.ids, "1002:13c0");
++  request.compositor_device = std::pair {226u, 128u};  // the card's render node
++  EXPECT_EQ(choose(request).path, node("renderD128"));
++  // A device sysfs doesn't know: the output rules
++  request.compositor_device = std::pair {226u, 77u};
++  choice = choose(request);
++  EXPECT_EQ(choice.path, node("renderD128"));
++  EXPECT_EQ(choice.reason, "output DP-1");
++}
++
++TEST_F(RenderDevice, AdapterNameIsKeptAndABareNodeNumberWarns) {
++  two_gpus("connected", "connected", false);
++  std::filesystem::create_directories(root / "dri/by-path");
++  std::filesystem::create_symlink("../renderD128", root / "dri/by-path/pci-0000:03:00.0-render");
++  const auto by_path = (root / "dri/by-path/pci-0000:03:00.0-render").string();
++  platf::drm_topology::request_t request;
++  request.compositor_device = std::pair {226u, 2u};
++  request.adapter_name = by_path;
++  auto choice = choose(request);
++  EXPECT_EQ(choice.path, by_path);
++  EXPECT_EQ(choice.reason, "adapter_name");
++  EXPECT_EQ(choice.pci, "0000:03:00.0");
++  EXPECT_TRUE(choice.warning.empty());
++  // The board swap moved the card to another PCI address: the stale pin is kept (the config
++  // wins) but said at once, not only when the capture fails to open it later
++  request.adapter_name = (root / "dri/by-path/pci-0000:0a:00.0-render").string();
++  choice = choose(request);
++  EXPECT_EQ(choice.path, request.adapter_name);
++  EXPECT_EQ(choice.reason, "adapter_name");
++  EXPECT_NE(choice.warning.find("does not exist"), std::string::npos);
++  // A dangling link the same
++  std::filesystem::create_symlink("../renderD140", root / "dri/by-path/pci-0000:0b:00.0-render");
++  request.adapter_name = (root / "dri/by-path/pci-0000:0b:00.0-render").string();
++  EXPECT_NE(choose(request).warning.find("does not exist"), std::string::npos);
++  // Not a path (a Vulkan device name): no such check
++  request.adapter_name = "AMD Radeon RX 9000-series GPU";
++  EXPECT_TRUE(choose(request).warning.empty());
++  request.adapter_name = node("renderD128");
++  choice = choose(request);
++  EXPECT_EQ(choice.path, node("renderD128"));
++  EXPECT_EQ(choice.pci, "0000:03:00.0");
++  EXPECT_NE(choice.warning.find("2 GPUs"), std::string::npos);
++  EXPECT_NE(choice.warning.find("/dev/dri/by-path/pci-0000:03:00.0-render"), std::string::npos);
++  // One GPU: a bare node is fine
++  std::filesystem::remove_all(root);
++  SetUp();
++  gpu("card1", "connected", "renderD128", "DP-1", "0000:03:00.0", "0x7550", true, 1, 128);
++  request.adapter_name = node("renderD128");
++  EXPECT_TRUE(choose(request).warning.empty());
++}
++
++TEST_F(RenderDevice, CardsSortByNumberAndTheLogLineNamesTheGpu) {
++  card("card10", "connected", "renderD138");
++  card("card2", "connected", "renderD130");
++  EXPECT_EQ(choose().path, node("renderD130"));
++  std::filesystem::remove_all(root);
++  SetUp();
++  two_gpus("connected", "disconnected", false);
++  platf::drm_topology::request_t request;
++  request.compositor_device = std::pair {226u, 1u};
++  EXPECT_EQ(platf::drm_topology::describe(choose(request)), "render device: " + node("renderD128") + " (0000:03:00.0, 1002:7550; reason: compositor main device)");
++}
++
++// Pyrovision 0200: the engine keeps one choice (buffers and encoder on one GPU); a capture that
++// starts or the probe chooses again, and an adapter_name change asks for a new choice
++TEST_F(RenderDevice, TheChoiceIsKeptUntilChosenAgainOrAdapterNameChanges) {
++  two_gpus("connected", "connected", false);
++  platf::drm_topology::kept_choice_t kept;
++  EXPECT_FALSE(kept.kept(""));
++  EXPECT_TRUE(kept.keep(choose(), ""));
++  EXPECT_EQ(kept.logged, "render device: " + node("renderD128") + " (0000:03:00.0, 1002:7550; reason: boot display with a connected output)");
++  EXPECT_EQ(kept.kept(""), node("renderD128"));
++  // The card's monitor goes away: the kept choice stays until a capture or the probe chooses again
++  std::ofstream(root / "class/card1-DP-1/status") << "disconnected\n";
++  EXPECT_EQ(kept.kept(""), node("renderD128"));
++  EXPECT_TRUE(kept.keep(choose(), ""));
++  EXPECT_EQ(kept.kept(""), node("renderD129"));
++  // The same choice again: no second log line
++  EXPECT_FALSE(kept.keep(choose(), ""));
++  // adapter_name set (the config applied): the kept choice no longer answers
++  EXPECT_FALSE(kept.kept(node("renderD128")));
++  platf::drm_topology::request_t request;
++  request.adapter_name = node("renderD128");
++  EXPECT_TRUE(kept.keep(choose(request), request.adapter_name));
++  EXPECT_EQ(kept.kept(node("renderD128")), node("renderD128"));
++  EXPECT_FALSE(kept.current->warning.empty());
++  EXPECT_FALSE(kept.kept(""));
++}
+diff --git a/tests/unit/platform/linux/test_wayland_observation.cpp b/tests/unit/platform/linux/test_wayland_observation.cpp
+index 1bdd167..abd895d 100644
+--- a/tests/unit/platform/linux/test_wayland_observation.cpp
++++ b/tests/unit/platform/linux/test_wayland_observation.cpp
+@@ -85,6 +85,16 @@ TEST_F(private_socket, RelativePathUsesRuntimeDirectory) {
+   wl_display_disconnect(connection);
+ }
+ 
++// Pyrovision 0200: a capture's own compositor (gamescope's nested display), not $WAYLAND_DISPLAY's
++TEST_F(private_socket, NamedDisplayWinsOverTheEnvironment) {
++  environment_value display {"WAYLAND_DISPLAY", "no-such-display"};
++  environment_value runtime {"XDG_RUNTIME_DIR", directory.c_str()};
++  auto *connection = platf::wayland_observation::connect_until(std::chrono::steady_clock::now() + std::chrono::seconds {1}, [] { return true; }, "private-display");
++  ASSERT_NE(connection, nullptr);
++  wl_display_disconnect(connection);
++  EXPECT_EQ(platf::wayland_observation::connect_until(std::chrono::steady_clock::now() + std::chrono::seconds {1}, [] { return true; }), nullptr);
++}
++
+ TEST_F(private_socket, ConnectedSilentPeerRoundtripUsesDeadline) {
+   environment_value display {"WAYLAND_DISPLAY", socket_path.c_str()};
+   const auto start = std::chrono::steady_clock::now();
+-- 
+2.56.0
+

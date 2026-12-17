@@ -1,0 +1,622 @@
+From 953776da1e7bc5cb1bd05b17e6010ed33dec78ad Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 04:03:42 +0000
+Subject: [PATCH 1/2] stream: N6 ticks before 0152 within a frame, and its cuts
+ reach 0152 in that frame
+
+Pyrovision (N6, 0176, commit 1 of 2; README row 0176's (a) and (b)). N6's tick moves to the
+frame's pop (link_rate_tick), before 0152's tick for the same frame (wifi_pace, link_rate_pace);
+its record still opens as the frame's first block leaves (link_rate_frame). When N6's applied cuts
+moved, the sender ticks 0152 in this frame (its next tick is now), so 0152 discards the window and
+fences at once rather than up to 100 ms later. Inert until the actuator applies a cut (external()
+stays 0); our TV's sessions never reach either line (both under link_rate_wired).
+
+The sim follows the sender: 0152's outside fence and `restored` reach N6 at its next tick, and an
+applied cut reaches 0152 in its frame (external_next_tick is the old delivery, for the numbers);
+the wait's pinned worst cases and one expectation of the `restored` arm move with it. A new
+measurement test (Row0176MeasuresTheDeliveryD5AndD4, PV_SIM_0176_SEEDS) gives (b), D-5 and D-4.
+
+---
+ src/pyrovision_link_rate_signals.h            |  6 +-
+ src/stream.cpp                                | 57 ++++++++---
+ tests/unit/pyrovision_n6_lines.py             | 34 ++++++-
+ tests/unit/test_pyrovision_latch_pace.cpp     |  7 +-
+ ...est_pyrovision_link_rate_session_wiring.py |  5 +
+ ...est_pyrovision_link_rate_signals_wiring.py | 80 +++++++++++-----
+ tests/unit/test_pyrovision_link_rate_sim.cpp  | 96 +++++++++++++++++--
+ 7 files changed, 235 insertions(+), 50 deletions(-)
+
+diff --git a/src/pyrovision_link_rate_signals.h b/src/pyrovision_link_rate_signals.h
+index bc50d8b..8400c8d 100644
+--- a/src/pyrovision_link_rate_signals.h
++++ b/src/pyrovision_link_rate_signals.h
+@@ -24,11 +24,13 @@
+  *    0141's !frame_survives):
+  *    on_send_loss for an ordinary frame (a large frame's refusal is the burst's, §4.1), then the
+  *    latch's trigger and on_latch;
+- *  - **the tick** (tick(), each frame): the rate part as eligibility() says now (the controller is
++ *  - **the tick** (tick(), each frame, at its pop: before 0152's tick for the same frame, 0176's
++ *    README row (a)): the rate part as eligibility() says now (the controller is
+  *    built when it is on, rebuilt for a new rate control, dropped when it is off), 0152's outside
+  *    fence (probe_failed, send_queue, a cut test that kept its cut; never bounds or
+  *    raise_worn_off), the control round trip (on_ping at ENet's last acknowledgement), the latch's
+- *    lift, then the controller's tick with defer and pacer_at_floor from 0152's state.
++ *    lift, then the controller's tick with defer and pacer_at_floor from 0152's state after its
++ *    last tick (a cut N6 applies reaches 0152 in the same frame: the sender ticks it at once, (b)).
+  *
+  * **The latch paces (0175).** pace() tells the sender how a latched session's frame goes
+  * (design §3.2): every frame at 0152's pace while provisional or sustained (pacer_step(): 0152 is
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 7509cba..b0f3c63 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -1190,15 +1190,17 @@ namespace stream {
+   }
+ 
+   /**
+-   * A frame of an N6 session begins to leave (its first block), with 0152's state after its last
+-   * tick and whether it made a pace change N6 didn't cause: N6's tick, then the frame's record;
+-   * then what changed is logged, outside the lock
++   * Pyrovision (N6, 0176, README row 0176's (a)): an N6 session's tick, at the frame's pop and
++   * before 0152's tick for the same frame (link_rate_pace, wifi_pace), with 0152's state after its
++   * last tick and whether it made a pace change N6 didn't cause; then what changed is logged,
++   * outside the lock
++   * @return N6's applied cuts so far (signals_t::external): one 0152 hasn't heard yet reaches it in
++   *         this frame (the sender ticks 0152 at once, README row 0176's (b))
+    */
+-  static void link_rate_frame(session_t &session, const pyrovision_link_rate_signals::frame_t &frame,
+-                              const pyrovision_link_rate_signals::pacer_t &pacer, const bool outside_fence,
+-                              const std::chrono::steady_clock::time_point now) {
++  static std::uint64_t link_rate_tick(session_t &session, const pyrovision_link_rate_signals::pacer_t &pacer, const bool outside_fence,
++                                      const std::chrono::steady_clock::time_point now) {
+     if (!session.link_rate_wired) {
+-      return;
++      return 0;
+     }
+     pyrovision_link_rate_signals::tick_in_t tick;
+     tick.now = now;
+@@ -1214,6 +1216,7 @@ namespace stream {
+     tick.pacer = pacer;
+     tick.outside_fence = outside_fence;
+     std::vector<pyrovision_link_rate_signals::note_t> notes;
++    std::uint64_t cuts = 0;
+     {
+       std::lock_guard lg {session.fec_status_mutex};
+       const auto encoder = link_rate_encoder(session);
+@@ -1223,10 +1226,28 @@ namespace stream {
+       tick.fec = session.fec_adaptive.percent();
+       auto &signals = session.link_rate_signals;
+       signals.tick(tick);
+-      signals.sent(frame);
++      cuts = signals.external();
+       notes = signals.take_notes();
+     }
+     link_rate_log(session, notes);
++    return cuts;
++  }
++
++  /**
++   * A frame of an N6 session begins to leave (its first block): the frame's record (its tick came
++   * at the pop, link_rate_tick); then what changed is logged, outside the lock
++   */
++  static void link_rate_frame(session_t &session, const pyrovision_link_rate_signals::frame_t &frame) {
++    if (!session.link_rate_wired) {
++      return;
++    }
++    std::vector<pyrovision_link_rate_signals::note_t> notes;
++    {
++      std::lock_guard lg {session.fec_status_mutex};
++      session.link_rate_signals.sent(frame);
++      notes = session.link_rate_signals.take_notes();
++    }
++    link_rate_log(session, notes);
+   }
+ 
+   /// An N6 session's frame the PC's socket refused and the client can't rebuild (0141's
+@@ -3078,6 +3099,9 @@ namespace stream {
+       /// time-only fence)
+       pyrovision_burst_latch::state_e n6_latch = pyrovision_burst_latch::state_e::none;
+       std::uint64_t n6_restores = 0;
++      /// Pyrovision (N6, 0176), an N6 session's only: N6's applied cuts 0152 was ticked for (one
++      /// more reaches 0152 in the frame N6 made it, README row 0176's (b))
++      std::uint64_t n6_cuts_told = 0;
+     };
+     std::unordered_map<session_t *, pyro_sender_t> pyro_sender_by_session;
+     const auto test_refuse_every = pyrovision_send_refusal::test_refuse_every(std::getenv(pyrovision_send_refusal::test_env.data()));
+@@ -3196,7 +3220,7 @@ namespace stream {
+     // Pyrovision (N6, 0174, pyrovision_link_rate_signals.h): an N6 session's frame as its first block
+     // begins to leave: its keyframe's reason, 0152's classification (the counts moved since the
+     // last frame: one classifier, called once a frame), the packets planned for its blocks on the
+-    // wire, then N6's tick
++    // wire (N6's tick came at the pop, 0176)
+     const auto link_rate_sent = [](session_t &session, pyro_sender_t &sender, video::packet_raw_t &frame, const std::size_t packets,
+                                    const std::size_t datagram, const std::chrono::steady_clock::time_point now) {
+       pyrovision_link_rate_signals::frame_t record;
+@@ -3213,7 +3237,7 @@ namespace stream {
+       record.wire_bytes = std::uint32_t(record.packets * pyrovision_link_pacing::wire_bytes(datagram, true));
+       record.payload_bytes = frame.data_size();
+       record.at = now;
+-      link_rate_frame(session, record, sender.n6_pacer, std::exchange(sender.n6_fence, false), now);
++      link_rate_frame(session, record);
+     };
+ 
+     crypto::aes_t iv(12);
+@@ -3889,6 +3913,17 @@ namespace stream {
+         // through the ceiling path below (exact bit-time deadlines before every batch), in
+         // batches of at most 32 KiB. Without an announcement nothing changes. A wireless client
+         // (pyrovision_wifi_pacing.h) gets the same path at an adaptive pace.
++        // Pyrovision (N6, 0176, README row 0176's (a), (b)): an N6 session's tick comes first within
++        // a frame, before 0152's (wifi_pace, link_rate_pace below), with 0152's state after its last
++        // tick; a cut N6 applied reaches 0152 in this frame: 0152 ticks now, not at its next tick
++        if (session->link_rate_wired && !decoder_nudge) {
++          const auto n6_cuts = link_rate_tick(*session, pyro_sender.n6_pacer, std::exchange(pyro_sender.n6_fence, false), packet_pop_timestamp);
++          if (n6_cuts != pyro_sender.n6_cuts_told) {
++            pyro_sender.n6_cuts_told = n6_cuts;
++            pyro_sender.wifi_next_tick = packet_pop_timestamp;
++          }
++        }
++
+         bool link_paced = false;
+         std::uint64_t link_batch_ns = 0;
+         if (!pyrowave_session && session->config.monitor.pyrovision_peer_link_bps) {
+@@ -4080,7 +4115,7 @@ namespace stream {
+           }
+           // Pyrovision (N6, 0174): an N6 session's record of the frame, opened as its first block
+           // begins to leave with the packets planned for all its blocks (a report or request that
+-          // comes while the rest still leaves finds it: review C1's M1), then N6's tick
++          // comes while the rest still leaves finds it: review C1's M1); N6's tick came at the pop
+           if (blockIndex == 0 && session->link_rate_wired && !decoder_nudge) {
+             std::size_t planned = 0;
+             for (std::size_t b = 0; b < std::size_t(fec_blocks_needed); ++b) {
+diff --git a/tests/unit/pyrovision_n6_lines.py b/tests/unit/pyrovision_n6_lines.py
+index 8e6feeb..987603e 100644
+--- a/tests/unit/pyrovision_n6_lines.py
++++ b/tests/unit/pyrovision_n6_lines.py
+@@ -10,7 +10,11 @@ rate evidence), put back before the pin. 0175 and 0176 add theirs beside them.
+ inserted whole; STREAM_0175_REPLACED the one release-36 line it changes (0042's gate, "an announced link or
+ latched", README row 0175: its new form is pinned whole and its N6 operand is a wired ternary); HEADERS_0175 and
+ HEADERS_0175_REPLACED (0170's two lines for review C2's L-6: guarded(), already 0174's, and watch_event()). A pin
+-puts back 0175's replaced lines, takes out 0175's inserted lines, then 0174's, and compares with release 36."""
++puts back 0175's replaced lines, takes out 0175's inserted lines, then 0174's, and compares with release 36.
++0176 (at the end, generated by its author's update_lines.py from its own diff against release 41): for each
++region it edits, the chunks it inserted (STREAM_0176, ...) and the chunks it changed, each as (its text, release
++41's text) (..._REPLACED, with a line of context added where a chunk alone isn't unique). A pin puts back 0176's
++replaced chunks and takes out its inserted ones first (giving release 41's text), then follows 0175's rule."""
+ 
+ STREAM_0174 = {
+     "controlBroadcastThread": [
+@@ -646,3 +650,31 @@ HEADERS_0175_REPLACED = {
+         ),
+     ],
+ }
++
++# --- 0176 (generated by unit-0176/update_lines.py from its own diff) ---
++STREAM_0176 = {'videoSendThread': ["      /// Pyrovision (N6, 0176), an N6 session's only: N6's applied cuts 0152 was ticked for "
++                     '(one\n'
++                     "      /// more reaches 0152 in the frame N6 made it, README row 0176's (b))\n"
++                     '      std::uint64_t n6_cuts_told = 0;\n',
++                     "        // Pyrovision (N6, 0176, README row 0176's (a), (b)): an N6 session's tick comes first "
++                     'within\n'
++                     "        // a frame, before 0152's (wifi_pace, link_rate_pace below), with 0152's state after its "
++                     'last\n'
++                     '        // tick; a cut N6 applied reaches 0152 in this frame: 0152 ticks now, not at its next '
++                     'tick\n'
++                     '        if (session->link_rate_wired && !decoder_nudge) {\n'
++                     '          const auto n6_cuts = link_rate_tick(*session, pyro_sender.n6_pacer, '
++                     'std::exchange(pyro_sender.n6_fence, false), packet_pop_timestamp);\n'
++                     '          if (n6_cuts != pyro_sender.n6_cuts_told) {\n'
++                     '            pyro_sender.n6_cuts_told = n6_cuts;\n'
++                     '            pyro_sender.wifi_next_tick = packet_pop_timestamp;\n'
++                     '          }\n'
++                     '        }\n'
++                     '\n']}
++STREAM_0176_REPLACED = {'videoSendThread': [("    // wire (N6's tick came at the pop, 0176)\n", "    // wire, then N6's tick\n"),
++                     ('      link_rate_frame(session, record);\n',
++                      '      link_rate_frame(session, record, sender.n6_pacer, std::exchange(sender.n6_fence, false), '
++                      'now);\n'),
++                     ("          // comes while the rest still leaves finds it: review C1's M1); N6's tick came at the "
++                      'pop\n',
++                      "          // comes while the rest still leaves finds it: review C1's M1), then N6's tick\n")]}
+diff --git a/tests/unit/test_pyrovision_latch_pace.cpp b/tests/unit/test_pyrovision_latch_pace.cpp
+index 57f58de..66b0cee 100644
+--- a/tests/unit/test_pyrovision_latch_pace.cpp
++++ b/tests/unit/test_pyrovision_latch_pace.cpp
+@@ -106,9 +106,10 @@ namespace {
+   TEST(PyrovisionLatchPace, AnN6CutAndABad0152WindowInOneTickAreOneCut) {
+     // Design §5: when N6 cuts, 0152 discards the window in progress, fences and drops a pending
+     // experiment; the sender ticks N6 first, so a bad 0152 window in the same tick never also cuts
+-    // (The real sender ticks 0152 at a frame's pop, before N6's tick at its first block, so a 0152
+-    // tick sees an N6 cut of the same frame only at its next tick, up to 100 ms later; review D1's
+-    // M1, a requirement for 0176. This test is 0152's rule: a cut counted before its tick)
++    // (0176, README row 0176's (a) and (b): the sender ticks N6 at the frame's pop, before 0152's
++    // tick for the same frame, and ticks 0152 at once in a frame where N6's applied cuts moved, so
++    // this is the sender's order too; in release 41 0152 ticked first and heard the cut up to
++    // 100 ms later, review D1's M1. This test is 0152's rule: a cut counted before its tick)
+     pacer_t p;
+     p.run(16, 0);  // clean: probes above home
+     ASSERT_GT(p.c.pace_kbps(), p.c.snapshot(p.now).home_kbps);
+diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+index fe0fdb2..8ca2442 100644
+--- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+@@ -66,6 +66,8 @@ STREAM_0174 = N6_LINES["STREAM_0174"]  # 0174's inserted lines (the re-pinning r
+ STREAM_0175 = N6_LINES["STREAM_0175"]  # 0175's inserted lines
+ STREAM_0175_REPLACED = N6_LINES["STREAM_0175_REPLACED"]  # 0175's one changed release-36 line (0042's gate)
+ VIDEO_0175 = N6_LINES["VIDEO_0175"]  # 0175's lines in make_avcodec_encode_session (the latch's keyframe cap)
++STREAM_0176 = N6_LINES["STREAM_0176"]  # 0176's inserted chunks
++STREAM_0176_REPLACED = N6_LINES["STREAM_0176_REPLACED"]  # 0176's changed chunks, each with release 41's text
+ RELEASE_38_0153 = N6_LINES["RELEASE_38_0153"]
+ 
+ ROOT = pathlib.Path(__file__).resolve().parents[2]
+@@ -280,6 +282,9 @@ def put_back(text, pairs, where):
+ # Re-pinned by 0175 too (its replaced line put back, its inserted lines taken out, then 0174's): the
+ # digest is still release 36's
+ video_send = body(stream, "  void videoSendThread(udp::socket &sock, safe::mail_raw_t::queue_t<video::packet_t> packets) {", "  void audioBroadcastThread(")
++# 0176 first (its changed chunks put back, its inserted ones out: release 41's text), then 0175's rule
++video_send = without(put_back(video_send, STREAM_0176_REPLACED.get("videoSendThread", []), "stream.cpp videoSendThread (0176)"),
++                     STREAM_0176.get("videoSendThread", []), "stream.cpp videoSendThread (0176)")
+ video_send = without(put_back(video_send, STREAM_0175_REPLACED["videoSendThread"], "stream.cpp videoSendThread"), STREAM_0175["videoSendThread"],
+                      "stream.cpp videoSendThread (0175)")
+ pinned(without(video_send, STREAM_0174["videoSendThread"], "stream.cpp videoSendThread"),
+diff --git a/tests/unit/test_pyrovision_link_rate_signals_wiring.py b/tests/unit/test_pyrovision_link_rate_signals_wiring.py
+index b98d6e3..94dc934 100644
+--- a/tests/unit/test_pyrovision_link_rate_signals_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_signals_wiring.py
+@@ -75,6 +75,8 @@ STREAM_0175_REPLACED = N6_LINES["STREAM_0175_REPLACED"]
+ VIDEO_0175 = N6_LINES["VIDEO_0175"]
+ HEADERS_0175 = N6_LINES["HEADERS_0175"]
+ HEADERS_0175_REPLACED = N6_LINES["HEADERS_0175_REPLACED"]
++STREAM_0176 = N6_LINES["STREAM_0176"]
++STREAM_0176_REPLACED = N6_LINES["STREAM_0176_REPLACED"]
+ 
+ ROOT = pathlib.Path(__file__).resolve().parents[2]
+ failures = []
+@@ -118,8 +120,9 @@ def in_order(text, parts, where):
+ # pyrovision_n6_lines.py says which lines are 0174's: a paired edit of the code and that file could
+ # otherwise pass every pin. Its data is pinned here, so such an edit must also edit this checker.
+ # Re-pin it deliberately when 0175 or 0176 add their lines (and say so in their README rows).
+-# 0175 re-pinned it (0174's data as it was, 0175's beside it; README row 0175)
+-N6_LINES_DIGEST = "a722492638593187fd8a36a966fcc43bf758e9d4a498a8aacd96c4d22c8e7454"
++# 0175 re-pinned it (0174's data as it was, 0175's beside it; README row 0175), and 0176 (0174's and
++# 0175's data as they were, 0176's after them; README row 0176)
++N6_LINES_DIGEST = "79f5896b77896342def80fd08007ceef33d234e00b40da0c3017bc5f7815890b"
+ 
+ 
+ def lines_digest(stream_0174, headers_0174, headers_replaced, release_38, *later):
+@@ -128,7 +131,9 @@ def lines_digest(stream_0174, headers_0174, headers_replaced, release_38, *later
+ 
+ 
+ LATER = (STREAM_0175, STREAM_0175_REPLACED, VIDEO_0175, HEADERS_0175, HEADERS_0175_REPLACED)
+-actual_digest = lines_digest(STREAM_0174, HEADERS_0174, HEADERS_0174_REPLACED, RELEASE_38_0153, *LATER)
++# 0176's (README row 0176): appended to 0175's in the digest, so 0174's and 0175's data are pinned as they were
++LATER_0176 = (STREAM_0176, STREAM_0176_REPLACED)
++actual_digest = lines_digest(STREAM_0174, HEADERS_0174, HEADERS_0174_REPLACED, RELEASE_38_0153, *LATER, *LATER_0176)
+ check(actual_digest == N6_LINES_DIGEST, f"pyrovision_n6_lines.py: its data differs from what this check pinned (sha256 {actual_digest}); "
+                                         "a change to 0174's pinned lines must re-pin it here")
+ check({k: len(v) for k, v in STREAM_0174.items()} == {"controlBroadcastThread": 4, "videoSendThread": 9, "control_server_t::iterate": 1,
+@@ -142,6 +147,9 @@ check({k: len(v) for k, v in STREAM_0175.items()} == {"videoSendThread": 5} and
+       {k: len(v) for k, v in HEADERS_0175.items()} == {"src/pyrovision_wifi_pacing.h": 6, "src/pyrovision_link_rate.h": 2} and
+       {k: len(v) for k, v in HEADERS_0175_REPLACED.items()} == {"src/pyrovision_link_rate.h": 2},
+       "pyrovision_n6_lines.py: 0175's snippets per function and header")
++check({k: len(v) for k, v in STREAM_0176.items()} == {"videoSendThread": 2} and
++      {k: len(v) for k, v in STREAM_0176_REPLACED.items()} == {"videoSendThread": 3},
++      "pyrovision_n6_lines.py: 0176's chunks per function")
+ 
+ stream = read("src/stream.cpp")
+ signals = read("src/pyrovision_link_rate_signals.h")
+@@ -205,8 +213,8 @@ def flag_problems(texts):
+     if sorted(s for _, s in sites) != sorted(FLAG_SITES) or any(path != "src/stream.cpp" for path, _ in sites):
+         out.append(f"link_rate_wired is written other than once, at alloc's start (and its declaration): {sites}")
+     users = {path: t.count("link_rate_wired") for path, t in texts.items() if "link_rate_wired" in t}
+-    if users != {"src/stream.cpp": 24}:
+-        out.append(f"link_rate_wired appears outside stream.cpp's 24 known places (0174's 20, 0175's 4): {users}")
++    if users != {"src/stream.cpp": 26}:
++        out.append(f"link_rate_wired appears outside stream.cpp's 26 known places (0174's 20, 0175's 4, 0176's 2): {users}")
+     announce = [path for path, t in texts.items() for _ in ANNOUNCE_WRITE.finditer(t)]
+     if announce != ["src/stream.cpp"] or "      session->link_rate.announce = config.pyrovision_link_rate;\n" not in st:
+         out.append(f"the session's N6 record (link_rate.announce) is written other than once, at alloc: {announce}")
+@@ -289,10 +297,11 @@ for name, (path, site, bypass, extra) in FLAG_BYPASSES.items():
+ helpers = {
+     "link_rate_report": body(stream, "static void link_rate_report(session_t &session,", "\n  }\n"),
+     "link_rate_frame": body(stream, "static void link_rate_frame(session_t &session,", "\n  }\n"),
++    "link_rate_tick": body(stream, "static std::uint64_t link_rate_tick(session_t &session,", "\n  }\n"),
+     "link_rate_refused": body(stream, "static void link_rate_refused(session_t &session,", "\n  }\n"),
+ }
+ for name, text in helpers.items():
+-    gate = text.find(GATE)
++    gate = text.find(GATE if name != "link_rate_tick" else GATE.replace("return;", "return 0;"))
+     # Before the gate: nothing but the signature and the gate's own comment-free lines (review C3's N6:
+     # an alias of the signals ahead of the gate); after it, any lock and N6 state
+     head = text[text.find("{") + 1:gate] if gate >= 0 else text
+@@ -344,10 +353,10 @@ def ungated(text):
+     (each called only gated; the helpers gate again), the struct fields, the CONNECT store and the
+     stats' load (one relaxed store and load, every session's, reporting only)."""
+     lines = text.split("\n")
+-    skip_blocks = ("static void link_rate_signals_start(", "static void link_rate_report(", "static void link_rate_frame(",
++    skip_blocks = ("static void link_rate_signals_start(", "static void link_rate_report(", "static void link_rate_frame(", "static std::uint64_t link_rate_tick(",
+                    "static void link_rate_refused(", "static void link_rate_log(", "static std::size_t link_rate_block_packets(",
+                    "const auto link_rate_sent = [](", "const auto link_rate_pace = [](")
+-    n6 = re.compile(r"\bn6_|(?<![\w:])link_rate_signals\b(?!_start)|link_rate_report\(|link_rate_sent\(|link_rate_refused\(|link_rate_frame\(|link_rate_block_packets\("
++    n6 = re.compile(r"\bn6_|(?<![\w:])link_rate_signals\b(?!_start)|link_rate_report\(|link_rate_sent\(|link_rate_refused\(|link_rate_frame\(|link_rate_tick\(|link_rate_block_packets\("
+                     r"|pacer_view\(|outside_fence\(|tests_kept\(|large_frames\.sent\(packet|link_rate_log\(|link_rate_pace\(|restored\(change\)")
+     allowed = ("pyro_control_ping_ms.store(", "pyro_control_ping_ms.load(", "link_rate_signals_start(*session);")
+     out = []
+@@ -411,6 +420,7 @@ RESTORES = "        if (session.link_rate_wired) {\n          sender.n6_restores
+ ASKED = "      if (session->link_rate_wired) {\n        pyro_sender.n6_sender_asked"
+ IDR = "        if (session->link_rate_wired) {\n          session->link_rate_signals.requested(now);"
+ RFI = "        if (session->link_rate_wired) {\n          session->link_rate_signals.requested(now, std::make_pair("
++N6_TICK = "        if (session->link_rate_wired && !decoder_nudge) {\n          const auto n6_cuts = link_rate_tick("
+ BYPASSES = {
+     "P1 n6_kept ungated": ("const std::uint64_t n6_kept = session.link_rate_wired ? session.wifi_pacing.tests_kept() : 0;",
+                            "const std::uint64_t n6_kept = session.wifi_pacing.tests_kept();"),
+@@ -443,6 +453,11 @@ BYPASSES = {
+     "Q4 the sample's N6 fields in an else": (SAMPLE_GATE, SAMPLE_GATE.replace("{\n", "{\n    } else {\n", 1)),
+     "Q5 wifi_pace's restore count negated": (RESTORES, RESTORES.replace("(session.link_rate_wired)", "(!session.link_rate_wired)")),
+     "Q6 0042's N6 operand inverted": (N6_PACED, N6_PACED.replace("= session->link_rate_wired ?", "= !session->link_rate_wired ?")),
++    # 0176's: N6's tick at the pop, and the cut's delivery to 0152 in the frame
++    "R1 N6's tick ungated": (N6_TICK, N6_TICK.replace("session->link_rate_wired && ", "")),
++    "R2 N6's tick negated": (N6_TICK, N6_TICK.replace("(session->link_rate_wired", "(!session->link_rate_wired")),
++    "R3 N6's tick tautology": (N6_TICK, N6_TICK.replace("(session->link_rate_wired && ", "((session->link_rate_wired || true) && ")),
++    "R4 N6's tick in an else": (N6_TICK, N6_TICK.replace("{\n", "{\n        } else {\n", 1)),
+     "Q7 0042's N6 operand without its ternary": (N6_PACED, N6_PACED.replace("session->link_rate_wired ? pyro_sender.n6_latch != pyrovision_burst_latch::state_e::none : false",
+                                                                           "pyro_sender.n6_latch != pyrovision_burst_latch::state_e::none")),
+ }
+@@ -460,17 +475,19 @@ for name, (gated, bypass) in BYPASSES.items():
+     paired = {k: [t.replace(gated, bypass) for t in v] for k, v in STREAM_0174.items()}
+     paired_0175 = {k: [t.replace(gated, bypass) for t in v] for k, v in STREAM_0175.items()}
+     paired_replaced = {k: [(n.replace(gated, bypass), o) for n, o in v] for k, v in STREAM_0175_REPLACED.items()}
+-    touched = any(gated in t for v in list(STREAM_0174.values()) + list(STREAM_0175.values()) for t in v) or \
+-        any(gated in n for v in STREAM_0175_REPLACED.values() for n, _ in v)
+-    check(lines_digest(paired, HEADERS_0174, HEADERS_0174_REPLACED, RELEASE_38_0153, paired_0175, paired_replaced, *LATER[2:]) != N6_LINES_DIGEST or
+-          not touched, f"the digest catches {name} made as a paired edit")
++    paired_0176 = {k: [t.replace(gated, bypass) for t in v] for k, v in STREAM_0176.items()}
++    paired_0176_replaced = {k: [(n.replace(gated, bypass), o) for n, o in v] for k, v in STREAM_0176_REPLACED.items()}
++    touched = any(gated in t for v in list(STREAM_0174.values()) + list(STREAM_0175.values()) + list(STREAM_0176.values()) for t in v) or \
++        any(gated in n for v in list(STREAM_0175_REPLACED.values()) + list(STREAM_0176_REPLACED.values()) for n, _ in v)
++    check(lines_digest(paired, HEADERS_0174, HEADERS_0174_REPLACED, RELEASE_38_0153, paired_0175, paired_replaced, *LATER[2:], paired_0176,
++                       paired_0176_replaced) != N6_LINES_DIGEST or not touched, f"the digest catches {name} made as a paired edit")
+ for name, path, added in (("H1 an early return in 0152's tick()", "src/pyrovision_wifi_pacing.h", H1[1][len(H1[0]):]),
+                           ("H2b an early return in 0170's on_unrecoverable", "src/pyrovision_link_rate.h", H2B[1][len(H2B[0]):])):
+     paired = {k: list(v) + ([added] if k == path else []) for k, v in HEADERS_0174.items()}
+-    check(lines_digest(STREAM_0174, paired, HEADERS_0174_REPLACED, RELEASE_38_0153, *LATER) != N6_LINES_DIGEST,
++    check(lines_digest(STREAM_0174, paired, HEADERS_0174_REPLACED, RELEASE_38_0153, *LATER, *LATER_0176) != N6_LINES_DIGEST,
+           f"the digest catches {name} made as a paired edit")
+     paired = {k: list(v) + ([added] if k == path else []) for k, v in HEADERS_0175.items()}
+-    check(lines_digest(STREAM_0174, HEADERS_0174, HEADERS_0174_REPLACED, RELEASE_38_0153, *LATER[:3], paired, LATER[4]) != N6_LINES_DIGEST,
++    check(lines_digest(STREAM_0174, HEADERS_0174, HEADERS_0174_REPLACED, RELEASE_38_0153, *LATER[:3], paired, LATER[4], *LATER_0176) != N6_LINES_DIGEST,
+           f"the digest catches {name} made as a paired edit of 0175's lines")
+ 
+ # signals_t: the record and the tick return early while neither part is on
+@@ -547,8 +564,8 @@ check(signals.count("++external_;") == 1 and
+ check(not re.search(r"bitrate|pace_kbps|wifi_pacing\.(start|tick)|monitor\.", body(signals, "template<class Controller", "// --- What it shows ---")),
+       "pyrovision_link_rate_signals.h: signals_t writes no bitrate and moves no pace")
+ frame_helper = helpers["link_rate_frame"]
+-check(not re.search(r"bitrate_events|pyro_bitrate_kbps\.store|pyro_pace_kbps|wifi_pacing", frame_helper),
+-      "stream.cpp link_rate_frame: reads the bitrate, changes neither it nor the pace")
++check(not re.search(r"bitrate_events|pyro_bitrate_kbps\.store|pyro_pace_kbps|wifi_pacing", frame_helper + helpers["link_rate_tick"]),
++      "stream.cpp link_rate_tick, link_rate_frame: read the bitrate, change neither it nor the pace")
+ sender = body(stream, "  void videoSendThread(udp::socket &sock, safe::mail_raw_t::queue_t<video::packet_t> packets) {", "  void audioBroadcastThread(")
+ wifi_pace = body(sender, "const auto wifi_pace = [](session_t &session, pyro_sender_t &sender,", "\n    };\n")
+ n6_in_pace = "".join(s for s in STREAM_0174["videoSendThread"] + STREAM_0175["videoSendThread"] if s in wifi_pace)
+@@ -605,7 +622,8 @@ check("auto parity_shards = (data_shards * fecpercentage + 99) / 100;" in encode
+       "stream.cpp: the planned packets follow fec::encode's own rule")
+ check("record.wire_bytes = std::uint32_t(record.packets * pyrovision_link_pacing::wire_bytes(datagram, true));" in lam and
+       "stream.packets.ipv6 = true;" in start, "stream.cpp: the record and the wire budget count the same (IPv6) framing")
+-check("std::exchange(sender.n6_fence, false)" in lam, "stream.cpp: 0152's fence is delivered once")
++check("std::exchange(pyro_sender.n6_fence, false)" in body(sender, N6_TICK, "\n        }\n") and
++      sender.count("std::exchange(pyro_sender.n6_fence, false)") == 1 and "n6_fence" not in lam, "stream.cpp: 0152's fence is delivered once, to N6's tick (0176: at the pop)")
+ check("if (session->link_rate_wired && !decoder_nudge && !e.frame_survives) {\n            link_rate_refused(*session, (std::uint32_t) packet->frame_index(), now);" in sender,
+       "stream.cpp: a refusal is E3 (and the latch's) only when the client can't rebuild the frame")
+ 
+@@ -614,16 +632,32 @@ check("if (session->link_rate_wired && !decoder_nudge && !e.frame_survives) {\n
+ locked_frame = body(frame_helper, "std::lock_guard lg {session.fec_status_mutex};", "\n    }\n")
+ check(locked_frame != "" and "BOOST_LOG" not in locked_frame and "BOOST_LOG" not in frame_helper and
+       frame_helper.find("link_rate_log(session, notes);") > frame_helper.find(locked_frame) and
+-      "signals.tick(tick);" in locked_frame and "signals.sent(frame);" in locked_frame,
+-      "stream.cpp link_rate_frame: N6's tick and record under the FEC reports' lock, the log after it")
+-in_order(locked_frame, ["signals.tick(tick);", "signals.sent(frame);", "signals.take_notes();"],
+-         "stream.cpp link_rate_frame: the tick (0152's fence, the rate part), then the record")
++      "session.link_rate_signals.sent(frame);" in locked_frame and "tick" not in locked_frame,
++      "stream.cpp link_rate_frame: the record under the FEC reports' lock, the log after it (0176: the tick at the pop)")
++tick_helper = helpers["link_rate_tick"]
++locked_tick = body(tick_helper, "std::lock_guard lg {session.fec_status_mutex};", "\n    }\n")
++check(locked_tick != "" and "BOOST_LOG" not in tick_helper and tick_helper.find("link_rate_log(session, notes);") > tick_helper.find(locked_tick),
++      "stream.cpp link_rate_tick: N6's tick under the FEC reports' lock, the log after it")
++in_order(locked_tick, ["signals.tick(tick);", "cuts = signals.external();", "signals.take_notes();"],
++         "stream.cpp link_rate_tick: the tick (0152's fence, the rate part), then the applied cuts for 0152")
++# README row 0176's (a): N6's tick at the pop, after 0042's and the refusal skips, before both places
++# 0152 ticks for a frame (wifi_pace for a session 0152 paces, link_rate_pace for a latched one); its
++# record at the first block. (b): when N6's applied cuts moved, 0152 ticks in this frame
++in_order(sender, ["if (pyro_sender.recovery.awaiting()) {", N6_TICK, "const auto link_ceiling = wifi_paced ?", PATH_GATE,
++                  "if (blockIndex == 0 && session->link_rate_wired && !decoder_nudge) {"],
++         "stream.cpp: N6 ticks at the pop, after the skips, before 0152's tick for the frame (README row 0176's (a)), its record at the first block")
++check(sender.count("link_rate_tick(") == 1 and stream.count("link_rate_tick(") == 2, "stream.cpp: N6 ticks once a frame (one call)")
++n6_tick_block = body(sender, N6_TICK, "\n        }\n")
++check("          if (n6_cuts != pyro_sender.n6_cuts_told) {\n            pyro_sender.n6_cuts_told = n6_cuts;\n"
++      "            pyro_sender.wifi_next_tick = packet_pop_timestamp;\n          }" in n6_tick_block and
++      sender.count("wifi_next_tick = packet_pop_timestamp;") == 1,
++      "stream.cpp: an applied N6 cut reaches 0152 in its frame: 0152's next tick is now (README row 0176's (b)), only in N6's gated block")
+ refused_helper = helpers["link_rate_refused"]
+ check("session.link_rate_signals.refused(frame, now);" in body(refused_helper, "std::lock_guard lg {session.fec_status_mutex};", "\n    }\n") and
+       "BOOST_LOG" not in refused_helper, "stream.cpp link_rate_refused: under the FEC reports' lock, logged after it")
+ check("wifi_pacing_mutex" not in "".join(helpers.values()) + start, "stream.cpp: N6's helpers never take the pace's lock")
+-check("link_rate_encoder(session);" in frame_helper and frame_helper.count(".load(") == 3 and "packed" not in frame_helper,
+-      "stream.cpp link_rate_frame: the opened encoder through link_rate_encoder (its one load of the pair); the round trip and the bitrate")
++check("link_rate_encoder(session);" in tick_helper and tick_helper.count(".load(") == 3 and "packed" not in tick_helper and "link_rate_encoder(" not in frame_helper,
++      "stream.cpp link_rate_tick: the opened encoder through link_rate_encoder (its one load of the pair); the round trip and the bitrate")
+ 
+ # --- TV neutrality: the re-pinning rule ---
+ 
+diff --git a/tests/unit/test_pyrovision_link_rate_sim.cpp b/tests/unit/test_pyrovision_link_rate_sim.cpp
+index e988737..4743355 100644
+--- a/tests/unit/test_pyrovision_link_rate_sim.cpp
++++ b/tests/unit/test_pyrovision_link_rate_sim.cpp
+@@ -252,6 +252,9 @@ namespace {
+     bool lift_from_loss = true;  ///< 0175's default (pyrovision_burst_latch.h)
+     /// Decision D-5: a latch in the stream's first startup_s starts no watch (a fence only, as a lift's)
+     bool exempt_startup_watch = false;
++    /// README row 0176's (b): an applied N6 cut reaches 0152 in the frame N6 made it (0176: the sender
++    /// ticks 0152 at once); true is 0175's delivery, at 0152's next tick (up to tick_every later)
++    bool external_next_tick = false;
+     double startup_s = 2;
+   };
+ 
+@@ -386,6 +389,12 @@ namespace {
+     bool deferred_evidence = false;
+     bool deferred_fence = false;
+     bool deferred_restored = false;  ///< 0152 put its cut back while N6 deferred (0175)
++    // 0176, as the sender (README row 0176's (a)): 0152's outside fence and `restored` reach N6 at
++    // its next tick (the sender's view of 0152, read at the next frame's pop), and the N6 cuts 0152
++    // was ticked for
++    bool n6_fence_pending = false;
++    bool n6_restored_pending = false;
++    std::uint64_t pacer_external_told = 0;
+     double deferred_since = 0;
+     // The lifted pace's drain window (lifted_paces_drain)
+     double drain_until = -1;
+@@ -716,8 +725,18 @@ namespace {
+     const int fec_recent_max = s.fec_recent.add(now, fec_percent);
+     s.st.fec_sum += fec_percent;
+ 
+-    // N6, ticked before 0152 (§5)
++    // N6, ticked before 0152 within a frame (§5; 0176, README row 0176's (a), as the sender: N6 at
++    // the frame's pop, 0152 after it), with 0152's outside fence and `restored` from its last tick
++    // (signals_t::tick's order: the fence, then the restore)
+     const bool busy_now = s.busy.update(now, s.frames_total, s.payload_total, period, std::uint32_t(s.applied_kbps));
++    if (std::exchange(s.n6_fence_pending, false)) {
++      s.n6.on_outside_fence(now);
++    }
++    if (std::exchange(s.n6_restored_pending, false)) {
++      const auto before = s.n6.fence_at();
++      s.n6.on_pacer_restored(now);
++      s.st.restored_fence_moved += s.n6.fence_at() != before ? 1 : 0;
++    }
+     {
+       lr::tick_t tk;
+       tk.now = now;
+@@ -800,7 +819,7 @@ namespace {
+         if (cut) {
+           s.apply_pending = true;
+           // 0175: 0152 discards the window an N6 cut fell in, fences and drops a pending experiment
+-          // at its next tick (sample_t::external)
++          // (sample_t::external); 0176: in this frame (below)
+           s.sample.external += 1;
+         } else if (c->kind == lr::change_e::probe) {
+           s.apply_pending = false;
+@@ -817,7 +836,10 @@ namespace {
+       s.sample.fec_percent = fec_percent;
+       s.sample.demand_kbps = wp::demand_kbps(s.applied_kbps, s.output.kbps(now), fec_recent_max);
+       s.sample.fps = fps;
+-      if (s.pacer.due(now)) {
++      // 0176 (README row 0176's (b)): an N6 cut 0152 hasn't heard reaches it in this frame
++      const bool cut_untold = !s.cfg.external_next_tick && s.sample.external != s.pacer_external_told;
++      if (s.pacer.due(now) || cut_untold) {
++        s.pacer_external_told = s.sample.external;
+         const auto kept = s.pacer.tests_kept();
+         // 0175: no 0152 probe starts while N6 has a step out (sample_t::hold_probes, a pause: its
+         // clean time is kept and its windows judged as usual; review A1's M-5, A2's L3)
+@@ -843,17 +865,16 @@ namespace {
+             ++s.st.send_queue_raises;
+           }
+         }
++        // N6 hears both at its next tick (above)
+         if (fence) {
+-          s.n6.on_outside_fence(now);
++          s.n6_fence_pending = true;
+           s.deferred_fence = s.deferred_fence || s.deferring;
+         }
+         // 0175: a cut put back (`restored`): the evidence N6 held counts, the faster pace gets a
+         // time-only fence (on_pacer_restored)
+         if (sig::restored(change)) {
+-          const auto before = s.n6.fence_at();
+-          s.n6.on_pacer_restored(now);
++          s.n6_restored_pending = true;
+           ++s.st.restored_fences;
+-          s.st.restored_fence_moved += s.n6.fence_at() != before ? 1 : 0;
+           s.deferred_restored = s.deferred_restored || s.deferring;
+         }
+       }
+@@ -1544,7 +1565,12 @@ TEST(PyrovisionLinkRateSim, A0152CutThatDidntHelpIsRestoredAndTheEvidenceN6HeldC
+   EXPECT_GT(s.restored_fence_moved, 0u) << "its time-only fence moved N6's fence";
+   std::printf("  time-only fences that moved N6's fence: %llu of %llu\n", (unsigned long long) s.restored_fence_moved, (unsigned long long) s.restored_fences);
+   EXPECT_GT(s.deferred_after_restored, 0u) << "N6's deferred evidence counted after a restore";
+-  EXPECT_EQ(s.deferred_expired, 0u);
++  // 0176: with N6 ticking first within a frame (README row 0176's (a)), 0152's fences reach N6 a
++  // frame later and the trajectories move; one episode in each matrix (of 14 and of 26) then holds
++  // loss-share evidence that fades as 0152's next cut takes the pace to its floor (the share's
++  // windows come back clean: no fence, no wait, nothing to count), which release 41's runs had
++  // elsewhere in the matrix and not here. Such an episode is rare, not none
++  EXPECT_LE(s.deferred_expired * 10, s.deferred_episodes);
+ }
+ 
+ TEST(PyrovisionLinkRateSim, OnTheWifiModelALimitedStreamReturnsToItsCeiling) {
+@@ -1976,10 +2002,12 @@ TEST(PyrovisionLinkRateSim, TheWaitAgainstThe0152ModelStaysWithinItsBound) {
+     EXPECT_FALSE(waits.empty());
+     EXPECT_LE(worst, 4.0) << "rtt " << rtt;
+     if (full_matrix()) {
+-      // Pinned (64 seeds, deterministic per seed): 2.62 / 3.65 / 3.02 / 3.30 s at 4 / 40 / 300 / 500 ms
++      // Pinned (64 seeds, deterministic per seed): 2.50 / 2.55 / 3.02 / 3.27 s at 4 / 40 / 300 / 500 ms
++      // (0176, N6 first within a frame and its cuts reaching 0152 in the frame: 2.62 / 3.65 / 3.02 /
++      // 3.30 in release 41)
+       // (0175: 3.35 s at 500 ms before, with the sim-local stand-ins for its interface; the margin
+       // is unchanged)
+-      const double pinned = rtt == 4. ? 2.62 : rtt == 40. ? 3.65 : rtt == 300. ? 3.02 : 3.30;
++      const double pinned = rtt == 4. ? 2.50 : rtt == 40. ? 2.55 : rtt == 300. ? 3.02 : 3.27;
+       EXPECT_NEAR(worst, pinned, 0.005) << "rtt " << rtt;
+     }
+   }
+@@ -2012,3 +2040,51 @@ TEST(PyrovisionLinkRateSim, AConstantQpEncoderIsPacedOnWhatItMakes) {
+     (void) base;
+   }
+ }
++
++namespace {
++  /// README row 0176's measurements: two configurations on the same seeds, with each one's frames
++  /// lost (@p unshown: frames not shown) per seed compared. PV_SIM_0176_SEEDS (default 2) and 90 s
++  void paired_0176(const std::string &title, const link_cfg_t &link, const std::pair<std::string, session_cfg_t> &a,
++                   const std::pair<std::string, session_cfg_t> &b, const bool unshown) {
++    const char *env = std::getenv("PV_SIM_0176_SEEDS");
++    const std::uint32_t n = env ? std::uint32_t(std::max(1, std::atoi(env))) : 2;
++    std::printf("\n0176: %s (%u seeds x 90 s; per seed: %s)\n", title.c_str(), n, unshown ? "frames not shown" : "frames lost");
++    const auto ra = runs(link, {a.second}, 90, n);
++    const auto rb = runs(link, {b.second}, 90, n);
++    print_row(a.first, summarize(ra));
++    print_row(b.first, summarize(rb));
++    int more = 0, fewer = 0;
++    std::string per;
++    for (std::size_t k = 0; k < ra.size(); ++k) {
++      const auto x = unshown ? ra[k].sessions[0].not_shown : ra[k].sessions[0].frames_lost;
++      const auto y = unshown ? rb[k].sessions[0].not_shown : rb[k].sessions[0].frames_lost;
++      more += x > y;
++      fewer += x < y;
++      per += std::to_string(x) + "/" + std::to_string(y) + " ";
++    }
++    std::printf("  per seed, the first lost more in %d seeds, fewer in %d, the same in %d\n", more, fewer, int(ra.size()) - more - fewer);
++    std::printf("  per seed (first/second): %s\n", per.c_str());
++  }
++}  // namespace
++
++TEST(PyrovisionLinkRateSim, Row0176MeasuresTheDeliveryD5AndD4) {
++  // (b): an applied N6 cut reaching 0152 in its frame against at 0152's next tick, on D-5's
++  // too-slow arm (watched, the default), N6 ticking first within a frame as the sender does (a)
++  session_cfg_t at_once;
++  session_cfg_t next_tick;
++  next_tick.external_next_tick = true;
++  paired_0176("(b) D-5's too-slow arm (30 Mbit/s, 512 KiB, 40 Mbps), watched", hop(30, 512 * kib), {"cut reaches 0152 in its frame (0176)", at_once},
++              {"cut reaches 0152 at its next tick (0175)", next_tick}, false);
++  // (c): D-5, watched (the default) against exempted, after (a) and (b)
++  session_cfg_t exempt;
++  exempt.exempt_startup_watch = true;
++  paired_0176("(c) D-5's too-slow arm (30 Mbit/s, 512 KiB, 40 Mbps)", hop(30, 512 * kib), {"watched (D-5, the default)", at_once}, {"exempted", exempt},
++              false);
++  // D-4's cost with cuts applied: a link 8 % too slow with a scene cut every 0.5 s
++  const double wire = 40.0 * 1.2 * wire_bytes / payload;
++  session_cfg_t d4_on;
++  d4_on.scene_cut_every_s = 0.5;
++  session_cfg_t d4_off = d4_on;
++  d4_off.lifted_paces_drain = false;
++  paired_0176("D-4, a link 8 % too slow with scene cuts (256 KiB)", hop(wire * 0.92, 256 * kib), {"D-4 on (the default)", d4_on}, {"D-4 off", d4_off}, true);
++}
+-- 
+2.56.0
+

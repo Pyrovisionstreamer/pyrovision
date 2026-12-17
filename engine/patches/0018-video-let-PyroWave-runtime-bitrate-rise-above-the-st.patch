@@ -1,0 +1,55 @@
+From 997418ee3608306c8502a60d71dc27c415e53c21 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 22 Oct 2026 17:00:27 +0000
+Subject: [PATCH] video: let PyroWave runtime bitrate rise above the starting
+ rate
+
+A /bitrate event for PyroWave is a wire rate (the RTSP configuredBitrateKbps
+unit, which stream.cpp paces with). Upstream clamped it to the session's
+starting rate, so a client tuner could only go down. Clamp to the receiver
+link the client announced (pyrowaveLinkMbps) instead, or 500 Mbps; nvhttp
+already applies max_bitrate and the pacing ceiling. Log each applied change.
+---
+ src/video.cpp | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/src/video.cpp b/src/video.cpp
+index 7ca7e97..d34e62e 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -6326,8 +6326,17 @@ namespace video {
+     params.min_parity_shards = config.pyrowave_min_parity_shards;
+     params.critical_fec = params.critical_fec_percentage > 0;
+ 
+-    const int maximum_wire_kbps = config.client_requested_bitrate > 0 ? config.client_requested_bitrate : config.bitrate;
+-    const int audio_control_reserve_kbps = std::max(0, maximum_wire_kbps - config.bitrate);
++    const int starting_wire_kbps = config.client_requested_bitrate > 0 ? config.client_requested_bitrate : config.bitrate;
++    const int audio_control_reserve_kbps = std::max(0, starting_wire_kbps - config.bitrate);
++    // Pyrovision: a runtime /bitrate event for PyroWave is a wire rate (the same unit as
++    // the RTSP configuredBitrateKbps, and what stream.cpp paces with). Upstream clamped it to
++    // the session's starting rate, so a client tuner could never raise PyroWave above where
++    // it connected. nvhttp already clamps to max_bitrate and 500 Mbps and refuses rates the
++    // pacing ceiling can't fit; the remaining limit is the receiver link the client
++    // announced (pyrowaveLinkMbps), as RTSP applies at connect.
++    const int maximum_wire_kbps = config.pyrowave_peer_link_bps > 0 ?
++                                    int(std::min<std::uint64_t>(config.pyrowave_peer_link_bps / 1000, 500000)) :
++                                    500000;
+ 
+     auto encoder = pyrowave::host::make_encoder(params, disp);
+     if (!encoder) {
+@@ -6379,9 +6388,11 @@ namespace video {
+         }
+       }
+       if (latest_bitrate) {
+-        config.client_requested_bitrate = std::clamp(*latest_bitrate, 0, maximum_wire_kbps);
++        config.client_requested_bitrate = std::clamp(*latest_bitrate, 0, std::max(maximum_wire_kbps, starting_wire_kbps));
+         config.bitrate = std::max(0, config.client_requested_bitrate - audio_control_reserve_kbps);
+         encoder->set_bitrate(config.bitrate);
++        BOOST_LOG(info) << "PyroWave: applied runtime bitrate "sv << config.client_requested_bitrate
++                        << " kbps on the wire ("sv << config.bitrate << " kbps image budget, live)"sv;
+       }
+       if (idr_events->peek()) idr_events->pop();
+       if (invalidate_ref_frames_events->peek()) invalidate_ref_frames_events->pop();
+-- 
+2.56.0
+

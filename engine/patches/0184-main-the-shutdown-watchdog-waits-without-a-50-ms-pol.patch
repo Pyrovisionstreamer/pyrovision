@@ -1,0 +1,314 @@
+From 28ee962feed999142663afb4be4dc6cf19b3756c Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 17:20:18 +0000
+Subject: [PATCH] main: the shutdown watchdog waits without a 50 ms poll on
+ Linux; the signal-wait thread arms it
+
+The shutdown deadline's thread woke every 50 ms for the engine's whole life (20 of the idle
+engine's 53.5 wakeups a second, audit 2026-11-13, M01) only to notice the shutdown flag that
+the Linux signal-wait thread publishes without notifying it: a signal can arrive before main
+reaches shutdown_event->view() and arms the deadline there.
+
+On Linux the signal-wait thread now calls request_signal_shutdown(), which stores the flag
+and calls shutdown_deadline.arm() together, before the machine host's display handoff (which
+can block) and the log line, and the watchdog waits on its condition variable without a
+timeout. No wake can be lost:
+- request_signal_shutdown() is the only Linux writer of the flag (the on_signal handlers are
+  compiled only on other platforms), and the signal-wait thread is an ordinary thread, so it
+  may take the lock;
+- arm() and complete() change the state under the watchdog's mutex and notify, and the wait's
+  predicate (state not idle, or the flag) is checked under that mutex; the flag stays in it for
+  a signal published before the watchdog first waits;
+- the watchdog is constructed (its thread started) before the signal-wait thread, and the
+  signal-wait thread is joined (its guard is declared later) before the watchdog's destructor
+  joins its worker, so arm() never races construction or that join.
+The deadline starts at the same moment as before (it was within 50 ms of the flag), and its
+length, the forced exit and the other arm points (main after view(), the Windows guards) are
+unchanged.
+
+Other platforms keep the poll, and its comment now says why: their on_signal handlers run in
+signal context and must not take the lock, so Windows and macOS stay at 20 wakeups a second.
+
+Test: test_component_shutdown_deadline_wake compiles the production class with millisecond
+deadlines: a flag plus arm() from another thread fires it with main never arming, a flag set
+before the first wait fires it, an idle watchdog completes at once, a completed shutdown leaves
+no deadline, and with the non-Linux wait the flag alone still fires it. It also checks that
+request_signal_shutdown() stores the flag and arms and does nothing else, that on Linux
+main.cpp names the flag only to declare it, pass it to the watchdog, read it or pass it to
+that helper (once), checked use by use, not line by line, so a store on a line that also loads
+the flag fails too; that the watchdog's own pointer is only declared, set, tested and loaded;
+that no signal handler calls the helper; and that the rest of src/ only reads the flag.
+
+---
+ src/main.cpp                              |  37 ++++-
+ tests/CMakeLists.txt                      |   5 +
+ tests/unit/test_shutdown_deadline_wake.py | 176 ++++++++++++++++++++++
+ 3 files changed, 214 insertions(+), 4 deletions(-)
+ create mode 100644 tests/unit/test_shutdown_deadline_wake.py
+
+diff --git a/src/main.cpp b/src/main.cpp
+index f1c2776..d61ff48 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -170,12 +170,27 @@ namespace {
+ 
+     void run() {
+       std::unique_lock lock {mutex_};
++#ifdef __linux__
++      // Pyrovision: no 50 ms poll on Linux. The signal-wait thread, an ordinary
++      // thread and the only Linux writer of the flag, calls arm() right after
++      // publishing it, so a signal that arrives before main reaches
++      // shutdown_event->view() still starts the deadline. arm() and complete()
++      // change state_ under mutex_ and this predicate is checked under it, so no
++      // wake can be lost; the flag stays in the predicate for a signal published
++      // before this thread first waits. request_signal_shutdown() below is the
++      // one place that sets the flag on Linux, and it arms.
++      cv_.wait(lock, [this] {
++        return state_ != state_e::idle || (signal_requested_ && signal_requested_->load(std::memory_order_relaxed));
++      });
++#else
+       while (state_ == state_e::idle && (!signal_requested_ || !signal_requested_->load(std::memory_order_relaxed))) {
+-        // The Linux signal-wait thread may publish shutdown before main reaches
+-        // shutdown_event->view(). Poll the flag so that early startup remains
+-        // covered without doing lock-taking work in asynchronous signal context.
++        // Windows and macOS: the on_signal handlers run in signal context, may
++        // not take mutex_, and publish the flag without notifying. Poll it so a
++        // signal that arrives before main reaches shutdown_event->view() still
++        // starts the deadline. Do not remove this poll on those platforms.
+         cv_.wait_for(lock, std::chrono::milliseconds(50));
+       }
++#endif
+       if (state_ == state_e::idle) {
+         state_ = state_e::armed;
+       }
+@@ -212,6 +227,18 @@ namespace {
+     bool supervised_machine_host_ = false;
+     std::jthread worker_;
+   };
++
++#ifdef __linux__
++  /**
++   * Pyrovision: the Linux signal-wait thread's shutdown request, the only writer of the shutdown
++   * flag on Linux. It publishes the flag and arms the deadline together, because the watchdog
++   * no longer polls the flag there. Ordinary thread context only (it takes the watchdog's lock).
++   */
++  void request_signal_shutdown(std::atomic_bool &signal_requested, shutdown_deadline_t &deadline) {
++    signal_requested.store(true, std::memory_order_relaxed);
++    deadline.arm();
++  }
++#endif
+ }  // namespace
+ 
+ std::map<std::string_view, std::function<int(const char *name, int argc, char **argv)>> cmd_to_func {
+@@ -510,7 +537,9 @@ int main(int argc, char *argv[]) {
+         termination_signal_monitor_finished.store(true, std::memory_order_release);
+         return;
+       }
+-      shutdown_signal_requested.store(true, std::memory_order_relaxed);
++      // Pyrovision: publish the flag and start the deadline, before anything that
++      // may block (the watchdog no longer polls the flag on Linux)
++      request_signal_shutdown(shutdown_signal_requested, shutdown_deadline);
+       if (supervised_machine_host) {
+         platf::linux_private_display::request_process_shutdown_preserve();
+       }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index e23427e..6830975 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -804,6 +804,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                 "${CMAKE_CURRENT_LIST_DIR}/unit/test_nvprefs_shutdown.py"
+                 "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")
+         set_tests_properties(test_component_nvprefs_shutdown PROPERTIES LABELS "component" TIMEOUT 45)
++        add_test(NAME test_component_shutdown_deadline_wake
++            COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
++                "${CMAKE_CURRENT_LIST_DIR}/unit/test_shutdown_deadline_wake.py"
++                "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")
++        set_tests_properties(test_component_shutdown_deadline_wake PROPERTIES LABELS "component" TIMEOUT 60)
+         add_test(NAME test_component_nvprefs_cleanup
+             COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
+                 "${CMAKE_CURRENT_LIST_DIR}/unit/test_nvprefs_cleanup.py"
+diff --git a/tests/unit/test_shutdown_deadline_wake.py b/tests/unit/test_shutdown_deadline_wake.py
+new file mode 100644
+index 0000000..9d87fe6
+--- /dev/null
++++ b/tests/unit/test_shutdown_deadline_wake.py
+@@ -0,0 +1,176 @@
++"""The production shutdown deadline: armed by the Linux signal-wait thread, no idle poll there."""
++import pathlib
++import re
++import subprocess
++import sys
++import tempfile
++
++root = pathlib.Path(sys.argv[1]).resolve()
++compiler = sys.argv[2]
++main_source = (root / "src/main.cpp").read_text()
++class_start = main_source.index("  class shutdown_deadline_t {")
++class_end = main_source.index("\n  };", class_start) + len("\n  };")
++deadline_class = main_source[class_start:class_end]
++helper_start = main_source.index("  void request_signal_shutdown(")
++helper_end = main_source.index("\n  }", helper_start) + len("\n  }")
++signal_helper = main_source[helper_start:helper_end]
++# The helper publishes the flag and arms, in that order, and does nothing else
++helper_body = [line.strip() for line in signal_helper.splitlines()[1:-1] if line.strip()]
++assert helper_body == ["signal_requested.store(true, std::memory_order_relaxed);", "deadline.arm();"], helper_body
++
++# Substitute only time, so a deadline fires in milliseconds instead of 10 or 15 seconds.
++expiry = "supervised_machine_host_ ? std::chrono::seconds(15) : std::chrono::seconds(10)"
++assert expiry in deadline_class, "the deadline's expiry moved"
++deadline_class = deadline_class.replace(expiry, "std::chrono::milliseconds(200)")
++assert deadline_class.count("#ifdef __linux__") == 1, "the Linux wait is not the one #ifdef in the class"
++deadline_class = deadline_class.replace("#ifdef __linux__", "#if PV_LINUX_WAIT")
++
++# Linux waits without a timeout: nothing but arm(), complete() or the flag ends the idle wait.
++linux_wait = deadline_class.split("#if PV_LINUX_WAIT", 1)[1].split("#else", 1)[0]
++assert "cv_.wait(lock," in linux_wait and "wait_for" not in linux_wait and "wait_until" not in linux_wait, linux_wait
++
++# The helper is the only writer of the flag on Linux. The handlers in "#ifndef __linux__" run in
++# signal context on other platforms and must not take the lock, so they set it directly and
++# the poll there sees it. Each use of the flag on Linux, one by one (not line by line), is inside
++# one of the known statements or is a .load(: any other store, exchange, assignment or alias,
++# even on a line that also loads it, fails.
++other_start = main_source.index("#ifndef __linux__\n  // Other platforms retain")
++other_end = main_source.index("\n#endif", other_start)
++assert "request_signal_shutdown" not in main_source[other_start:other_end], "arming from a signal handler"
++linux_source = main_source[:other_start] + main_source[other_end:]
++allowed = (
++    "auto &shutdown_signal_requested = lifetime::shutdown_signal_requested;",
++    "shutdown_deadline_t shutdown_deadline {&shutdown_signal_requested, supervised_machine_host}",
++    "request_signal_shutdown(shutdown_signal_requested, shutdown_deadline);",
++)
++spans = []
++for statement in allowed:
++    assert linux_source.count(statement) == 1, f"main.cpp: once on Linux: {statement}"
++    at = linux_source.index(statement)
++    spans.append((at, at + len(statement)))
++uses = [m for m in re.finditer(r"\bshutdown_signal_requested\b", linux_source)]
++assert uses, "the shutdown flag is gone from main.cpp"
++for m in uses:
++    inside = any(start <= m.start() and m.end() <= end for start, end in spans)
++    loads = re.match(r"\s*\.\s*load\s*\(", linux_source[m.end():]) is not None
++    line_start = linux_source.rfind("\n", 0, m.start()) + 1
++    assert inside or loads, f"main.cpp uses the flag on Linux: {linux_source[line_start:linux_source.find(chr(10), m.start())].strip()}"
++# The watchdog's own pointer to the flag only reads it: declared, set from the constructor's
++# argument, tested for null and loaded, use by use
++for m in re.finditer(r"\bsignal_requested_\b", deadline_class):
++    before, after = deadline_class[:m.start()], deadline_class[m.end():]
++    assert (re.match(r"\s*->\s*load\s*\(", after) or re.match(r" \{signal_requested\},", after) or
++            (before.endswith("std::atomic_bool *") and re.match(r" = nullptr;", after)) or
++            re.match(r" (&&|\|\|) ", after)), f"the watchdog uses its flag pointer: {after[:40]!r}"
++# Elsewhere in src/ the flag is only declared (shutdown_signal.h) and read, use by use
++for path in (root / "src").rglob("*"):
++    if path.suffix not in (".cpp", ".h", ".hpp", ".c", ".mm", ".m") or path.name == "main.cpp":
++        continue
++    text = path.read_text(errors="replace")
++    for m in re.finditer(r"\bshutdown_signal_requested\b", text):
++        rest = text[m.end():m.end() + 40]
++        declaration = path.name == "shutdown_signal.h" and text[max(0, m.start() - 30):m.start()].endswith("std::atomic_bool ")
++        assert declaration or re.match(r"\s*\.\s*load\s*\(", rest), f"{path} writes or aliases the shutdown flag: {rest!r}"
++
++program = r'''
++#include <atomic>
++#include <cassert>
++#include <chrono>
++#include <condition_variable>
++#include <cstdlib>
++#include <mutex>
++#include <string_view>
++#include <system_error>
++#include <thread>
++using namespace std::literals;
++struct NullLog { template<class T> NullLog &operator<<(const T &) { return *this; } };
++#define BOOST_LOG(level) NullLog {}
++namespace lifetime {
++  std::atomic<int> fired {0};
++  int desired_exit_code = 0;
++  void debug_trap() { ++fired; }
++}
++namespace {
++PRODUCTION_DEADLINE
++PRODUCTION_SIGNAL_HELPER
++}
++bool fires_within(std::chrono::milliseconds limit) {
++  const auto until = std::chrono::steady_clock::now() + limit;
++  while (std::chrono::steady_clock::now() < until) {
++    if (lifetime::fired.load()) {
++      return true;
++    }
++    std::this_thread::sleep_for(5ms);
++  }
++  return lifetime::fired.load() != 0;
++}
++int main() {
++  // A signal before main reaches shutdown_event->view(): the signal-wait thread publishes the
++  // flag and arms; main never arms. The deadline fires.
++  {
++    lifetime::fired = 0;
++    std::atomic_bool flag {false};
++    shutdown_deadline_t deadline {&flag, false};
++    std::this_thread::sleep_for(50ms);  // the watchdog is in its idle wait
++    std::thread signal_wait([&] {
++      request_signal_shutdown(flag, deadline);
++    });
++    signal_wait.join();
++    assert(fires_within(2s));
++  }
++  // A flag published before the watchdog first waits is still seen.
++  {
++    lifetime::fired = 0;
++    std::atomic_bool flag {true};
++    shutdown_deadline_t deadline {&flag, false};
++    assert(fires_within(2s));
++  }
++  // Nothing requested: no deadline, and completing from idle returns at once.
++  {
++    lifetime::fired = 0;
++    std::atomic_bool flag {false};
++    const auto start = std::chrono::steady_clock::now();
++    {
++      shutdown_deadline_t deadline {&flag, false};
++      std::this_thread::sleep_for(400ms);
++      assert(lifetime::fired == 0);
++    }
++    assert(std::chrono::steady_clock::now() - start < 1500ms);
++  }
++  // A shutdown that completes before the deadline leaves nothing behind.
++  {
++    lifetime::fired = 0;
++    std::atomic_bool flag {false};
++    {
++      shutdown_deadline_t deadline {&flag, false};
++      deadline.arm();
++      deadline.complete();
++    }
++    std::this_thread::sleep_for(400ms);
++    assert(lifetime::fired == 0);
++  }
++#if !PV_LINUX_WAIT
++  // Other platforms keep the poll: the flag alone, set from a signal handler that may not
++  // take the lock, still starts the deadline.
++  {
++    lifetime::fired = 0;
++    std::atomic_bool flag {false};
++    shutdown_deadline_t deadline {&flag, false};
++    std::this_thread::sleep_for(50ms);
++    flag.store(true, std::memory_order_relaxed);
++    assert(fires_within(2s));
++  }
++#endif
++}
++'''.replace("PRODUCTION_DEADLINE", deadline_class).replace("PRODUCTION_SIGNAL_HELPER", signal_helper)
++
++with tempfile.TemporaryDirectory(prefix="shutdown-deadline-") as temporary:
++    path = pathlib.Path(temporary)
++    cpp = path / "test.cpp"
++    cpp.write_text(program)
++    for linux_wait in ("1", "0"):
++        exe = path / f"test{linux_wait}"
++        subprocess.run([compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
++                        f"-DPV_LINUX_WAIT={linux_wait}", str(cpp), "-o", str(exe)], check=True)
++        subprocess.run([str(exe)], check=True, timeout=30)
++print("The shutdown deadline is armed with the flag by the one Linux writer, fires, and completes without a poll on Linux")
+-- 
+2.56.0
+

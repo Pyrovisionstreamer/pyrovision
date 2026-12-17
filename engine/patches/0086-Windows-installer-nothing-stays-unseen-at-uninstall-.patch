@@ -1,0 +1,2801 @@
+From 99540acab44c13f0eba7a9987eb8e24d53aac5b1 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sun, 08 Nov 2026 17:00:00 +0000
+Subject: [PATCH] Windows installer: nothing stays unseen at uninstall; Get
+ source is the engine's GPL bundle
+
+Owner decisions 2026-11-08 (consolidation step 4).
+
+1. Nothing stays on the device without the user seeing and choosing it.
+
+The uninstall confirm screen has one toggle per thing Pyrovision put on the
+PC that could stay, every one worded "Remove ..." (on = remove), each an MSI
+property: the display driver and its certificate (REMOVEVIRTUALDISPLAYDRIVER,
+default 1), the gamepad driver (REMOVEVIRTUALGAMEPADDRIVER, 1), pairings and
+settings (FACTORYRESET, 0: kept, "Reinstall later and your devices connect
+without pairing again"), logs and the installer cache (REMOVELOGS, 1, new),
+Start at login (REMOVESTARTATLOGIN, 1, new), the app's data (REMOVEAPPDATA, 1,
+new). The firewall rules are always removed and shown for information. A
+driver Pyrovision didn't install (driver-ownership.ps1's records) is shown
+greyed and off with why it stays. The defaults are the MSI's: the screen,
+uninstall.exe /quiet (which used to keep both drivers) and msiexec /x agree,
+each changeable by property; --help documents them. Every /x that replaces our
+earlier install passes all six as 0.
+
+The done screen (and a "Kept: what (why)" line each on the CLI) lists what
+stayed, from what the uninstall did: the ownership records and another host
+read before it, existence checks after it (driver store, certificate stores,
+config and profile files, ProgramData, SYSTEM's profile and Temp, the logon and
+display restore tasks, Run values, firewall rules, the service,
+HKLM\SOFTWARE\Pyrovision, files someone else put in our folders, other
+accounts' app folders). The elevated copy hands the list back in its result
+file.
+
+Covered now that were left unlisted before: engine.conf / engine.log (0.2.0's
+names; the factory reset still listed sunshine.*), pyrovision-control.json,
+pyrovision_display_restore_owed, pyrovision_desk_sink,
+steam_audio_visibility_recovery.txt, ProgramData\Pyrovision crash-recovery
+files, %SYSTEMROOT%\Temp\pyrovision-engine.log and sunshine-ca-bundle.pem, the
+display/capture helpers' logs and snapshots (user's and SYSTEM's roaming
+Pyrovision), the VibepolloDisplayRestore task when it starts our program, Run
+values of signed-out accounts (their hive loaded with reg.exe), the setup's
+remembered choices in HKCU, earlier setup logs and this uninstall's own,
+%TEMP% MSI caches for msiexec /x, ProgramData\Pyrovision\Engine, and the
+driver records key holding only "Recorded" (driver-ownership.ps1 -Action Tidy,
+then empty keys up to SOFTWARE\Pyrovision). factory-reset-appdata.ps1 now
+removes by kind without following links (it used Remove-Item -Recurse).
+
+2. "Get source" is the GPL corresponding source of that exact engine version:
+one constant, SourceOfferUrl, the testers' release page of the build's tag
+(@PYROVISION_RELEASE_TAG@, filled by build_bootstrapper.ps1 -ReleaseTag or
+PYROVISION_RELEASE_TAG; the list of releases without one); it switches to the
+public pyrovision repo at full release.
+
+Tests: test_windows_installer_policy.py (sections uninstall_choices,
+uninstall_leftovers, source_offer; pure_remove accepts an OR inside
+parentheses); test_layout.ps1 renders the done page with kept items.
+---
+ .../bootstrapper/VibeshineInstaller.cs        | 1265 ++++++++++++++---
+ .../bootstrapper/build_bootstrapper.ps1       |   21 +
+ .../windows/bootstrapper/test_layout.ps1      |   16 +-
+ packaging/windows/wix/custom_actions.wxs      |   24 +-
+ .../windows/wix/patch_custom_actions.wxs      |   53 +-
+ .../misc/migration/driver-ownership.ps1       |   40 +-
+ .../misc/migration/factory-reset-appdata.ps1  |  249 +++-
+ .../windows/misc/migration/pyrovision-app.ps1 |  186 ++-
+ tests/unit/test_windows_installer_policy.py   |  218 ++-
+ 9 files changed, 1768 insertions(+), 304 deletions(-)
+
+diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+index 6bb3f2c..acc86d4 100644
+--- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
++++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
+@@ -9,6 +9,7 @@ using Microsoft.Win32;
+ using System.Reflection;
+ using System.Security.AccessControl;
+ using System.Security.Cryptography;
++using System.Security.Cryptography.X509Certificates;
+ using System.Security.Principal;
+ using System.Text;
+ using System.Threading;
+@@ -53,10 +54,15 @@ namespace VibepolloInstaller {
+         parsed.UninstallUiRequested = true;
+       }
+       if (parsed.UninstallUiRequested && !parsed.ShowUi && !parsed.InternalElevatedUninstall) {
+-        var uninstallResult = InstallerRunner.RunInteractiveUninstall(parsed, false, false);
++        // Pyrovision: the MSI's defaults unless a property on the command line says otherwise
++        // (uninstall.exe /quiet FACTORYRESET=1 ...), the same as the screen and msiexec /x.
++        var uninstallResult = InstallerRunner.RunInteractiveUninstall(parsed, UninstallChoices.FromProperties(parsed.ForwardedArguments));
+         if (!string.IsNullOrWhiteSpace(uninstallResult.Message)) {
+           Console.WriteLine(uninstallResult.Message);
+         }
++        foreach (var kept in uninstallResult.Leftovers ?? new List<LeftoverItem>()) {
++          Console.WriteLine(kept.ToLine());
++        }
+         return uninstallResult.ExitCode == 1605 ? 0 : uninstallResult.ExitCode;
+       }
+       if (parsed.InternalElevatedInstall) {
+@@ -78,10 +84,8 @@ namespace VibepolloInstaller {
+       if (parsed.InternalElevatedUninstall) {
+         var internalUninstall = InstallerRunner.RunInteractiveUninstall(
+           parsed,
+-          parsed.InternalUninstallFactoryReset,
+-          parsed.InternalUninstallRemoveVirtualDisplayDriver,
+-          allowSelfElevation: false,
+-          removeVirtualGamepadDriver: parsed.InternalUninstallRemoveVirtualGamepadDriver);
++          parsed.InternalUninstallChoices,
++          allowSelfElevation: false);
+         InstallerRunner.TryWriteInternalInstallResult(parsed.InternalUninstallResultPath, internalUninstall);
+         return internalUninstall.ExitCode;
+       }
+@@ -179,12 +183,6 @@ namespace VibepolloInstaller {
+       public TextBlock Label;
+     }
+ 
+-    private struct UninstallOptions {
+-      public bool RemoveVirtualDisplayDriver;
+-      public bool RemoveVirtualGamepadDriver;
+-      public bool FactoryResetAppData;
+-    }
+-
+     private readonly InstallerArguments _arguments;
+     private readonly InstallerDriverSelections _driverSelections;
+     private readonly Version _bundleVersion;
+@@ -206,13 +204,17 @@ namespace VibepolloInstaller {
+     private readonly CheckBox _virtualGamepadDriverCheckBox;
+     private readonly CheckBox _usbIpTransportCheckBox;
+ 
+-    // Uninstall: Keep my pairings and settings (unchecked = FACTORYRESET=1), and the driver
+-    // choices behind Uninstall › Driver options.
+-    private readonly CheckBox _keepSettingsCheckBox;
+-    private readonly TextBlock _keepSettingsHelpText;
+-    private readonly StackPanel _uninstallOptionsPanel;
++    // Uninstall (owner decision 2026-11-08): one toggle for each thing Pyrovision put on this PC
++    // that could stay, each worded "Remove …" so on always means remove, each an MSI property
++    // (UninstallChoices). Pairings and settings default to off (kept), everything else to on.
++    private readonly StackPanel _uninstallChoicesPanel;
+     private readonly CheckBox _removeDisplayDriverCheckBox;
+     private readonly CheckBox _removeGamepadDriverCheckBox;
++    private readonly CheckBox _removeSettingsCheckBox;
++    private readonly TextBlock _removeSettingsHelpText;
++    private readonly CheckBox _removeLogsCheckBox;
++    private readonly CheckBox _removeStartAtLoginCheckBox;
++    private readonly CheckBox _removeAppDataCheckBox;
+ 
+     private readonly CheckBox _acceptLicenceCheckBox;
+     private readonly CheckBox _openNowCheckBox;
+@@ -228,7 +230,7 @@ namespace VibepolloInstaller {
+     private Control _pageFocus;
+     private Button _installPrimaryButton;
+     private bool _licenceFromUpgrade;
+-    private UninstallOptions _lastUninstallOptions;
++    private UninstallChoices _lastUninstallChoices = UninstallChoices.Defaults();
+     private InstallerResult _lastResult;
+     private string _lastFailureDetail;
+     private bool _lastOperationWasUninstall;
+@@ -278,9 +280,16 @@ namespace VibepolloInstaller {
+     // licence changed (Installer.dc.html, Upgrade).
+     private const string SetupStateKey = @"Software\Pyrovision\Setup";
+     private const string AcceptedLicenceValue = "AcceptedAppLicence";
+-    // The streaming service's source (GPL-3.0 section 6(d)). The public source place is an open
+-    // item before the first public release (docs/release.md, GPL checklist, item 4).
+-    private const string SourceOfferUrl = "https://github.com/Pyrovisionstreamer/pyrovision-testers/releases";
++    // "Get source": the streaming service's Corresponding Source (GPL-3.0 section 6(d)) for this
++    // exact engine version: upstream Vibepollo at the pinned commit, our patches and the build
++    // scripts. Not the installer, not the closed app. The one place this URL is written.
++    // Until the public pyrovision repo opens at full release, it is the GPL source bundle on the
++    // testers' release page of this build: the release step fills in the release's tag
++    // (build_bootstrapper.ps1 -ReleaseTag, docs/release.md "Windows GPL source bundle"); a build
++    // without one opens the list of releases (SourceOfferLink). At full release this constant
++    // switches to the public pyrovision repo's release of the same tag (Pyrovisionstreamer/
++    // pyrovision, releases/tag/<tag>), whose source archive and bundle are the same files.
++    private const string SourceOfferUrl = "https://github.com/Pyrovisionstreamer/pyrovision-testers/releases/tag/@PYROVISION_RELEASE_TAG@";
+ 
+     private static readonly Style FocusRingStyle = CreateFocusRingStyle(14, 5);
+     private static readonly Style ToggleFocusRingStyle = CreateFocusRingStyle(8, 4);
+@@ -575,31 +584,37 @@ namespace VibepolloInstaller {
+         _driverOptionsPanel.Children.Add(usbIpSection);
+       }
+ 
+-      // Uninstall: keep pairings and settings (on by default; off = FACTORYRESET=1).
+-      _keepSettingsCheckBox = MakeCheckBox("Keep my pairings and settings", true);
+-      _keepSettingsHelpText = new TextBlock {
+-        FontSize = 14,
+-        LineHeight = 20,
+-        Foreground = PyrovisionTheme.TextHint,
+-        TextWrapping = TextWrapping.Wrap,
+-        Margin = new Thickness(30, 6, 0, 0)
+-      };
+-      _keepSettingsCheckBox.Checked += (sender, e) => UpdateKeepSettingsHelp();
+-      _keepSettingsCheckBox.Unchecked += (sender, e) => UpdateKeepSettingsHelp();
+-      UpdateKeepSettingsHelp();
+-
+-      // The board: uninstall removes what it installed, the display driver included (a plain
+-      // msiexec /x does too). Only drivers this product added go: the MSI checks ownership.
+-      _uninstallOptionsPanel = new StackPanel { Orientation = Orientation.Vertical };
+-      _removeDisplayDriverCheckBox = MakeCheckBox("Remove the display driver", true);
+-      _removeGamepadDriverCheckBox = MakeCheckBox("Remove the gamepad driver", true);
+-      _removeGamepadDriverCheckBox.Margin = new Thickness(0, 10, 0, 0);
+-      var removeSection = MakeOptionSection("Drivers", true);
+-      removeSection.Children.Add(_removeDisplayDriverCheckBox);
+-      removeSection.Children.Add(_removeGamepadDriverCheckBox);
+-      removeSection.Children.Add(MakeOptionHint(
+-        "Only drivers Pyrovision added are removed. The USB/IP driver for DualSense stays: other programs may use it."));
+-      _uninstallOptionsPanel.Children.Add(removeSection);
++      // Uninstall (Uninstall.dc.html, Confirm; owner decision 2026-11-08): everything Pyrovision
++      // put on this PC that could stay, one toggle each, every one "Remove …" (on removes). The
++      // defaults are the MSI's (a property given with --ui presets one). A driver Pyrovision
++      // didn't install is shown greyed and off with why it stays; one that isn't there isn't shown.
++      var choices = UninstallChoices.FromProperties(_arguments.ForwardedArguments);
++      _uninstallChoicesPanel = new StackPanel { Orientation = Orientation.Vertical };
++      _removeDisplayDriverCheckBox = MakeCheckBox("Remove the display driver and its certificate", choices.RemoveDisplayDriver);
++      _removeGamepadDriverCheckBox = MakeCheckBox("Remove the gamepad driver", choices.RemoveGamepadDriver);
++      var usbIpPresent = false;
++      if (_uninstallUiRequested || _installedProduct != null) {
++        AddDriverChoice(_removeDisplayDriverCheckBox, InstallerRunner.GetDriverChoiceState(true), "Only when Pyrovision added them.");
++        AddDriverChoice(_removeGamepadDriverCheckBox, InstallerRunner.GetDriverChoiceState(false), "Only when Pyrovision added it.");
++        usbIpPresent = InstallerRunner.IsUsbIpDriverPresent();
++      }
++      _removeSettingsCheckBox = MakeCheckBox("Remove my pairings and settings", choices.RemoveSettings);
++      _removeSettingsHelpText = AddUninstallChoice(_removeSettingsCheckBox, string.Empty);
++      _removeSettingsCheckBox.Checked += (sender, e) => UpdateRemoveSettingsHelp();
++      _removeSettingsCheckBox.Unchecked += (sender, e) => UpdateRemoveSettingsHelp();
++      UpdateRemoveSettingsHelp();
++      _removeLogsCheckBox = MakeCheckBox("Remove logs and the installer cache", choices.RemoveLogs);
++      AddUninstallChoice(_removeLogsCheckBox, "Logs, crash reports and the copy of the installer kept for repairs.");
++      _removeStartAtLoginCheckBox = MakeCheckBox("Remove Start at login", choices.RemoveStartAtLogin);
++      AddUninstallChoice(_removeStartAtLoginCheckBox, "The entry that opens Pyrovision when you sign in.");
++      _removeAppDataCheckBox = MakeCheckBox("Remove the app's data", choices.RemoveAppData);
++      AddUninstallChoice(_removeAppDataCheckBox, "Session history, display snapshots and the app's web data on this account.");
++      var always = MakeOptionHint("The firewall rules Pyrovision added are always removed.");
++      always.Margin = new Thickness(0, 16, 0, 0);
++      _uninstallChoicesPanel.Children.Add(always);
++      if (usbIpPresent) {
++        _uninstallChoicesPanel.Children.Add(MakeOptionHint("The USB/IP driver for DualSense stays: other programs may use it."));
++      }
+ 
+       UpdateDriverOptionsState();
+       ShowStartPage();
+@@ -703,8 +718,8 @@ namespace VibepolloInstaller {
+       var gplLinks = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(-4, 2, 0, 0) };
+       gplLinks.Children.Add(MakeButton("Read licence", ButtonKind.Link,
+         async (sender, e) => await ShowLicenseDialogAsync("Streaming service licence", _licenseText)));
+-      var source = MakeButton("Get source", ButtonKind.Link, (sender, e) => OpenExternalUrl(SourceOfferUrl));
+-      source.ToolTip = SourceOfferUrl;
++      var source = MakeButton("Get source", ButtonKind.Link, (sender, e) => OpenExternalUrl(SourceOfferLink()));
++      source.ToolTip = SourceOfferLink();
+       source.Margin = new Thickness(4, 0, 0, 0);
+       gplLinks.Children.Add(source);
+       gplStack.Children.Add(gplLinks);
+@@ -810,7 +825,7 @@ namespace VibepolloInstaller {
+       if (uninstall) {
+         AddProgressStep("Ending the stream", "Ended the stream", "StopSvcQuietImmediate", "KillProcsQuietImmediate");
+         AddProgressStep("Removing the firewall rules", "Removed the firewall rules", "PvFirewallRemove", "SetPvFirewallRemove");
+-        if (_lastUninstallOptions.RemoveVirtualDisplayDriver) {
++        if (_lastUninstallChoices.RemoveDisplayDriver) {
+           AddProgressStep("Removing the display driver", "Removed the display driver",
+             "UninstallVirtualDisplayDriver", "SetUninstallVirtualDisplayDriver", "UninstallSudovda", "SetUninstallSudovda");
+         }
+@@ -1015,7 +1030,7 @@ namespace VibepolloInstaller {
+       } else if (canRetry) {
+         primary = MakeButton("Try again", ButtonKind.Primary, async (sender, e) => {
+           if (_lastOperationWasUninstall) {
+-            await RunUninstallAsync(_lastUninstallOptions);
++            await RunUninstallAsync(_lastUninstallChoices);
+           } else {
+             await StartInstallAsync();
+           }
+@@ -1032,25 +1047,14 @@ namespace VibepolloInstaller {
+       var body = BeginPage(SetupPage.UninstallConfirm);
+       body.Children.Add(MakeBadge(false,
+         Geometry.Parse("M4,7 L20,7 M10,11 L10,17 M14,11 L14,17 M6,7 L7,20 L17,20 L18,7 M9,7 L9,4 L15,4 L15,7"), 26, 2));
+-      var summary = _removeDisplayDriverCheckBox.IsChecked == true
+-        ? "Removes the app, the streaming service and the display driver from this PC."
+-        : "Removes the app and the streaming service from this PC.";
++      var summary = "Removes the app and the streaming service from this PC, and what you choose below.";
+       body.Children.Add(WithGap(MakeTitleBlock("Uninstall Pyrovision?", summary), 18));
+       var card = MakeCard();
+       card.Margin = new Thickness(0, 18, 0, 0);
+       var stack = (StackPanel)card.Child;
+-      Detach(_keepSettingsCheckBox);
+-      Detach(_keepSettingsHelpText);
+-      _keepSettingsCheckBox.Margin = new Thickness(0);
+-      stack.Children.Add(_keepSettingsCheckBox);
+-      stack.Children.Add(_keepSettingsHelpText);
++      Detach(_uninstallChoicesPanel);
++      stack.Children.Add(_uninstallChoicesPanel);
+       body.Children.Add(card);
+-      body.Children.Add(MakeOptionsLink(async (sender, e) => {
+-        await ShowUninstallOptionsAsync();
+-        if (_page == SetupPage.UninstallConfirm) {
+-          ShowUninstallConfirmPage();
+-        }
+-      }));
+ 
+       // Focus starts on Cancel, as for every destructive action.
+       var cancel = MakeCancelButton("Cancel", (sender, e) => {
+@@ -1065,13 +1069,35 @@ namespace VibepolloInstaller {
+       EndPage("Uninstall Pyrovision?", summary, cancel);
+     }
+ 
++    // Says what stayed and why, from what the uninstall found (InstallerRunner.FindUninstallLeftovers:
++    // the ownership records read before it, what is still on the PC after it), not from the
++    // toggles alone.
+     private void ShowUninstallDonePage(InstallerResult result) {
+       var body = BeginPage(SetupPage.UninstallDone);
+       body.Children.Add(MakeBadge(true, CheckGeometry(), 28, 2.5));
+-      var help = _lastUninstallOptions.FactoryResetAppData
+-        ? "Every device will need to pair again."
+-        : "Your pairings and settings are kept for a reinstall.";
++      var kept = result == null || result.Leftovers == null ? new List<LeftoverItem>() : result.Leftovers;
++      var help = kept.Count == 0
++        ? "Nothing Pyrovision put on this PC is left."
++        : "These stay on this PC:";
+       body.Children.Add(WithGap(MakeTitleBlock("Pyrovision is uninstalled", help), 18));
++      if (kept.Count > 0) {
++        var card = MakeCard();
++        card.Margin = new Thickness(0, 14, 0, 0);
++        var stack = (StackPanel)card.Child;
++        foreach (var item in kept) {
++          stack.Children.Add(new TextBlock {
++            Text = "Kept: " + item.What,
++            FontSize = 15,
++            Foreground = PyrovisionTheme.TextPrimary,
++            TextWrapping = TextWrapping.Wrap,
++            Margin = new Thickness(0, stack.Children.Count == 0 ? 0 : 10, 0, 0)
++          });
++          var why = MakeOptionHint(item.Why);
++          why.Margin = new Thickness(0, 2, 0, 0);
++          stack.Children.Add(why);
++        }
++        body.Children.Add(card);
++      }
+       var restart = result != null && result.ExitCode == 3010;
+       var restartText = "Restart the PC to finish removing the display driver.";
+       if (restart) {
+@@ -1080,7 +1106,7 @@ namespace VibepolloInstaller {
+       if (result != null && !string.IsNullOrWhiteSpace(result.UserDetail)) {
+         body.Children.Add(WithGap(MakeDetail(result.UserDetail), 10));
+       }
+-      // The board's "Remove them" (a second chance to remove the kept settings) would need an
++      // The board's "Remove them" (a second chance to remove what was kept) would need an
+       // elevated removal after the product is gone, which setup doesn't have: not offered.
+       if (restart) {
+         // Focus starts on Later: a restart closes everything else that's open.
+@@ -1195,28 +1221,31 @@ namespace VibepolloInstaller {
+         ShowNotInstalledPage();
+         return;
+       }
+-      await RunUninstallAsync(new UninstallOptions {
+-        RemoveVirtualDisplayDriver = _removeDisplayDriverCheckBox.IsChecked == true,
+-        RemoveVirtualGamepadDriver = _removeGamepadDriverCheckBox.IsChecked == true,
+-        // Keep my pairings and settings unchecked: FACTORYRESET=1 (UninstallInstalledProducts).
+-        FactoryResetAppData = _keepSettingsCheckBox.IsChecked != true
+-      });
++      await RunUninstallAsync(CurrentUninstallChoices());
+     }
+ 
+-    private async Task RunUninstallAsync(UninstallOptions uninstallOptions) {
++    // The toggles as MSI properties (on = "1", remove).
++    private UninstallChoices CurrentUninstallChoices() {
++      return new UninstallChoices {
++        RemoveDisplayDriver = _removeDisplayDriverCheckBox.IsChecked == true,
++        RemoveGamepadDriver = _removeGamepadDriverCheckBox.IsChecked == true,
++        RemoveSettings = _removeSettingsCheckBox.IsChecked == true,
++        RemoveLogs = _removeLogsCheckBox.IsChecked == true,
++        RemoveStartAtLogin = _removeStartAtLoginCheckBox.IsChecked == true,
++        RemoveAppData = _removeAppDataCheckBox.IsChecked == true
++      };
++    }
++
++    private async Task RunUninstallAsync(UninstallChoices uninstallChoices) {
+       if (_isBusy) {
+         return;
+       }
+       _lastOperationWasUninstall = true;
+-      _lastUninstallOptions = uninstallOptions;
++      _lastUninstallChoices = uninstallChoices;
+       _lastResult = null;
+       _lastFailureDetail = null;
+       await RunOperationAsync(
+-        () => Task.Run(() => InstallerRunner.RunInteractiveUninstall(
+-          _arguments,
+-          uninstallOptions.FactoryResetAppData,
+-          uninstallOptions.RemoveVirtualDisplayDriver,
+-          removeVirtualGamepadDriver: uninstallOptions.RemoveVirtualGamepadDriver)),
++        () => Task.Run(() => InstallerRunner.RunInteractiveUninstall(_arguments, uninstallChoices)),
+         "Uninstall",
+         "Uninstalling Pyrovision…",
+         "Pyrovision is uninstalled");
+@@ -1454,10 +1483,42 @@ namespace VibepolloInstaller {
+       UpdateDriverOptionsState();
+     }
+ 
+-    private void UpdateKeepSettingsHelp() {
+-      _keepSettingsHelpText.Text = _keepSettingsCheckBox.IsChecked == true
+-        ? "Reinstall later and your devices connect without pairing again."
+-        : "Every device will need to pair again.";
++    private void UpdateRemoveSettingsHelp() {
++      _removeSettingsHelpText.Text = _removeSettingsCheckBox.IsChecked == true
++        ? "Every device will need to pair again."
++        : "Reinstall later and your devices connect without pairing again.";
++    }
++
++    // One uninstall toggle and its hint line (.su-chk with a .su-help under it).
++    private TextBlock AddUninstallChoice(CheckBox box, string hint) {
++      box.Margin = new Thickness(0, _uninstallChoicesPanel.Children.Count == 0 ? 0 : 14, 0, 0);
++      _uninstallChoicesPanel.Children.Add(box);
++      var text = new TextBlock {
++        Text = hint,
++        FontSize = 13,
++        LineHeight = 19,
++        Foreground = PyrovisionTheme.TextHint,
++        TextWrapping = TextWrapping.Wrap,
++        Margin = new Thickness(30, 4, 0, 0)
++      };
++      _uninstallChoicesPanel.Children.Add(text);
++      return text;
++    }
++
++    // A driver's toggle: none when the driver isn't on this PC; greyed and off, with why it
++    // stays, when Pyrovision didn't install it (driver-ownership.ps1's records) or another host
++    // is installed; else on by default.
++    private void AddDriverChoice(CheckBox box, InstallerRunner.DriverChoiceState state, string hint) {
++      if (state == null || !state.Present) {
++        return;
++      }
++      if (!string.IsNullOrWhiteSpace(state.KeptBecause)) {
++        box.IsChecked = false;
++        box.IsEnabled = false;
++        AddUninstallChoice(box, "Stays: " + state.KeptBecause + ".");
++        return;
++      }
++      AddUninstallChoice(box, hint);
+     }
+ 
+     private void UpdateInstallButtonState() {
+@@ -1486,17 +1547,6 @@ namespace VibepolloInstaller {
+         0);
+     }
+ 
+-    private async Task ShowUninstallOptionsAsync() {
+-      await ShowOverlayAsync(
+-        "Driver options",
+-        "Uninstall removes the drivers Pyrovision added. Keep one only if another program needs it.",
+-        "Done",
+-        string.Empty,
+-        false,
+-        content => content.Children.Add(_uninstallOptionsPanel),
+-        0);
+-    }
+-
+     private string GetInstalledVersionText() {
+       if (_installedProduct == null || _installedProduct.Version == null) {
+         return "Earlier version";
+@@ -2854,6 +2904,16 @@ namespace VibepolloInstaller {
+     // not to upstream's issue tracker or Discord.
+     private const string SupportReportUrl = "https://github.com/Pyrovisionstreamer/pyrovision-tester-reports/issues/new";
+ 
++    // SourceOfferUrl with the release's tag, or the list of releases when this build has none
++    // (the token is spelled in two parts here so the release step's replacement touches only
++    // SourceOfferUrl).
++    private static string SourceOfferLink() {
++      const string token = "@PYROVISION_" + "RELEASE_TAG@";
++      return SourceOfferUrl.Contains(token)
++        ? SourceOfferUrl.Substring(0, SourceOfferUrl.IndexOf("/tag/", StringComparison.Ordinal))
++        : SourceOfferUrl;
++    }
++
+     private static void OpenExternalUrl(string url) {
+       if (string.IsNullOrWhiteSpace(url)) {
+         return;
+@@ -2874,6 +2934,108 @@ namespace VibepolloInstaller {
+     Uninstall
+   }
+ 
++  // Pyrovision (owner decision 2026-11-08): what an uninstall removes. Nothing stays on the PC
++  // without the user seeing and choosing it: one choice per thing Pyrovision put there that
++  // could stay, each an MSI property, "1" = remove (patch_custom_actions.wxs). The defaults are
++  // the MSI's own, so the uninstaller's screen, its /quiet and a bare msiexec /x agree: pairings
++  // and settings kept, everything else of ours removed. The firewall rules always go; a driver
++  // another program installed, and the shared USB/IP driver, always stay.
++  internal sealed class UninstallChoices {
++    internal const string DisplayDriverProperty = "REMOVEVIRTUALDISPLAYDRIVER";
++    internal const string GamepadDriverProperty = "REMOVEVIRTUALGAMEPADDRIVER";
++    internal const string SettingsProperty = "FACTORYRESET";
++    internal const string LogsProperty = "REMOVELOGS";
++    internal const string StartAtLoginProperty = "REMOVESTARTATLOGIN";
++    internal const string AppDataProperty = "REMOVEAPPDATA";
++
++    public bool RemoveDisplayDriver { get; set; }
++    public bool RemoveGamepadDriver { get; set; }
++    public bool RemoveSettings { get; set; }
++    public bool RemoveLogs { get; set; }
++    public bool RemoveStartAtLogin { get; set; }
++    public bool RemoveAppData { get; set; }
++
++    // The MSI's defaults (patch_custom_actions.wxs).
++    public static UninstallChoices Defaults() {
++      return new UninstallChoices {
++        RemoveDisplayDriver = true,
++        RemoveGamepadDriver = true,
++        RemoveSettings = false,
++        RemoveLogs = true,
++        RemoveStartAtLogin = true,
++        RemoveAppData = true
++      };
++    }
++
++    // An older caller's three flags; the newer choices keep (their callers replace a product).
++    public static UninstallChoices FromFlags(bool removeSettings, bool removeDisplayDriver, bool removeGamepadDriver) {
++      return new UninstallChoices {
++        RemoveDisplayDriver = removeDisplayDriver,
++        RemoveGamepadDriver = removeGamepadDriver,
++        RemoveSettings = removeSettings
++      };
++    }
++
++    // NAME=1 or NAME=0 among the arguments (msiexec's syntax), over the defaults. The last one
++    // wins and, as in the MSI's conditions (NAME = "1"), only "1" removes.
++    public static UninstallChoices FromProperties(IEnumerable<string> arguments) {
++      var choices = Defaults();
++      foreach (var argument in arguments ?? new string[0]) {
++        var split = (argument ?? string.Empty).IndexOf('=');
++        if (split <= 0) {
++          continue;
++        }
++        var name = argument.Substring(0, split).Trim().ToUpperInvariant();
++        var on = argument.Substring(split + 1).Trim().Trim('"') == "1";
++        switch (name) {
++          case DisplayDriverProperty: choices.RemoveDisplayDriver = on; break;
++          case GamepadDriverProperty: choices.RemoveGamepadDriver = on; break;
++          case SettingsProperty: choices.RemoveSettings = on; break;
++          case LogsProperty: choices.RemoveLogs = on; break;
++          case StartAtLoginProperty: choices.RemoveStartAtLogin = on; break;
++          case AppDataProperty: choices.RemoveAppData = on; break;
++        }
++      }
++      return choices;
++    }
++
++    // Every choice, always all six, for msiexec /x (and the elevated copy of this EXE).
++    public List<string> ToMsiProperties() {
++      return new List<string> {
++        SettingsProperty + "=" + (RemoveSettings ? "1" : "0"),
++        DisplayDriverProperty + "=" + (RemoveDisplayDriver ? "1" : "0"),
++        GamepadDriverProperty + "=" + (RemoveGamepadDriver ? "1" : "0"),
++        LogsProperty + "=" + (RemoveLogs ? "1" : "0"),
++        StartAtLoginProperty + "=" + (RemoveStartAtLogin ? "1" : "0"),
++        AppDataProperty + "=" + (RemoveAppData ? "1" : "0")
++      };
++    }
++
++    // The uninstall part of --help, for the setup and the uninstaller alike.
++    public static void WriteHelp(string command) {
++      Console.WriteLine("What an uninstall removes: 1 = remove, 0 = keep. The defaults below are the same in the");
++      Console.WriteLine("uninstall screen, " + command + " /quiet and msiexec /x; any of them can be changed:");
++      Console.WriteLine("  " + DisplayDriverProperty + "=1  The display driver and its certificate, when Pyrovision installed them");
++      Console.WriteLine("  " + GamepadDriverProperty + "=1  The gamepad driver, when Pyrovision installed it");
++      Console.WriteLine("  " + SettingsProperty + "=0                Pairings and settings (kept: a reinstall connects without pairing again)");
++      Console.WriteLine("  " + LogsProperty + "=1                  Logs, crash reports and the installer cache");
++      Console.WriteLine("  " + StartAtLoginProperty + "=1          Start at login");
++      Console.WriteLine("  " + AppDataProperty + "=1               The app's data: session history, display snapshots, web data");
++      Console.WriteLine("  Always removed: the firewall rules. Never removed: a driver another program installed,");
++      Console.WriteLine("  the USB/IP driver (shared). The uninstall ends with a \"Kept:\" line for each thing left, and why.");
++    }
++  }
++
++  // Something of Pyrovision's still on the PC after an uninstall, and why.
++  internal sealed class LeftoverItem {
++    public string What { get; set; }
++    public string Why { get; set; }
++
++    public string ToLine() {
++      return "Kept: " + What + " (" + Why + ")";
++    }
++  }
++
+   internal sealed class InstallerResult {
+     public InstallerOperation Operation { get; set; }
+     public int ExitCode { get; set; }
+@@ -2885,6 +3047,8 @@ namespace VibepolloInstaller {
+     public string ProductDisplayName { get; set; }
+     public InstallerRunner.InstalledProductKind ProductKind { get; set; }
+     public bool InstallDeferredForRestart { get; set; }
++    // Uninstall: what stayed, and why (InstallerRunner.FindUninstallLeftovers).
++    public List<LeftoverItem> Leftovers { get; set; }
+     public bool Succeeded {
+       get { return !InstallDeferredForRestart && (ExitCode == 0 || ExitCode == 3010); }
+     }
+@@ -2900,6 +3064,7 @@ namespace VibepolloInstaller {
+     public string LogPath { get; set; }
+     public List<string> ComponentFailures { get; set; }
+     public bool InstallDeferredForRestart { get; set; }
++    public List<LeftoverItem> Leftovers { get; set; }
+   }
+ 
+   internal sealed class InstallerArguments {
+@@ -2916,10 +3081,10 @@ namespace VibepolloInstaller {
+     private const string InternalInstallUsbIpTransportToken = "--internal-install-usbip-transport";
+     private const string InternalInstallSaveLogsToken = "--internal-install-save-logs";
+     private const string InternalInstallResultPathToken = "--internal-install-result-path";
+-    private const string InternalUninstallDeleteInstallDirToken = "--internal-uninstall-delete-install-dir";
+-    private const string InternalUninstallFactoryResetToken = "--internal-uninstall-factory-reset";
+-    private const string InternalUninstallRemoveVirtualDisplayDriverToken = "--internal-uninstall-remove-virtual-display-driver";
+-    private const string InternalUninstallRemoveVirtualGamepadDriverToken = "--internal-uninstall-remove-virtual-gamepad-driver";
++    // Pyrovision: the uninstall's choices as NAME=0/1 list (UninstallChoices), and the account
++    // that asked (whose data the done screen calls "yours").
++    private const string InternalUninstallChoicesToken = "--internal-uninstall-choices";
++    private const string InternalUninstallUserSidToken = "--internal-uninstall-user-sid";
+     private const string InternalUninstallResultPathToken = "--internal-uninstall-result-path";
+ 
+     public bool ShowUi { get; set; }
+@@ -2936,9 +3101,8 @@ namespace VibepolloInstaller {
+     public string ConsentCertificateThumbprint { get; set; }
+     public bool InternalInstallSaveLogs { get; set; }
+     public string InternalInstallResultPath { get; set; }
+-    public bool InternalUninstallFactoryReset { get; set; }
+-    public bool InternalUninstallRemoveVirtualDisplayDriver { get; set; }
+-    public bool InternalUninstallRemoveVirtualGamepadDriver { get; set; }
++    public UninstallChoices InternalUninstallChoices { get; set; }
++    public string InternalUninstallUserSid { get; set; }
+     public string InternalUninstallResultPath { get; set; }
+     public string MsiPathOverride { get; set; }
+     public List<string> ForwardedArguments { get; private set; }
+@@ -2953,6 +3117,7 @@ namespace VibepolloInstaller {
+ 
+     public InstallerArguments() {
+       InternalInstallVirtualDisplay = true;
++      InternalUninstallChoices = UninstallChoices.Defaults();
+       ForwardedArguments = new List<string>();
+     }
+ 
+@@ -3023,18 +3188,12 @@ namespace VibepolloInstaller {
+           parsed.InternalInstallResultPath = args[++index];
+           continue;
+         }
+-        if ((string.Equals(arg, InternalUninstallFactoryResetToken, StringComparison.OrdinalIgnoreCase)
+-          || string.Equals(arg, InternalUninstallDeleteInstallDirToken, StringComparison.OrdinalIgnoreCase))
+-          && index + 1 < args.Length) {
+-          parsed.InternalUninstallFactoryReset = ParseBooleanToken(args[++index]);
++        if (string.Equals(arg, InternalUninstallChoicesToken, StringComparison.OrdinalIgnoreCase) && index + 1 < args.Length) {
++          parsed.InternalUninstallChoices = UninstallChoices.FromProperties(args[++index].Split(','));
+           continue;
+         }
+-        if (string.Equals(arg, InternalUninstallRemoveVirtualDisplayDriverToken, StringComparison.OrdinalIgnoreCase) && index + 1 < args.Length) {
+-          parsed.InternalUninstallRemoveVirtualDisplayDriver = ParseBooleanToken(args[++index]);
+-          continue;
+-        }
+-        if (string.Equals(arg, InternalUninstallRemoveVirtualGamepadDriverToken, StringComparison.OrdinalIgnoreCase) && index + 1 < args.Length) {
+-          parsed.InternalUninstallRemoveVirtualGamepadDriver = ParseBooleanToken(args[++index]);
++        if (string.Equals(arg, InternalUninstallUserSidToken, StringComparison.OrdinalIgnoreCase) && index + 1 < args.Length) {
++          parsed.InternalUninstallUserSid = args[++index];
+           continue;
+         }
+         if (string.Equals(arg, InternalUninstallResultPathToken, StringComparison.OrdinalIgnoreCase) && index + 1 < args.Length) {
+@@ -3071,15 +3230,19 @@ namespace VibepolloInstaller {
+       Console.WriteLine("  Self-contained graphical uninstaller for Pyrovision.");
+       Console.WriteLine();
+       Console.WriteLine("Usage:");
+-      Console.WriteLine("  uninstall.exe          Launch graphical uninstall UI");
+-      Console.WriteLine("  uninstall.exe /quiet   Run silent uninstall");
++      Console.WriteLine("  uninstall.exe                          Launch graphical uninstall UI");
++      Console.WriteLine("  uninstall.exe /quiet [PROPERTY=0|1 ...]  Uninstall without the UI");
++      Console.WriteLine("  uninstall.exe --ui [PROPERTY=0|1 ...]    The UI with these choices preset");
+       Console.WriteLine();
+-      Console.WriteLine("Optional switches forwarded to MSI uninstall:");
+-      Console.WriteLine("  /quiet, /qn, /qb, /passive");
++      Console.WriteLine("Quiet switches: /quiet, /qn, /qb, /passive");
++      Console.WriteLine();
++      UninstallChoices.WriteHelp("uninstall.exe");
+       Console.WriteLine();
+       Console.WriteLine("Examples:");
+       Console.WriteLine("  uninstall.exe");
+       Console.WriteLine("  uninstall.exe /quiet");
++      Console.WriteLine("  uninstall.exe /quiet FACTORYRESET=1");
++      Console.WriteLine("  uninstall.exe /quiet REMOVEVIRTUALGAMEPADDRIVER=0 REMOVELOGS=0");
+ #else
+       Console.WriteLine("Pyrovision Setup");
+       Console.WriteLine("  Self-hosted game streaming server — stream your PC to any device.");
+@@ -3104,6 +3267,8 @@ namespace VibepolloInstaller {
+       Console.WriteLine("  INSTALL_USBIP_TRANSPORT=1  Install the optional signed USB/IP driver for DualSense USB waveform haptics (off by default)");
+       Console.WriteLine("                            Requires a compatible Moonlight client; shared driver is retained on uninstall");
+       Console.WriteLine();
++      UninstallChoices.WriteHelp("PyrovisionSetup.exe /uninstall");
++      Console.WriteLine();
+       Console.WriteLine("Examples:");
+       Console.WriteLine("  PyrovisionSetup.exe /qn");
+       Console.WriteLine("  PyrovisionSetup.exe /qn");
+@@ -6372,32 +6537,61 @@ namespace VibepolloInstaller {
+         token.Equals("/silent", StringComparison.OrdinalIgnoreCase));
+     }
+ 
++    // Pyrovision: a user's uninstall, with the user's choices (UninstallChoices). Before it, the
++    // driver ownership records and whether another host is installed; after it, what is still
++    // on the PC (FindUninstallLeftovers), which the done screen and the CLI list as "Kept".
+     public static InstallerResult RunInteractiveUninstall(
+       InstallerArguments arguments,
+-      bool factoryResetAppData = false,
+-      bool removeVirtualDisplayDriver = false,
+-      bool allowSelfElevation = true,
+-      bool removeVirtualGamepadDriver = false) {
++      UninstallChoices choices,
++      bool allowSelfElevation = true) {
++      choices = choices ?? UninstallChoices.Defaults();
+       if (allowSelfElevation && !IsProcessElevated()) {
+-        return RunElevatedBootstrapperUninstall(
+-          arguments,
+-          factoryResetAppData,
+-          removeVirtualDisplayDriver,
+-          removeVirtualGamepadDriver);
++        return RunElevatedBootstrapperUninstall(arguments, choices);
+       }
+ 
+       SweepStaleInstallerRecoveryDirectories();
+ 
++      var product = GetInstalledProducts(true).FirstOrDefault(item => item.Kind == InstalledProductKind.Vibepollo);
++      var userSid = string.IsNullOrWhiteSpace(arguments.InternalUninstallUserSid)
++        ? CurrentUserSid()
++        : arguments.InternalUninstallUserSid;
++      var before = TakeUninstallSnapshot(
++        product == null || string.IsNullOrWhiteSpace(product.InstallLocation) ? DefaultInstallDirectory : product.InstallLocation,
++        userSid);
++
+       var uninstallResult = UninstallInstalledProducts(
+         "uninstall",
+         true,
+         false,
+-        factoryResetAppData,
+-        removeVirtualDisplayDriver,
++        choices.RemoveSettings,
++        choices.RemoveDisplayDriver,
+         true,
+         new[] { InstalledProductKind.Vibepollo },
+-        removeVirtualGamepadDriver);
++        choices.RemoveGamepadDriver,
++        choices);
+       uninstallResult.Operation = InstallerOperation.Uninstall;
++      if (uninstallResult.Succeeded) {
++        if (choices.RemoveSettings) {
++          TryRemoveSetupChoices(userSid);
++        }
++        if (choices.RemoveLogs) {
++          TryRemoveOwnSetupLogs(uninstallResult.LogPath);
++        }
++        TryPruneEmptyPyrovisionKeys();
++        uninstallResult.Leftovers = FindUninstallLeftovers(before, choices, uninstallResult.ExitCode, uninstallResult.LogPath);
++        // This uninstall's own log: gone with the other logs, unless something couldn't be
++        // removed (then it says why, and stays for a report; listed like the rest).
++        if (choices.RemoveLogs && !string.IsNullOrWhiteSpace(uninstallResult.LogPath)) {
++          if (uninstallResult.Leftovers.Any(item => item.Why.StartsWith(CouldNotRemove, StringComparison.Ordinal))) {
++            uninstallResult.Leftovers.Add(new LeftoverItem {
++              What = "this uninstall's log, " + uninstallResult.LogPath,
++              Why = "kept because something couldn't be removed: it says why"
++            });
++          } else {
++            TryDeleteFile(uninstallResult.LogPath);
++          }
++        }
++      }
+       return uninstallResult;
+     }
+ 
+@@ -7533,7 +7727,8 @@ namespace VibepolloInstaller {
+       bool removeVirtualDisplayDriver,
+       bool failWhenMissing,
+       IReadOnlyCollection<InstalledProductKind> uninstallKinds,
+-      bool removeVirtualGamepadDriver = false) {
++      bool removeVirtualGamepadDriver = false,
++      UninstallChoices choices = null) {
+       var kinds = uninstallKinds ?? Array.Empty<InstalledProductKind>();
+       var installedProducts = GetInstalledProducts(true)
+         .Where(product => kinds.Count == 0 || kinds.Contains(product.Kind))
+@@ -7562,6 +7757,10 @@ namespace VibepolloInstaller {
+         // root cleanup (Pyrovision: the four properties explicitly, whatever the caller asked).
+         var replacingProduct = logPhase.StartsWith("install_", StringComparison.OrdinalIgnoreCase)
+           || logPhase.StartsWith("cli_remove_", StringComparison.OrdinalIgnoreCase);
++        // A user's uninstall: every choice passed (UninstallChoices); a replacement keeps all.
++        var userChoices = replacingProduct
++          ? null
++          : (choices ?? UninstallChoices.FromFlags(factoryResetAppData, removeVirtualDisplayDriver, removeVirtualGamepadDriver));
+         var args = new List<string> {
+           "/x",
+           product.ProductCode,
+@@ -7575,9 +7774,7 @@ namespace VibepolloInstaller {
+         if (replacingProduct) {
+           args.AddRange(ReplacementUninstallProperties);
+         } else {
+-          args.Add("FACTORYRESET=" + (factoryResetAppData ? "1" : "0"));
+-          args.Add("REMOVEVIRTUALDISPLAYDRIVER=" + (removeVirtualDisplayDriver ? "1" : "0"));
+-          args.Add("REMOVEVIRTUALGAMEPADDRIVER=" + (removeVirtualGamepadDriver ? "1" : "0"));
++          args.AddRange(userChoices.ToMsiProperties());
+         }
+         AppendInstallerLogMessage(logPath, "Quiescing related services and helper processes before MSI uninstall attempt.");
+         TryStopRelatedServicesAndProcesses(logPath);
+@@ -7614,10 +7811,10 @@ namespace VibepolloInstaller {
+           CleanupCustomArpRegistration(product.InstallLocation, logPath);
+           ScheduleSelfDeleteAndEmptyInstallRootCleanup(product.InstallLocation, logPath);
+         }
+-        if (factoryResetAppData && (code == 0 || code == 3010 || code == 1605)) {
+-          TryFactoryResetKnownAppData(product.InstallLocation);
++        if (userChoices != null && (code == 0 || code == 3010 || code == 1605)) {
++          TryRemoveKnownEngineData(product.InstallLocation, userChoices);
+         }
+-        if (!replacingProduct && (code == 0 || code == 3010 || code == 1605)) {
++        if (userChoices != null && userChoices.RemoveLogs && (code == 0 || code == 3010 || code == 1605)) {
+           TryRemoveEmbeddedMsiCache(logPath);
+         }
+         if (code == 3010) {
+@@ -7744,8 +7941,31 @@ namespace VibepolloInstaller {
+       return "\"" + (value ?? string.Empty).Replace("\"", string.Empty) + "\"";
+     }
+ 
+-    private static void TryFactoryResetKnownAppData(string installLocation) {
+-      if (string.IsNullOrWhiteSpace(installLocation)) {
++    // Pyrovision: the engine's files in its config folder (and directly in the install folder,
++    // where older versions kept them), by kind, the same names factory-reset-appdata.ps1 removes.
++    // Only these names: anything else someone put there stays, and the done screen lists it.
++    internal static readonly string[] EngineSettingsNames = {
++      "apps.json", "engine.conf", "sunshine.conf", "sunshine_state.json", "sunshine_state.json.bak",
++      "vibeshine_state.json", "vibeshine_state.json.bak", "credentials", "covers"
++    };
++    internal static readonly string[] EngineLogNames = {
++      "logs", "engine.log", "engine.log.backup", "sunshine.log", "sunshine.log.backup", "sunshine_playnite.log",
++      "vibepollo.log", "vibepollo.log.old"
++    };
++    internal static readonly string[] EngineRuntimeNames = {
++      "virtual_display_cache.json", "nvprefs_undo.json", "session_history", "pyrovision-control.json",
++      "pyrovision_display_restore_owed", "pyrovision_desk_sink", "steam_audio_visibility_recovery.txt"
++    };
++    // ProgramData\Pyrovision (and the display helper's folder in a profile): crash recovery.
++    internal static readonly string[] CrashRecoveryNames = {
++      "nvprefs_undo.json", "nvcp_overrides.json", "rtss_overrides.json", "display_golden_restore.json",
++      "display_golden_restore_status.json", "display_session_current.json", "display_session_previous.json",
++      "vibeshine_state.json"
++    };
++
++    // After the MSI: what an older MSI (or a failed script) left of the chosen kinds.
++    private static void TryRemoveKnownEngineData(string installLocation, UninstallChoices choices) {
++      if (string.IsNullOrWhiteSpace(installLocation) || choices == null) {
+         return;
+       }
+ 
+@@ -7755,22 +7975,16 @@ namespace VibepolloInstaller {
+           return;
+         }
+ 
+-        var knownItems = new[] {
+-          "apps.json",
+-          "sunshine.conf",
+-          "sunshine.log",
+-          "sunshine_state.json",
+-          "sunshine_state.json.bak",
+-          "vibeshine_state.json",
+-          "vibeshine_state.json.bak",
+-          "virtual_display_cache.json",
+-          "nvprefs_undo.json",
+-          "sunshine_playnite.log",
+-          "credentials",
+-          "session_history",
+-          "covers",
+-          "logs"
+-        };
++        var knownItems = new List<string>();
++        if (choices.RemoveSettings) {
++          knownItems.AddRange(EngineSettingsNames);
++        }
++        if (choices.RemoveLogs) {
++          knownItems.AddRange(EngineLogNames);
++        }
++        if (choices.RemoveAppData) {
++          knownItems.AddRange(EngineRuntimeNames);
++        }
+ 
+         var config = Path.Combine(root, "config");
+         foreach (var item in knownItems) {
+@@ -7781,8 +7995,8 @@ namespace VibepolloInstaller {
+         }
+         TryDeleteDirectoryIfEmpty(config);
+       } catch {
+-        // Factory reset cleanup is best-effort. MSI-owned files are still
+-        // removed by Windows Installer, and user-added files must be preserved.
++        // Best-effort. MSI-owned files are still removed by Windows Installer, and files
++        // someone else put there are preserved (and listed by FindUninstallLeftovers).
+       }
+     }
+ 
+@@ -7810,20 +8024,46 @@ namespace VibepolloInstaller {
+       return sentinelFiles.Any(File.Exists);
+     }
+ 
++    // Never through a link: a link (or junction) is removed as itself, and a folder is emptied
++    // one entry at a time the same way.
+     private static void TryDeleteKnownPath(string path) {
+       try {
+         if (string.IsNullOrWhiteSpace(path)) {
+           return;
+         }
+-        if (Directory.Exists(path)) {
+-          Directory.Delete(path, true);
+-        } else if (File.Exists(path)) {
+-          File.Delete(path);
+-        }
++        DeleteWithoutFollowingLinks(path);
+       } catch {
+       }
+     }
+ 
++    private static void DeleteWithoutFollowingLinks(string path) {
++      FileAttributes attributes;
++      try {
++        attributes = File.GetAttributes(path);
++      } catch {
++        return;
++      }
++      if ((attributes & FileAttributes.ReparsePoint) != 0) {
++        if ((attributes & FileAttributes.Directory) != 0) {
++          Directory.Delete(path, false);
++        } else {
++          File.Delete(path);
++        }
++        return;
++      }
++      if ((attributes & FileAttributes.Directory) != 0) {
++        foreach (var entry in Directory.GetFileSystemEntries(path)) {
++          DeleteWithoutFollowingLinks(entry);
++        }
++        Directory.Delete(path, false);
++        return;
++      }
++      if ((attributes & FileAttributes.ReadOnly) != 0) {
++        File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
++      }
++      File.Delete(path);
++    }
++
+     private static void TryDeleteDirectoryIfEmpty(string path) {
+       try {
+         if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path)) {
+@@ -7981,9 +8221,650 @@ namespace VibepolloInstaller {
+       "UPGRADINGPRODUCTCODE=1",
+       "FACTORYRESET=0",
+       "REMOVEVIRTUALDISPLAYDRIVER=0",
+-      "REMOVEVIRTUALGAMEPADDRIVER=0"
++      "REMOVEVIRTUALGAMEPADDRIVER=0",
++      "REMOVELOGS=0",
++      "REMOVESTARTATLOGIN=0",
++      "REMOVEAPPDATA=0"
+     };
+ 
++    // ---- Pyrovision: what an uninstall leaves (owner decision 2026-11-08) --------------------
++    // Nothing stays on the PC without the user seeing it: the done screen (and the CLI) lists
++    // everything of ours still there after the uninstall, and why. The facts come from what the
++    // uninstall did: the driver ownership records (driver-ownership.ps1) and whether another
++    // host is installed, read before it (TakeUninstallSnapshot); existence checks after it
++    // (FindUninstallLeftovers), never from the toggles alone.
++
++    internal const string CouldNotRemove = "couldn't be removed";
++
++    internal sealed class OwnedDriver {
++      public string Record;
++      public string Inf;
++      public string What;
++      public string CertRecord;
++      public string CertThumbprint;
++      public bool Display;
++    }
++
++    // driver-ownership.ps1's records: the record name, the package's INF in the driver store, and
++    // the pinned certificate the driver scripts trust.
++    internal static readonly OwnedDriver[] OwnedDrivers = {
++      new OwnedDriver {
++        Record = "SunshineVirtualDisplay", Inf = "SunshineVirtualDisplayDriver.inf", What = "display driver",
++        CertRecord = "SunshineVirtualDisplayCert", CertThumbprint = "37E100B2B382866FA7CE04EE33FE53DF53AEDC6D", Display = true
++      },
++      new OwnedDriver {
++        Record = "SudoVDA", Inf = "SudoVDA.inf", What = "fallback display driver (SudoVDA)",
++        CertRecord = "SudoVDACert", CertThumbprint = "3C918FC73525AD8B1521B6DB26B71F694277CC49", Display = true
++      },
++      new OwnedDriver { Record = "VhfGamepad", Inf = "VibeshineVhfGamepad.inf", What = "gamepad driver", Display = false }
++    };
++    // usbip-win2: installed only when asked for, shared, never removed.
++    private static readonly string[] UsbIpInfs = { "usbip2_ude.inf", "usbip2_filter.inf" };
++    // Our firewall rules, current and older names (host app core/src/platform/win_firewall.rs).
++    private static readonly string[] OwnFirewallRuleNames = {
++      "Pyrovision stream TCP", "Pyrovision stream UDP", "Pyrovision Host link", "Pyrovision Host discovery",
++      "PyrovisionEngine", "Pyrovision TCP", "Pyrovision UDP", "Pyrovision Engine (Private)", "Pyrovision Engine (Domain)",
++      "Pyrovision Engine Service (Private)", "Pyrovision Engine Service (Domain)"
++    };
++    // Start at login: the logon task and the Run values (pyrovision-app.ps1).
++    private const string StartAtLoginName = "Pyrovision Host";
++    // The display helper's restore task (upstream's name; ours only when it starts our program).
++    private const string DisplayRestoreTaskName = "VibepolloDisplayRestore";
++    // The app's files in a profile, by kind (pyrovision-app.ps1 -Action RemoveUserData).
++    private static readonly string[] AppSettingsFiles = {
++      @"AppData\Roaming\Pyrovision\host.json", @"AppData\Roaming\Pyrovision\host.json.tmp", @"AppData\Roaming\Pyrovision\app-icons"
++    };
++    private static readonly string[] AppLogFiles = {
++      @"AppData\Local\Pyrovision\host.log", @"AppData\Local\Pyrovision\host.log.1", @"AppData\Local\Pyrovision\reports",
++      @"AppData\Local\Pyrovision\crash", @"AppData\Roaming\Pyrovision\sunshine_display_helper*.log",
++      @"AppData\Roaming\Pyrovision\sunshine_wgc_helper*.log", @"AppData\Local\Temp\PyrovisionInstaller",
++      @"AppData\Local\Temp\PyrovisionEngineInstaller"
++    };
++    private static readonly string[] AppDataFiles = {
++      @"AppData\Local\Pyrovision\sessions.jsonl", @"AppData\Local\Pyrovision\sessions.jsonl.*.tmp",
++      @"AppData\Local\Pyrovision\vdisplay.json", @"AppData\Local\Pyrovision\vdisplay.json.tmp",
++      @"AppData\Local\Pyrovision\desktop-since.json", @"AppData\Local\Pyrovision\update-manifest.json",
++      @"AppData\Local\Pyrovision\update-manifest.json.minisig", @"AppData\Local\Pyrovision\.update-manifest.json.tmp",
++      @"AppData\Local\Pyrovision\.update-manifest.json.minisig.tmp", @"AppData\Roaming\app.pyrovision.host",
++      @"AppData\Local\app.pyrovision.host"
++    };
++    private static readonly string[] AppFolders = {
++      @"AppData\Roaming\Pyrovision", @"AppData\Local\Pyrovision", @"AppData\Roaming\app.pyrovision.host", @"AppData\Local\app.pyrovision.host"
++    };
++
++    internal sealed class UninstallSnapshot {
++      public bool Recorded;
++      public HashSet<string> Owned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
++      public string OtherHost;
++      public string InstallLocation;
++      public string UserSid;
++    }
++
++    // Before the uninstall: which drivers and certificates the records say are ours, whether this
++    // PC has records at all, and another host.
++    internal static UninstallSnapshot TakeUninstallSnapshot(string installLocation, string userSid) {
++      var snapshot = new UninstallSnapshot { InstallLocation = installLocation, UserSid = userSid };
++      try {
++        using (var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
++        using (var key = baseKey.OpenSubKey(DriverOwnershipKeyPath, false)) {
++          if (key != null) {
++            snapshot.Recorded = Convert.ToString(key.GetValue("Recorded")) == "1";
++            foreach (var driver in OwnedDrivers) {
++              foreach (var name in new[] { driver.Record, driver.CertRecord }) {
++                if (name != null && Convert.ToString(key.GetValue(name)) == "1") {
++                  snapshot.Owned.Add(name);
++                }
++              }
++            }
++          }
++        }
++      } catch {
++      }
++      snapshot.OtherHost = FindOtherInstalledStreamHost();
++      return snapshot;
++    }
++
++    // For the uninstall screen: a display (or gamepad) driver on this PC, and why it stays
++    // whatever is chosen (not ours, or another host is installed); null when it can go.
++    internal sealed class DriverChoiceState {
++      public bool Present;
++      public string KeptBecause;
++    }
++
++    internal static DriverChoiceState GetDriverChoiceState(bool display) {
++      var state = new DriverChoiceState();
++      try {
++        var snapshot = TakeUninstallSnapshot(null, null);
++        var ours = false;
++        foreach (var driver in OwnedDrivers.Where(item => item.Display == display)) {
++          if (!DriverPackagePresent(driver.Inf)) {
++            continue;
++          }
++          state.Present = true;
++          ours = ours || snapshot.Owned.Contains(driver.Record);
++        }
++        if (state.Present && !ours) {
++          state.KeptBecause = NotOursReason(snapshot.Recorded, false);
++        } else if (state.Present && snapshot.OtherHost != null) {
++          state.KeptBecause = snapshot.OtherHost + " is installed and uses it";
++        }
++      } catch {
++      }
++      return state;
++    }
++
++    internal static bool IsUsbIpDriverPresent() {
++      return UsbIpInfs.Any(DriverPackagePresent);
++    }
++
++    private static string NotOursReason(bool recorded, bool certificate) {
++      if (!recorded) {
++        return certificate ? "Pyrovision has no record of adding it" : "Pyrovision has no record of installing it";
++      }
++      return certificate ? "it was trusted before Pyrovision was installed" : "installed by another program before Pyrovision";
++    }
++
++    private static string DriverKeptReason(UninstallSnapshot before, string record, bool chosen, bool restart, bool certificate) {
++      if (!before.Owned.Contains(record)) {
++        return NotOursReason(before.Recorded, certificate);
++      }
++      if (!chosen) {
++        return certificate ? "you chose to keep its driver" : "you chose to keep it";
++      }
++      if (before.OtherHost != null) {
++        return before.OtherHost + " is installed and may use it";
++      }
++      if (restart) {
++        return "Windows hasn't finished removing it: restart the PC";
++      }
++      return CouldNotRemove + ": the uninstall log says why";
++    }
++
++    // System32 (the 64-bit one, also from a 32-bit process) joined with the parts.
++    private static string System64Path(params string[] parts) {
++      var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
++      var system = Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess ? "Sysnative" : "System32";
++      return Path.Combine(new[] { windows, system }.Concat(parts).ToArray());
++    }
++
++    // A driver package is in the driver store (FileRepository\<inf>_<arch>_<hash>).
++    internal static bool DriverPackagePresent(string inf) {
++      try {
++        var repository = System64Path("DriverStore", "FileRepository");
++        return Directory.Exists(repository) && Directory.GetDirectories(repository, inf + "_*").Length > 0;
++      } catch {
++        return false;
++      }
++    }
++
++    private static bool CertificatePresent(string thumbprint) {
++      foreach (var storeName in new[] { StoreName.Root, StoreName.TrustedPublisher }) {
++        try {
++          var store = new X509Store(storeName, StoreLocation.LocalMachine);
++          store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
++          try {
++            if (store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, false).Count > 0) {
++              return true;
++            }
++          } finally {
++            store.Close();
++          }
++        } catch {
++        }
++      }
++      return false;
++    }
++
++    internal static string CurrentUserSid() {
++      try {
++        var identity = WindowsIdentity.GetCurrent();
++        return identity.User == null ? string.Empty : identity.User.Value;
++      } catch {
++        return string.Empty;
++      }
++    }
++
++    private sealed class ProfileFolder {
++      public string Sid;
++      public string Path;
++    }
++
++    // The PC's user profiles (ProfileList), not the service accounts.
++    private static List<ProfileFolder> GetProfiles() {
++      var profiles = new List<ProfileFolder>();
++      try {
++        using (var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
++        using (var list = baseKey.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList", false)) {
++          if (list == null) {
++            return profiles;
++          }
++          foreach (var sid in list.GetSubKeyNames()) {
++            if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) || sid.EndsWith(".bak", StringComparison.OrdinalIgnoreCase)) {
++              continue;
++            }
++            using (var key = list.OpenSubKey(sid, false)) {
++              var path = key == null ? null : Convert.ToString(key.GetValue("ProfileImagePath"));
++              if (!string.IsNullOrWhiteSpace(path)) {
++                profiles.Add(new ProfileFolder { Sid = sid, Path = Environment.ExpandEnvironmentVariables(path) });
++              }
++            }
++          }
++        }
++      } catch {
++      }
++      return profiles;
++    }
++
++    private static IEnumerable<string> LoadedUserSids() {
++      try {
++        return Registry.Users.GetSubKeyNames()
++          .Where(sid => sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) && !sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
++          .ToList();
++      } catch {
++        return new List<string>();
++      }
++    }
++
++    // The paths of these names under root that exist; a name with * matches files in its folder.
++    private static List<string> ExistingPaths(string root, IEnumerable<string> relatives) {
++      var found = new List<string>();
++      if (string.IsNullOrWhiteSpace(root)) {
++        return found;
++      }
++      foreach (var relative in relatives) {
++        try {
++          var full = Path.Combine(root, relative);
++          var name = Path.GetFileName(full);
++          var folder = Path.GetDirectoryName(full);
++          if (name.Contains("*")) {
++            if (Directory.Exists(folder)) {
++              found.AddRange(Directory.GetFileSystemEntries(folder, name));
++            }
++          } else if (File.Exists(full) || Directory.Exists(full)) {
++            found.Add(full);
++          }
++        } catch {
++        }
++      }
++      return found;
++    }
++
++    private static bool MatchesAny(string name, IEnumerable<string> patterns) {
++      foreach (var pattern in patterns) {
++        var regex = "^" + System.Text.RegularExpressions.Regex.Escape(Path.GetFileName(pattern)).Replace(@"\*", ".*") + "$";
++        if (System.Text.RegularExpressions.Regex.IsMatch(name, regex, System.Text.RegularExpressions.RegexOptions.IgnoreCase)) {
++          return true;
++        }
++      }
++      return false;
++    }
++
++    private static IEnumerable<string> SafeEntries(string folder) {
++      try {
++        return Directory.Exists(folder) ? Directory.GetFileSystemEntries(folder) : new string[0];
++      } catch {
++        return new string[0];
++      }
++    }
++
++    private static void AddKept(List<LeftoverItem> kept, string what, IEnumerable<string> present, bool chosenRemove, string keptByChoice) {
++      var paths = present.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
++      if (paths.Count == 0) {
++        return;
++      }
++      kept.Add(new LeftoverItem {
++        What = what,
++        Why = chosenRemove
++          ? CouldNotRemove + ": " + paths[0] + (paths.Count > 1 ? " and " + (paths.Count - 1) + " more" : string.Empty)
++          : keptByChoice
++      });
++    }
++
++    // A scheduled task (its file under System32\Tasks) that starts a program in our folder.
++    private static bool TaskStartsFrom(string taskName, string root) {
++      try {
++        var file = System64Path("Tasks", taskName);
++        return !string.IsNullOrWhiteSpace(root) && File.Exists(file)
++          && File.ReadAllText(file).IndexOf(root, StringComparison.OrdinalIgnoreCase) >= 0;
++      } catch {
++        return false;
++      }
++    }
++
++    // The firewall rules of these names that exist (Windows Firewall's COM API, late bound).
++    private static List<string> FindFirewallRules(IEnumerable<string> names) {
++      var wanted = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
++      var found = new List<string>();
++      try {
++        var type = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
++        if (type == null) {
++          return found;
++        }
++        var policy = Activator.CreateInstance(type);
++        var rules = policy.GetType().InvokeMember("Rules", BindingFlags.GetProperty, null, policy, null) as System.Collections.IEnumerable;
++        if (rules == null) {
++          return found;
++        }
++        foreach (var rule in rules) {
++          var name = Convert.ToString(rule.GetType().InvokeMember("Name", BindingFlags.GetProperty, null, rule, null));
++          if (!string.IsNullOrEmpty(name) && wanted.Contains(name)) {
++            found.Add(name);
++          }
++        }
++      } catch {
++      }
++      return found;
++    }
++
++    // The values left under HKLM\SOFTWARE\Pyrovision, except a kept driver's own record (its
++    // line already says it stays; the record lets a later uninstall remove it).
++    private static List<string> RemainingPyrovisionRegistry(ICollection<string> keptRecords) {
++      var left = new List<string>();
++      try {
++        using (var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64)) {
++          CollectRegistryValues(baseKey, @"SOFTWARE\Pyrovision", keptRecords, left);
++        }
++      } catch {
++      }
++      return left;
++    }
++
++    private static void CollectRegistryValues(RegistryKey baseKey, string path, ICollection<string> keptRecords, List<string> left) {
++      using (var key = baseKey.OpenSubKey(path, false)) {
++        if (key == null) {
++          return;
++        }
++        var records = string.Equals(path, DriverOwnershipKeyPath, StringComparison.OrdinalIgnoreCase);
++        foreach (var name in key.GetValueNames()) {
++          if (records && (keptRecords.Contains(name) || (name == "Recorded" && keptRecords.Count > 0))) {
++            continue;
++          }
++          left.Add(@"HKLM\" + path + (string.IsNullOrEmpty(name) ? string.Empty : @"\" + name));
++        }
++        if (key.ValueCount == 0 && key.SubKeyCount == 0) {
++          left.Add(@"HKLM\" + path);
++        }
++        foreach (var sub in key.GetSubKeyNames()) {
++          CollectRegistryValues(baseKey, path + @"\" + sub, keptRecords, left);
++        }
++      }
++    }
++
++    // After the uninstall: everything of ours still on the PC, and why.
++    internal static List<LeftoverItem> FindUninstallLeftovers(UninstallSnapshot before, UninstallChoices choices, int exitCode, string currentLog) {
++      var kept = new List<LeftoverItem>();
++      var restart = exitCode == 3010;
++
++      // Drivers and their certificates: ours only when the records say so.
++      var keptRecords = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
++      foreach (var driver in OwnedDrivers) {
++        var chosen = driver.Display ? choices.RemoveDisplayDriver : choices.RemoveGamepadDriver;
++        if (DriverPackagePresent(driver.Inf)) {
++          kept.Add(new LeftoverItem { What = driver.What, Why = DriverKeptReason(before, driver.Record, chosen, restart, false) });
++          keptRecords.Add(driver.Record);
++        }
++        if (driver.CertThumbprint != null && CertificatePresent(driver.CertThumbprint)) {
++          kept.Add(new LeftoverItem { What = driver.What + "'s certificate", Why = DriverKeptReason(before, driver.CertRecord, chosen, restart, true) });
++          keptRecords.Add(driver.CertRecord);
++        }
++      }
++      if (IsUsbIpDriverPresent()) {
++        kept.Add(new LeftoverItem {
++          What = "USB/IP driver for DualSense (usbip-win2)",
++          Why = "shared: other programs may use it, so Pyrovision never removes it"
++        });
++      }
++
++      var root = (before.InstallLocation ?? string.Empty).Trim().Trim('"').TrimEnd('\\');
++      var config = string.IsNullOrWhiteSpace(root) ? string.Empty : Path.Combine(root, "config");
++      var engineFolders = string.IsNullOrWhiteSpace(root) ? new string[0] : new[] { config, root };
++      var profiles = GetProfiles();
++      var mine = profiles.FirstOrDefault(profile => string.Equals(profile.Sid, before.UserSid, StringComparison.OrdinalIgnoreCase));
++      var programData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Pyrovision");
++      var systemTemp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
++      var systemRoaming = System64Path("config", "systemprofile", "AppData", "Roaming", "Pyrovision");
++
++      // Pairings and settings: the engine's, the app's (this account) and the setup's choices.
++      var settings = engineFolders.SelectMany(folder => ExistingPaths(folder, EngineSettingsNames)).ToList();
++      if (mine != null) {
++        settings.AddRange(ExistingPaths(mine.Path, AppSettingsFiles));
++      }
++      foreach (var key in new[] { SetupChoicesKeyPath, SetupDriverSelectionsKeyPath }) {
++        try {
++          using (var user = string.IsNullOrWhiteSpace(before.UserSid) ? null : Registry.Users.OpenSubKey(before.UserSid + @"\" + key, false)) {
++            if (user != null) {
++              settings.Add(@"HKCU\" + key);
++            }
++          }
++        } catch {
++        }
++      }
++      AddKept(kept, "pairings and settings", settings, choices.RemoveSettings, "you chose to keep them");
++
++      // Logs and the installer cache.
++      var logs = engineFolders.SelectMany(folder => ExistingPaths(folder, EngineLogNames)).ToList();
++      logs.AddRange(ExistingPaths(systemTemp, new[] { "pyrovision-engine.log" }));
++      if (before.OtherHost == null) {
++        logs.AddRange(ExistingPaths(systemTemp, new[] { "sunshine-ca-bundle.pem" }));
++      }
++      logs.AddRange(ExistingPaths(systemRoaming, new[] { "sunshine_display_helper*.log", "sunshine_wgc_helper*.log" }));
++      logs.AddRange(GetEmbeddedMsiExtractRoots().Where(Directory.Exists));
++      foreach (var legacy in GetLegacyEmbeddedMsiExtractRoots()) {
++        if (Directory.Exists(legacy)) {
++          logs.AddRange(OwnLegacyCacheEntries(legacy));
++        }
++      }
++      if (mine != null) {
++        logs.AddRange(ExistingPaths(mine.Path, AppLogFiles));
++      }
++      logs.AddRange(OwnSetupLogs(currentLog));
++      AddKept(kept, "logs and the installer cache", logs, choices.RemoveLogs, "you chose to keep them");
++
++      // Start at login: the logon task and the Run values of the accounts signed in (the
++      // uninstall also removes those of accounts that aren't).
++      var startAtLogin = new List<string>();
++      if (File.Exists(System64Path("Tasks", StartAtLoginName))) {
++        startAtLogin.Add(@"Task Scheduler\" + StartAtLoginName);
++      }
++      foreach (var sid in LoadedUserSids()) {
++        try {
++          using (var run = Registry.Users.OpenSubKey(sid + @"\Software\Microsoft\Windows\CurrentVersion\Run", false)) {
++            if (run != null && run.GetValue(StartAtLoginName) != null) {
++              startAtLogin.Add(@"HKEY_USERS\" + sid + @"\Software\Microsoft\Windows\CurrentVersion\Run\" + StartAtLoginName);
++            }
++          }
++        } catch {
++        }
++      }
++      AddKept(kept, "Start at login", startAtLogin, choices.RemoveStartAtLogin, "you chose to keep it");
++
++      // The app's data: the engine's runtime and crash-recovery files, the display restore task
++      // when it starts our program, this account's app files.
++      var appData = engineFolders.SelectMany(folder => ExistingPaths(folder, EngineRuntimeNames)).ToList();
++      appData.AddRange(ExistingPaths(programData, CrashRecoveryNames));
++      appData.AddRange(ExistingPaths(systemRoaming, CrashRecoveryNames));
++      if (TaskStartsFrom(DisplayRestoreTaskName, root)) {
++        appData.Add(@"Task Scheduler\" + DisplayRestoreTaskName);
++      }
++      if (mine != null) {
++        appData.AddRange(ExistingPaths(mine.Path, AppDataFiles.Concat(CrashRecoveryNames.Select(name => @"AppData\Roaming\Pyrovision\" + name))));
++      }
++      AddKept(kept, "the app's data", appData, choices.RemoveAppData, "you chose to keep it");
++
++      // Other accounts' app folders: removed only as that account (no link is ever followed).
++      foreach (var profile in profiles) {
++        if (mine != null && ReferenceEquals(profile, mine)) {
++          continue;
++        }
++        var theirs = ExistingPaths(profile.Path, AppFolders);
++        if (theirs.Count > 0) {
++          kept.Add(new LeftoverItem {
++            What = "Pyrovision's files in the account " + Path.GetFileName(profile.Path) + " (" + theirs[0] + ")",
++            Why = "an uninstall removes only your own account's files: that account can delete them"
++          });
++        }
++      }
++
++      // Anything else in our folders: someone else put it there, so it stays.
++      var known = EngineSettingsNames.Concat(EngineLogNames).Concat(EngineRuntimeNames).ToList();
++      var others = SafeEntries(config).Where(path => !MatchesAny(Path.GetFileName(path), known)).ToList();
++      others.AddRange(SafeEntries(root).Where(path => !MatchesAny(Path.GetFileName(path), known.Concat(new[] { "config", "uninstall.exe" }))));
++      others.AddRange(SafeEntries(programData).Where(path => !MatchesAny(Path.GetFileName(path), CrashRecoveryNames.Concat(new[] { "InstallerCache", "Engine" }))));
++      others.AddRange(SafeEntries(systemRoaming).Where(path => !MatchesAny(Path.GetFileName(path),
++        CrashRecoveryNames.Concat(new[] { "sunshine_display_helper*.log", "sunshine_wgc_helper*.log" }))));
++      if (mine != null) {
++        var appKnown = AppSettingsFiles.Concat(AppLogFiles).Concat(AppDataFiles).Concat(CrashRecoveryNames).ToList();
++        foreach (var folder in new[] { @"AppData\Roaming\Pyrovision", @"AppData\Local\Pyrovision" }) {
++          others.AddRange(SafeEntries(Path.Combine(mine.Path, folder)).Where(path => !MatchesAny(Path.GetFileName(path), appKnown)));
++        }
++      }
++      if (others.Count > 0) {
++        kept.Add(new LeftoverItem {
++          What = "files Pyrovision didn't make, in its folders (" + others[0] + (others.Count > 1 ? " and " + (others.Count - 1) + " more" : string.Empty) + ")",
++          Why = restart ? "Windows may remove some when the PC restarts; Pyrovision removes only what it made" : "Pyrovision removes only what it made"
++        });
++      }
++
++      // Always removed: the firewall rules and the service. Listed only when one is still there.
++      var rules = FindFirewallRules(OwnFirewallRuleNames);
++      if (rules.Count > 0) {
++        kept.Add(new LeftoverItem {
++          What = "firewall rules (" + string.Join(", ", rules.Distinct(StringComparer.OrdinalIgnoreCase)) + ")",
++          Why = CouldNotRemove + ": delete them in Windows Defender Firewall"
++        });
++      }
++      try {
++        using (var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
++        using (var service = baseKey.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\PyrovisionEngine", false)) {
++          if (service != null) {
++            kept.Add(new LeftoverItem {
++              What = "the streaming service (PyrovisionEngine)",
++              Why = restart ? "Windows removes it when the PC restarts" : CouldNotRemove + ": the uninstall log says why"
++            });
++          }
++        }
++      } catch {
++      }
++      var registry = RemainingPyrovisionRegistry(keptRecords);
++      if (registry.Count > 0) {
++        kept.Add(new LeftoverItem {
++          What = "registry entries (" + registry[0] + (registry.Count > 1 ? " and " + (registry.Count - 1) + " more" : string.Empty) + ")",
++          Why = CouldNotRemove + ": the uninstall log says why"
++        });
++      }
++      return kept;
++    }
++
++    // The setup's remembered choices in the user's registry (licence accepted, driver choices):
++    // part of "pairings and settings".
++    private const string SetupChoicesKeyPath = @"Software\Pyrovision\Setup";
++    private const string SetupDriverSelectionsKeyPath = @"SOFTWARE\Pyrovision\Engine\Installer\DriverSelections";
++
++    private static void TryRemoveSetupChoices(string userSid) {
++      if (string.IsNullOrWhiteSpace(userSid)) {
++        return;
++      }
++      try {
++        using (var user = Registry.Users.OpenSubKey(userSid, true)) {
++          if (user == null) {
++            return;
++          }
++          user.DeleteSubKeyTree(SetupChoicesKeyPath, false);
++          user.DeleteSubKeyTree(SetupDriverSelectionsKeyPath, false);
++          foreach (var path in new[] { @"Software\Pyrovision\Engine\Installer", @"Software\Pyrovision\Engine", @"Software\Pyrovision" }) {
++            DeleteKeyIfEmpty(user, path);
++          }
++        }
++      } catch {
++      }
++    }
++
++    private static void DeleteKeyIfEmpty(RegistryKey parent, string path) {
++      try {
++        bool empty;
++        using (var key = parent.OpenSubKey(path, false)) {
++          if (key == null) {
++            return;
++          }
++          empty = key.ValueCount == 0 && key.SubKeyCount == 0;
++        }
++        if (empty) {
++          parent.DeleteSubKey(path, false);
++        }
++      } catch {
++      }
++    }
++
++    // HKLM\SOFTWARE\Pyrovision after the uninstall (an older MSI's leftovers too): the driver
++    // records key when no record is left (the Recorded mark alone means nothing once the product
++    // is gone), then every empty key up to SOFTWARE\Pyrovision. A kept driver's record stays.
++    private static void TryPruneEmptyPyrovisionKeys() {
++      try {
++        using (var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64)) {
++          var anyRecord = false;
++          using (var records = baseKey.OpenSubKey(DriverOwnershipKeyPath, false)) {
++            if (records != null) {
++              anyRecord = OwnedDrivers.Any(driver => records.GetValue(driver.Record) != null
++                || (driver.CertRecord != null && records.GetValue(driver.CertRecord) != null));
++            }
++          }
++          if (!anyRecord) {
++            baseKey.DeleteSubKeyTree(DriverOwnershipKeyPath, false);
++          }
++          foreach (var path in new[] {
++            DriverSelectionsKeyPath, @"SOFTWARE\Pyrovision\Engine\Installer", @"SOFTWARE\Pyrovision\Engine",
++            @"SOFTWARE\Pyrovision\Installer", @"SOFTWARE\Pyrovision" }) {
++            DeleteKeyIfEmpty(baseKey, path);
++          }
++        }
++      } catch {
++      }
++    }
++
++    // Earlier setup logs of ours in %TEMP% (the setup's vibeshine_*.log names are upstream's, so
++    // only those that mention Pyrovision), never the one named.
++    private static List<string> OwnSetupLogs(string exclude) {
++      var own = new List<string>();
++      try {
++        foreach (var path in Directory.GetFiles(Path.GetTempPath(), "vibeshine_*.log")) {
++          if (!string.IsNullOrWhiteSpace(exclude) && string.Equals(Path.GetFullPath(path), Path.GetFullPath(exclude), StringComparison.OrdinalIgnoreCase)) {
++            continue;
++          }
++          if (FileMentionsPyrovision(path)) {
++            own.Add(path);
++          }
++        }
++      } catch {
++      }
++      return own;
++    }
++
++    private static bool FileMentionsPyrovision(string path) {
++      try {
++        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
++          var buffer = new byte[(int)Math.Min(stream.Length, 4L * 1024 * 1024)];
++          var read = 0;
++          while (read < buffer.Length) {
++            var count = stream.Read(buffer, read, buffer.Length - read);
++            if (count <= 0) {
++              break;
++            }
++            read += count;
++          }
++          return Encoding.ASCII.GetString(buffer, 0, read).IndexOf("Pyrovision", StringComparison.Ordinal) >= 0
++            || Encoding.Unicode.GetString(buffer, 0, read - (read % 2)).IndexOf("Pyrovision", StringComparison.Ordinal) >= 0;
++        }
++      } catch {
++        return false;
++      }
++    }
++
++    private static void TryRemoveOwnSetupLogs(string currentLog) {
++      foreach (var path in OwnSetupLogs(currentLog)) {
++        TryDeleteFile(path);
++      }
++    }
++
+     // Pyrovision: the setup extracts its MSI to ProgramData\Pyrovision\InstallerCache\<sha256>\
+     // Pyrovision.msi (elevated) or %TEMP%\PyrovisionInstaller since 0.2.0 (ProgramData\Pyrovision\
+     // Engine\InstallerCache\<sha256>\Vibepollo.msi and %TEMP%\PyrovisionEngineInstaller before); an
+@@ -7997,7 +8878,7 @@ namespace VibepolloInstaller {
+       foreach (var root in GetEmbeddedMsiExtractRoots()) {
+         try {
+           if (Directory.Exists(root)) {
+-            Directory.Delete(root, true);
++            DeleteWithoutFollowingLinks(root);
+             AppendInstallerLogMessage(logPath, "Removed the installer cache " + root + ".");
+           }
+         } catch (Exception ex) {
+@@ -8009,18 +8890,9 @@ namespace VibepolloInstaller {
+         if (!Directory.Exists(root)) {
+           continue;
+         }
+-        foreach (var entry in SafeGetDirectories(root)) {
+-          var msiPath = Path.Combine(entry, "Vibepollo.msi");
+-          PayloadMsiInfo info = null;
++        foreach (var entry in OwnLegacyCacheEntries(root)) {
+           try {
+-            info = TryGetPayloadMsiInfo(msiPath);
+-          } catch {
+-          }
+-          if (info == null || !string.Equals(NormalizeProductCode(info.UpgradeCode), OwnUpgradeCode, StringComparison.OrdinalIgnoreCase)) {
+-            continue;
+-          }
+-          try {
+-            Directory.Delete(entry, true);
++            DeleteWithoutFollowingLinks(entry);
+             AppendInstallerLogMessage(logPath, "Removed this product's installer cache " + entry + ".");
+           } catch (Exception ex) {
+             AppendInstallerLogMessage(logPath, "Could not remove the installer cache " + entry + ": " + ex.Message);
+@@ -8030,6 +8902,25 @@ namespace VibepolloInstaller {
+       }
+     }
+ 
++    // The entries of upstream's shared cache folder whose MSI has our UpgradeCode.
++    private static List<string> OwnLegacyCacheEntries(string root) {
++      var own = new List<string>();
++      foreach (var entry in SafeGetDirectories(root)) {
++        foreach (var name in new[] { "Vibepollo.msi", "Pyrovision.msi" }) {
++          PayloadMsiInfo info = null;
++          try {
++            info = TryGetPayloadMsiInfo(Path.Combine(entry, name));
++          } catch {
++          }
++          if (info != null && string.Equals(NormalizeProductCode(info.UpgradeCode), OwnUpgradeCode, StringComparison.OrdinalIgnoreCase)) {
++            own.Add(entry);
++            break;
++          }
++        }
++      }
++      return own;
++    }
++
+     private static IEnumerable<string> SafeGetDirectories(string root) {
+       try {
+         return Directory.GetDirectories(root);
+@@ -8824,18 +9715,14 @@ namespace VibepolloInstaller {
+ 
+     private static InstallerResult RunElevatedBootstrapperUninstall(
+       InstallerArguments arguments,
+-      bool factoryResetAppData,
+-      bool removeVirtualDisplayDriver,
+-      bool removeVirtualGamepadDriver) {
++      UninstallChoices choices) {
+       var resultPath = Path.Combine(Path.GetTempPath(), "vibeshine_uninstall_result_" + Guid.NewGuid().ToString("N") + ".txt");
+       var elevatedArgs = new List<string> {
+         "--internal-elevated-uninstall",
+-        "--internal-uninstall-factory-reset",
+-        factoryResetAppData ? "1" : "0",
+-        "--internal-uninstall-remove-virtual-display-driver",
+-        removeVirtualDisplayDriver ? "1" : "0",
+-        "--internal-uninstall-remove-virtual-gamepad-driver",
+-        removeVirtualGamepadDriver ? "1" : "0",
++        "--internal-uninstall-choices",
++        string.Join(",", choices.ToMsiProperties()),
++        "--internal-uninstall-user-sid",
++        CurrentUserSid(),
+         "--internal-uninstall-result-path",
+         resultPath
+       };
+@@ -8860,7 +9747,8 @@ namespace VibepolloInstaller {
+           : snapshot.Message,
+         UserDetail = snapshot == null ? string.Empty : snapshot.UserDetail,
+         LogPath = uninstallLogPath,
+-        ComponentFailures = snapshot == null ? new List<string>() : (snapshot.ComponentFailures ?? new List<string>())
++        ComponentFailures = snapshot == null ? new List<string>() : (snapshot.ComponentFailures ?? new List<string>()),
++        Leftovers = snapshot == null ? new List<LeftoverItem>() : (snapshot.Leftovers ?? new List<LeftoverItem>())
+       };
+     }
+ 
+@@ -8894,6 +9782,9 @@ namespace VibepolloInstaller {
+           "UserDetailB64=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(result.UserDetail ?? string.Empty)),
+           "LogPathB64=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(result.LogPath ?? string.Empty)),
+           "ComponentFailuresB64=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(failures)),
++          "LeftoversB64=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join("\n",
++            (result.Leftovers ?? new List<LeftoverItem>()).Select(item => (item.What ?? string.Empty).Replace("\t", " ").Replace("\n", " ")
++              + "\t" + (item.Why ?? string.Empty).Replace("\t", " ").Replace("\n", " "))))),
+           "InstallDeferredForRestart=" + (result.InstallDeferredForRestart ? "1" : "0")
+         };
+         File.WriteAllLines(resultPath, lines, Encoding.UTF8);
+@@ -8932,7 +9823,15 @@ namespace VibepolloInstaller {
+           .Where(item => item.Length > 0)
+           .ToList();
+ 
++        var leftovers = DecodeBase64Utf8(map, "LeftoversB64")
++          .Split(new[] { "\n" }, StringSplitOptions.RemoveEmptyEntries)
++          .Select(line => line.Split(new[] { '\t' }, 2))
++          .Where(parts => parts.Length == 2)
++          .Select(parts => new LeftoverItem { What = parts[0], Why = parts[1] })
++          .ToList();
++
+         return new InternalInstallResultSnapshot {
++          Leftovers = leftovers,
+           ExitCode = parsedExitCode,
+           Message = DecodeBase64Utf8(map, "MessageB64"),
+           UserDetail = DecodeBase64Utf8(map, "UserDetailB64"),
+diff --git a/packaging/windows/bootstrapper/build_bootstrapper.ps1 b/packaging/windows/bootstrapper/build_bootstrapper.ps1
+index 488de05..b21db69 100644
+--- a/packaging/windows/bootstrapper/build_bootstrapper.ps1
++++ b/packaging/windows/bootstrapper/build_bootstrapper.ps1
+@@ -16,6 +16,11 @@ param(
+     # Pyrovision: a setup build without the app's licence fails, unless this is given (a local
+     # test build only: the licence page then says the build has none). The uninstaller needs none.
+     [switch]$AllowMissingAppLicense,
++    # Pyrovision: the testers' release this build is published on (its tag, e.g.
++    # pyrovision-0.2.0.e26): "Get source" opens that release's page, where the GPL source bundle
++    # sits next to the installer (docs/release.md, "Windows GPL source bundle"). The release step
++    # sets it; without it the link opens the list of releases.
++    [string]$ReleaseTag = $env:PYROVISION_RELEASE_TAG,
+     [switch]$SignWithSignPath,
+     [switch]$DisableSignPath,
+     [switch]$SkipSignPathIfNoToken,
+@@ -395,6 +400,22 @@ foreach ($reference in $references) {
+     $args += "/reference:$reference"
+ }
+ 
++# Pyrovision: the release's tag into "Get source" (SourceOfferUrl's @PYROVISION_RELEASE_TAG@),
++# in a copy of the source; the checked-in file keeps the token.
++if (-not [string]::IsNullOrWhiteSpace($ReleaseTag)) {
++    if ($ReleaseTag -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
++        throw "ReleaseTag may hold only letters, digits, '.', '_' and '-': $ReleaseTag"
++    }
++    $source = Get-Content -Raw -LiteralPath $sourceFile
++    if ($source.Split(@('@PYROVISION_RELEASE_TAG@'), [StringSplitOptions]::None).Count -ne 2) {
++        throw "VibeshineInstaller.cs must hold @PYROVISION_RELEASE_TAG@ exactly once (SourceOfferUrl)."
++    }
++    $taggedSource = Join-Path $artifactDir "VibeshineInstaller.cs"
++    [System.IO.File]::WriteAllText($taggedSource, $source.Replace('@PYROVISION_RELEASE_TAG@', $ReleaseTag), (New-Object System.Text.UTF8Encoding($true)))
++    $sourceFile = $taggedSource
++    Write-Host "[bootstrapper] Get source points at the release $ReleaseTag"
++}
++
+ $args += $assemblyInfoPath
+ $args += $sourceFile
+ $args += $themeFile
+diff --git a/packaging/windows/bootstrapper/test_layout.ps1 b/packaging/windows/bootstrapper/test_layout.ps1
+index 2b88e9d..a0ef76f 100644
+--- a/packaging/windows/bootstrapper/test_layout.ps1
++++ b/packaging/windows/bootstrapper/test_layout.ps1
+@@ -54,7 +54,7 @@ internal static class LayoutTest {
+     "setup-1-welcome", "setup-2-licence", "setup-2b-licence-accepted", "setup-2c-licence-text",
+     "setup-1b-driver-options", "setup-3-progress", "setup-4-done", "setup-4b-done-warning-restart",
+     "setup-5-error-1618", "setup-5b-error-other-host", "setup-5c-error-restart-first", "setup-6-upgrade",
+-    "uninstall-1-confirm", "uninstall-1b-confirm-reset", "uninstall-1c-driver-options", "uninstall-2-progress",
++    "uninstall-1-confirm", "uninstall-1b-confirm-reset", "uninstall-3b-done-kept", "uninstall-2-progress",
+     "uninstall-3-done", "uninstall-4-done-restart", "uninstall-5-not-installed"
+   };
+ 
+@@ -92,11 +92,17 @@ internal static class LayoutTest {
+     else if (page == "uninstall-1-confirm") Call(window, "ShowUninstallConfirmPage");
+     else if (page == "uninstall-1b-confirm-reset") {
+       Call(window, "ShowUninstallConfirmPage");
+-      Field<CheckBox>(window, "_keepSettingsCheckBox").IsChecked = false;
++      Field<CheckBox>(window, "_removeSettingsCheckBox").IsChecked = true;
+     }
+-    else if (page == "uninstall-1c-driver-options") {
+-      Call(window, "ShowUninstallConfirmPage");
+-      Call(window, "ShowUninstallOptionsAsync");
++    else if (page == "uninstall-3b-done-kept") {
++      var kept = Result(0, false, null);
++      kept.Leftovers = new List<LeftoverItem> {
++        new LeftoverItem { What = "gamepad driver", Why = "installed by another program before Pyrovision" },
++        new LeftoverItem { What = "pairings and settings", Why = "you chose to keep them" },
++        new LeftoverItem { What = "files Pyrovision didn't make, in its folders (C:\\Program Files\\Pyrovision\\config\\notes.txt)",
++          Why = "Pyrovision removes only what it made" }
++      };
++      Call(window, "ShowUninstallDonePage", kept);
+     }
+     else if (page == "uninstall-2-progress") {
+       Call(window, "ShowProgressPage", true);
+diff --git a/packaging/windows/wix/custom_actions.wxs b/packaging/windows/wix/custom_actions.wxs
+index b67b632..2404d1b 100644
+--- a/packaging/windows/wix/custom_actions.wxs
++++ b/packaging/windows/wix/custom_actions.wxs
+@@ -8,7 +8,9 @@
+     - Add/remove firewall rules
+     - Install/update SudoVDA virtual display driver
+     - Install/uninstall service and autostart configuration
+-    - Optional prompts on uninstall for SudoVDA removal and factory reset of known engine app data
++    - Uninstall choices (owner decision 2026-11-08), one public property each, "1" = remove:
++      the drivers, FACTORYRESET (settings and pairings), REMOVELOGS, REMOVESTARTATLOGIN,
++      REMOVEAPPDATA (patch_custom_actions.wxs has the defaults)
+     - Refuse (launch condition) while another Sunshine-family host is installed; never remove it
+     - Record which drivers this product installed; the uninstall removes only those, and only
+       while no other host is installed
+@@ -189,8 +191,10 @@
+     <CustomAction Id="SetPvMoveEngineStateCommit" Property="PvMoveEngineStateCommit" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\move-engine-state.ps1&quot; -Action Commit -NewRoot &quot;[INSTALL_ROOT].&quot; -Transaction &quot;[PvMoveTxn]&quot;'/>
+     <CustomAction Id="SetPvMoveEngineState" Property="PvMoveEngineState" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\move-engine-state.ps1&quot; -Action Move -OldRoot &quot;[PVOLDENGINEROOT].&quot; -NewRoot &quot;[INSTALL_ROOT].&quot; -Transaction &quot;[PvMoveTxn]&quot; -Mode &quot;[PvMoveMode].&quot;'/>
+     <!-- The app's part (pyrovision-app.ps1): the separate Host of 0.1.x removed and Start at
+-         login pointed here; at a full uninstall the logon task and Run values; with
+-         FACTORYRESET=1 the signed-in user's app data. -->
++         login pointed here; at a full uninstall with REMOVESTARTATLOGIN=1 the logon task and
++         every account's Run value; the signed-in user's app files by the choices (FACTORYRESET:
++         settings and pairings, REMOVELOGS: logs and the setup's caches in their Temp folder,
++         REMOVEAPPDATA: the rest), never this uninstall's own log. -->
+     <CustomAction Id="PvAppInstall" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="ignore" Impersonate="no" />
+     <CustomAction Id="PvAppUninstall" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="ignore" Impersonate="no" />
+     <!-- As the user (Impersonate="yes"): their own files, never SYSTEM following a link they
+@@ -198,7 +202,7 @@
+     <CustomAction Id="PvAppRemoveUserData" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="ignore" Impersonate="yes" />
+     <CustomAction Id="SetPvAppInstall" Property="PvAppInstall" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\pyrovision-app.ps1&quot; -Action Install -InstallRoot &quot;[INSTALL_ROOT].&quot;'/>
+     <CustomAction Id="SetPvAppUninstall" Property="PvAppUninstall" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\pyrovision-app.ps1&quot; -Action Uninstall -InstallRoot &quot;[INSTALL_ROOT].&quot;'/>
+-    <CustomAction Id="SetPvAppRemoveUserData" Property="PvAppRemoveUserData" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\pyrovision-app.ps1&quot; -Action RemoveUserData -InstallRoot &quot;[INSTALL_ROOT].&quot;'/>
++    <CustomAction Id="SetPvAppRemoveUserData" Property="PvAppRemoveUserData" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\pyrovision-app.ps1&quot; -Action RemoveUserData -InstallRoot &quot;[INSTALL_ROOT].&quot; -Settings &quot;[FACTORYRESET].&quot; -Logs &quot;[REMOVELOGS].&quot; -AppData &quot;[REMOVEAPPDATA].&quot; -UpgradeCode &quot;[UpgradeCode].&quot; -CurrentLog &quot;[MsiLogFileLocation].&quot;'/>
+     <!-- Firewall: the app's own code, the same as Health's repair (host core/src/platform/admin.rs
+          and win_firewall.rs), so install and repair can't drift: the stream rules for
+          pyrovision-engine.exe, the link and discovery rules for pyrovision.exe, from the local
+@@ -272,14 +276,18 @@
+                  Property="UnregisterVulkanHdrLayer"
+                  Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]drivers\sunshine\install.ps1&quot; -UnregisterVulkanLayerOnly"/>
+ 
++    <!-- Pyrovision: the engine's side of the choices, by kind (factory-reset-appdata.ps1); the
++         64-bit PowerShell, so the system Temp folder, SYSTEM's profile and the task scheduler are
++         the real ones. Values with a trailing "." so an empty one is never a missing argument. -->
+     <CustomAction Id="SetFactoryResetAppData"
+                  Property="FactoryResetAppData"
+-                 Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File &quot;[INSTALL_ROOT]scripts\factory-reset-appdata.ps1&quot; -InstallRoot &quot;[INSTALL_ROOT].&quot;"/>
++                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File &quot;[INSTALL_ROOT]scripts\factory-reset-appdata.ps1&quot; -InstallRoot &quot;[INSTALL_ROOT].&quot; -Settings &quot;[FACTORYRESET].&quot; -Logs &quot;[REMOVELOGS].&quot; -AppData &quot;[REMOVEAPPDATA].&quot; -OtherHostFound &quot;[PvOtherHostFound].&quot; -HostCheckRan &quot;[PvHostCheckRan].&quot; -UpgradeCode &quot;[UpgradeCode].&quot;"/>
+     <!-- Pyrovision: also Program Files\Pyrovision and the engine's ProgramData\Sunshine (NVIDIA
+-         settings undo), each only when empty: rd without /s never deletes anything in them. -->
++         settings undo), ProgramData\Pyrovision and its installer caches, each only when empty:
++         rd without /s never deletes anything in them. -->
+     <CustomAction Id="SetCleanupEmptyInstallRoot"
+                  Property="CleanupEmptyInstallRoot"
+-                 Value="&quot;[SystemFolder]cmd.exe&quot; /C rd &quot;[INSTALL_ROOT]config&quot; 2&gt;nul &amp; rd &quot;[INSTALL_ROOT].&quot; 2&gt;nul &amp; rd &quot;[ProgramFiles64Folder]Pyrovision\Engine&quot; 2&gt;nul &amp; rd &quot;[ProgramFiles64Folder]Pyrovision&quot; 2&gt;nul &amp; rd &quot;[CommonAppDataFolder]Pyrovision\InstallerCache&quot; 2&gt;nul &amp; rd &quot;[CommonAppDataFolder]Pyrovision&quot; 2&gt;nul &amp; rd &quot;[CommonAppDataFolder]Sunshine&quot; 2&gt;nul &amp; exit /b 0"/>
++                 Value="&quot;[SystemFolder]cmd.exe&quot; /C rd &quot;[INSTALL_ROOT]config&quot; 2&gt;nul &amp; rd &quot;[INSTALL_ROOT].&quot; 2&gt;nul &amp; rd &quot;[ProgramFiles64Folder]Pyrovision\Engine&quot; 2&gt;nul &amp; rd &quot;[ProgramFiles64Folder]Pyrovision&quot; 2&gt;nul &amp; rd &quot;[CommonAppDataFolder]Pyrovision\InstallerCache&quot; 2&gt;nul &amp; rd &quot;[CommonAppDataFolder]Pyrovision\Engine\InstallerCache&quot; 2&gt;nul &amp; rd &quot;[CommonAppDataFolder]Pyrovision\Engine&quot; 2&gt;nul &amp; rd &quot;[CommonAppDataFolder]Pyrovision&quot; 2&gt;nul &amp; rd &quot;[CommonAppDataFolder]Sunshine&quot; 2&gt;nul &amp; exit /b 0"/>
+     <!-- Immediate setter for quiet stop service. Pyrovision: never an unbounded stop: ask with
+          -NoWait, wait 30 s at most, then the process kill (KillProcs*) ends what is left. -->
+     <CustomAction Id="SetStopSvcQuietImmediate"
+@@ -317,6 +325,8 @@
+     <CustomAction Id="ReleaseSunshineVddOwnership" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="ignore" Impersonate="no" />
+     <CustomAction Id="ReleaseSudoVdaOwnership" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="ignore" Impersonate="no" />
+     <CustomAction Id="ReleaseGamepadOwnership" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="ignore" Impersonate="no" />
++    <CustomAction Id="PvTidyRegistry" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="ignore" Impersonate="no" />
++    <CustomAction Id="SetPvTidyRegistry" Property="PvTidyRegistry" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\driver-ownership.ps1&quot; -Action Tidy'/>
+     <CustomAction Id="SetSnapshotDriverOwnership" Property="SnapshotDriverOwnership" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\driver-ownership.ps1&quot; -Action Snapshot'/>
+     <CustomAction Id="SetRecordDriverOwnership" Property="RecordDriverOwnership" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\driver-ownership.ps1&quot; -Action Record -ClaimPresent &quot;[PvClaimPresent]&quot;'/>
+     <CustomAction Id="SetReleaseSunshineVddOwnership" Property="ReleaseSunshineVddOwnership" Value='&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\driver-ownership.ps1&quot; -Action Release -Names SunshineVirtualDisplay,SunshineVirtualDisplayCert'/>
+diff --git a/packaging/windows/wix/patch_custom_actions.wxs b/packaging/windows/wix/patch_custom_actions.wxs
+index 02df442..67660c7 100644
+--- a/packaging/windows/wix/patch_custom_actions.wxs
++++ b/packaging/windows/wix/patch_custom_actions.wxs
+@@ -3,14 +3,31 @@
+   <CPackWiXFragment Id="#PRODUCT">
+     <Property Id="ALLUSERS" Value="1"/>
+     <Property Id="ARPSYSTEMCOMPONENT" Value="1"/>
+-    <!-- Pyrovision: a plain msiexec /x removes the virtual display and gamepad drivers (and
+-         their certificates) that this product installed, and only while no other streaming
+-         host is installed (PvOwns*, PvOtherHostFound and PvHostCheckRan below): REMOVE*DRIVER=1 means "remove
+-         ours". The engine's settings, credentials and pairings stay unless asked for
+-         (FACTORYRESET=1 on the command line, or the uninstaller's box, unticked by default). -->
++    <!-- Pyrovision (owner decision 2026-11-08): nothing stays on the PC without the user seeing
++         and choosing it. One public property per thing an uninstall could leave, "1" = remove;
++         the uninstaller's screen has a "Remove ..." toggle for each (UninstallChoices in the
++         setup EXE), and these defaults are what a plain msiexec /x, /qn or the uninstaller's
++         /quiet does: pairings and settings kept, everything else of ours removed.
++         - REMOVEVIRTUALDISPLAYDRIVER, REMOVEVIRTUALGAMEPADDRIVER: the drivers (and their
++           certificates) this product installed, and only while no other streaming host is
++           installed (PvOwns*, PvOtherHostFound and PvHostCheckRan below).
++         - FACTORYRESET: the engine's settings, credentials and pairings, the app's settings and
++           pairings (host.json) and the setup's remembered choices. Kept by default: a
++           reinstall connects without pairing again.
++         - REMOVELOGS: the engine's, the service's, the helpers' and the app's logs, crash
++           reports, and the setup's MSI caches.
++         - REMOVESTARTATLOGIN: the logon task and the Run values that start the app.
++         - REMOVEAPPDATA: the engine's runtime and crash-recovery files, the display restore
++           task when it starts our program, the app's other data (sessions, display snapshots,
++           the WebView's folders).
++         The firewall rules always go. Every /x that replaces our earlier install passes all six
++         as 0 (the setup EXE's ReplacementUninstallProperties). -->
+     <Property Id="REMOVEVIRTUALDISPLAYDRIVER" Value="1" Secure="yes"/>
+     <Property Id="REMOVEVIRTUALGAMEPADDRIVER" Value="1" Secure="yes"/>
+     <Property Id="FACTORYRESET" Value="0" Secure="yes"/>
++    <Property Id="REMOVELOGS" Value="1" Secure="yes"/>
++    <Property Id="REMOVESTARTATLOGIN" Value="1" Secure="yes"/>
++    <Property Id="REMOVEAPPDATA" Value="1" Secure="yes"/>
+     <!-- Pyrovision: driver packages this product put on the PC (scripts\driver-ownership.ps1); a
+          certificate is removed with its driver only when this product added it (PvOwns*Cert).
+          These and the claim inputs below are private (no command line sets them), so AppSearch
+@@ -223,20 +240,26 @@
+       <Custom Action="ReleaseSudoVdaOwnership" After="SetReleaseSudoVdaOwnership">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVEVIRTUALDISPLAYDRIVER = "1" AND PvOwnsSudoVda = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1"</Custom>
+       <Custom Action="SetReleaseGamepadOwnership" After="ReleaseSudoVdaOwnership">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND PvOwnsVhfGamepad = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1" AND REMOVEVIRTUALGAMEPADDRIVER = "1"</Custom>
+       <Custom Action="ReleaseGamepadOwnership" After="SetReleaseGamepadOwnership">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND PvOwnsVhfGamepad = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1" AND REMOVEVIRTUALGAMEPADDRIVER = "1"</Custom>
++      <!-- Pyrovision: then the records key when no record is left, and every empty key of ours
++           up to SOFTWARE\Pyrovision (a kept driver keeps its record). -->
++      <Custom Action="SetPvTidyRegistry" After="ReleaseGamepadOwnership">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
++      <Custom Action="PvTidyRegistry" After="SetPvTidyRegistry">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+ 
+-      <!-- Factory reset only removes known Vibepollo app data. MSI-owned files are removed by MSI itself. -->
+-      <!-- Pyrovision: FACTORYRESET only (no hidden DELETEINSTALLDIR alias). -->
+-      <Custom Action="SetFactoryResetAppData" After="ReleaseGamepadOwnership">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND FACTORYRESET = "1"</Custom>
+-      <Custom Action="FactoryResetAppData" After="SetFactoryResetAppData">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND FACTORYRESET = "1"</Custom>
++      <!-- The engine's side of the choices (factory-reset-appdata.ps1, as SYSTEM): only known
++           names, by kind. MSI-owned files are removed by MSI itself. Pyrovision: no hidden
++           DELETEINSTALLDIR alias. -->
++      <Custom Action="SetFactoryResetAppData" After="PvTidyRegistry">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND (FACTORYRESET = "1" OR REMOVELOGS = "1" OR REMOVEAPPDATA = "1")</Custom>
++      <Custom Action="FactoryResetAppData" After="SetFactoryResetAppData">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND (FACTORYRESET = "1" OR REMOVELOGS = "1" OR REMOVEAPPDATA = "1")</Custom>
+ 
+-      <!-- Pyrovision (0.2.0): a full uninstall removes the rules and Start at login; the app's
+-           data only with FACTORYRESET=1. While the app's program is still there. -->
++      <!-- Pyrovision (0.2.0): a full uninstall removes the rules (always), Start at login
++           (REMOVESTARTATLOGIN) and the app's side of the other choices (as the user). While the
++           app's program is still there. -->
+       <Custom Action="SetPvFirewallRemove" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+       <Custom Action="PvFirewallRemove" After="SetPvFirewallRemove">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+-      <Custom Action="SetPvAppUninstall" After="PvFirewallRemove">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+-      <Custom Action="PvAppUninstall" After="SetPvAppUninstall">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+-      <Custom Action="SetPvAppRemoveUserData" After="PvAppUninstall">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND FACTORYRESET = "1"</Custom>
+-      <Custom Action="PvAppRemoveUserData" After="SetPvAppRemoveUserData">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND FACTORYRESET = "1"</Custom>
++      <Custom Action="SetPvAppUninstall" After="PvFirewallRemove">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVESTARTATLOGIN = "1"</Custom>
++      <Custom Action="PvAppUninstall" After="SetPvAppUninstall">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVESTARTATLOGIN = "1"</Custom>
++      <Custom Action="SetPvAppRemoveUserData" After="PvAppUninstall">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND (FACTORYRESET = "1" OR REMOVELOGS = "1" OR REMOVEAPPDATA = "1")</Custom>
++      <Custom Action="PvAppRemoveUserData" After="SetPvAppRemoveUserData">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND (FACTORYRESET = "1" OR REMOVELOGS = "1" OR REMOVEAPPDATA = "1")</Custom>
+       <!-- After MSI has removed its tracked files, remove the install root only if it is empty. -->
+       <Custom Action="SetCleanupEmptyInstallRoot" After="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+       <Custom Action="CleanupEmptyInstallRoot" After="SetCleanupEmptyInstallRoot">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+diff --git a/src_assets/windows/misc/migration/driver-ownership.ps1 b/src_assets/windows/misc/migration/driver-ownership.ps1
+index 3d7c98a..0543ab0 100644
+--- a/src_assets/windows/misc/migration/driver-ownership.ps1
++++ b/src_assets/windows/misc/migration/driver-ownership.ps1
+@@ -16,10 +16,14 @@
+ #   -Action Release -Names a,b   at an uninstall, after the removal was tried: forget the records of
+ #                      what is really gone (a removal that failed keeps its record, and so does
+ #                      everything when the check itself fails), and the whole key once none is left
++#   -Action Tidy       at every full uninstall, after the releases: the records key when no driver
++#                      or certificate record is left (the Recorded mark alone means nothing once
++#                      the product is gone), then each empty key of ours up to SOFTWARE\Pyrovision.
++#                      A kept driver keeps its record, so a later uninstall can still remove it.
+ #
+ # Best-effort: it never fails the install or the uninstall (always exits 0).
+ param(
+-    [Parameter(Mandatory = $true)][ValidateSet('Snapshot', 'Record', 'Release')][string]$Action,
++    [Parameter(Mandatory = $true)][ValidateSet('Snapshot', 'Record', 'Release', 'Tidy')][string]$Action,
+     [string]$ClaimPresent = '0',
+     [string[]]$Names = @()
+ )
+@@ -153,6 +157,40 @@ try {
+                 $base.Dispose()
+             }
+         }
++        'Tidy' {
++            $base = Open-BaseKey
++            try {
++                $key = $base.OpenSubKey($keyPath, $false)
++                if ($null -ne $key) {
++                    try {
++                        $left = @($key.GetValueNames() | Where-Object { $drivers.Contains($_) -or $certificates.Contains($_) })
++                    } finally {
++                        $key.Dispose()
++                    }
++                    if ($left.Count -eq 0) {
++                        $base.DeleteSubKeyTree($keyPath, $false)
++                        Write-Output '[DriverOwnership] No driver records left: removed the records key.'
++                    }
++                }
++                # Deepest first; a key with anything in it stays.
++                foreach ($path in @('SOFTWARE\Pyrovision\Engine\Installer\DriverSelections', 'SOFTWARE\Pyrovision\Engine\Installer',
++                                    'SOFTWARE\Pyrovision\Engine', 'SOFTWARE\Pyrovision\Installer', 'SOFTWARE\Pyrovision')) {
++                    $sub = $base.OpenSubKey($path, $false)
++                    if ($null -eq $sub) { continue }
++                    try {
++                        $empty = ($sub.ValueCount -eq 0) -and ($sub.SubKeyCount -eq 0)
++                    } finally {
++                        $sub.Dispose()
++                    }
++                    if ($empty) {
++                        $base.DeleteSubKey($path, $false)
++                        Write-Output "[DriverOwnership] Removed the empty key HKLM\$path."
++                    }
++                }
++            } finally {
++                $base.Dispose()
++            }
++        }
+     }
+ } catch {
+     Write-Output "[DriverOwnership] $Action did not complete: $($_.Exception.Message)"
+diff --git a/src_assets/windows/misc/migration/factory-reset-appdata.ps1 b/src_assets/windows/misc/migration/factory-reset-appdata.ps1
+index e5381a9..dcee3a9 100644
+--- a/src_assets/windows/misc/migration/factory-reset-appdata.ps1
++++ b/src_assets/windows/misc/migration/factory-reset-appdata.ps1
+@@ -1,10 +1,42 @@
++<#
++Pyrovision: the engine's side of an uninstall's choices (owner decision 2026-11-08: nothing stays
++on the PC without the user seeing and choosing it). Run by the MSI as SYSTEM (deferred, best
++effort, before RemoveFiles) when any of these is 1:
++
++  -Settings (FACTORYRESET)  pairings, credentials and settings in config\ (and directly in the
++                            install folder, where older versions kept them)
++  -Logs (REMOVELOGS)        the engine's logs; the service's log in the system Temp folder; the
++                            display and capture helpers' logs in SYSTEM's profile; the CA bundle
++                            the engine writes to the system Temp folder (only while no other
++                            host is installed: Sunshine writes the same name); the setup's MSI
++                            caches in ProgramData (ours whole; in upstream Vibepollo's shared
++                            folder only the entries whose MSI has our UpgradeCode)
++  -AppData (REMOVEAPPDATA)  the engine's runtime files in config\, the crash-recovery files in
++                            ProgramData\Pyrovision and SYSTEM's profile, and the display restore
++                            task when it starts our program
++
++Only known names, never whatever a folder holds: a file someone else put there stays (the
++uninstaller's done screen lists it). Links and junctions are never followed: a reparse point is
++removed as itself, and nothing below a folder that is one is touched.
++Each value arrives with a trailing "." (so an empty one is never a missing argument).
++#>
+ param(
+     [Parameter(Mandatory = $true)]
+-    [string]$InstallRoot
++    [string]$InstallRoot,
++    [string]$Settings = '0.',
++    [string]$Logs = '0.',
++    [string]$AppData = '0.',
++    [string]$OtherHostFound = '1.',
++    [string]$HostCheckRan = '0.',
++    [string]$UpgradeCode = '.'
+ )
+ 
+ $ErrorActionPreference = 'Stop'
+ 
++function Test-On([string]$Value) { return $Value.Trim().TrimEnd('.') -eq '1' }
++
++function Write-Step([string]$Message) { Write-Output "factory-reset-appdata: $Message" }
++
+ function Test-SafeInstallRoot {
+     param([Parameter(Mandatory = $true)][string]$Path)
+ 
+@@ -32,76 +64,189 @@ function Test-SafeInstallRoot {
+     return $false
+ }
+ 
+-function Remove-KnownItem {
+-    param(
+-        [Parameter(Mandatory = $true)]
+-        [string]$BasePath,
+-        [Parameter(Mandatory = $true)]
+-        [string]$Name
+-    )
++function Test-ReparsePoint([System.IO.FileSystemInfo]$Item) {
++    return [bool]($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
++}
+ 
+-    if ([string]::IsNullOrWhiteSpace($BasePath) -or [string]::IsNullOrWhiteSpace($Name)) {
++# Every folder from $Folder up to (not including) $Top must be a real folder, never a link.
++function Test-NoLinkBelow([string]$Top, [string]$Folder) {
++    $top = $Top.TrimEnd('\')
++    $p = $Folder.TrimEnd('\')
++    while ($p.Length -gt $top.Length) {
++        $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
++        if (-not $item -or (Test-ReparsePoint $item)) { return $false }
++        $p = Split-Path -Parent $p
++    }
++    return $p -ieq $top
++}
++
++# Deletes $Path without following a link: a link or junction is removed as itself, and a folder
++# is emptied entry by entry the same way.
++function Remove-WithoutLinks([string]$Path) {
++    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
++    if (-not $item) { return }
++    if (Test-ReparsePoint $item) {
++        if ($item.PSIsContainer) { [System.IO.Directory]::Delete($item.FullName) } else { [System.IO.File]::Delete($item.FullName) }
+         return
+     }
+-
+-    $path = Join-Path -Path $BasePath -ChildPath $Name
+-    if (Test-Path -LiteralPath $path) {
+-        Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
++    if ($item.PSIsContainer) {
++        foreach ($child in @(Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction SilentlyContinue)) {
++            Remove-WithoutLinks $child.FullName
++        }
++        [System.IO.Directory]::Delete($item.FullName)
++    } else {
++        if ($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
++            $item.Attributes = $item.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
++        }
++        [System.IO.File]::Delete($item.FullName)
+     }
+ }
+ 
+-function Remove-DirectoryIfEmpty {
+-    param(
+-        [Parameter(Mandatory = $true)]
+-        [string]$Path
+-    )
+-
+-    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
++# The known names in $Folder ("*" matches within the folder), when no folder between $Top and it
++# is a link.
++function Remove-Known([string]$Top, [string]$Folder, [string[]]$Names) {
++    if (-not (Test-Path -LiteralPath $Folder -PathType Container)) { return }
++    if (-not (Test-NoLinkBelow $Top $Folder)) {
++        Write-Step "$Folder stays: it, or a folder above it, is a link"
+         return
+     }
+-
+-    $child = Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+-    if ($null -eq $child) {
+-        Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
++    foreach ($name in $Names) {
++        $found = if ($name.Contains('*')) {
++            @(Get-ChildItem -LiteralPath $Folder -Filter $name -Force -ErrorAction SilentlyContinue)
++        } else {
++            @(Get-Item -LiteralPath (Join-Path $Folder $name) -Force -ErrorAction SilentlyContinue)
++        }
++        foreach ($match in $found) {
++            try {
++                Remove-WithoutLinks $match.FullName
++                Write-Step "removed $($match.FullName)"
++            } catch {
++                Write-Step "couldn't remove $($match.FullName): $($_.Exception.Message)"
++            }
++        }
+     }
+ }
+ 
+-$root = [System.IO.Path]::GetFullPath($InstallRoot)
++function Remove-DirectoryIfEmpty([string]$Path) {
++    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
++    if (-not $item -or -not $item.PSIsContainer) { return }
++    if ($null -eq (Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | Select-Object -First 1)) {
++        try { [System.IO.Directory]::Delete($item.FullName) } catch { }
++    }
++}
++
++# The UpgradeCode of an MSI package, read-only; empty when it can't be read.
++function Get-MsiUpgradeCode([string]$Path) {
++    try {
++        $installer = New-Object -ComObject WindowsInstaller.Installer
++        $database = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($Path, 0))
++        $view = $database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $database,
++            @("SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = 'UpgradeCode'"))
++        $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null) | Out-Null
++        $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
++        if ($null -eq $record) { return '' }
++        return [string]$record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, 1)
++    } catch {
++        return ''
++    }
++}
++
++$root = [System.IO.Path]::GetFullPath($InstallRoot.Trim().Trim('"')).TrimEnd('\')
+ if (-not (Test-SafeInstallRoot -Path $root)) {
+-    Write-Warning "Refusing factory reset for unsafe install root: $root"
++    Write-Warning "Refusing to remove app data for unsafe install root: $root"
+     exit 0
+ }
+ 
+ $config = Join-Path -Path $root -ChildPath 'config'
++$programData = [Environment]::GetFolderPath('CommonApplicationData')
++$ourData = Join-Path $programData 'Pyrovision'
++$systemTemp = Join-Path $env:SystemRoot 'Temp'
++# SYSTEM's own profile (the display and capture helpers write there when the service starts them)
++$isSystem = [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem
++$systemProfile = [Environment]::GetFolderPath('ApplicationData')
++$systemRoaming = Join-Path $systemProfile 'Pyrovision'
++$ourCode = $UpgradeCode.Trim().TrimEnd('.')
+ 
+-# Factory reset removes only known Vibepollo data. It intentionally does not
+-# recurse through the install root or config directory looking for arbitrary
+-# files, so user-created files added after install are preserved.
+-$knownConfigItems = @(
+-    'apps.json',
+-    'sunshine.conf',
+-    'sunshine.log',
+-    'sunshine_state.json',
+-    'sunshine_state.json.bak',
+-    'vibeshine_state.json',
+-    'vibeshine_state.json.bak',
+-    'virtual_display_cache.json',
+-    'nvprefs_undo.json',
+-    'sunshine_playnite.log',
+-    'session_history',
+-    'credentials',
+-    'covers',
+-    'logs'
+-)
++# The same names as the setup EXE (EngineSettingsNames, EngineLogNames, EngineRuntimeNames,
++# CrashRecoveryNames in VibeshineInstaller.cs), which the done screen checks after the uninstall.
++$settingsNames = @('apps.json', 'engine.conf', 'sunshine.conf', 'sunshine_state.json', 'sunshine_state.json.bak',
++                   'vibeshine_state.json', 'vibeshine_state.json.bak', 'credentials', 'covers')
++$logNames = @('logs', 'engine.log', 'engine.log.backup', 'sunshine.log', 'sunshine.log.backup', 'sunshine_playnite.log',
++              'vibepollo.log', 'vibepollo.log.old')
++$runtimeNames = @('virtual_display_cache.json', 'nvprefs_undo.json', 'session_history', 'pyrovision-control.json',
++                  'pyrovision_display_restore_owed', 'pyrovision_desk_sink', 'steam_audio_visibility_recovery.txt')
++$recoveryNames = @('nvprefs_undo.json', 'nvcp_overrides.json', 'rtss_overrides.json', 'display_golden_restore.json',
++                   'display_golden_restore_status.json', 'display_session_current.json', 'display_session_previous.json',
++                   'vibeshine_state.json')
++$helperLogNames = @('sunshine_display_helper*.log', 'sunshine_wgc_helper*.log')
+ 
+-foreach ($item in $knownConfigItems) {
+-    Remove-KnownItem -BasePath $config -Name $item
++if (Test-On $Settings) {
++    Remove-Known $root $config $settingsNames
++    Remove-Known $root $root $settingsNames
+ }
+ 
+-# Older Sunshine/Vibepollo versions could keep app data directly under the
+-# install root. Remove only those known legacy locations during factory reset.
+-foreach ($item in $knownConfigItems) {
+-    Remove-KnownItem -BasePath $root -Name $item
++if (Test-On $Logs) {
++    Remove-Known $root $config $logNames
++    Remove-Known $root $root $logNames
++    Remove-Known $env:SystemRoot $systemTemp @('pyrovision-engine.log')
++    if ((Test-On $HostCheckRan) -and $OtherHostFound.Trim().TrimEnd('.') -eq '0') {
++        Remove-Known $env:SystemRoot $systemTemp @('sunshine-ca-bundle.pem')
++    }
++    if ($isSystem) {
++        Remove-Known $systemProfile $systemRoaming $helperLogNames
++    }
++    Remove-Known $programData $ourData @('InstallerCache')
++    Remove-Known $programData (Join-Path $ourData 'Engine') @('InstallerCache')
++    Remove-DirectoryIfEmpty (Join-Path $ourData 'Engine')
++    # Releases 18-19 used upstream Vibepollo's cache folder, which a user's Vibepollo shares
++    $shared = Join-Path $programData 'Vibepollo\InstallerCache'
++    if ($ourCode -and (Test-Path -LiteralPath $shared -PathType Container) -and (Test-NoLinkBelow $programData $shared)) {
++        foreach ($entry in @(Get-ChildItem -LiteralPath $shared -Directory -Force -ErrorAction SilentlyContinue)) {
++            if (Test-ReparsePoint $entry) { continue }
++            $ours = $false
++            foreach ($name in @('Vibepollo.msi', 'Pyrovision.msi')) {
++                $msi = Join-Path $entry.FullName $name
++                if ((Test-Path -LiteralPath $msi -PathType Leaf) -and ((Get-MsiUpgradeCode $msi) -ieq $ourCode)) { $ours = $true }
++            }
++            if ($ours) {
++                try {
++                    Remove-WithoutLinks $entry.FullName
++                    Write-Step "removed this product's installer cache $($entry.FullName)"
++                } catch {
++                    Write-Step "couldn't remove $($entry.FullName): $($_.Exception.Message)"
++                }
++            }
++        }
++        Remove-DirectoryIfEmpty $shared
++        Remove-DirectoryIfEmpty (Split-Path -Parent $shared)
++    }
+ }
+ 
+-Remove-DirectoryIfEmpty -Path $config
++if (Test-On $AppData) {
++    Remove-Known $root $config $runtimeNames
++    Remove-Known $root $root $runtimeNames
++    Remove-Known $programData $ourData $recoveryNames
++    if ($isSystem) {
++        Remove-Known $systemProfile $systemRoaming $recoveryNames
++    }
++    # The display helper's restore task: upstream's name, so only when it starts our program
++    $task = Get-ScheduledTask -TaskPath '\' -TaskName 'VibepolloDisplayRestore' -ErrorAction SilentlyContinue
++    if ($task) {
++        $exe = ([string]$task.Actions[0].Execute).Trim().Trim('"')
++        $full = if ($exe) { [System.IO.Path]::GetFullPath($exe) } else { '' }
++        if ($full -and $full.StartsWith($root + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
++            try {
++                Unregister-ScheduledTask -TaskPath '\' -TaskName 'VibepolloDisplayRestore' -Confirm:$false
++                Write-Step 'removed the display restore task'
++            } catch {
++                Write-Step "couldn't remove the display restore task: $($_.Exception.Message)"
++            }
++        }
++    }
++}
++
++Remove-DirectoryIfEmpty $config
++if ($isSystem) {
++    Remove-DirectoryIfEmpty $systemRoaming
++}
++exit 0
+diff --git a/src_assets/windows/misc/migration/pyrovision-app.ps1 b/src_assets/windows/misc/migration/pyrovision-app.ps1
+index 4b5bd47..bf31187 100644
+--- a/src_assets/windows/misc/migration/pyrovision-app.ps1
++++ b/src_assets/windows/misc/migration/pyrovision-app.ps1
+@@ -8,21 +8,33 @@ Pyrovision: the app's part of the one install (what the separate Host's NSIS hoo
+                      and Start at login that started it starts pyrovision.exe instead: the logon
+                      task and every signed-in user's Run value. Also ProgramData\Sunshine's
+                      crash-recovery files of ours move to ProgramData\Pyrovision.
+-  -Action Uninstall  A full uninstall (not an upgrade): the logon task and the signed-in users'
+-                     Run values for this app go.
++  -Action Uninstall  A full uninstall (not an upgrade) with REMOVESTARTATLOGIN=1: the logon task
++                     and this app's Run value of every account: a signed-in one's in its loaded
++                     settings, another's in its settings file loaded for a moment under a name of
++                     ours (reg.exe; skipped, and said, when Windows has it open).
+   -Action RemoveUserData
+-                     "Remove settings and pairings" (FACTORYRESET=1): the app's own files. Run
+-                     impersonated, as the user (never SYSTEM: a link they made can only reach
+-                     what they could delete themselves), and only when that user is the one
+-                     signed in at the console, so an administrator who typed a password into the
+-                     prompt never has their own data removed instead. Links and junctions are
+-                     never followed, at any level.
++                     The app's own files by the uninstall's choices (each value with a trailing
++                     "."): -Settings (FACTORYRESET) host.json, the app list's icons and the setup's
++                     remembered choices; -Logs (REMOVELOGS) the app's and the helpers' logs, crash
++                     reports, the setup's caches and earlier logs in Temp (never -CurrentLog, this
++                     uninstall's own); -AppData (REMOVEAPPDATA) the rest: sessions, display
++                     snapshots, the update check's copy, the WebView's folders. Run impersonated,
++                     as the user (never SYSTEM: a link they made can only reach what they could
++                     delete themselves), and only when that user is the one signed in at the
++                     console, so an administrator who typed a password into the prompt never has
++                     their own data removed instead. Links and junctions are never followed, at
++                     any level.
+ #>
+ param(
+     [ValidateSet('Install', 'Uninstall', 'RemoveUserData')]
+     [string]$Action = 'Install',
+     [Parameter(Mandatory = $true)]
+-    [string]$InstallRoot
++    [string]$InstallRoot,
++    [string]$Settings = '0.',
++    [string]$Logs = '0.',
++    [string]$AppData = '0.',
++    [string]$UpgradeCode = '.',
++    [string]$CurrentLog = '.'
+ )
+ 
+ $ErrorActionPreference = 'Continue'
+@@ -129,7 +141,8 @@ if ($Action -eq 'Uninstall') {
+         Unregister-ScheduledTask -TaskPath '\' -TaskName $taskName -Confirm:$false
+         Write-Step 'removed the logon task'
+     }
+-    foreach ($sid in Get-SignedInSids) {
++    $signedIn = @(Get-SignedInSids)
++    foreach ($sid in $signedIn) {
+         $key = "Registry::HKEY_USERS\$sid\$runKey"
+         $value = (Get-ItemProperty -LiteralPath $key -Name $taskName -ErrorAction SilentlyContinue).$taskName
+         if ($value -and (Test-OurProgram (Get-Program $value))) {
+@@ -137,6 +150,35 @@ if ($Action -eq 'Uninstall') {
+             Write-Step "removed $sid's Start at login"
+         }
+     }
++    # Accounts not signed in: their settings file (NTUSER.DAT) loaded for a moment with reg.exe
++    # (no handle of this script stays open on it), only our Run value removed, unloaded again.
++    $reg = Join-Path ([Environment]::SystemDirectory) 'reg.exe'
++    $profiles = Get-ChildItem -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -ErrorAction SilentlyContinue |
++        Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' }
++    foreach ($entryKey in $profiles) {
++        $sid = $entryKey.PSChildName
++        if ($signedIn -contains $sid) { continue }
++        $folder = [Environment]::ExpandEnvironmentVariables([string](Get-ItemProperty -LiteralPath $entryKey.PSPath -ErrorAction SilentlyContinue).ProfileImagePath)
++        if (-not $folder) { continue }
++        $hive = Join-Path $folder 'NTUSER.DAT'
++        if (-not (Test-Path -LiteralPath $hive -PathType Leaf)) { continue }
++        $mount = "HKU\PyrovisionUninstall_$sid"
++        & $reg load $mount $hive 2>&1 | Out-Null
++        if ($LASTEXITCODE -ne 0) {
++            Write-Step "${sid}'s Start at login not checked: Windows has its settings open"
++            continue
++        }
++        try {
++            $line = @(& $reg query "$mount\$runKey" /v $taskName 2>$null) |
++                Where-Object { $_ -match ('^\s+' + [regex]::Escape($taskName) + '\s+REG_\w+\s+(.*)$') } | Select-Object -First 1
++            if ($line -and ($line -match ('^\s+' + [regex]::Escape($taskName) + '\s+REG_\w+\s+(.*)$')) -and (Test-OurProgram (Get-Program $Matches[1]))) {
++                & $reg delete "$mount\$runKey" /v $taskName /f 2>&1 | Out-Null
++                Write-Step "removed ${sid}'s Start at login (not signed in)"
++            }
++        } finally {
++            & $reg unload $mount 2>&1 | Out-Null
++        }
++    }
+     exit 0
+ }
+ 
+@@ -177,8 +219,12 @@ function Test-NoLinkAbove([string]$Path) {
+ }
+ 
+ # RemoveUserData, as the user: their own app files (store.rs, host_apps.rs, hostlog.rs,
+-# session_log.rs, vdisplay.rs, host_vdisplay.rs, host_update_check.rs, report.rs, crash.rs) and
+-# the WebView's folders (Tauri: the identifier). Folders go only when nothing else is left.
++# session_log.rs, vdisplay.rs, host_vdisplay.rs, host_update_check.rs, report.rs, crash.rs), the
++# display and capture helpers' files in the same folder, and the WebView's folders (Tauri: the
++# identifier), by kind. The same names as the setup EXE's AppSettingsFiles, AppLogFiles and
++# AppDataFiles, which the done screen checks. Folders go only when nothing else is left.
++function Test-On([string]$Value) { return $Value.Trim().TrimEnd('.') -eq '1' }
++
+ $me = "$env:USERDOMAIN\$env:USERNAME"
+ $console = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
+ if (-not $console -or $console -ine $me) {
+@@ -187,37 +233,109 @@ if (-not $console -or $console -ine $me) {
+ }
+ $roaming = Join-Path $env:APPDATA 'Pyrovision'
+ $local = Join-Path $env:LOCALAPPDATA 'Pyrovision'
+-$files = @(
+-    (Join-Path $roaming 'host.json'),
+-    (Join-Path $roaming 'host.json.tmp'),
+-    (Join-Path $roaming 'app-icons'),
+-    (Join-Path $local 'host.log'),
+-    (Join-Path $local 'host.log.1'),
+-    (Join-Path $local 'sessions.jsonl'),
+-    (Join-Path $local 'sessions.jsonl.*.tmp'),
+-    (Join-Path $local 'vdisplay.json'),
+-    (Join-Path $local 'vdisplay.json.tmp'),
+-    (Join-Path $local 'desktop-since.json'),
+-    (Join-Path $local 'update-manifest.json'),
+-    (Join-Path $local 'update-manifest.json.minisig'),
+-    (Join-Path $local '.update-manifest.json.tmp'),
+-    (Join-Path $local '.update-manifest.json.minisig.tmp'),
+-    (Join-Path $local 'reports'),
+-    (Join-Path $local 'crash'),
+-    (Join-Path $env:APPDATA 'app.pyrovision.host'),
+-    (Join-Path $env:LOCALAPPDATA 'app.pyrovision.host')
+-)
++$temp = [System.IO.Path]::GetTempPath().TrimEnd('\')
++$files = @()
++if (Test-On $Settings) {
++    $files += @(
++        (Join-Path $roaming 'host.json'),
++        (Join-Path $roaming 'host.json.tmp'),
++        (Join-Path $roaming 'app-icons')
++    )
++}
++if (Test-On $Logs) {
++    $files += @(
++        (Join-Path $local 'host.log'),
++        (Join-Path $local 'host.log.1'),
++        (Join-Path $local 'reports'),
++        (Join-Path $local 'crash'),
++        (Join-Path $roaming 'sunshine_display_helper*.log'),
++        (Join-Path $roaming 'sunshine_wgc_helper*.log'),
++        (Join-Path $temp 'PyrovisionInstaller'),
++        (Join-Path $temp 'PyrovisionEngineInstaller')
++    )
++}
++if (Test-On $AppData) {
++    $files += @(
++        (Join-Path $local 'sessions.jsonl'),
++        (Join-Path $local 'sessions.jsonl.*.tmp'),
++        (Join-Path $local 'vdisplay.json'),
++        (Join-Path $local 'vdisplay.json.tmp'),
++        (Join-Path $local 'desktop-since.json'),
++        (Join-Path $local 'update-manifest.json'),
++        (Join-Path $local 'update-manifest.json.minisig'),
++        (Join-Path $local '.update-manifest.json.tmp'),
++        (Join-Path $local '.update-manifest.json.minisig.tmp'),
++        (Join-Path $env:APPDATA 'app.pyrovision.host'),
++        (Join-Path $env:LOCALAPPDATA 'app.pyrovision.host')
++    )
++    # The display helper's snapshots (when it ran as this user)
++    foreach ($name in @('nvprefs_undo.json', 'nvcp_overrides.json', 'rtss_overrides.json', 'display_golden_restore.json',
++                        'display_golden_restore_status.json', 'display_session_current.json', 'display_session_previous.json',
++                        'vibeshine_state.json')) {
++        $files += (Join-Path $roaming $name)
++    }
++}
+ $profileDir = $env:USERPROFILE
+ foreach ($f in $files) {
+-    # The wildcard entry is the only one expanded; each match is checked like the others
++    # Wildcard entries are expanded; each match is checked like the others
+     foreach ($match in @(Get-Item -Path $f -Force -ErrorAction SilentlyContinue)) {
+         if (Test-NoLinkAbove (Split-Path -Parent $match.FullName)) {
+             Remove-WithoutLinks $profileDir $match.FullName
+         }
+     }
+ }
++if (Test-On $Logs) {
++    # Earlier setup logs of ours in Temp (vibeshine_*.log is upstream's name too: only those that
++    # mention Pyrovision), never this uninstall's own log; the setup's caches of releases 18-19
++    # in upstream's shared Temp folder, only the entries whose MSI has our UpgradeCode.
++    $current = $CurrentLog.Trim().TrimEnd('.')
++    if (Test-NoLinkAbove $temp) {
++        foreach ($log in @(Get-ChildItem -LiteralPath $temp -Filter 'vibeshine_*.log' -File -Force -ErrorAction SilentlyContinue)) {
++            if ($current -and ($log.FullName -ieq [System.IO.Path]::GetFullPath($current))) { continue }
++            if ($log.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
++            if (Select-String -LiteralPath $log.FullName -Pattern 'Pyrovision' -SimpleMatch -Quiet -ErrorAction SilentlyContinue) {
++                Remove-WithoutLinks $profileDir $log.FullName
++            }
++        }
++        $ourCode = $UpgradeCode.Trim().TrimEnd('.')
++        $shared = Join-Path $temp 'VibepolloInstaller'
++        if ($ourCode -and (Test-Path -LiteralPath $shared -PathType Container)) {
++            foreach ($entry in @(Get-ChildItem -LiteralPath $shared -Directory -Force -ErrorAction SilentlyContinue)) {
++                $msi = Join-Path $entry.FullName 'Vibepollo.msi'
++                if (-not (Test-Path -LiteralPath $msi -PathType Leaf)) { continue }
++                try {
++                    $installer = New-Object -ComObject WindowsInstaller.Installer
++                    $database = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($msi, 0))
++                    $view = $database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $database,
++                        @("SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = 'UpgradeCode'"))
++                    $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null) | Out-Null
++                    $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
++                    $code = if ($record) { [string]$record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, 1) } else { '' }
++                } catch {
++                    $code = ''
++                }
++                if ($code -ieq $ourCode) {
++                    Remove-WithoutLinks $profileDir $entry.FullName
++                }
++            }
++            Remove-Item -LiteralPath $shared -Force -ErrorAction SilentlyContinue  # only when empty
++        }
++    }
++}
++if (Test-On $Settings) {
++    # The setup's remembered choices (licence accepted, driver choices), then empty keys of ours
++    foreach ($key in @('HKCU:\Software\Pyrovision\Setup', 'HKCU:\Software\Pyrovision\Engine\Installer\DriverSelections')) {
++        Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction SilentlyContinue
++    }
++    foreach ($key in @('HKCU:\Software\Pyrovision\Engine\Installer', 'HKCU:\Software\Pyrovision\Engine', 'HKCU:\Software\Pyrovision')) {
++        $item = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue
++        if ($item -and $item.SubKeyCount -eq 0 -and $item.ValueCount -eq 0) {
++            Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
++        }
++    }
++}
+ foreach ($d in @($roaming, $local)) {
+     Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue  # only when empty
+ }
+-Write-Step "removed the app's data of $me"
++Write-Step "removed the app's data of $me (settings $Settings logs $Logs other $AppData)"
+ exit 0
+diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
+index 53a6fb6..1120a3a 100644
+--- a/tests/unit/test_windows_installer_policy.py
++++ b/tests/unit/test_windows_installer_policy.py
+@@ -38,6 +38,16 @@ def section(function):
+ 
+ 
+ UNINSTALL = 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE'
++# Owner decision 2026-11-08: the uninstall's choices, each a public MSI property ("1" = remove),
++# with the MSI's defaults; the setup EXE's UninstallChoices constant that names it.
++UNINSTALL_CHOICES = {"REMOVEVIRTUALDISPLAYDRIVER": "1", "REMOVEVIRTUALGAMEPADDRIVER": "1", "FACTORYRESET": "0",
++                     "REMOVELOGS": "1", "REMOVESTARTATLOGIN": "1", "REMOVEAPPDATA": "1"}
++UNINSTALL_CHOICE_CONSTANTS = {"REMOVEVIRTUALDISPLAYDRIVER": ("DisplayDriverProperty", "RemoveDisplayDriver"),
++                              "REMOVEVIRTUALGAMEPADDRIVER": ("GamepadDriverProperty", "RemoveGamepadDriver"),
++                              "FACTORYRESET": ("SettingsProperty", "RemoveSettings"),
++                              "REMOVELOGS": ("LogsProperty", "RemoveLogs"),
++                              "REMOVESTARTATLOGIN": ("StartAtLoginProperty", "RemoveStartAtLogin"),
++                              "REMOVEAPPDATA": ("AppDataProperty", "RemoveAppData")}
+ 
+ 
+ def msi_parts():
+@@ -68,6 +78,11 @@ def msi_defaults():
+     check(value("FACTORYRESET") == "0", "an uninstall must keep settings, credentials and pairings unless asked (FACTORYRESET=0)")
+     for name in ("REMOVEVIRTUALDISPLAYDRIVER", "REMOVEVIRTUALGAMEPADDRIVER"):
+         check(value(name) == "1", f"{name}=1: a plain msiexec /x removes the drivers this product installed")
++    # Owner decision 2026-11-08: one public property per uninstall choice, "1" = remove; only
++    # pairings and settings are kept by default.
++    for name, default in UNINSTALL_CHOICES.items():
++        check(value(name) == default and name in properties and properties[name].get("Secure") == "yes",
++              f"{name} is a public Secure property, default {default}")
+     # Every decision property is private (mixed case): no command line can set one.
+     check("PvOtherStreamHost" not in properties, "PvOtherStreamHost (the name) is set only by FindOtherStreamHost")
+     decision = ("PvOtherHostFound", "PvHostCheckRan", "PvClaimPresent", "PvEarlierTracksOwnership", "PvOwnsSunshineVdd",
+@@ -301,8 +316,14 @@ def msi_sequences():
+              (execute.get("FindOtherStreamHost"), "Before", "LaunchConditions")]
+     check(all(node is not None and node.get(attribute) == target for node, attribute, target in chain),
+           "DecideDriverClaim is scheduled before LaunchConditions, so before InstallInitialize")
+-    for action in ("SetFactoryResetAppData", "FactoryResetAppData"):
+-        check(condition(execute, action) == UNINSTALL + ' AND FACTORYRESET = "1"', f"{action}: FACTORYRESET only, no alias")
++    any_data = ' AND (FACTORYRESET = "1" OR REMOVELOGS = "1" OR REMOVEAPPDATA = "1")'
++    for action in ("SetFactoryResetAppData", "FactoryResetAppData", "SetPvAppRemoveUserData", "PvAppRemoveUserData"):
++        check(condition(execute, action) == UNINSTALL + any_data,
++              f"{action}: at a full uninstall, when settings, logs or app data are to go (no DELETEINSTALLDIR alias)")
++    for action in ("SetPvAppUninstall", "PvAppUninstall"):
++        check(condition(execute, action) == UNINSTALL + ' AND REMOVESTARTATLOGIN = "1"', f"{action}: Start at login only when chosen")
++    for action in ("SetPvFirewallRemove", "PvFirewallRemove", "SetPvTidyRegistry", "PvTidyRegistry"):
++        check(condition(execute, action) == UNINSTALL, f"{action}: at every full uninstall (always, no choice)")
+     check(condition(execute, "SnapshotDriverOwnership") == "NOT REMOVE" and condition(execute, "RecordDriverOwnership") == "NOT REMOVE",
+           "ownership is recorded at every install, repair and upgrade")
+ 
+@@ -565,9 +586,12 @@ def setup_exe():
+         check(removed not in cs, f"setup EXE still has {removed}")
+     # Identifiers kept for upgrades (old cache folders and file name, recovery prefix, AUMID, log
+     # tags) and the names of the other hosts the refusal looks for.
++    # Also the files and the task an uninstall removes or lists under the names the engine and
++    # its display helper still use (vibepollo.log of older engines, the restore task).
+     allowed = {"Vibepollo", "Vibepollo.msi", "VibepolloInstaller", "VibepolloInstallerRecovery_", "Vibepollo.Installer",
+                "Apollo", "Vibeshine", "[VibeshineVhfGamepad]", "[VibepolloUsbIp]", "vibepollo_dualsense_haptics",
+-               "VIBESHINE_TRANSACTIONAL_REPLACEMENT", "VIBEPOLLO_TRANSACTIONAL_REPLACEMENT"}
++               "VIBESHINE_TRANSACTIONAL_REPLACEMENT", "VIBEPOLLO_TRANSACTIONAL_REPLACEMENT",
++               "vibepollo.log", "vibepollo.log.old", "VibepolloDisplayRestore"}
+     for literal in cs_string_literals(cs):
+         if re.search(r"Vibepollo|Apollo|Nonary|discord", literal, re.I) and literal not in allowed:
+             if not re.fullmatch(r"vibepollo_[a-z_]+|vibeshine_[a-z_*]+\.log|vibeshine_", literal):
+@@ -595,8 +619,9 @@ def setup_exe():
+         check("args.AddRange(ReplacementUninstallProperties);" in method(cs, name), f"{name} uses the replacement uninstall properties")
+     check(re.search(r'var replacingProduct = logPhase\.StartsWith\("install_", StringComparison\.OrdinalIgnoreCase\)\s*'
+                     r'\|\| logPhase\.StartsWith\("cli_remove_", StringComparison\.OrdinalIgnoreCase\);.*?'
++                    r'var userChoices = replacingProduct\s*\? null\s*:.*?'
+                     r'if \(replacingProduct\) \{\s*args\.AddRange\(ReplacementUninstallProperties\);\s*\} else \{\s*'
+-                    r'args\.Add\("FACTORYRESET=" \+ \(factoryResetAppData \? "1" : "0"\)\);',
++                    r'args\.AddRange\(userChoices\.ToMsiProperties\(\)\);',
+                     method(cs, "UninstallInstalledProducts"), re.S) is not None,
+           "UninstallInstalledProducts: a replacing /x keeps everything, a user's uninstall passes the user's choices")
+     check(re.search(r'if \(logPhase\.StartsWith\("install_", StringComparison\.OrdinalIgnoreCase\) \|\| logPhase\.StartsWith\("cli_remove_", StringComparison\.OrdinalIgnoreCase\)\) \{\s*'
+@@ -617,7 +642,8 @@ def setup_exe():
+     check('"Pyrovision", "Engine", "InstallerCache"' in method(cs, "GetEmbeddedMsiExtractRoots")
+           and '"Vibepollo", "InstallerCache"' not in method(cs, "GetEmbeddedMsiExtractRoots"),
+           "new installs extract to our own cache folder")
+-    check("OwnUpgradeCode" in cache and "GetLegacyEmbeddedMsiExtractRoots" in cache,
++    check("OwnLegacyCacheEntries(root)" in cache and "GetLegacyEmbeddedMsiExtractRoots" in cache
++          and "OwnUpgradeCode" in method(cs, "OwnLegacyCacheEntries"),
+           "in upstream's cache folders only entries with our UpgradeCode are deleted")
+     check("PYROVISION_PREVIOUS_INSTALL" not in cs, "no command-line claim property")
+     owned = method(cs, "EmbeddedMsiCacheOwnedParents")
+@@ -990,9 +1016,13 @@ ALLOWED_BEFORE_INSTALL_FILES = {
+ 
+ 
+ def pure_remove(condition):
+-    """A condition that holds only on a full uninstall: REMOVE="ALL" as one of its AND parts."""
++    """A condition that holds only on a full uninstall: REMOVE="ALL" as one of its top-level AND
++    parts (an OR only inside parentheses, so it can't bypass that part)."""
+     c = condition.replace("&quot;", '"')
+-    return not re.search(r"\bOR\b", c, re.I) and any(p.strip() == 'REMOVE="ALL"' for p in re.split(r"\bAND\b", c))
++    top = c
++    while re.search(r"\([^()]*\)", top):
++        top = re.sub(r"\([^()]*\)", "X", top)
++    return not re.search(r"\bOR\b", top, re.I) and any(p.strip() == 'REMOVE="ALL"' for p in re.split(r"\bAND\b", top))
+ 
+ 
+ @section
+@@ -1063,6 +1093,180 @@ def install_order():
+           "the owner of the install folder itself only, nothing inside it")
+ 
+ 
++def method_any(cs, name):
++    found = re.search(r"(?ms)^    (?:private|public|internal) [^\n(]*\b" + name + r"\(.*?^    \}\n", cs)
++    return found.group(0) if found else ""
++
++
++def ps_array(script, variable):
++    """The string items of `$variable = @( ... )` in a PowerShell script."""
++    found = re.search(r"\$" + variable + r" = @\((.*?)\)\n", script, re.S)
++    return re.findall(r"'([^']*)'", found.group(1)) if found else None
++
++
++def cs_array(cs, name):
++    found = re.search(r"\b" + name + r" = \{(.*?)\};", cs, re.S)
++    return re.findall(r'@?"([^"]*)"', found.group(1)) if found else None
++
++
++@section
++def uninstall_choices():
++    """Owner decision 2026-11-08: nothing stays on the device without the user seeing and choosing
++    it. Each toggle is an MSI property with the MSI's default, worded "Remove ..." (on = remove),
++    passed whole by every caller; the quiet uninstall matches the defaults."""
++    cs = read("packaging", "windows", "bootstrapper", "VibeshineInstaller.cs")
++    custom = read("packaging", "windows", "wix", "custom_actions.wxs")
++    choices = re.search(r"internal sealed class UninstallChoices \{(.*?)\n  \}\n", cs, re.S)
++    body = choices.group(1) if choices else ""
++    defaults = re.search(r"public static UninstallChoices Defaults\(\) \{(.*?)\n    \}", body, re.S)
++    defaults = defaults.group(1) if defaults else ""
++    to_msi = re.search(r"public List<string> ToMsiProperties\(\) \{(.*?)\n    \}", body, re.S)
++    to_msi = to_msi.group(1) if to_msi else ""
++    write_help = re.search(r"public static void WriteHelp\(string command\) \{(.*?)\n    \}", body, re.S)
++    write_help = write_help.group(1) if write_help else ""
++    for name, (constant, field) in UNINSTALL_CHOICE_CONSTANTS.items():
++        default = UNINSTALL_CHOICES[name]
++        check(f'internal const string {constant} = "{name}";' in body, f"UninstallChoices.{constant} names {name}")
++        check(re.search(field + r" = " + ("true" if default == "1" else "false") + r"\b", defaults) is not None,
++              f"UninstallChoices.Defaults(): {field} matches the MSI's {name}={default}")
++        check(f'{constant} + "=" + ({field} ? "1" : "0")' in to_msi, f"ToMsiProperties passes {name}")
++        check(f'" + {constant} + "={default} ' in write_help, f"--help documents {name}={default}")
++        check(f"case {constant}: choices.{field} = on; break;" in body, f"FromProperties reads {name}")
++    check('.Trim().Trim(\'"\') == "1";' in body, "as in the MSI's conditions, only \"1\" removes")
++    check(cs.count("UninstallChoices.WriteHelp(") == 2, "the setup's and the uninstaller's --help both document the choices")
++    # The quiet uninstall (uninstall.exe /quiet, PyrovisionSetup.exe /uninstall /quiet) takes the
++    # defaults and the properties given; the elevated copy gets every choice.
++    check("RunInteractiveUninstall(parsed, UninstallChoices.FromProperties(parsed.ForwardedArguments))" in cs,
++          "a quiet uninstall matches the MSI's defaults, each changeable by property")
++    check('string.Join(",", choices.ToMsiProperties())' in method(cs, "RunElevatedBootstrapperUninstall")
++          and "UninstallChoices.FromProperties(args[++index].Split(','))" in cs, "the elevated uninstall gets every choice")
++    check("RunInteractiveUninstall(_arguments, uninstallChoices)" in cs, "the screen passes its toggles")
++    # Every /x that replaces our earlier install keeps everything, the new choices included.
++    replacement = re.search(r"ReplacementUninstallProperties = \{(.*?)\};", cs, re.S)
++    for name in UNINSTALL_CHOICES:
++        check(replacement is not None and f'"{name}=0"' in replacement.group(1), f"a replacing /x passes {name}=0")
++    # The screen: one "Remove ..." toggle per choice, pairings off (kept) by default with the
++    # board's help line; no "Keep ..." wording left.
++    for field, label in (("_removeDisplayDriverCheckBox", "Remove the display driver and its certificate"),
++                         ("_removeGamepadDriverCheckBox", "Remove the gamepad driver"),
++                         ("_removeSettingsCheckBox", "Remove my pairings and settings"),
++                         ("_removeLogsCheckBox", "Remove logs and the installer cache"),
++                         ("_removeStartAtLoginCheckBox", "Remove Start at login"),
++                         ("_removeAppDataCheckBox", "Remove the app's data")):
++        check(re.search(field + r' = MakeCheckBox\("' + re.escape(label) + r'", choices\.Remove\w+\);', cs) is not None,
++              f"the uninstall screen has \"{label}\", preset from the MSI's defaults")
++    check("Keep my pairings" not in cs and "MakeCheckBox(\"Keep" not in cs, "every toggle reads \"Remove ...\" (on = remove)")
++    check(': "Reinstall later and your devices connect without pairing again.";' in method_any(cs, "UpdateRemoveSettingsHelp"),
++          "with pairings kept, the board's line says a reinstall connects without pairing again")
++    check("The firewall rules Pyrovision added are always removed." in cs, "the firewall rules are shown, always removed")
++    # The MSI's scripts get the choices (each value with a trailing ".", never an empty argument).
++    reset = custom.split('Id="SetFactoryResetAppData"')[1].split("/>")[0]
++    for argument in ("-Settings &quot;[FACTORYRESET].&quot;", "-Logs &quot;[REMOVELOGS].&quot;", "-AppData &quot;[REMOVEAPPDATA].&quot;",
++                     "-OtherHostFound &quot;[PvOtherHostFound].&quot;", "-HostCheckRan &quot;[PvHostCheckRan].&quot;",
++                     "-UpgradeCode &quot;[UpgradeCode].&quot;", "[System64Folder]WindowsPowerShell"):
++        check(argument in reset, f"FactoryResetAppData gets {argument}")
++    user = custom.split('Id="SetPvAppRemoveUserData"')[1].split("/>")[0]
++    for argument in ("-Settings &quot;[FACTORYRESET].&quot;", "-Logs &quot;[REMOVELOGS].&quot;", "-AppData &quot;[REMOVEAPPDATA].&quot;",
++                     "-CurrentLog &quot;[MsiLogFileLocation].&quot;"):
++        check(argument in user, f"PvAppRemoveUserData gets {argument}")
++    check(re.search(r'Id="PvTidyRegistry" [^>]*Impersonate="no"', custom) is not None
++          and "driver-ownership.ps1&quot; -Action Tidy" in custom, "the registry is tidied as SYSTEM by driver-ownership.ps1")
++
++
++@section
++def uninstall_leftovers():
++    """What an uninstall leaves is listed on the done screen and by the CLI, from the ownership
++    records read before it and existence checks after it; every kind of thing Pyrovision puts on
++    the PC is either removed by its choice or listed. The scripts and the EXE use the same names."""
++    cs = read("packaging", "windows", "bootstrapper", "VibeshineInstaller.cs")
++    reset = read("src_assets", "windows", "misc", "migration", "factory-reset-appdata.ps1")
++    app = read("src_assets", "windows", "misc", "migration", "pyrovision-app.ps1")
++    ownership = read("src_assets", "windows", "misc", "migration", "driver-ownership.ps1")
++    run = method(cs, "RunInteractiveUninstall")
++    check(run.index("TakeUninstallSnapshot(") < run.index("UninstallInstalledProducts(") < run.index("FindUninstallLeftovers(")
++          if all(x in run for x in ("TakeUninstallSnapshot(", "UninstallInstalledProducts(", "FindUninstallLeftovers(")) else False,
++          "the records are read before the uninstall, what is left is checked after it")
++    snapshot = method(cs, "TakeUninstallSnapshot")
++    check("DriverOwnershipKeyPath" in snapshot and 'GetValue("Recorded")' in snapshot and "FindOtherInstalledStreamHost()" in snapshot,
++          "before: the ownership records and another host")
++    find = method(cs, "FindUninstallLeftovers")
++    for needle, what in (("DriverPackagePresent(driver.Inf)", "each driver package still in the driver store"),
++                         ("CertificatePresent(driver.CertThumbprint)", "each driver certificate still trusted"),
++                         ("DriverKeptReason(before, driver.Record, chosen, restart, false)", "why a driver stays, from the records"),
++                         ("IsUsbIpDriverPresent()", "the USB/IP driver (never removed)"),
++                         ('AddKept(kept, "pairings and settings", settings, choices.RemoveSettings', "pairings and settings"),
++                         ('AddKept(kept, "logs and the installer cache", logs, choices.RemoveLogs', "logs and the caches"),
++                         ('AddKept(kept, "Start at login", startAtLogin, choices.RemoveStartAtLogin', "Start at login"),
++                         ('AddKept(kept, "the app\'s data", appData, choices.RemoveAppData', "the app's data"),
++                         ('System64Path("Tasks", StartAtLoginName)', "the logon task"),
++                         ("LoadedUserSids()", "the Run values"),
++                         ('"pyrovision-engine.log"', "the service's log in the system Temp folder"),
++                         ("GetEmbeddedMsiExtractRoots()", "our installer caches"),
++                         ("OwnLegacyCacheEntries(legacy)", "our entries in upstream's shared cache"),
++                         ("OwnSetupLogs(currentLog)", "the setup's own logs"),
++                         ("ExistingPaths(programData, CrashRecoveryNames)", "ProgramData\\Pyrovision's crash-recovery files"),
++                         ("TaskStartsFrom(DisplayRestoreTaskName, root)", "the display restore task"),
++                         ("ExistingPaths(profile.Path, AppFolders)", "other accounts' app folders"),
++                         ("FindFirewallRules(OwnFirewallRuleNames)", "the firewall rules"),
++                         (r'@"SYSTEM\CurrentControlSet\Services\PyrovisionEngine"', "the service"),
++                         ("RemainingPyrovisionRegistry(keptRecords)", "HKLM\\SOFTWARE\\Pyrovision")):
++        check(needle in find, f"the done screen checks {what}")
++    check("Path.GetFileName(path), known" in find and "Pyrovision removes only what it made" in find,
++          "files someone else put in our folders are listed, not removed")
++    reason = method(cs, "DriverKeptReason")
++    check(reason.index("before.Owned.Contains(record)") < reason.index("!chosen") < reason.index("before.OtherHost") if all(
++        x in reason for x in ("before.Owned.Contains(record)", "!chosen", "before.OtherHost")) else False,
++          "a driver we didn't install is never ours to remove, whatever was chosen")
++    check('"installed by another program before Pyrovision"' in cs and '"you chose to keep it"' in cs
++          and '"you chose to keep them"' in cs, "the done screen's reasons")
++    check("LeftoversB64=" in cs and 'DecodeBase64Utf8(map, "LeftoversB64")' in cs,
++          "the elevated uninstall hands its list back")
++    check("foreach (var kept in uninstallResult.Leftovers" in cs and "kept.ToLine()" in cs, "the CLI prints the list")
++    check('Text = "Kept: " + item.What' in cs, "the done screen shows each kept thing and why")
++    # The same names in the EXE's checks and the scripts that remove them.
++    for cs_name, ps_name in (("EngineSettingsNames", "settingsNames"), ("EngineLogNames", "logNames"),
++                             ("EngineRuntimeNames", "runtimeNames"), ("CrashRecoveryNames", "recoveryNames")):
++        check(cs_array(cs, cs_name) is not None and cs_array(cs, cs_name) == ps_array(reset, ps_name),
++              f"{cs_name} (EXE) and ${ps_name} (factory-reset-appdata.ps1) are the same list")
++    removed = re.findall(r"Join-Path \$(roaming|local|temp|env:APPDATA|env:LOCALAPPDATA) '([^']+)'", app.split("RemoveUserData, as the user")[1])
++    shown = {"roaming": r"AppData\Roaming\Pyrovision", "local": r"AppData\Local\Pyrovision", "temp": r"AppData\Local\Temp",
++             "env:APPDATA": r"AppData\Roaming", "env:LOCALAPPDATA": r"AppData\Local"}
++    listed = set(cs_array(cs, "AppSettingsFiles") or []) | set(cs_array(cs, "AppLogFiles") or []) | set(cs_array(cs, "AppDataFiles") or [])
++    for folder, name in removed:
++        if name in ("Pyrovision", "VibepolloInstaller"):  # the folders themselves; the shared cache: entries of ours
++            continue
++        check(shown[folder] + "\\" + name in listed, f"the done screen checks the app file the script removes: {name}")
++    for script, what in ((reset, "factory-reset-appdata.ps1"), (app, "pyrovision-app.ps1")):
++        check("function Remove-WithoutLinks" in script, f"{what} never follows a link")
++    check("Remove-Item -LiteralPath $path -Recurse" not in reset, "factory-reset-appdata.ps1 has no recursive Remove-Item (it follows junctions)")
++    check("Test-On $Settings" in reset and "Test-On $Logs" in reset and "Test-On $AppData" in reset
++          and "Test-On $Settings" in app and "Test-On $Logs" in app and "Test-On $AppData" in app, "each kind only when chosen")
++    check("($log.FullName -ieq [System.IO.Path]::GetFullPath($current))" in app, "this uninstall's own log is never removed by the MSI")
++    check("& $reg unload $mount" in app.split("} finally {")[-1] or "& $reg unload $mount" in app, "a loaded account's settings are unloaded again")
++    check("'Tidy'" in ownership and "DeleteSubKeyTree($keyPath, $false)" in ownership.split("'Tidy' {")[1],
++          "the records key goes at the uninstall once no record is left")
++    check("Directory.Delete(root, true)" not in cs and "Directory.Delete(entry, true)" not in cs,
++          "the EXE's cache removal never follows a link")
++
++
++@section
++def source_offer():
++    """Owner decision 2026-11-08: "Get source" is the GPL Corresponding Source of that exact engine
++    version, one constant built from the release's tag, the testers' release page until the public
++    repo at full release."""
++    cs = read("packaging", "windows", "bootstrapper", "VibeshineInstaller.cs")
++    build = read("packaging", "windows", "bootstrapper", "build_bootstrapper.ps1")
++    urls = [lit for lit in cs_string_literals(cs) if "github.com/Pyrovisionstreamer/pyrovision" in lit and "tester-reports" not in lit]
++    check(urls == ["https://github.com/Pyrovisionstreamer/pyrovision-testers/releases/tag/@PYROVISION_RELEASE_TAG@"],
++          f"one source URL, the testers' release of this build's tag: {urls}")
++    check(re.search(r'private const string SourceOfferUrl = "[^"]+";', cs) is not None and cs.count("@PYROVISION_RELEASE_TAG@") == 1,
++          "the URL is one constant, the token written once")
++    check("switches to the public pyrovision repo" in cs, "the constant says it switches to the public repo at full release")
++    check('OpenExternalUrl(SourceOfferLink())' in cs and 'MakeButton("Get source"' in cs, "Get source opens the constant's link")
++    check("$source.Replace('@PYROVISION_RELEASE_TAG@', $ReleaseTag)" in build and "[string]$ReleaseTag = $env:PYROVISION_RELEASE_TAG" in build
++          and "^[A-Za-z0-9][A-Za-z0-9._-]*$" in build, "the release step fills the tag in (checked) at build time")
++
++
+ if failures:
+     print("\n".join(failures))
+     sys.exit(1)
+-- 
+2.56.0
+

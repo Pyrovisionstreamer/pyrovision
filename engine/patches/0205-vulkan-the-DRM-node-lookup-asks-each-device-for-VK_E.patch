@@ -1,0 +1,451 @@
+From 179b126fc231e2176d78331db70c743ecf5ba1ba Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:18:35 +0000
+Subject: [PATCH 205/205] vulkan: the DRM node lookup asks each device for
+ VK_EXT_physical_device_drm
+
+find_vulkan_device_for_drm_node() created its instance with
+VK_EXT_physical_device_drm as an instance extension. It is a device extension, so
+vkCreateInstance failed with VK_ERROR_EXTENSION_NOT_PRESENT and no node ever
+matched a device: KMS capture with encoder=vulkan failed on every machine, and
+the other paths fell back to FFmpeg's device 0, whichever GPU that is. The lookup
+moves to vulkan_drm_node.h (no FFmpeg, no logging): an instance with no extension,
+and the device's DRM properties read only where vkEnumerateDeviceExtensionProperties
+lists the extension, as pyrowave_core.cpp does. test_vulkan_drm_node_gpu creates
+the instance with the engine's list and matches every node in /dev/dri to its
+device through the same lookup. A device that lists the extension but reports no
+node (NVIDIA in a container) is not a failure: the test then checks that the
+lookup finds no device for any node and says so (exit 77 only without a loader,
+driver or device).
+---
+ src/platform/linux/vulkan_drm_node.h | 112 +++++++++++++++
+ src/platform/linux/vulkan_encode.cpp |  53 +------
+ tests/CMakeLists.txt                 |  11 ++
+ tests/test_vulkan_drm_node_gpu.cpp   | 200 +++++++++++++++++++++++++++
+ 4 files changed, 329 insertions(+), 47 deletions(-)
+ create mode 100644 src/platform/linux/vulkan_drm_node.h
+ create mode 100644 tests/test_vulkan_drm_node_gpu.cpp
+
+diff --git a/src/platform/linux/vulkan_drm_node.h b/src/platform/linux/vulkan_drm_node.h
+new file mode 100644
+index 0000000..d42900e
+--- /dev/null
++++ b/src/platform/linux/vulkan_drm_node.h
+@@ -0,0 +1,112 @@
++/**
++ * @file src/platform/linux/vulkan_drm_node.h
++ * @brief Pyrovision 0205: the Vulkan device behind a DRM node (vulkan_encode.cpp's lookup).
++ *
++ * Header-only and free of FFmpeg and the engine's logging, so test_vulkan_drm_node_gpu runs the
++ * engine's own lookup on a real GPU.
++ */
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <optional>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <sys/types.h>
++#include <vector>
++#include <vulkan/vulkan.h>
++
++namespace vk::drm_node {
++
++  /// A Vulkan device: its index in vkEnumeratePhysicalDevices' order (FFmpeg's device string)
++  /// and its UUID, so the device FFmpeg creates on its own instance can be checked
++  struct match_t {
++    std::uint32_t index {};
++    std::array<std::uint8_t, VK_UUID_SIZE> uuid {};
++  };
++
++  /**
++   * The lookup instance's extensions: none. VK_EXT_physical_device_drm is a device extension
++   * (vulkaninfo lists it under each device, never under the instance); upstream asked for it as
++   * an instance extension, so vkCreateInstance failed with VK_ERROR_EXTENSION_NOT_PRESENT and no
++   * node ever matched a device. VkPhysicalDeviceProperties2 is core in Vulkan 1.1.
++   */
++  inline constexpr std::array<const char *, 0> instance_extensions {};
++
++  /// The lookup's instance (Vulkan 1.1, instance_extensions)
++  inline VkResult create_instance(VkInstance &instance) {
++    VkApplicationInfo app {VK_STRUCTURE_TYPE_APPLICATION_INFO};
++    app.apiVersion = VK_API_VERSION_1_1;
++    VkInstanceCreateInfo ci {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++    ci.pApplicationInfo = &app;
++    ci.enabledExtensionCount = static_cast<std::uint32_t>(instance_extensions.size());
++    ci.ppEnabledExtensionNames = instance_extensions.empty() ? nullptr : instance_extensions.data();
++    instance = VK_NULL_HANDLE;
++    return vkCreateInstance(&ci, nullptr, &instance);
++  }
++
++  /// Whether the device has VK_EXT_physical_device_drm (its DRM properties may only be chained
++  /// where it has)
++  inline bool has_drm_extension(VkPhysicalDevice device) {
++    std::uint32_t count = 0;
++    if (vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr) != VK_SUCCESS) {
++      return false;
++    }
++    std::vector<VkExtensionProperties> extensions(count);
++    if (vkEnumerateDeviceExtensionProperties(device, nullptr, &count, extensions.data()) < 0) {
++      return false;
++    }
++    return std::any_of(extensions.begin(), extensions.begin() + count, [](const VkExtensionProperties &e) {
++      return !std::strcmp(e.extensionName, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME);
++    });
++  }
++
++  /// The device on `instance` whose primary or render node is major:minor
++  inline std::optional<match_t> find(VkInstance instance, std::uint32_t node_major, std::uint32_t node_minor) {
++    std::uint32_t count = 0;
++    if (vkEnumeratePhysicalDevices(instance, &count, nullptr) != VK_SUCCESS || count == 0) {
++      return std::nullopt;
++    }
++    std::vector<VkPhysicalDevice> devices(count);
++    if (vkEnumeratePhysicalDevices(instance, &count, devices.data()) < 0) {
++      return std::nullopt;
++    }
++    for (std::uint32_t i = 0; i < count; i++) {
++      if (!has_drm_extension(devices[i])) {
++        continue;
++      }
++      VkPhysicalDeviceDrmPropertiesEXT drm {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
++      VkPhysicalDeviceIDProperties id {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
++      drm.pNext = &id;
++      VkPhysicalDeviceProperties2 properties {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
++      properties.pNext = &drm;
++      vkGetPhysicalDeviceProperties2(devices[i], &properties);
++      const bool render_match = drm.hasRender && drm.renderMajor == (std::int64_t) node_major && drm.renderMinor == (std::int64_t) node_minor;
++      const bool primary_match = drm.hasPrimary && drm.primaryMajor == (std::int64_t) node_major && drm.primaryMinor == (std::int64_t) node_minor;
++      if (render_match || primary_match) {
++        match_t result {.index = i};
++        std::copy_n(id.deviceUUID, result.uuid.size(), result.uuid.begin());
++        return result;
++      }
++    }
++    return std::nullopt;
++  }
++
++  /// The device behind a DRI primary or render node (stat follows a /dev/dri/by-path link)
++  inline std::optional<match_t> find(const char *device_path) {
++    struct stat node {};
++    if (stat(device_path, &node) < 0 || !S_ISCHR(node.st_mode)) {
++      return std::nullopt;
++    }
++    VkInstance instance = VK_NULL_HANDLE;
++    if (create_instance(instance) != VK_SUCCESS) {
++      return std::nullopt;
++    }
++    auto result = find(instance, major(node.st_rdev), minor(node.st_rdev));
++    vkDestroyInstance(instance, nullptr);
++    return result;
++  }
++
++}  // namespace vk::drm_node
+diff --git a/src/platform/linux/vulkan_encode.cpp b/src/platform/linux/vulkan_encode.cpp
+index 637b1af..28c3998 100644
+--- a/src/platform/linux/vulkan_encode.cpp
++++ b/src/platform/linux/vulkan_encode.cpp
+@@ -32,6 +32,7 @@ extern "C" {
+ #include "src/logging.h"
+ #include "src/utility.h"
+ #include "src/video_colorspace.h"
++#include "vulkan_drm_node.h"
+ #include "vulkan_encode.h"
+ #include "vulkan_encode_policy.h"
+ 
+@@ -52,56 +53,14 @@ namespace vk {
+ 
+   // Match a DRI primary/render node to a Vulkan device and retain a stable UUID
+   // so the independently created FFmpeg device can be verified before import.
++  // Pyrovision 0205: vulkan_drm_node.h, which asks each device for VK_EXT_physical_device_drm
++  // (a device extension); asked for as an instance extension here, it failed every lookup.
+   static std::optional<resolved_vulkan_device_t> find_vulkan_device_for_drm_node(const char *device_path) {
+-    struct stat node_stat;
+-    if (stat(device_path, &node_stat) < 0 || !S_ISCHR(node_stat.st_mode)) {
++    auto match = drm_node::find(device_path);
++    if (!match) {
+       return std::nullopt;
+     }
+-
+-    auto target_major = major(node_stat.st_rdev);
+-    auto target_minor = minor(node_stat.st_rdev);
+-
+-    VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
+-    app.apiVersion = VK_API_VERSION_1_1;
+-
+-    static const std::array<const char *, 1> instance_exts = {VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME};
+-    VkInstanceCreateInfo ci = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+-    ci.pApplicationInfo = &app;
+-    ci.enabledExtensionCount = instance_exts.size();
+-    ci.ppEnabledExtensionNames = instance_exts.data();
+-    VkInstance inst = VK_NULL_HANDLE;
+-    if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS) {
+-      return std::nullopt;
+-    }
+-    auto destroy_instance = util::fail_guard([&]() {
+-      vkDestroyInstance(inst, nullptr);
+-    });
+-
+-    uint32_t count = 0;
+-    if (vkEnumeratePhysicalDevices(inst, &count, nullptr) != VK_SUCCESS || count == 0) {
+-      return std::nullopt;
+-    }
+-    std::vector<VkPhysicalDevice> devs(count);
+-    if (vkEnumeratePhysicalDevices(inst, &count, devs.data()) != VK_SUCCESS) {
+-      return std::nullopt;
+-    }
+-
+-    for (uint32_t i = 0; i < count; i++) {
+-      VkPhysicalDeviceDrmPropertiesEXT drm = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
+-      VkPhysicalDeviceIDProperties id = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+-      drm.pNext = &id;
+-      VkPhysicalDeviceProperties2 props2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+-      props2.pNext = &drm;
+-      vkGetPhysicalDeviceProperties2(devs[i], &props2);
+-      const bool render_match = drm.hasRender && drm.renderMajor == (int64_t) target_major && drm.renderMinor == (int64_t) target_minor;
+-      const bool primary_match = drm.hasPrimary && drm.primaryMajor == (int64_t) target_major && drm.primaryMinor == (int64_t) target_minor;
+-      if (render_match || primary_match) {
+-        resolved_vulkan_device_t result {.index = std::to_string(i)};
+-        std::copy_n(id.deviceUUID, result.uuid.size(), result.uuid.begin());
+-        return result;
+-      }
+-    }
+-    return std::nullopt;
++    return resolved_vulkan_device_t {.index = std::to_string(match->index), .uuid = match->uuid};
+   }
+ 
+   static bool vulkan_device_matches_uuid(AVBufferRef *hw_device_buf, const std::array<std::uint8_t, VK_UUID_SIZE> &expected_uuid) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 53199ad..9017b31 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1687,6 +1687,17 @@ if(TARGET pyrowave-linux)
+     set_tests_properties(pyrowave_linux_gpu PROPERTIES SKIP_RETURN_CODE 77 LABELS "integration;gpu")
+ endif()
+ 
++# Pyrovision 0205: the Vulkan encoder's DRM node lookup (vulkan_drm_node.h) on a real GPU. Exit 77
++# without a Vulkan device that reports its DRM node (a CPU device, no GPU in the container)
++if(UNIX AND NOT APPLE AND SUNSHINE_ENABLE_VULKAN AND VULKAN_LIBRARY)
++    add_executable(test_vulkan_drm_node_gpu test_vulkan_drm_node_gpu.cpp)
++    target_include_directories(test_vulkan_drm_node_gpu PRIVATE "${SUNSHINE_TEST_REPOSITORY_ROOT}")
++    target_compile_features(test_vulkan_drm_node_gpu PRIVATE cxx_std_20)
++    target_link_libraries(test_vulkan_drm_node_gpu PRIVATE ${VULKAN_LIBRARY})
++    add_test(NAME vulkan_drm_node_gpu COMMAND test_vulkan_drm_node_gpu)
++    set_tests_properties(vulkan_drm_node_gpu PROPERTIES SKIP_RETURN_CODE 77 LABELS "integration;gpu")
++endif()
++
+ # Compiles the production bootstrapper and tests migration using temporary data.
+ # Never invokes MSI, services, driver installers, or certificate store mutations.
+ if(WIN32)
+diff --git a/tests/test_vulkan_drm_node_gpu.cpp b/tests/test_vulkan_drm_node_gpu.cpp
+new file mode 100644
+index 0000000..8a6ecb3
+--- /dev/null
++++ b/tests/test_vulkan_drm_node_gpu.cpp
+@@ -0,0 +1,200 @@
++/**
++ * @file tests/test_vulkan_drm_node_gpu.cpp
++ * @brief Pyrovision 0205: the Vulkan encoder's DRM node lookup on a real GPU.
++ *
++ * Creates the lookup's instance with the engine's instance extension list (vulkan_drm_node.h),
++ * then matches every DRM node in /dev/dri to its Vulkan device through the engine's own lookup.
++ * Before 0205 the list held VK_EXT_physical_device_drm, a device extension, and vkCreateInstance
++ * failed with VK_ERROR_EXTENSION_NOT_PRESENT, so no node ever matched.
++ *
++ * Exit 0 with the line "vkCreateInstance with the engine's instance extensions: VK_SUCCESS" and
++ * then either "<n> DRM nodes matched to their Vulkan device" or, when no node in /dev/dri belongs
++ * to a device that reports its DRM node (the RTX 30-series GPU in the CI container lists the extension but
++ * reports neither node), "No DRM node matched to a Vulkan device: ..."; the lookup must then find
++ * no device for any node. 77 (skipped) without a Vulkan loader, driver or device; 1 on a failure.
++ */
++#include "src/platform/linux/vulkan_drm_node.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <string>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <vector>
++#include <vulkan/vulkan.h>
++
++namespace drm_node = vk::drm_node;
++
++namespace {
++  int failures = 0;
++
++  void fail(const std::string &what) {
++    std::printf("FAIL: %s\n", what.c_str());
++    ++failures;
++  }
++
++  struct device_t {
++    std::string name;
++    bool has_drm = false;
++    VkPhysicalDeviceDrmPropertiesEXT drm {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
++    std::array<std::uint8_t, VK_UUID_SIZE> uuid {};
++  };
++}  // namespace
++
++int main() {
++  // Every instance extension the engine asks for is one the loader offers
++  std::uint32_t count = 0;
++  if (vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr) != VK_SUCCESS) {
++    std::printf("SKIP: no Vulkan loader\n");
++    return 77;
++  }
++  std::vector<VkExtensionProperties> offered(count);
++  vkEnumerateInstanceExtensionProperties(nullptr, &count, offered.data());
++  std::printf("The lookup's instance extensions: %zu\n", drm_node::instance_extensions.size());
++  for (const char *name : drm_node::instance_extensions) {
++    const bool found = std::any_of(offered.begin(), offered.begin() + count, [&](const VkExtensionProperties &e) {
++      return !std::strcmp(e.extensionName, name);
++    });
++    std::printf("  %s\n", name);
++    if (!found) {
++      fail(std::string {"the loader offers no instance extension "} + name);
++    }
++  }
++  if (std::none_of(offered.begin(), offered.begin() + count, [](const VkExtensionProperties &e) {
++        return !std::strcmp(e.extensionName, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME);
++      })) {
++    std::printf("As expected, %s is no instance extension here\n", VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME);
++  }
++
++  VkInstance instance = VK_NULL_HANDLE;
++  const VkResult created = drm_node::create_instance(instance);
++  if (created == VK_ERROR_INCOMPATIBLE_DRIVER || created == VK_ERROR_INITIALIZATION_FAILED) {
++    std::printf("SKIP: no Vulkan driver (vkCreateInstance %d)\n", created);
++    return 77;
++  }
++  if (created != VK_SUCCESS) {
++    std::printf("FAIL: vkCreateInstance with the engine's instance extensions returned %d\n", created);
++    return 1;
++  }
++  std::printf("vkCreateInstance with the engine's instance extensions: VK_SUCCESS\n");
++
++  count = 0;
++  vkEnumeratePhysicalDevices(instance, &count, nullptr);
++  std::vector<VkPhysicalDevice> handles(count);
++  if (count) {
++    vkEnumeratePhysicalDevices(instance, &count, handles.data());
++  }
++  std::vector<device_t> devices(count);
++  int with_drm = 0;
++  for (std::uint32_t i = 0; i < count; ++i) {
++    auto &d = devices[i];
++    d.has_drm = drm_node::has_drm_extension(handles[i]);
++    VkPhysicalDeviceIDProperties id {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
++    if (d.has_drm) {
++      d.drm.pNext = &id;
++    }
++    VkPhysicalDeviceProperties2 properties {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
++    properties.pNext = d.has_drm ? static_cast<void *>(&d.drm) : static_cast<void *>(&id);
++    vkGetPhysicalDeviceProperties2(handles[i], &properties);
++    d.drm.pNext = nullptr;
++    d.name = properties.properties.deviceName;
++    std::copy_n(id.deviceUUID, d.uuid.size(), d.uuid.begin());
++    std::printf("Vulkan device %u: %s, %s", i, d.name.c_str(), d.has_drm ? "VK_EXT_physical_device_drm" : "no VK_EXT_physical_device_drm");
++    if (d.has_drm && d.drm.hasRender) {
++      std::printf(", render node %lld:%lld", (long long) d.drm.renderMajor, (long long) d.drm.renderMinor);
++    }
++    if (d.has_drm && d.drm.hasPrimary) {
++      std::printf(", primary node %lld:%lld", (long long) d.drm.primaryMajor, (long long) d.drm.primaryMinor);
++    }
++    std::printf("\n");
++    if (!d.has_drm || !(d.drm.hasRender || d.drm.hasPrimary)) {
++      continue;
++    }
++    ++with_drm;
++    // The lookup by the numbers the device reports finds that device
++    for (bool render : {true, false}) {
++      if (render ? !d.drm.hasRender : !d.drm.hasPrimary) {
++        continue;
++      }
++      const auto node_major = std::uint32_t(render ? d.drm.renderMajor : d.drm.primaryMajor);
++      const auto node_minor = std::uint32_t(render ? d.drm.renderMinor : d.drm.primaryMinor);
++      const auto match = drm_node::find(instance, node_major, node_minor);
++      if (!match || match->index != i || match->uuid != d.uuid) {
++        fail("device " + std::to_string(i) + "'s " + (render ? "render" : "primary") + " node " + std::to_string(node_major) + ':' +
++             std::to_string(node_minor) + (match ? " matched device " + std::to_string(match->index) : " matched no device"));
++      }
++    }
++  }
++  vkDestroyInstance(instance, nullptr);
++  if (!count) {
++    std::printf("SKIP: no Vulkan device\n");
++    return failures ? 1 : 77;
++  }
++  if (!with_drm) {
++    // The walk below then checks that the lookup finds no device for any node
++    std::printf("No Vulkan device reports its DRM node (%u device(s))\n", count);
++  }
++
++  // The engine's lookup from a path, for every node in /dev/dri
++  std::vector<std::string> nodes;
++  std::error_code ec;
++  for (const auto &entry : std::filesystem::directory_iterator("/dev/dri", ec)) {
++    const auto name = entry.path().filename().string();
++    if (name.starts_with("renderD") || name.starts_with("card")) {
++      nodes.push_back(entry.path().string());
++    }
++  }
++  std::sort(nodes.begin(), nodes.end());
++  int matched = 0;
++  for (const auto &path : nodes) {
++    struct stat node {};
++    if (stat(path.c_str(), &node) || !S_ISCHR(node.st_mode)) {
++      continue;
++    }
++    const auto node_major = major(node.st_rdev);
++    const auto node_minor = minor(node.st_rdev);
++    // The device that reports this node, if any (a GPU whose driver this loader doesn't load
++    // has none, and the lookup must find none either)
++    int expected = -1;
++    for (std::size_t i = 0; i < devices.size(); ++i) {
++      const auto &d = devices[i];
++      if (d.has_drm && ((d.drm.hasRender && d.drm.renderMajor == node_major && d.drm.renderMinor == node_minor) ||
++                        (d.drm.hasPrimary && d.drm.primaryMajor == node_major && d.drm.primaryMinor == node_minor))) {
++        expected = int(i);
++        break;
++      }
++    }
++    const auto match = drm_node::find(path.c_str());
++    if (expected < 0) {
++      std::printf("%s (%u:%u): no Vulkan device reports it%s\n", path.c_str(), node_major, node_minor, match ? ", but the lookup found one" : "");
++      if (match) {
++        fail(path + ": the lookup found device " + std::to_string(match->index) + ", which doesn't report this node");
++      }
++      continue;
++    }
++    if (!match) {
++      fail(path + ": the engine's lookup found no device (device " + std::to_string(expected) + " reports this node)");
++      continue;
++    }
++    if (match->index != std::uint32_t(expected) || match->uuid != devices[expected].uuid) {
++      fail(path + ": the engine's lookup found device " + std::to_string(match->index) + ", not " + std::to_string(expected));
++      continue;
++    }
++    std::printf("%s (%u:%u): Vulkan device %d, %s\n", path.c_str(), node_major, node_minor, expected, devices[expected].name.c_str());
++    ++matched;
++  }
++  if (failures) {
++    std::printf("%d failure(s)\n", failures);
++    return 1;
++  }
++  if (!matched) {
++    std::printf("No DRM node matched to a Vulkan device: none of the %zu node(s) in /dev/dri belongs to a device that reports its DRM node "
++                "(%d of %u device(s) report one); the lookup found no device for any of them, as expected\n",
++                nodes.size(), with_drm, count);
++    return 0;
++  }
++  std::printf("%d DRM nodes matched to their Vulkan device\n", matched);
++  return 0;
++}
+-- 
+2.56.0
+

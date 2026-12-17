@@ -1,0 +1,284 @@
+From 2bf549f9a04fedd81493cbe943cdd44ee7d1d486 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 21 Oct 2026 20:16:27 +0000
+Subject: [PATCH 04/13] api: switch the streamed display by name
+
+Add POST /api/display {"name": "<display>"}, which switches the captured
+display of the running stream without the client reconnecting. A name
+that GET /api/displays does not list is refused up front ("Unknown
+display") and the stream is left alone; with no stream running the
+answer is "No stream is running".
+
+The request is a new switch_display_name mail event, next to the existing
+index-based switch_display one, so the name is resolved against the
+display list the capture loop has just refreshed. That survives index
+reordering (Hyprland reorders outputs after a DPMS change). It plugs into
+Vibepollo's existing pending_switch_output / resolve_display_output path
+at every place the capture loops already consume switch_display, async
+and sync, including the in-capture check that forces the reinit. As for
+the Ctrl+Alt+Shift+F<n> chord, only streams that follow the
+process-preferred display switch; a stream a session pinned to an exact
+output (remote monitor layouts) stays on it.
+
+Vibepollo's test_video_capture_demand compiles the capture loop's callback
+straight out of video.cpp; its fixture gets a stub for the new
+name_switch that never requests a switch.
+
+---
+ src/confighttp.cpp                      |  2 +
+ src/confighttp_pyrovision.cpp           | 59 +++++++++++++++++++++++++
+ src/globals.h                           |  1 +
+ src/video.cpp                           | 45 ++++++++++++++++++-
+ tests/unit/test_video_capture_demand.py |  3 ++
+ 5 files changed, 108 insertions(+), 2 deletions(-)
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index ee9babf..1017e53 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -621,6 +621,7 @@ namespace confighttp {
+ 
+   // Pyrovision Engine endpoints, implemented in confighttp_pyrovision.cpp.
+   void getDisplays(resp_https_t response, req_https_t request);
++  void switchDisplay(resp_https_t response, req_https_t request);
+ 
+   // Steam provider endpoints are available on every supported host. The
+   // handlers remain provider-local in confighttp_steam.cpp.
+@@ -6340,6 +6341,7 @@ namespace confighttp {
+ #endif
+     // Wayland output discovery is a compositor round trip; keep it off the HTTPS event loop.
+     register_blocking_api_route("^/api/displays$", "GET", getDisplays);
++    register_blocking_api_route("^/api/display$", "POST", switchDisplay);
+     register_api_route("^/api/steam/status$", "GET", getSteamStatus);
+     register_api_route("^/api/steam/games$", "GET", getSteamGames);
+     register_api_route("^/api/steam/force_sync$", "POST", postSteamForceSync);
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index fe78930..cb7ef6f 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -7,6 +7,8 @@
+  */
+ 
+ // standard includes
++#include <algorithm>
++#include <sstream>
+ #include <string>
+ #include <string_view>
+ 
+@@ -16,7 +18,10 @@
+ 
+ // local includes
+ #include "confighttp.h"
++#include "globals.h"
++#include "rtsp.h"
+ #include "video.h"
++#include "webrtc_stream.h"
+ 
+ namespace confighttp {
+   using resp_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response>;
+@@ -49,4 +54,58 @@ namespace confighttp {
+     output_tree["status"] = true;
+     send_response(response, output_tree);
+   }
++
++  /**
++   * @brief Switch the captured display of the running stream, by display name.
++   * @param response The HTTP response object.
++   * @param request The HTTP request object.
++   *
++   * The name is one GET /api/displays reports, for example `DP-2` on Wayland. The stream
++   * reinitializes capture without the client reconnecting. Answers `status: false` with an
++   * error when no stream is running or the name is unknown. Only a stream that follows the
++   * process-preferred display switches; one a session pinned to an exact output keeps it.
++   *
++   * @api_examples{/api/display| POST| {"name":"DP-2"}}
++   */
++  void switchDisplay(resp_https_t response, req_https_t request) {
++    if (!check_content_type(response, request, "application/json") || !authenticate(response, request)) {
++      return;
++    }
++
++    try {
++      std::stringstream ss;
++      ss << request->content.rdbuf();
++      nlohmann::json input_tree = nlohmann::json::parse(ss.str());
++      const std::string name = input_tree.value("name", "");
++      if (name.empty() || name.size() > 256) {
++        bad_request(response, request, "name must contain between 1 and 256 bytes");
++        return;
++      }
++
++      nlohmann::json output_tree;
++      // The no-cleanup counts: the cleanup variants can block the HTTPS event loop.
++      if (rtsp_stream::session_count_no_cleanup() + static_cast<int>(webrtc_stream::active_session_count()) == 0) {
++        output_tree["status"] = false;
++        output_tree["error"] = "No stream is running";
++        send_response(response, output_tree);
++        return;
++      }
++
++      const auto displays = video::display_infos();
++      if (std::ranges::none_of(displays, [&name](const auto &info) {
++            return info.name == name;
++          })) {
++        output_tree["status"] = false;
++        output_tree["error"] = "Unknown display";
++        send_response(response, output_tree);
++        return;
++      }
++
++      mail::man->event<std::string>(mail::switch_display_name)->raise(name);
++      output_tree["status"] = true;
++      send_response(response, output_tree);
++    } catch (const std::exception &e) {
++      bad_request(response, request, e.what());
++    }
++  }
+ }  // namespace confighttp
+diff --git a/src/globals.h b/src/globals.h
+index 5940b44..7b81629 100644
+--- a/src/globals.h
++++ b/src/globals.h
+@@ -48,6 +48,7 @@ namespace mail {
+   MAIL(video_packets);
+   MAIL(audio_packets);
+   MAIL(switch_display);
++  MAIL(switch_display_name);  // Switch the captured display by name (POST /api/display)
+ 
+   // Local mail
+   MAIL(touch_port);
+diff --git a/src/video.cpp b/src/video.cpp
+index c0d9296..310f38d 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -3010,6 +3010,32 @@ namespace video {
+     refresh_displays(dev_type, display_names, current_display_index, empty_str, std::nullopt);
+   }
+ 
++  /**
++   * @brief A capture loop's view of display switches requested by name (POST /api/display).
++   * @details Each capture loop owns one, so every loop sees a request once. Only streams that
++   *          follow the process-preferred display (the default capture source) switch; a stream
++   *          that a session pinned to an exact output stays on it, as for the Ctrl+Alt+Shift+F<n> chord.
++   */
++  struct display_name_switch_t {
++    decltype(mail::man->event<std::string>(mail::switch_display_name)) event {mail::man->event<std::string>(mail::switch_display_name)};
++    std::uint64_t generation {event->generation()};
++
++    /**
++     * @brief Pick up a switch requested since the last call.
++     * @param selection How the stream chooses its display.
++     * @param pending_switch_output Receives the requested display name.
++     * @return `true` if a switch was requested and applies to this stream.
++     */
++    bool take(const policy::capture_selection_e selection, std::optional<std::string> &pending_switch_output) {
++      auto requested = event->view_if_newer(generation);
++      if (!requested || selection != policy::capture_selection_e::process_preferred) {
++        return false;
++      }
++      pending_switch_output = std::move(*requested);
++      return true;
++    }
++  };
++
+   void captureThread(
+     std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue,
+     sync_util::sync_t<std::weak_ptr<platf::display_t>> &display_wp,
+@@ -3033,6 +3059,7 @@ namespace video {
+     auto switch_display_event = mail::man->event<int>(mail::switch_display);
+     std::uint64_t switch_display_generation {switch_display_event->generation()};
+     std::optional<std::string> pending_switch_output;
++    display_name_switch_t name_switch;
+ 
+     // Wait for the initial capture context or a request to stop the queue
+     auto initial_capture_ctx = capture_ctx_queue->pop();
+@@ -3102,6 +3129,7 @@ namespace video {
+           display_names
+         );
+       }
++      name_switch.take(manual_switch_selection, pending_switch_output);
+       if (pending_switch_output) {
+         if (auto requested_index = video::policy::resolve_display_output(*pending_switch_output, display_names)) {
+           display_p = *requested_index;
+@@ -3350,6 +3378,10 @@ namespace video {
+             return false;
+           }
+         }
++        if (name_switch.take(manual_switch_selection, pending_switch_output)) {
++          artificial_reinit = true;
++          return false;
++        }
+ 
+         return true;
+       };
+@@ -3478,6 +3510,7 @@ namespace video {
+                   display_names
+                 );
+               }
++              name_switch.take(manual_switch_selection, pending_switch_output);
+               if (pending_switch_output) {
+                 if (auto requested_index = video::policy::resolve_display_output(*pending_switch_output, display_names)) {
+                   display_p = *requested_index;
+@@ -5816,7 +5849,8 @@ namespace video {
+     std::vector<std::string> &display_names,
+     int &display_p,
+     std::uint64_t &switch_display_generation,
+-    std::optional<std::string> &pending_switch_output
++    std::optional<std::string> &pending_switch_output,
++    display_name_switch_t &name_switch
+   ) {
+     const auto *enc_ptr = chosen_encoder;
+     if (!enc_ptr) {
+@@ -5885,6 +5919,7 @@ namespace video {
+           display_names
+         );
+       }
++      name_switch.take(manual_switch_selection, pending_switch_output);
+       if (pending_switch_output) {
+         if (auto requested_index = video::policy::resolve_display_output(*pending_switch_output, display_names)) {
+           display_p = *requested_index;
+@@ -6078,6 +6113,10 @@ namespace video {
+             return false;
+           }
+         }
++        if (name_switch.take(manual_switch_selection, pending_switch_output)) {
++          ec = platf::capture_e::reinit;
++          return false;
++        }
+ 
+         if (!encode_session_ctx_queue.running()) {
+           return false;
+@@ -6140,13 +6179,15 @@ namespace video {
+     auto switch_display_event = mail::man->event<int>(mail::switch_display);
+     std::uint64_t switch_display_generation {switch_display_event->generation()};
+     std::optional<std::string> pending_switch_output;
++    display_name_switch_t name_switch;
+     while (encode_run_sync(
+              synced_session_ctxs,
+              ctx,
+              display_names,
+              display_p,
+              switch_display_generation,
+-             pending_switch_output
++             pending_switch_output,
++             name_switch
+            ) == encode_e::reinit) {}
+   }
+ 
+diff --git a/tests/unit/test_video_capture_demand.py b/tests/unit/test_video_capture_demand.py
+index d2d9b77..f10b3b8 100644
+--- a/tests/unit/test_video_capture_demand.py
++++ b/tests/unit/test_video_capture_demand.py
+@@ -170,6 +170,9 @@ struct run_t {
+     std::uint64_t switch_display_generation = 0;
+     std::optional<std::string> pending_switch_output;
+     const auto manual_switch_selection = video::policy::capture_selection_e::process_preferred;
++    struct {
++      bool take(video::policy::capture_selection_e, std::optional<std::string> &) { return false; }
++    } name_switch;  // no display switch by name is requested here
+ ''' + callback + r'''
+     auto img = std::make_shared<platf::img_t>(platf::img_t {platf::generations});
+     const bool continued = push_captured_image_callback(std::move(img), true);
+-- 
+2.56.0
+

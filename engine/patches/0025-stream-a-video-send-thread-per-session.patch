@@ -1,0 +1,202 @@
+From 4ee9fa36ef0b38470b9841be7f1f4698bb146ab9 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:01:57 +0000
+Subject: [PATCH 25/26] stream: a video send thread per session
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Pyrovision (docs/design/latency-measurement.md §8, multi-device.md E3). Every session's
+frames went through one queue to one videoBroadcastThread, which sends a frame completely,
+paced, before it takes the next. With two clients on one capture both encoders finish the
+same capture within a fraction of a millisecond of each other, so whichever came second
+waited for the other's paced send, and its first packets then also waited for the pacing debt
+the other frame left (ratecontrol_next_frame_start was one clock for all sessions). Measured
+on the test instance with the per-session trace (1080p60, moving content, 20 s steady state,
+2026-10-23), HEVC next to PyroWave:
+
+- PyroWave announcing a 900 Mbit/s link (1.8 ms to send a 220 kB frame): PyroWave reached the
+  queue first for 30 % of the captures; HEVC's queue wait p95 1.81 ms and pacing wait p95
+  0.91 ms, its capture-to-header p50/p95 2.79/4.52 ms against 2.74/2.94 to its enqueue.
+  PyroWave's own first packets waited 0.49 ms p50 for HEVC's pacing debt.
+- PyroWave announcing 240 Mbit/s (9.8 ms to send): HEVC's queue wait p95 9.84 ms,
+  capture-to-header p95 12.6 ms.
+- Two HEVC sessions do not wait for each other here (queue 0.01 ms): the second one's extra
+  1.2 ms is NVENC encoding the two pictures one after the other (one NVENC engine).
+
+Each session now has its own send thread, started by the session's video thread before the
+encoder starts and joined before it returns (session::join joins that thread before the
+session is freed), fed by a packet queue in the session's own mail instead of the global
+mail::video_packets. The send body is upstream's, unchanged; per thread, so per session, are
+the pacing clock, the RTP timestamp epoch (each stream's RTP time now starts at its own
+sender's start) and the periodic debug loggers. The sessions share the UDP socket (sendmsg
+needs no lock). A sender ending no longer raises the broadcast shutdown, which would end the
+other sessions' streams; it ends when its session's queue stops or the broadcast shuts down.
+PyroWave's raise_latest (send only the newest frame when sending falls behind) works on the
+session's own queue as before. Captures with no session (channel_data null, the WebRTC path,
+not built here) now fill their own mail's bounded queue instead of being dropped by the
+broadcast thread.
+
+pacing_max_bitrate_kbps (0 by default and in the shipped config) now caps each session's
+sender instead of all sessions' together; admission still sums every session against it.
+---
+ src/stream.cpp | 44 +++++++++++++++++++++++++++++---------------
+ src/video.cpp  |  9 ++++++---
+ 2 files changed, 35 insertions(+), 18 deletions(-)
+
+diff --git a/src/stream.cpp b/src/stream.cpp
+index dbe1138..0a28070 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -578,7 +578,6 @@ namespace stream {
+     std::atomic<std::uint64_t> audio_recv_count {0};
+ 
+     std::thread recv_thread;
+-    std::thread video_thread;
+     std::thread audio_thread;
+     std::thread control_thread;
+ 
+@@ -2122,9 +2121,18 @@ namespace stream {
+     return all_sessions_latency.stats(std::chrono::steady_clock::now());
+   }
+ 
+-  void videoBroadcastThread(udp::socket &sock) {
++  /**
++   * @brief Send one session's video: FEC, encryption, pacing and the datagrams.
++   *
++   * Pyrovision: one thread per session (videoThread starts and joins it), fed by the session's
++   * own packet queue. Upstream ran a single broadcast thread for every session, so a frame of
++   * one session waited while another session's frame was paced out (a PyroWave frame paced to
++   * a 240 Mbit/s link held an HEVC frame up to 10 ms), and the frame after it also inherited
++   * that frame's pacing debt (ratecontrol_next_frame_start). Each session now has its own
++   * thread, pacing clock and RTP epoch; the sessions share only the socket.
++   */
++  void videoSendThread(udp::socket &sock, safe::mail_raw_t::queue_t<video::packet_t> packets) {
+     auto shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
+-    auto packets = mail::man->queue<video::packet_t>(mail::video_packets);
+     auto video_epoch = std::chrono::steady_clock::now();
+ 
+     // Video traffic is sent on this thread. The send pacer (pacing_max_bitrate_kbps)
+@@ -2133,7 +2141,7 @@ namespace stream {
+     // the pacer exists to prevent. Note critical maps to THREAD_PRIORITY_HIGHEST on
+     // Windows (nice -15 on Linux) — the top of the normal dynamic range, not a
+     // realtime class — the same level video::capture and controlBroadcast already use.
+-    platf::set_thread_name("stream::videoBroadcast");
++    platf::set_thread_name("stream::videoSend");
+     platf::adjust_thread_priority(platf::thread_priority_e::critical);
+ 
+     logging::min_max_avg_periodic_logger<double> frame_processing_latency_logger(debug, "Frame processing latency", "ms");
+@@ -2985,8 +2993,9 @@ namespace stream {
+         std::this_thread::sleep_for(100ms);
+       }
+     }
+-
+-    shutdown_event->raise(true);
++    // Pyrovision: this session's queue stopped (its stream ended) or the broadcast is shutting
++    // down. The single upstream thread raised the broadcast shutdown here; one session's sender
++    // ending must not end the other sessions' streams.
+   }
+ 
+   void audioBroadcastThread(udp::socket &sock) {
+@@ -3105,9 +3114,8 @@ namespace stream {
+ 
+     // Reset the packet queues which were stopped in end_broadcast.
+     // If not reset, the broadcast threads will exit immediately when pop() returns null.
+-    auto video_packets = mail::man->queue<video::packet_t>(mail::video_packets);
++    // Pyrovision: video has no shared queue; each session's sender has its own (videoThread).
+     auto audio_packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
+-    video_packets->reset();
+     audio_packets->reset();
+ 
+     auto address_family = net::af_from_enum_string(config::sunshine.address_family);
+@@ -3194,7 +3202,6 @@ namespace stream {
+     // After calling stop(), restart() must be called before run() will work again.
+     ctx.io_context.restart();
+ 
+-    ctx.video_thread = std::thread {videoBroadcastThread, std::ref(ctx.video_sock)};
+     ctx.audio_thread = std::thread {audioBroadcastThread, std::ref(ctx.audio_sock)};
+     ctx.control_thread = std::thread {controlBroadcastThread, &ctx.control_server};
+ 
+@@ -3208,11 +3215,10 @@ namespace stream {
+ 
+     broadcast_shutdown_event->raise(true);
+ 
+-    auto video_packets = mail::man->queue<video::packet_t>(mail::video_packets);
+     auto audio_packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
+ 
+-    // Minimize delay stopping video/audio threads
+-    video_packets->stop();
++    // Minimize delay stopping the audio thread (each session's video sender ended with its
++    // session: every session holds a broadcast reference until its sender is joined)
+     audio_packets->stop();
+ 
+     ctx.message_queue_queue->stop();
+@@ -3221,13 +3227,10 @@ namespace stream {
+     ctx.video_sock.close();
+     ctx.audio_sock.close();
+ 
+-    video_packets.reset();
+     audio_packets.reset();
+ 
+     BOOST_LOG(debug) << "Waiting for main listening thread to end..."sv;
+     ctx.recv_thread.join();
+-    BOOST_LOG(debug) << "Waiting for main video thread to end..."sv;
+-    ctx.video_thread.join();
+     BOOST_LOG(debug) << "Waiting for main audio thread to end..."sv;
+     ctx.audio_thread.join();
+     BOOST_LOG(debug) << "Waiting for main control thread to end..."sv;
+@@ -3324,6 +3327,17 @@ namespace stream {
+     auto address = session->video.peer.address();
+     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, session->config.videoQosType != 0);
+ 
++    // Pyrovision: this session's encoder queues its frames in the session's own mail, and its
++    // own thread sends them (videoSendThread), so no session waits for another's paced send.
++    // The thread holds the queue before the encoder starts and is joined before this thread
++    // returns (session::join joins this thread before the session is freed).
++    auto packets = session->mail->queue<video::packet_t>(mail::video_packets);
++    std::thread sender {videoSendThread, std::ref(ref->video_sock), packets};
++    auto stop_sender = util::fail_guard([&]() {
++      packets->stop();
++      sender.join();
++    });
++
+     BOOST_LOG(debug) << "Start capturing Video"sv;
+     video::capture(session->mail, session->config.monitor, session);
+   }
+diff --git a/src/video.cpp b/src/video.cpp
+index 30c23d5..06ae556 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -5360,7 +5360,9 @@ namespace video {
+     BOOST_LOG(info) << "Minimum FPS target set to ~"sv << (minimum_fps_target / 2000) << "fps ("sv << max_frametime * 2 << ")"sv;
+     BOOST_LOG(info) << "Encoding Frame threshold: "sv << encode_frame_threshold;
+ 
+-    auto packets = mail::man->queue<packet_t>(mail::video_packets);
++    // Pyrovision: the session's own packet queue, which its own send thread drains (stream.cpp
++    // videoSendThread); upstream queued every session's frames for one shared send thread
++    auto packets = mail->queue<packet_t>(mail::video_packets);
+     auto idr_events = mail->event<bool>(mail::idr);
+     auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
+     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+@@ -6460,7 +6462,8 @@ namespace video {
+     const std::chrono::duration<double, std::milli> max_frametime {1000.0 / minimum_fps_target};
+ 
+     auto shutdown_event = mail->event<bool>(mail::shutdown);
+-    auto packets = mail::man->queue<packet_t>(mail::video_packets);
++    // Pyrovision: the session's own packet queue (stream.cpp videoSendThread)
++    auto packets = mail->queue<packet_t>(mail::video_packets);
+     auto idr_events = mail->event<bool>(mail::idr);
+     auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
+     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+@@ -6891,7 +6894,7 @@ namespace video {
+       sync_session_ctx_t session_ctx {
+         &join_event,
+         shutdown_event,
+-        mail::man->queue<packet_t>(mail::video_packets),
++        mail->queue<packet_t>(mail::video_packets),
+         std::move(idr_events),
+         mail->event<hdr_info_t>(mail::hdr),
+         mail->event<input::touch_port_t>(mail::touch_port),
+-- 
+2.56.0
+
