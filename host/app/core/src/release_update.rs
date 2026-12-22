@@ -14,16 +14,14 @@
 //! - [`sweep_action`]: the sweep's rules, given what Windows says about one folder.
 //! - [`waiter_exe_ok`]: where the waiter may run from.
 //! - [`HttpFetcher`], [`build_info`], [`Production`]: the real network, the build's own release
-//!   number and the production client. A build without the root ceremony's root v1 or without
-//!   the build overlay's versionCode makes no client: nothing is fetched and no button shows.
+//!   number and the production client. A build without the build overlay's versionCode makes no
+//!   client: nothing is fetched and no button shows.
 
 use crate::release_client::{
     parse_http_date, Answer, BuildInfo, Client, Clock, Fetcher, Origins, Response, SystemClock,
     UpdateState,
 };
-use crate::release_install::{
-    self as ri, InstallError, Installed, Platform, SignerPolicy, MSI_KIND, MSI_PLATFORM,
-};
+use crate::release_install::{self as ri, InstallError, Installed, Platform, SignerPolicy};
 use crate::release_manifest::{verify_downloaded_bytes, Channel, ReleaseFile};
 use std::future::Future;
 use std::io::Cursor;
@@ -181,15 +179,9 @@ impl Outcome {
     }
 }
 
-/// The offer the button installs: exactly one installer for this PC.
+/// The offer the button installs.
 pub fn offered_msi<F: Fetcher, C: Clock>(client: &Client<F, C>) -> Option<(u64, String)> {
-    let offer = client.offer()?;
-    let n = offer
-        .files
-        .iter()
-        .filter(|f| f.kind == MSI_KIND && f.platform == MSI_PLATFORM)
-        .count();
-    (n == 1).then_some((offer.version_code, offer.version))
+    ri::windows_offer(client).map(|o| (o.version_code, o.version))
 }
 
 /// The entry to install: the client's offer must be `version_code` (what the user saw), and
@@ -198,8 +190,7 @@ pub fn plan<F: Fetcher, C: Clock>(
     client: &Client<F, C>,
     version_code: u64,
 ) -> Result<ReleaseFile, UpdateError> {
-    let offer = client
-        .offer()
+    let offer = ri::windows_offer(client)
         .ok_or_else(|| UpdateError::NotOffered("no update is offered".into()))?;
     if offer.version_code != version_code {
         return Err(UpdateError::NotOffered(format!(
@@ -806,7 +797,13 @@ mod tests {
         }
         fn signer(&mut self, _: &Self::Held) -> Result<ri::SignerInfo, String> {
             Ok(ri::SignerInfo {
-                ekus: vec![TEST_EKU.into()],
+                ekus: [
+                    TEST_EKU,
+                    ri::oid::CODE_SIGNING,
+                    ri::oid::ARTIFACT_SIGNING_PUBLIC_TRUST,
+                ]
+                .map(String::from)
+                .to_vec(),
                 organization: Some("TEST".into()),
             })
         }
@@ -924,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn this_builds_signer_refuses_everything_until_pinned() {
+    fn this_builds_signer_refuses_another_signer() {
         let m = manifest("0.2.5-e01", BYTES, false);
         let net = net_with(&m, BYTES, "0.2.5-e01");
         let mut c = client(&net);
@@ -935,10 +932,20 @@ mod tests {
             code("0.2.5-e01"),
             Production.policy(),
         ));
-        assert!(matches!(
+        // Only a staging build without its settings has no signer pinned.
+        let unset = cfg!(feature = "staging")
+            && ri::SIGNER
+                .profile_eku
+                .starts_with(crate::release_root::PIN_PLACEHOLDER_PREFIX);
+        let why = if unset {
+            "this build has no signer pinned"
+        } else {
+            "the signer certificate is not from Pyrovision's signing profile"
+        };
+        assert_eq!(
             r,
-            Err(UpdateError::Install(InstallError::Refused(_)))
-        ));
+            Err(UpdateError::Install(InstallError::Refused(why.into())))
+        );
         assert!(!w.log.borrow().contains(&"msiexec".to_string()));
     }
 

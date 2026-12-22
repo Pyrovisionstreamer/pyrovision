@@ -6,7 +6,7 @@
 //! signed it ([`verify_next`]); its signatures are checked against root N before its bytes are
 //! parsed. Unknown fields in a root are refused (unlike `release.json`).
 //!
-//! Pure: no network, no files. Wired into nothing yet.
+//! Pure: no network, no files.
 
 use crate::release_manifest::{check_bytes, strict_parse, valid_date};
 use crate::release_sig::{self, AllowedKey};
@@ -24,21 +24,30 @@ pub const ROOT_TYPE: &str = "pyrovision-root";
 pub const ROOT_RULE: &str = "cold+1hardware";
 
 /// SHA-256 (hex) of the root v1 built into this Host.
-///
-/// TODO(owner): set at the root ceremony, together with [`EMBEDDED_ROOT_V1`]. Until then no
-/// build can check a manifest ([`embedded_chain`] fails), which is the safe state.
 #[cfg(not(feature = "staging"))]
-pub const ROOT_V1_SHA256: &str = "TODO-root-ceremony";
-/// Root v1 (`1.json`, `1.json.sig`) built into this Host. TODO(owner): the root ceremony.
+pub const ROOT_V1_SHA256: &str = "3ae7d623ca3d274ad79c930b420cf826a40a925d75337bcf817eeefa01b143f4";
+/// Root v1 (`1.json`, `1.json.sig`) built into this Host.
 #[cfg(not(feature = "staging"))]
-pub const EMBEDDED_ROOT_V1: Option<(&str, &str)> = None;
-/// The staging root v1's SHA-256. TODO: the staging root (R2.37).
+pub const EMBEDDED_ROOT_V1: Option<(&str, &str)> = Some((
+    include_str!("../release-root/1.json"),
+    include_str!("../release-root/1.json.sig"),
+));
+/// The staging root v1's SHA-256, set at build time; unset, no manifest passes.
 #[cfg(feature = "staging")]
-pub const ROOT_V1_SHA256: &str = "TODO-staging-root";
-/// The staging root v1. TODO: the staging root (R2.37).
+pub const ROOT_V1_SHA256: &str = release_sig::staging_pin(
+    option_env!("PYROVISION_STAGING_ROOT_SHA256"),
+    "TODO-staging-root",
+);
+/// The staging root v1, set at build time (the text of `1.json` and `1.json.sig`).
 #[cfg(feature = "staging")]
-pub const EMBEDDED_ROOT_V1: Option<(&str, &str)> = None;
-/// What [`ROOT_V1_SHA256`] holds before the ceremony.
+pub const EMBEDDED_ROOT_V1: Option<(&str, &str)> = match (
+    option_env!("PYROVISION_STAGING_ROOT_JSON"),
+    option_env!("PYROVISION_STAGING_ROOT_SIG"),
+) {
+    (Some(json), Some(sig)) => Some((json, sig)),
+    _ => None,
+};
+/// What an unset pin starts with (a staging build without its settings).
 pub const PIN_PLACEHOLDER_PREFIX: &str = "TODO-";
 
 #[derive(Deserialize)]
@@ -302,12 +311,12 @@ impl Chain {
     }
 }
 
-/// The chain from the root v1 built into this Host. Fails until the root ceremony has set
-/// [`EMBEDDED_ROOT_V1`] and [`ROOT_V1_SHA256`].
+/// The chain from the root v1 built into this Host. Fails in a staging build without its root
+/// settings.
 pub fn embedded_chain() -> Result<Chain, String> {
     match EMBEDDED_ROOT_V1 {
         Some((json, sig)) => Chain::from_v1(json.as_bytes(), sig.as_bytes(), ROOT_V1_SHA256),
-        None => Err("no root 1 in this build yet".into()),
+        None => Err("no root 1 in this build".into()),
     }
 }
 
@@ -686,8 +695,8 @@ mod tests {
         other.insert(1, b' ');
         assert!(check_pin(&other, &pin).is_err());
         assert!(Chain::from_v1(&other, s.as_bytes(), &pin).is_err());
-        // This build's own root 1: either both still unset (before the ceremony: no manifest
-        // can pass) or the bytes match the pin and verify.
+        // This build's own root 1: either both unset (a staging build without its settings: no
+        // manifest can pass) or the bytes match the pin and verify.
         match EMBEDDED_ROOT_V1 {
             None => {
                 assert!(ROOT_V1_SHA256.starts_with(PIN_PLACEHOLDER_PREFIX));
@@ -697,6 +706,35 @@ mod tests {
                 assert!(!ROOT_V1_SHA256.starts_with(PIN_PLACEHOLDER_PREFIX));
                 assert_eq!(embedded_chain().unwrap().k(), 1);
             }
+        }
+    }
+
+    /// The production root 1: a product build embeds and accepts it; a staging build refuses it.
+    #[test]
+    fn production_root_1() {
+        let json = include_str!("../release-root/1.json").as_bytes();
+        let sig = include_str!("../release-root/1.json.sig").as_bytes();
+        let pin = "3ae7d623ca3d274ad79c930b420cf826a40a925d75337bcf817eeefa01b143f4";
+        assert!(check_pin(json, pin).is_ok());
+        #[cfg(not(feature = "staging"))]
+        {
+            assert_eq!(ROOT_V1_SHA256, pin);
+            assert_eq!(Chain::from_v1(json, sig, pin).unwrap().k(), 1);
+            let chain = embedded_chain().unwrap();
+            let root = chain.newest();
+            assert_eq!((root.version, root.sha256.as_str()), (1, pin));
+            let ids = |keys: &[AllowedKey]| {
+                keys.iter()
+                    .map(|k| k.name().to_string())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ids(&root.release_keys), ["Y1", "Y2"]);
+            assert_eq!(ids(&root.root_keys()), ["R3", "Y1-root", "Y2-root"]);
+        }
+        #[cfg(feature = "staging")]
+        {
+            assert_ne!(ROOT_V1_SHA256, pin);
+            assert!(Chain::from_v1(json, sig, pin).is_err());
         }
     }
 

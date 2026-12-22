@@ -15,9 +15,11 @@
 # No display or GPU; a private session bus (dbus-run-session) per start; discovery off. Run as the
 # build user (the engine's capability check refuses root in a container). All state lives in a
 # new folder under <out dir>; leaves engine-<start>.out, portal-<start>.log and checks.txt ("ok
-# <name>" or "fail <name>" per check) there. BIND_TEST_PORT is the engine's base port (default:
-# a free base below the ephemeral range, per start, as engine-portal-token-test.sh picks it; a
-# runner's jobs share one network namespace).
+# <name>" or "fail <name>" per check) there, and threads-<start>.txt (engine-threads.sh) for an
+# engine it had to kill, threads-<start>-5s.txt for one whose port is held and that still ran after
+# 5 s (its watchdog ends it at 10 s, before any kill). BIND_TEST_PORT is the engine's base port
+# (default: a free base below the ephemeral range, per start, as engine-portal-token-test.sh picks
+# it; a runner's jobs share one network namespace).
 # BIND_TEST_LIMIT (s, default 60) bounds how long a start with a held port may take to exit (the
 # RTSP and nvhttp listeners start after the start-up probe).
 set -euo pipefail
@@ -57,7 +59,7 @@ EOF
 # <held port> is empty for the normal start.
 cat > "$T/inner.sh" <<'EOF'
 set -uo pipefail
-T=$1 bin=$2 start=$3 held=$4 limit=$5 S=$1/$3
+T=$1 bin=$2 start=$3 held=$4 limit=$5 here=$6 S=$1/$3
 export HOME=$S/home XDG_CONFIG_HOME=$S/xdg XDG_DATA_HOME=$S/data XDG_STATE_HOME=$S/state \
   XDG_CACHE_HOME=$S/cache XDG_RUNTIME_DIR=$S/run
 unset CONFIGURATION_DIRECTORY VIBEPOLLO_MIGRATE_CONFIG WAYLAND_DISPLAY DISPLAY
@@ -80,7 +82,11 @@ engine=$!
 began=$SECONDS
 if [[ -n $held ]]; then
   # Up to <limit> s for the engine to stop by itself
-  for ((i = 0; i < limit * 10; i++)); do kill -0 "$engine" 2> /dev/null || break; sleep 0.1; done
+  for ((i = 0; i < limit * 10; i++)); do
+    kill -0 "$engine" 2> /dev/null || break
+    ((i != 50)) || bash "$here/engine-threads.sh" "$engine" "$T/threads-$start-5s.txt"
+    sleep 0.1
+  done
   kill -0 "$engine" 2> /dev/null && r exited no || r exited yes
 else
   # Up to 60 s for the state (or the exit), then 3 s more alive
@@ -96,7 +102,10 @@ fi
 r seconds $((SECONDS - began))
 kill -TERM "$engine" 2> /dev/null
 for ((i = 0; i < 80; i++)); do kill -0 "$engine" 2> /dev/null || break; sleep 0.1; done
-kill -0 "$engine" 2> /dev/null && kill -KILL "$engine" 2> /dev/null
+if kill -0 "$engine" 2> /dev/null; then
+  bash "$here/engine-threads.sh" "$engine" "$T/threads-$start.txt"
+  kill -KILL "$engine" 2> /dev/null
+fi
 wait "$engine"
 r status $?
 [[ -n $holder ]] && { kill -TERM "$holder" 2> /dev/null; wait "$holder" 2> /dev/null; }
@@ -131,7 +140,7 @@ CONF
   printf '{"env":{},"apps":[{"name":"Desktop","image-path":"desktop.png"}]}\n' > "$S/apps.json"
   echo "$name port $port" >> "$T/run.txt"
   echo "$name held ${held:-none}" >> "$T/run.txt"
-  dbus-run-session -- bash "$T/inner.sh" "$T" "$bin" "$name" "$held" "$limit" || true
+  dbus-run-session -- bash "$T/inner.sh" "$T" "$bin" "$name" "$held" "$limit" "$here" || true
 }
 
 echo "Engine: $("$bin" --version 2>&1 | head -n 1), state in $T"
@@ -141,7 +150,7 @@ start http 0
 start config 1
 start rtsp 21
 touch "$T/run.txt"
-for f in "$T"/engine-*.out "$T"/portal-*.log "$T"/holder-*.log "$T/run.txt"; do [[ -f $f ]] && cp "$f" "$out/"; done
+for f in "$T"/engine-*.out "$T"/portal-*.log "$T"/holder-*.log "$T"/threads-*.txt "$T/run.txt"; do [[ -f $f ]] && cp "$f" "$out/"; done
 val() { sed -n "s/^$1 //p" "$T/run.txt" | head -n 1; }
 
 failed=0
@@ -154,7 +163,7 @@ else
   check fail normal-start-runs "with no port held the engine did not come up and keep running (status $(val 'normal status'), engine-normal.out)"
 fi
 [[ $(val 'normal status') == 0 ]] && check ok normal-stop-status-0 \
-  || check fail normal-stop-status-0 "with no port held SIGTERM stopped the engine with status $(val 'normal status'), not 0 (engine-normal.out)"
+  || check fail normal-stop-status-0 "with no port held SIGTERM stopped the engine with status $(val 'normal status'), not 0 (engine-normal.out; threads-normal.txt if it had to be killed)"
 # <start> <server as the log line names it>
 held_check() {
   local name=$1 server=$2 port
@@ -166,7 +175,7 @@ held_check() {
   [[ $(val "$name exited") == yes ]] && check ok "$name-exits" \
     || check fail "$name-exits" "with port $port held the engine still ran after $limit s (engine-$name.out)"
   [[ $(val "$name status") == 69 ]] && check ok "$name-status-69" \
-    || check fail "$name-status-69" "with port $port held the engine exited with status $(val "$name status"), not 69 (engine-$name.out)"
+    || check fail "$name-status-69" "with port $port held the engine exited with status $(val "$name status"), not 69 (133: the shutdown watchdog fired; engine-$name.out, threads-$name-5s.txt)"
   # One line: the server, the port, and the other program
   if grep -aF "Couldn't bind $server to port [$port]: " "$T/engine-$name.out" 2> /dev/null \
     | grep -qaF "Another program may be using this port. Pyrovision Engine stops with exit code 69."; then

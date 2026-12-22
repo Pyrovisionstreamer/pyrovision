@@ -231,4 +231,12 @@ public class LinkClientLimitsTest {
         assertEquals(0, LinkImages.sampleSize(16385, 10, 1280, 720));
         assertEquals(0, LinkImages.sampleSize(10, Integer.MAX_VALUE, 1280, 720));
     }
+
+    @Test
+    public void homesLimitDecidesOnASlowSelect() throws Exception {
+        assertTrue(LinkClient.SELECT_TIMEOUT_S * 1000 > ca.pyrovision.tv.stream.HomePick.WAIT_MS);
+        server.enqueue(json(200, "{\"source\":{\"kind\":\"program\",\"id\":\"p1\"}}")
+                .setHeadersDelay(6, TimeUnit.SECONDS));
+        assertEquals("p1", client.select(new LinkModels.SourceRef("program", "p1")).source.id);
+    }
 }

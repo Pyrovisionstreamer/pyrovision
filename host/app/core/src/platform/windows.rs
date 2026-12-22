@@ -2582,6 +2582,66 @@ fn remove_user_install(installed: &str) -> bool {
     }
 }
 
+/// Mixed into the link identity key's DPAPI seal: another program of the same user that
+/// unseals blobs blindly doesn't get this one without naming it.
+const DPAPI_ENTROPY: &[u8] = b"pyrovision link identity v1";
+
+/// Seal `plain` for the signed-in user (DPAPI, user scope): the link identity key file.
+pub fn dpapi_protect(plain: &[u8]) -> std::io::Result<Vec<u8>> {
+    dpapi(plain, true)
+}
+
+/// Open what [`dpapi_protect`] sealed; fails for another user, or on a changed blob.
+pub fn dpapi_unprotect(sealed: &[u8]) -> std::io::Result<Vec<u8>> {
+    dpapi(sealed, false)
+}
+
+fn dpapi(data: &[u8], protect: bool) -> std::io::Result<Vec<u8>> {
+    use ::windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use ::windows::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let len = |n: usize| u32::try_from(n).map_err(std::io::Error::other);
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: len(data.len())?,
+        pbData: data.as_ptr().cast_mut(),
+    };
+    let entropy = CRYPT_INTEGER_BLOB {
+        cbData: len(DPAPI_ENTROPY.len())?,
+        pbData: DPAPI_ENTROPY.as_ptr().cast_mut(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: both input blobs point at live slices DPAPI only reads; `out` is LocalAlloc'd
+    // by the call and freed below after the copy
+    unsafe {
+        if protect {
+            CryptProtectData(
+                &input,
+                PCWSTR::null(),
+                Some(&entropy),
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                None,
+                Some(&entropy),
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        }
+        .map_err(std::io::Error::other)?;
+        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
+        Ok(bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

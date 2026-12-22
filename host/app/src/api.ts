@@ -124,8 +124,10 @@ export interface ClientDisplay {
 }
 
 export interface Pending { request_id: string; device_id: string; device_name: string; code: string; expires_in: number }
-/** A Moonlight waiting for its PIN on the engine. */
-export interface MoonlightRequest { id: string; name: string; address: string }
+/** Why a paired device's relayed PIN went to no request. */
+export type PinRefusalWhy = "no_stored_cert" | "mismatch" | "engine_no_fingerprint";
+/** A Moonlight waiting for its PIN on the engine. `asked_by`: a paired device whose relayed PIN was refused for it. */
+export interface MoonlightRequest { id: string; name: string; address: string; asked_by: string | null; asked_by_why: PinRefusalWhy | null }
 /** A device paired with a code. */
 export interface CodeDevice { uuid: string; name: string }
 /** `problem`: why the engine can't say. */
@@ -151,6 +153,10 @@ export interface Device {
   display?: ClientDisplay | null;
   /** Its app version (link v1.12), null before it said. */
   app?: { versionCode: number; versionName?: string | null } | null;
+  /** Its link to this PC is encrypted. */
+  encrypted: boolean;
+  /** Encrypted with a key this PC no longer has: it can't connect until it pairs again. */
+  pair_again: boolean;
 }
 export interface Profile {
   id: string; name: string; description: string; max_bitrate_kbps: number; app?: string | null;
@@ -367,6 +373,7 @@ export const api = {
   restoreDisplays: () => invokeImpl<void>("restore_displays"),
   renameDevice: (deviceId: string, name: string) => invokeImpl<void>("rename_device", { deviceId, name }),
   unpair: (deviceId: string) => invokeImpl<void>("unpair_device", { deviceId }),
+  resetLinkIdentity: () => invokeImpl<void>("reset_link_identity"),
   runHealth: () => invokeImpl<Check[]>("run_health"),
   runFix: (id: string) => invokeImpl<void>("run_fix", { id }),
   saveSettings: (input: SettingsInput) => invokeImpl<void>("save_settings", { input }),

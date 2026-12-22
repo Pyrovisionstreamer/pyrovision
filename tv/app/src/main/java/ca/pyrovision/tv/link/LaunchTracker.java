@@ -2,6 +2,8 @@ package ca.pyrovision.tv.link;
 
 import ca.pyrovision.tv.link.LinkModels.Launch;
 import ca.pyrovision.tv.link.LinkModels.SelectResult;
+import ca.pyrovision.tv.stream.SourcePick;
+import ca.pyrovision.tv.stream.SourcePick.Miss;
 
 public final class LaunchTracker {
     public enum Phase {
@@ -17,6 +19,7 @@ public final class LaunchTracker {
     private String name;
     private String message;
     private long elapsedS;
+    private Miss miss = Miss.NONE;
 
     public Phase phase() {
         return phase;
@@ -38,6 +41,10 @@ public final class LaunchTracker {
         return elapsedS;
     }
 
+    public Miss miss() {
+        return miss;
+    }
+
     public boolean busy() {
         return phase == Phase.SELECTING || phase == Phase.STARTING;
     }
@@ -47,6 +54,7 @@ public final class LaunchTracker {
         this.name = name;
         this.message = null;
         this.elapsedS = 0;
+        this.miss = Miss.NONE;
         this.phase = Phase.SELECTING;
     }
 
@@ -61,10 +69,12 @@ public final class LaunchTracker {
         return true;
     }
 
-    public boolean onSelectFailed(String forAppId, String why) {
+    public boolean onSelectFailed(String forAppId, Exception e, boolean online) {
         if (appId == null || !appId.equals(forAppId) || phase != Phase.SELECTING) return false;
         phase = Phase.FAILED;
-        message = why;
+        miss = SourcePick.miss(e, online);
+        message = miss != Miss.NONE || e instanceof LinkException && ((LinkException) e).isNotFound()
+                ? null : e.getMessage();
         return true;
     }
 
@@ -102,6 +112,7 @@ public final class LaunchTracker {
         name = null;
         message = null;
         elapsedS = 0;
+        miss = Miss.NONE;
     }
 
     private static boolean eq(String a, String b) {

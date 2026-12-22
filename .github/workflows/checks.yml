@@ -43,15 +43,16 @@ jobs:
           files=$(git diff --name-only --no-renames "$base" HEAD)
           printf '%s\n' "$files"
           ci='^(\.github/workflows/checks\.yml|scripts/ci/)'
-          grep -Eq "^tv/|$ci" <<< "$files" && echo "tv=true" >> "$GITHUB_OUTPUT" || echo "tv=false" >> "$GITHUB_OUTPUT"
+          grep -Eq "^tv/|^testdata/|$ci" <<< "$files" && echo "tv=true" >> "$GITHUB_OUTPUT" || echo "tv=false" >> "$GITHUB_OUTPUT"
           # The package holds the Host too (host/, its notices script, the cargo settings)
           app='^host/|^scripts/host-notices\.py$|^\.cargo/'
           grep -Eq "^engine/|^VERSION$|$app|$ci" <<< "$files" && echo "engine=true" >> "$GITHUB_OUTPUT" || echo "engine=false" >> "$GITHUB_OUTPUT"
           # Files outside host/ that Host tests read: the firewall rules of patch 0057, the Windows
           # install of 0077, the public issue form and pyrovision.install (tests/leftovers.rs pins
           # its leftovers); and the other files of the PKGBUILD's Host part: the PKGBUILD itself
-          # (how the app is built and what it depends on) and the app's desktop entry
-          reads='^engine/patches/(0057|0077)-|^\.github/ISSUE_TEMPLATE/report\.yml$|^engine/packaging/arch/(PKGBUILD|pyrovision\.desktop|pyrovision\.install)$'
+          # (how the app is built and what it depends on) and the app's desktop entry;
+          # and testdata/, the link TLS vectors, which the TV's tests read too
+          reads='^testdata/|^engine/patches/(0057|0077)-|^\.github/ISSUE_TEMPLATE/report\.yml$|^engine/packaging/arch/(PKGBUILD|pyrovision\.desktop|pyrovision\.install)$'
           grep -Eq "$app|^client/|^LICENSE$|$reads|$ci" <<< "$files" && echo "host=true" >> "$GITHUB_OUTPUT" || echo "host=false" >> "$GITHUB_OUTPUT"
 
   tv:

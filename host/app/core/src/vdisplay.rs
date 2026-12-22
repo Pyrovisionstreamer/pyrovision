@@ -37,10 +37,11 @@
 //! `{"op":"screen","to":"toggle"}` → `{"ok":true}`; exit 0, 1 when refused (no screen) or no
 //! Host answers, 2 for a usage error.
 //!
-//! `pyrovision-headless` (host/app/headless) answers four more on its own socket
+//! `pyrovision-headless` (host/app/headless) answers five more on its own socket
 //! ([`serve_headless`]; the desktop Host refuses them): `{"op":"pair_list"}`,
 //! `{"op":"pair_approve","code":"1234"}` or `{"op":"pair_approve","request_id":"…"}`,
-//! `{"op":"pair_deny", …}` the same way, and `{"op":"status"}`. Their answers carry `data`.
+//! `{"op":"pair_deny", …}` the same way, `{"op":"link_identity_reset"}` and
+//! `{"op":"status"}`. The list, approval and status answers carry `data`.
 //! A code that more than one waiting device has is refused with their ids
 //! ([`crate::pairing::find_by_code`]). Nothing secret is in an answer: no token, key or
 //! certificate.
@@ -351,6 +352,9 @@ pub enum Request {
     /// Deny one, by its code or its id.
     #[serde(rename = "pair_deny")]
     PairDeny(PairTarget),
+    /// A new link key ([`crate::Host::reset_link_identity`]).
+    #[serde(rename = "link_identity_reset")]
+    LinkIdentityReset,
     /// What `pyrovision-headless status` shows.
     Status,
 }
@@ -370,7 +374,11 @@ impl Request {
     pub fn headless_only(&self) -> bool {
         matches!(
             self,
-            Request::PairList | Request::PairApprove(_) | Request::PairDeny(_) | Request::Status
+            Request::PairList
+                | Request::PairApprove(_)
+                | Request::PairDeny(_)
+                | Request::LinkIdentityReset
+                | Request::Status
         )
     }
 }
@@ -661,9 +669,11 @@ pub async fn answer(host: &crate::Host, req: Request) -> Response {
             Err(e) => Response::error(e.full()),
         },
         // Only `pyrovision-headless` approves on its socket: the desktop Host's window does
-        Request::PairList | Request::PairApprove(_) | Request::PairDeny(_) | Request::Status => {
-            Response::error("Pyrovision Host answers this in its window.")
-        }
+        Request::PairList
+        | Request::PairApprove(_)
+        | Request::PairDeny(_)
+        | Request::LinkIdentityReset
+        | Request::Status => Response::error("Pyrovision Host answers this in its window."),
     }
 }
 
@@ -724,6 +734,10 @@ pub async fn answer_headless(
                 Err(e) => Response::error(e.full()),
             }
         }
+        Request::LinkIdentityReset => match host.reset_link_identity() {
+            Ok(()) => Response::done(),
+            Err(e) => Response::error(e.full()),
+        },
         Request::Status => {
             let engine = host.engine();
             let answering = engine.ensure_ours().await.is_ok();

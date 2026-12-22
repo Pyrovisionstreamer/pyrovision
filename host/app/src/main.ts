@@ -7,6 +7,7 @@ import {
 } from "./api";
 import { h, icon, ICONS, MARK } from "./dom";
 import { ask, dialogOpen } from "./dialog";
+import "./press";
 // The app's licence, the same file the packages and the Windows setup ship
 import licenceText from "../LICENSE?raw";
 
@@ -482,6 +483,16 @@ function screenNotice(): HTMLElement | null {
       h("button", { class: "pv-btn small primary", onclick: () => act(() => api.dismissScreenNotice()) }, "OK")));
 }
 
+/** The "Advanced" folds the user has open: render() builds each fold anew. */
+const openFolds = new Set<string>();
+
+function fold(id: string, ...fields: HTMLElement[]): HTMLElement {
+  return h("details", {
+    open: openFolds.has(id) || undefined,
+    ontoggle: (e: Event) => { openFolds[(e.target as HTMLDetailsElement).open ? "add" : "delete"](id); },
+  }, h("summary", null, "Advanced"), h("div", { class: "fields", style: "margin-top:12px" }, ...fields));
+}
+
 /** Settings › Streaming: what devices see, and the advanced choices. */
 function streamingCard(): HTMLElement {
   const ss = ui!.stream_screen;
@@ -549,16 +560,14 @@ function streamingCard(): HTMLElement {
     h("div", { class: "fields" },
       field("What devices see", what, "Set it per device under Devices."),
       ss.policy === "fixed" ? screenControls() : null),
-    h("details", null,
-      h("summary", null, "Advanced"),
-      h("div", { class: "fields" },
-        ui!.engine_makes_screen
-          ? field("PC monitors while streaming", h("select", { class: "pv-select", onchange: (e: Event) => save({ keep_monitors_on: (e.target as HTMLSelectElement).value === "on" }) },
-              h("option", { value: "off", selected: !ss.keep_monitors_on }, "Turn off (TV only)"),
-              h("option", { value: "on", selected: ss.keep_monitors_on }, "Keep on")),
-              "Keep on: the monitor stays on with its windows and sound; the TV shows the desktop with the taskbar, and programs open there. Turn off: only the TV stays on, and a monitor's sound goes with it.")
-          : field("Which workspace goes to the device", ws, "It comes back when the stream ends."),
-        field("Display refresh", cap, "Twice the stream's frame rate, up to this."))));
+    fold("streaming",
+      ui!.engine_makes_screen
+        ? field("PC monitors while streaming", h("select", { class: "pv-select", onchange: (e: Event) => save({ keep_monitors_on: (e.target as HTMLSelectElement).value === "on" }) },
+            h("option", { value: "off", selected: !ss.keep_monitors_on }, "Turn off (TV only)"),
+            h("option", { value: "on", selected: ss.keep_monitors_on }, "Keep on")),
+            "Keep on: the monitor stays on with its windows and sound; the TV shows the desktop with the taskbar, and programs open there. Turn off: only the TV stays on, and a monitor's sound goes with it.")
+        : field("Which workspace goes to the device", ws, "It comes back when the stream ends."),
+      field("Display refresh", cap, "Twice the stream's frame rate, up to this.")));
 }
 
 /**
@@ -676,8 +685,8 @@ function tvsPage(): HTMLElement[] {
               h("span", { class: "code", "aria-label": `Code ${r.code.split("").join(" ")}` }, r.code),
               h("div", { class: "grow" }, h("h3", null, r.device_name),
                 h("span", { class: "small muted" }, `Check that the device shows the same code · expires in ${Math.ceil(r.expires_in / 60)} min`)),
-              h("button", { class: "pv-btn primary", onclick: () => act(() => api.approve(r.request_id), `${r.device_name} paired`) }, "Approve"),
-              h("button", { class: "pv-btn", onclick: () => act(() => api.deny(r.request_id)) }, "Deny"))))
+              h("button", { class: "pv-btn primary", "data-press": `approve:${r.request_id}`, onclick: () => act(() => api.approve(r.request_id), `${r.device_name} paired`) }, "Approve"),
+              h("button", { class: "pv-btn", "data-press": `deny:${r.request_id}`, onclick: () => act(() => api.deny(r.request_id)) }, "Deny"))))
         : h("div", { class: "empty" }, "No pairing requests right now.")),
     moonlightSection(),
     h("section", null,
@@ -687,27 +696,47 @@ function tvsPage(): HTMLElement[] {
             const isEditing = editing === "dev:" + d.device_id;
             return h("div", { class: "list-item" },
               h("div", { class: "grow" },
-                isEditing
-                  ? h("input", {
-                      class: "pv-input", value: d.device_name, maxlength: 64, "aria-label": "Device name",
-                      onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); },
-                      onblur: (e: FocusEvent) => {
-                        const v = (e.target as HTMLInputElement).value.trim();
-                        editing = null;
-                        if (v && v !== d.device_name) void act(() => api.renameDevice(d.device_id, v));
-                        else render();
-                      },
-                    })
-                  : h("h3", null, d.device_name),
+                h("div", isEditing ? { style: "display:flex;align-items:center" } : null,
+                  isEditing
+                    ? h("input", {
+                        class: "pv-input", value: d.device_name, maxlength: 64, "aria-label": "Device name",
+                        onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); },
+                        onblur: (e: FocusEvent) => {
+                          const v = (e.target as HTMLInputElement).value.trim();
+                          editing = null;
+                          if (v && v !== d.device_name) void act(() => api.renameDevice(d.device_id, v));
+                          else render();
+                        },
+                      })
+                    : h("h3", { style: "display:inline" }, d.device_name),
+                  linkState(d)),
+                d.pair_again
+                  ? h("span", { class: "small muted" }, "In its Pyrovision app, open Settings › PC & connection › Pair a PC.") : null,
                 h("span", { class: "small muted" }, [`Paired ${ago(d.paired_at)}`, `last seen ${ago(d.last_seen)}`, d.app ? `app ${d.app.versionName ?? ""} (${d.app.versionCode})` : ""].filter(Boolean).join(" · ")),
                 networkLine(d.network_test),
                 displayLine(d)),
               deviceScreenSelect(d),
               h("button", { class: "pv-btn small", onclick: () => { editing = isEditing ? null : "dev:" + d.device_id; render(); } }, "Rename"),
-              h("button", { class: "pv-btn small danger", onclick: () => void unpairDevice(d) }, "Unpair"));
+              h("button", { class: "pv-btn small danger", "data-press": `unpair:${d.device_id}`, onclick: () => void unpairDevice(d) }, "Unpair"));
           }))
         : h("div", { class: "empty" }, "No devices paired yet. Open Pyrovision on the TV and choose Pair a PC.")),
   ];
+}
+
+/** Whether the device's link is encrypted, or was with a key this PC no longer has. */
+function linkState(d: Device): HTMLElement {
+  const [tone, label] = d.pair_again ? ["warn", "Pair again"]
+    : d.encrypted ? ["ok", "Encrypted"] : ["unknown", "Not encrypted"];
+  return h("span", { class: `state ${tone}`, style: "margin-left:10px;white-space:nowrap" }, label);
+}
+
+/** Settings › Advanced › Encryption key. */
+async function resetLinkIdentity() {
+  if (await confirmed("Reset the encryption key?",
+    "Every encrypted device has to be paired again before it can connect. Devices that aren't encrypted keep working.",
+    "Reset", { danger: true })) {
+    void act(() => api.resetLinkIdentity(), "Encryption key reset");
+  }
 }
 
 /** Devices › Unpair. */
@@ -738,7 +767,7 @@ let moonlightAskedAt = 0;
 const moonlightToasted = new Map<string, number>();
 
 interface MoonlightCard {
-  req: MoonlightRequest; el: HTMLElement; title: HTMLElement; claim: HTMLElement; stale: HTMLElement;
+  req: MoonlightRequest; el: HTMLElement; title: HTMLElement; claim: HTMLElement; askedBy: HTMLElement; stale: HTMLElement;
   pin: HTMLInputElement; name: HTMLInputElement; pair: HTMLButtonElement; cancel: HTMLButtonElement;
   seen: number;
   cancelling: boolean;
@@ -816,6 +845,12 @@ function syncMoonlight() {
       moonlightList.append(made.el);
     } else if (card.req.id !== m.id && card.req.id !== moonlightPairing) {
       replaceMoonlightRequest(card, m, now);
+    } else if (card.req.id !== moonlightPairing && (card.req.asked_by !== m.asked_by || card.req.asked_by_why !== m.asked_by_why)) {
+      // A device's relayed PIN was refused for this request after the card came up, or the
+      // note went (that device paired, or Cancel)
+      if (card.name.value === moonlightDefaultName(card.req)) card.name.value = moonlightDefaultName(m);
+      card.req = m;
+      showMoonlightClaim(card);
     }
   }
   for (const card of moonlightCards.values()) card.stale.hidden = now - card.seen < MOONLIGHT_PATIENCE_MS;
@@ -841,7 +876,7 @@ function syncMoonlight() {
 
 /** The same client asked again: a new request means a new PIN. Only an edited name stays. */
 function replaceMoonlightRequest(card: MoonlightCard, m: MoonlightRequest, now: number) {
-  if (card.name.value === card.req.name) card.name.value = m.name;
+  if (card.name.value === moonlightDefaultName(card.req)) card.name.value = moonlightDefaultName(m);
   card.pin.value = "";
   card.pair.disabled = true;
   card.req = m;
@@ -854,7 +889,28 @@ function showMoonlightClaim(card: MoonlightCard) {
   const name = card.req.name;
   card.claim.hidden = name === "Device";
   card.claim.textContent = `Calls itself ${name}`;
+  const by = card.req.asked_by;
+  card.askedBy.hidden = !by;
+  card.askedBy.textContent = by ? moonlightAskedBy(by, card.req.asked_by_why) : "";
 }
+
+/** A paired device relayed its PIN and the Host didn't pass it on. Only a device paired
+ * before codes could be checked is vouched for: with the other reasons the request is another
+ * device's, or nobody can say whose. */
+function moonlightAskedBy(by: string, why: MoonlightRequest["asked_by_why"]): string {
+  switch (why) {
+    case "no_stored_cert":
+      return `${by} sent a code. Type it here if you are pairing that device now.`;
+    case "mismatch":
+      return `${by} sent a code, but another device holds this request. Type the code only if you are pairing that device now. Otherwise press Cancel.`;
+    default:
+      return `${by} sent a code, but the engine can't say which device made this request. Type the code only if you can see it on that device now.`;
+  }
+}
+
+/** The Name field's first value. A device paired before codes could be checked pairs under its
+ * own name, as the Host expects; any other request keeps its claim. */
+const moonlightDefaultName = (m: MoonlightRequest) => (m.asked_by_why === "no_stored_cert" && m.asked_by) || m.name;
 
 /** The engine's limit on a client's name, in bytes. */
 const MOONLIGHT_NAME_MAX = 128;
@@ -868,26 +924,27 @@ function moonlightCard(m: MoonlightRequest): MoonlightCard {
     onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") void pairMoonlight(card); },
   });
   const name = h("input", {
-    class: "pv-field", value: m.name, autocomplete: "off", spellcheck: "false", "aria-label": "Name",
+    class: "pv-field", value: moonlightDefaultName(m), autocomplete: "off", spellcheck: "false", "aria-label": "Name",
     oninput: () => { tooLong.hidden = moonlightNameFits(card); pair.disabled = !moonlightPairable(card); },
     onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") void pairMoonlight(card); },
   });
   const tooLong = h("span", { class: "small", role: "alert", style: "color:var(--red)" }, "Name too long");
   tooLong.hidden = true;
-  const pair = h("button", { class: "pv-btn primary", disabled: true, onclick: () => void pairMoonlight(card) }, "Pair");
-  const cancel = h("button", { class: "pv-btn", onclick: () => void cancelMoonlight(card) }, "Cancel");
+  const pair = h("button", { class: "pv-btn primary", disabled: true, "data-press": `pair:${moonlightKey(m)}`, onclick: () => void pairMoonlight(card) }, "Pair");
+  const cancel = h("button", { class: "pv-btn", "data-press": `cancel:${moonlightKey(m)}`, onclick: () => void cancelMoonlight(card) }, "Cancel");
   const title = h("h3", null, m.address ? `Device at ${m.address}` : "Device");
   const claim = h("span", { class: "small muted", style: "overflow-wrap:anywhere" });
+  const askedBy = h("span", { class: "small", style: "overflow-wrap:anywhere" });
   const stale = h("span", { class: "small muted" }, "If the device stopped waiting, pair again there. Cancel lets another device pair.");
   stale.hidden = true;
   const el = h("div", { class: "list-item" },
-    h("div", { class: "grow" }, title, claim,
+    h("div", { class: "grow" }, title, claim, askedBy,
       h("span", { class: "small muted" }, "Only enter a code you can see on your own device."),
       stale),
     h("label", { class: "field pin" }, "Code", pin),
     h("label", { class: "field pin-name" }, "Name", name, tooLong),
     pair, cancel);
-  const card: MoonlightCard = { req: m, el, title, claim, stale, pin, name, pair, cancel, seen: Date.now(), cancelling: false };
+  const card: MoonlightCard = { req: m, el, title, claim, askedBy, stale, pin, name, pair, cancel, seen: Date.now(), cancelling: false };
   showMoonlightClaim(card);
   return card;
 }
@@ -1006,7 +1063,7 @@ function codeDeviceRow(d: CodeDevice): HTMLElement {
           })
         : h("h3", null, d.name)),
     h("button", { class: "pv-btn small", onclick: () => setCodeDeviceEditing(codeDeviceEditing === d.uuid ? null : d.uuid) }, "Rename"),
-    h("button", { class: "pv-btn small danger", onclick: async () => {
+    h("button", { class: "pv-btn small danger", "data-press": `unpair:${d.uuid}`, onclick: async () => {
       if (await confirmed(`Unpair ${d.name}?`, "It needs a new code to stream again.", "Unpair", { danger: true })) {
         void act(() => api.unpairCodeDevice(d.uuid), "Unpaired").then(askCodeDevices);
       }
@@ -1500,7 +1557,11 @@ function settingsPage(): (HTMLElement | null)[] {
   return [
     header("Settings", "The engine and how the TV finds this PC."),
     streamingCard(),
-    h("div", { class: "card pad" }, form),
+    h("div", { class: "card pad" }, form,
+      fold("link",
+        h("div", { class: "field" }, "Encryption key",
+          h("div", null, h("button", { class: "pv-btn small danger", "aria-label": "Reset the encryption key", onclick: () => void resetLinkIdentity() }, "Reset")),
+          h("span", { class: "small muted" }, "Makes a new key for this PC. Every encrypted device has to be paired again.")))),
     engineCard(),
     sessionCard(),
     h("div", { class: "card pad" },
@@ -2374,6 +2435,8 @@ api.onEvent((e) => {
   }
   // The tray's Quit stopped short (Windows: a stream that didn't end), and why
   if (e.type === "notice" && e.message) { void api.takePendingNotice(); toast(e.message, true); }
+  // A refused relayed PIN only flashes a window that is on screen: its card comes from the engine
+  if (e.type === "pairing") void askMoonlight();
   if ((e.type === "status" || e.type === "sources") && document.hidden) { missedWhileHidden = true; return; }
   if (e.type === "status" && e.status && takeStatus(e.status)) return;
   queueRefresh();
@@ -2445,7 +2508,7 @@ else if (startModal === "remove") {
   if (rm?.kind === "remove" && step) void runRemove(rm);
   if (step === "done") setTimeout(() => document.querySelector<HTMLButtonElement>(".dl-btns .pv-btn.danger")?.click(), 300);
 }
-// Screenshots (mock only): ?dialog=unpair|delete|install|stop|approve opens that dialog
+// Screenshots (mock only): ?dialog=unpair|delete|install|stop|approve|identity opens that dialog
 const startDialog = new URLSearchParams(location.search).get("dialog");
 const mockUi = ui as UiState | null;
 if (startDialog === "unpair" && mockUi?.devices[0]) void unpairDevice(mockUi.devices[0]);
@@ -2454,6 +2517,7 @@ else if (startDialog === "install" && ui) {
   void installSet({ version: "0.2.1", newer: true, package: { path: "/home/jo/Downloads/pyrovision-0.2.1.pkg.tar.zst", package: "pyrovision", version: "0.2.1" } });
 }
 else if (startDialog === "stop") void stopEngineAsked();
+else if (startDialog === "identity") void resetLinkIdentity();
 else if (startDialog === "approve") void approveAtThePc(FIXES_WITH_APPROVAL.firewall, async () => {});
 // Screenshots (mock only): ?page=settings&scan=<folder>[&install=1] shows Updates
 const startScan = new URLSearchParams(location.search).get("scan");

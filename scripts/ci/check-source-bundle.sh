@@ -2,7 +2,7 @@
 # Check an engine GPL source bundle (scripts/ci/engine-source.sh bundle) from the bundle alone:
 #
 #   check-source-bundle.sh <pyrovision-engine-…-source.tar.zst> [--configure] [--keep]
-#                          [--windows-build <windows-build.txt>]
+#                          [--windows-build <windows-build.txt>] [--public-tree]
 #
 # 1. Scope and personal parts: the engine bundle holds the engine only (no host/, no Host build
 #    files, not the private export script), and none of the public snapshots' forbidden tokens
@@ -32,23 +32,29 @@
 # pass unless --keep (which leaves engine/work/vibepollo as the patched git tree: what
 # engine/scripts/build-windows.sh builds a release from). Run from this repo (it reads
 # scripts/public-export.py here).
+#
+# --public-tree: run from a public source snapshot (scripts/ci/public-tree.sh; refused in the
+# private repository). Instead of the scrub in 1, every Pyrovision file in the bundle must be byte
+# for byte this checkout's HEAD, which the export scrubbed, and none may be missing.
 set -euo pipefail
 
 bundle=
 configure=0
 keep=0
 windows_build=
+public_tree=0
 while (($#)); do
   case $1 in
     --configure) configure=1 ;;
     --keep) keep=1 ;;
+    --public-tree) public_tree=1 ;;
     --windows-build) windows_build=${2:-}; shift ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) bundle=$1 ;;
   esac
   shift
 done
-[[ -f $bundle ]] || { sed -n '2,33p' "$0" >&2; exit 2; }
+[[ -f $bundle ]] || { sed -n '2,38p' "$0" >&2; exit 2; }
 if [[ -n $windows_build ]]; then
   [[ -f $windows_build ]] || { echo "no Windows build record $windows_build" >&2; exit 2; }
   windows_build=$(realpath "$windows_build")
@@ -60,6 +66,15 @@ fail() {
   echo "FAIL: $*" >&2
   exit 1
 }
+
+# shellcheck source=scripts/ci/public-tree.sh
+source "$here/scripts/ci/public-tree.sh"
+if ((public_tree)); then
+  why=$(not_public_tree "$here")
+  [[ -z $why ]] || fail "--public-tree: $why"
+else
+  [[ -f $here/scripts/public-export.py ]] || fail "scripts/public-export.py isn't here, so nothing can scrub the bundle (in a public source snapshot: --public-tree)"
+fi
 
 rm -rf "$check_dir"
 mkdir -p "$check_dir"
@@ -78,8 +93,23 @@ echo "Bundle $(basename "$bundle"): $(find "$top" -type f | wc -l) files, $(du -
 found=$(cd "$top" && find . -path ./engine/work -prune -o \( -name tauri.conf.json -o -name src-tauri -o -name host-notices.py -o -name public-export.py \) -print)
 [[ -z $found ]] || fail "Host or private files in the engine bundle: $found"
 echo "OK: no host/ and no Host build files"
-python3 "$here/scripts/public-export.py" scrub --check-only "$top" --skip engine/work/vibepollo --skip manifest/commits \
-  || fail "personal details in the bundle"
+if ((public_tree)); then
+  skipped_scrub "the bundle"
+  # SOURCES.txt, manifest/ and the marker are engine-source.sh's own output
+  ours=$(cd "$top" && find . -path ./engine/work -prune -o -path ./manifest -prune -o -type d -o -print \
+    | sed 's,^\./,,' | grep -vxF -e SOURCES.txt -e PYROVISION_SOURCE_BUNDLE | LC_ALL=C sort)
+  while IFS= read -r f; do
+    [[ -f $top/$f && ! -L $top/$f ]] || fail "$f in the bundle is not a regular file"
+    [[ $(git -C "$here" rev-parse -q --verify "HEAD:$f") == $(git hash-object --no-filters "$top/$f") ]] \
+      || fail "$f in the bundle is not this snapshot's"
+  done <<< "$ours"
+  missing=$(engine_bundle_files "$here" | tr '\0' '\n' | LC_ALL=C sort | LC_ALL=C comm -23 - <(echo "$ours"))
+  [[ -z $missing ]] || fail "$(wc -l <<< "$missing") of this snapshot's files are not in the bundle: $(head -5 <<< "$missing" | paste -sd ' ')"
+  echo "OK: the bundle's $(wc -l <<< "$ours") Pyrovision files are this snapshot's ($(git -C "$here" rev-parse HEAD))"
+else
+  python3 "$here/scripts/public-export.py" scrub --check-only "$top" --skip engine/work/vibepollo --skip manifest/commits \
+    || fail "personal details in the bundle"
+fi
 
 # 2. Upstream as pinned, complete
 # shellcheck source=/dev/null
@@ -142,7 +172,9 @@ echo "OK: Vibepollo $version ($commit) and ${#repos[@]} repos in all, each byte 
 shopt -s nullglob
 patches=("$top"/engine/patches/*.patch)
 ((${#patches[@]})) || fail "no patches in engine/patches"
-git -C "$v" -c user.name=pyrovision -c user.email=pyrovision@localhost am -q --no-3way "${patches[@]}" \
+# No background gc: it could still be writing .git when the check folder is removed
+git -C "$v" -c gc.auto=0 -c maintenance.auto=false -c user.name=pyrovision -c user.email=pyrovision@localhost \
+  am -q --no-3way "${patches[@]}" \
   || fail "the patches don't apply"
 patched=$(awk '$1 == "patched" {print $2}' "$manifest")
 built=$(awk '$1 == "built" {print $2}' "$manifest")

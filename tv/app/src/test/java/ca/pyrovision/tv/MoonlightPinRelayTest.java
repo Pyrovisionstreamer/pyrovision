@@ -150,6 +150,20 @@ public class MoonlightPinRelayTest {
     }
 
     @Test
+    public void theHostAskingOnThePcOpensTheDialogOnce() {
+        Fake f = new Fake();
+        f.start("1234");
+        f.delayed.run();
+        f.cb.onError(new LinkException(409, "confirm_on_pc", "Type the code on the PC."));
+        assertEquals(1, f.dialogs);
+        assertEquals("the PC asks for the code",
+                MoonlightPinRelay.reason(new LinkException(409, "confirm_on_pc", "x")));
+        assertEquals("host too old for single pairing",
+                MoonlightPinRelay.reason(new LinkException(404, "not_found", "x")));
+        assertEquals("timeout", MoonlightPinRelay.reason(new IOException("timeout")));
+    }
+
+    @Test
     public void stalePairingIsTheEngines409() {
         assertTrue(MoonlightPinRelay.isStalePairing(
                 new HostHttpResponseException(409, "A pairing session with this uniqueid already exists")));

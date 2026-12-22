@@ -1,0 +1,208 @@
+From fdd41b64a680bb1527b0d0e325ddad165a9bc37b Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 03:46:15 +0000
+Subject: [PATCH] pairing: GET /api/pin lists the waiting client's certificate
+ fingerprint
+
+The Host gives a TV's Moonlight PIN only to the pending pairing whose client
+certificate is the one the TV gave at link pairing (the PIN gate, D2 option a).
+It needs each waiting request's certificate to match on.
+
+Each GET /api/pin entry gets client_cert_sha256: SHA-256 over the DER
+certificate (i2d_X509 of the first PEM block, the one the handshake verifies),
+64 lower-case hex characters, or "" when the certificate does not parse.
+
+Test: test_component_pyrovision_pairing
+---
+ src/confighttp_pyrovision.cpp          |  5 +++
+ src/nvhttp.cpp                         |  7 +++-
+ src/nvhttp.h                           |  1 +
+ src/pyrovision_pairing.cpp             | 27 ++++++++++++++++
+ src/pyrovision_pairing.h               |  9 ++++++
+ tests/unit/test_pyrovision_pairing.cpp | 45 ++++++++++++++++++++++++++
+ 6 files changed, 93 insertions(+), 1 deletion(-)
+
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index 11473a6..ec67bf1 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -454,6 +454,10 @@ namespace confighttp {
+    * @param response The HTTP response object.
+    * @param request The HTTP request object.
+    *
++   * Each entry has `id`, `name`, `address` and `client_cert_sha256`: SHA-256 of the client's DER
++   * certificate in lower-case hex ("" when it does not parse). The Host's PIN gate gives the PIN
++   * only to the request whose fingerprint is the paired TV's.
++   *
+    * @api_examples{/api/pin| GET| null}
+    */
+   void getPendingPairings(resp_https_t response, req_https_t request) {
+@@ -468,6 +472,7 @@ namespace confighttp {
+         {"id", pairing.id},
+         {"name", pairing.name},
+         {"address", pairing.address},
++        {"client_cert_sha256", pairing.client_cert_sha256},
+       });
+     }
+     output_tree["status"] = true;
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index dc588ca..89b4043 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -3904,7 +3904,12 @@ namespace nvhttp {
+       std::vector<pending_pairing_t> result;
+       result.reserve(pending.size());
+       for (const auto *sess : pending) {
+-        result.push_back({sess->async_insert_pin.id, sess->client.name, sess->async_insert_pin.address});
++        result.push_back({
++          sess->async_insert_pin.id,
++          sess->client.name,
++          sess->async_insert_pin.address,
++          pyrovision_pairing::client_cert_sha256(sess->client.cert),
++        });
+       }
+       return result;
+     }
+diff --git a/src/nvhttp.h b/src/nvhttp.h
+index 40f5e70..2635e80 100644
+--- a/src/nvhttp.h
++++ b/src/nvhttp.h
+@@ -233,6 +233,7 @@ namespace nvhttp {
+     std::string id;  ///< Unguessable approval identifier.
+     std::string name;  ///< Untrusted device name reported by the pairing client.
+     std::string address;  ///< Network address the request came from.
++    std::string client_cert_sha256;  ///< SHA-256 of the client's DER certificate (lower-case hex), or "".
+   };
+ 
+   /**
+diff --git a/src/pyrovision_pairing.cpp b/src/pyrovision_pairing.cpp
+index 8b282b2..68ee9f7 100644
+--- a/src/pyrovision_pairing.cpp
++++ b/src/pyrovision_pairing.cpp
+@@ -7,6 +7,10 @@
+ 
+ #include "http_pairing_policy.h"
+ 
++// lib includes
++#include <openssl/crypto.h>
++#include <openssl/x509.h>
++
+ namespace pyrovision_pairing {
+   namespace {
+     constexpr std::string_view whitespace = " \t\r\n";
+@@ -47,6 +51,29 @@ namespace pyrovision_pairing {
+     return crypto::pem(certificate);
+   }
+ 
++  std::string client_cert_sha256(const std::string_view pem) {
++    // crypto::x509 is the parse the handshake's verify256 uses on the same text
++    const auto certificate = crypto::x509(pem);
++    if (!certificate) {
++      return {};
++    }
++    unsigned char *der = nullptr;
++    const int size = i2d_X509(certificate.get(), &der);
++    if (size <= 0) {
++      return {};
++    }
++    const auto digest = crypto::hash({reinterpret_cast<const char *>(der), static_cast<std::size_t>(size)});
++    OPENSSL_free(der);
++    constexpr std::string_view digits = "0123456789abcdef";
++    std::string out;
++    out.reserve(digest.size() * 2);
++    for (const auto byte : digest) {
++      out += digits[byte >> 4];
++      out += digits[byte & 0x0f];
++    }
++    return out;
++  }
++
+   std::optional<std::string> client_name(const std::string_view name) {
+     const auto trimmed = trim(name);
+     if (trimmed.empty() || trimmed.size() > max_client_name_bytes) {
+diff --git a/src/pyrovision_pairing.h b/src/pyrovision_pairing.h
+index da7a2b5..2383c20 100644
+--- a/src/pyrovision_pairing.h
++++ b/src/pyrovision_pairing.h
+@@ -31,6 +31,15 @@ namespace pyrovision_pairing {
+    */
+   std::optional<std::string> canonical_client_cert(std::string_view pem);
+ 
++  /**
++   * @brief Fingerprint of a client certificate, as the Host computes it from the certificate the
++   *        TV gave at link pairing (the Host's PIN gate).
++   * @param pem A PEM certificate; the first block is read, as the pairing handshake reads it.
++   * @return SHA-256 over the DER certificate, 64 lower-case hex characters, or "" when it does
++   *         not parse.
++   */
++  std::string client_cert_sha256(std::string_view pem);
++
+   /**
+    * @brief Validate a client name: trimmed, 1 to max_client_name_bytes bytes, no control
+    *        characters, not a placeholder name ("self"); parentheses become brackets as in
+diff --git a/tests/unit/test_pyrovision_pairing.cpp b/tests/unit/test_pyrovision_pairing.cpp
+index 9335e10..07bbcf5 100644
+--- a/tests/unit/test_pyrovision_pairing.cpp
++++ b/tests/unit/test_pyrovision_pairing.cpp
+@@ -16,6 +16,39 @@ namespace {
+     static const auto value = crypto::gen_creds("NVIDIA GameStream Client", 2048);
+     return value;
+   }
++
++  // Moonlight-style self-signed certificate, no key kept. The Host tests use the same vector.
++  constexpr std::string_view kVectorPem = R"(-----BEGIN CERTIFICATE-----
++MIIDBjCCAe6gAwIBAgIUbO03zHwQ4VO/zin2n2tti6Vr7YIwDQYJKoZIhvcNAQEL
++BQAwIzEhMB8GA1UEAwwYTlZJRElBIEdhbWVTdHJlYW0gQ2xpZW50MB4XDTI2MTIy
++MDIzMDYzMVoXDTQ2MTIxNTIzMDYzMVowIzEhMB8GA1UEAwwYTlZJRElBIEdhbWVT
++dHJlYW0gQ2xpZW50MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzGqB
++n/iBJKQw4UMjWsV/+brp4P/l3FNmVPqU50RtMLPZ4UTRM7hSXHhMr4XpyhT7+WSg
++SNqfpdDm1CBSyAuMXo0B73IrbNzR/KHBoiIstd7/GU0rrS64wkvUf9buQ5loOCF8
++aI5RQHY3BRWS/MLtCZgC60az7obj8GCYG8Vh+Cmt3znC7alTM9Lapr9mLt1xT/w8
++ibK0fWevGmsokVaBc6CuMwyYWvPmfS5J4TGRU7ffkynjZqgMDoLk7FGfrc488wua
++/dJgvFmUHKAqUyV55QU3auf7bxZiXI7knnOzHGzIyBhvjW9LmmuiExlEkyBXlSlB
++alpCKXoCZQM4wbL68QIDAQABozIwMDAdBgNVHQ4EFgQUAJrwXv102VhgXCupvaq8
++kC7cYXAwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEApLypWROL
++LGiVOuAtN8i7RzE/YdmTrmVtKKIdc+iUL29E/fFaupSiemlTfhB37PKKciCYpGYN
++7vf1VQVs43uGbdAHoJ8JezmAfg+yowH+em8j/Hr/ZDOkeD49nWN3Q1FsZXKc6e0e
++tdQiAr/twWqnR9ZzPWndy7xPS1jd38ltvW5wtQ68k0nrBSSW8LWpwJe2GUMIXyhU
++EpfXbPlYsj0lbvasOYtFRPurzSGfdqwDOT4LqXHD9yF+RJYj1SzKLZ/nOeQmzgEh
++ysxlVRqsON9zHYnIPTr7Kbh4exPXOQm5hM0+aVY0SeEWMDJvlZ0Rv5bXbOheGzmn
++z5sTNCgSBIabKA==
++-----END CERTIFICATE-----
++)";
++  // openssl x509 -outform DER | sha256sum
++  constexpr std::string_view kVectorSha256 = "178d6500d283ee0fa251504b6300a9ab6027347fcbdb904cb7f71d7f7f0375bf";
++
++  std::string crlf(const std::string_view text) {
++    std::string out;
++    for (const char c : text) {
++      if (c == '\n') out += '\r';
++      out += c;
++    }
++    return out;
++  }
+ }  // namespace
+ 
+ TEST(PyrovisionPairingCert, AcceptsOneCertificateInCanonicalForm) {
+@@ -53,6 +86,18 @@ TEST(PyrovisionPairingCert, RejectsMalformedInput) {
+   EXPECT_FALSE(pp::canonical_client_cert(big));
+ }
+ 
++TEST(PyrovisionPairingCert, ClientCertSha256IsTheDerDigest) {
++  EXPECT_EQ(pp::client_cert_sha256(kVectorPem), kVectorSha256);
++  // CRLF and surrounding blanks: same certificate, same value
++  EXPECT_EQ(pp::client_cert_sha256("\r\n" + crlf(kVectorPem) + "\n"), kVectorSha256);
++  EXPECT_EQ(pp::client_cert_sha256(""), "");
++  EXPECT_EQ(pp::client_cert_sha256("not a certificate"), "");
++  const auto other = pp::client_cert_sha256(client_creds().x509);
++  EXPECT_EQ(other.size(), 64u);
++  EXPECT_NE(other, kVectorSha256);
++  EXPECT_EQ(other.find_first_not_of("0123456789abcdef"), std::string::npos);
++}
++
+ TEST(PyrovisionPairingName, TrimsAndReplacesParentheses) {
+   EXPECT_EQ(pp::client_name("  Living room Fire TV "), "Living room Fire TV");
+   EXPECT_EQ(pp::client_name("TV (basement)"), "TV [basement]");
+-- 
+2.56.1
+

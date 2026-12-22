@@ -625,6 +625,32 @@ public class NvHTTP {
         return appList;
     }
     
+    /**
+     * Link design §6: the Host's link keys as SHA-256 hex, read over the paired engine's HTTPS (engine
+     * patch 0261). Empty when the engine has none yet or doesn't serve the route.
+     */
+    public java.util.List<String> getLinkIdentity() throws IOException {
+        HttpUrl base = getHttpsUrl(true).newBuilder().addPathSegment("pyrovision").build();
+        String body;
+        try (ResponseBody resp = openHttpConnection(httpClientLongConnectTimeout, base, "link-identity")) {
+            body = resp.string();
+        } catch (FileNotFoundException e) {
+            return java.util.Collections.emptyList();
+        }
+        return parseLinkIdentity(body);
+    }
+
+    static java.util.List<String> parseLinkIdentity(String body) throws IOException {
+        try {
+            org.json.JSONArray a = new org.json.JSONObject(body).getJSONArray("spki");
+            java.util.List<String> out = new java.util.ArrayList<>();
+            for (int i = 0; i < a.length(); i++) out.add(a.getString(i));
+            return out;
+        } catch (org.json.JSONException e) {
+            throw new IOException("bad link-identity answer", e);
+        }
+    }
+
     public String getAppListRaw() throws IOException {
         return openHttpConnectionToString(httpClientLongConnectTimeout, getHttpsUrl(true), "applist");
     }

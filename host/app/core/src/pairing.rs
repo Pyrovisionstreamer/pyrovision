@@ -13,6 +13,11 @@ use std::time::{Duration, Instant};
 
 pub const PAIR_TTL: Duration = Duration::from_secs(300);
 pub const MAX_PENDING: usize = 5;
+/// How long a pairing v2 request waits for the TV's nonce. A TV sends it at once; until then
+/// the request is hidden, so it is held apart from [`MAX_PENDING`] and dropped soon (T4 review I1).
+pub const NONCE_DEADLINE: Duration = Duration::from_secs(30);
+/// Most pairing v2 requests waiting for their nonce at once; one more evicts the oldest.
+pub const MAX_UNREVEALED: usize = 8;
 /// Largest Moonlight client certificate accepted with a request (PEM, about 1 KiB).
 pub const MAX_CERT_BYTES: usize = 16 * 1024;
 /// How long a finished request (denied, expired) still answers polls.
@@ -28,13 +33,26 @@ enum State {
     Denied,
 }
 
+/// What a pairing v2 request holds (design link-encryption.md §5). `s` is taken when the
+/// request comes; once the Host has another key, [`Pairing::drop_other_keys`] drops the request.
+#[derive(Debug, Clone, PartialEq)]
+struct V2 {
+    s: [u8; 32],
+    cert_c: [u8; 32],
+    nh: [u8; 32],
+    /// The TV's nonce, once revealed: only then is the request listed.
+    nt: Option<[u8; 32]>,
+}
+
 #[derive(Debug, Clone)]
 struct Request {
     device_id: String,
     device_name: String,
     /// The TV's Moonlight client certificate (PEM), v1.4.
     moonlight_cert: Option<String>,
+    /// Empty for a v2 request until the reveal.
     code: String,
+    v2: Option<V2>,
     /// The address the request came from (the link), for the one-per-address pending cap.
     source: Option<std::net::IpAddr>,
     created: Instant,
@@ -73,12 +91,23 @@ pub struct NewRequest {
     pub expires_in: u64,
 }
 
+/// A pairing v2 answer: a commit to the Host's nonce instead of a code.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NewRequestV2 {
+    pub request_id: String,
+    pub pair: u8,
+    pub commit: String,
+    pub expires_in: u64,
+}
+
 /// A request still waiting for the user, as the approval needs it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Approving {
     pub device_id: String,
     pub device_name: String,
     pub moonlight_cert: Option<String>,
+    /// Pairing v2: the SHA-256 of the TLS client certificate the request came with.
+    pub tls_cert_sha256: Option<[u8; 32]>,
 }
 
 /// The result of an approval, for the caller to store.
@@ -89,11 +118,14 @@ pub struct Approved {
     pub token: String,
     /// The address the request came from, when known.
     pub source: Option<std::net::IpAddr>,
+    /// Pairing v2: the hash of the Host key the TV pinned.
+    pub link_spki: Option<[u8; 32]>,
 }
 
 pub struct Pairing {
     requests: HashMap<String, Request>,
     ttl: Duration,
+    nonce_deadline: Duration,
 }
 
 impl Default for Pairing {
@@ -106,12 +138,147 @@ pub fn new_token() -> String {
     hex(&rand::random::<[u8; 32]>())
 }
 
+/// Pairing v2's reveal budget: at most this many Host nonces in any [`REVEAL_WINDOW`], all
+/// addresses and certificates together. Each reveal gives a relay one 1-in-10,000 try.
+pub const REVEALS_MAX: usize = 3;
+pub const REVEAL_WINDOW: Duration = Duration::from_secs(600);
+
+const COMMIT_LABEL: &[u8] = b"pyrovision pair commit v1";
+const CODE_LABEL: &[u8] = b"pyrovision pair code v1";
+const PROOF_LABEL: &[u8] = b"pyrovision link proof v1";
+
+/// SHA-256("pyrovision pair commit v1" || S || cert_c || nh).
+pub fn pair_commit(s: &[u8; 32], cert_c: &[u8; 32], nh: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut d = Sha256::new();
+    for part in [COMMIT_LABEL, s, cert_c, nh] {
+        d.update(part);
+    }
+    d.finalize().into()
+}
+
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let mut ctx = ring::hmac::Context::with_key(&key);
+    for p in parts {
+        ctx.update(p);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.sign().as_ref());
+    out
+}
+
+/// The 4-digit code: the first 4 bytes of HMAC-SHA256(key nt || nh, "pyrovision pair code v1"
+/// || S || cert_c), big-endian, mod 10000, with leading zeros.
+pub fn pair_code(s: &[u8; 32], cert_c: &[u8; 32], nt: &[u8; 32], nh: &[u8; 32]) -> String {
+    let mut key = [0u8; 64];
+    key[..32].copy_from_slice(nt);
+    key[32..].copy_from_slice(nh);
+    let mac = hmac_sha256(&key, &[CODE_LABEL, s, cert_c]);
+    let n = u32::from_be_bytes([mac[0], mac[1], mac[2], mac[3]]);
+    format!("{:04}", n % 10_000)
+}
+
+/// The move-over proof (design §6): HMAC-SHA256(key `token_sha256` as raw bytes, "pyrovision
+/// link proof v1" || S || cert_c || nonce).
+pub fn link_proof(
+    token_sha256: &[u8; 32],
+    s: &[u8; 32],
+    cert_c: &[u8; 32],
+    nonce: &[u8; 32],
+) -> [u8; 32] {
+    hmac_sha256(token_sha256, &[PROOF_LABEL, s, cert_c, nonce])
+}
+
+/// A 32-byte value as the link writes it: exactly 64 lowercase hex characters.
+pub fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64
+        || !b
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+    {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The Host reveals at most [`REVEALS_MAX`] nonces in any `window`.
+#[derive(Debug)]
+pub struct RevealBudget {
+    window: Duration,
+    seen: std::collections::VecDeque<Instant>,
+}
+
+impl RevealBudget {
+    pub fn new(window: Duration) -> Self {
+        RevealBudget {
+            window,
+            seen: Default::default(),
+        }
+    }
+
+    /// Whether a reveal may happen now (and count it if so).
+    pub fn allow(&mut self, now: Instant) -> bool {
+        while self
+            .seen
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= self.window)
+        {
+            self.seen.pop_front();
+        }
+        if self.seen.len() >= REVEALS_MAX {
+            return false;
+        }
+        self.seen.push_back(now);
+        true
+    }
+}
+
+impl Default for RevealBudget {
+    fn default() -> Self {
+        Self::new(REVEAL_WINDOW)
+    }
+}
+
+/// The SHA-256 of a PEM certificate's DER bytes, as 64 lower-case hex characters: the value
+/// the engine lists as `client_cert_sha256` for a waiting Moonlight client (patch 0260).
+/// `None` unless `pem` holds exactly one `CERTIFICATE` block with a standard base64 body.
+/// Line breaks (LF or CRLF) and blanks are ignored, so the TV's PEM text matches the engine's.
+pub fn cert_sha256(pem: &str) -> Option<String> {
+    use base64::Engine as _;
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let body = pem.trim().strip_prefix(BEGIN)?.strip_suffix(END)?;
+    // A second block leaves its markers in the body; base64 has no '-'
+    if body.contains('-') {
+        return None;
+    }
+    let body: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .ok()
+        .filter(|d| !d.is_empty())?;
+    Some(crate::util::sha256_hex(&der))
+}
+
 impl Pairing {
     pub fn new(ttl: Duration) -> Self {
         Pairing {
             requests: HashMap::new(),
             ttl,
+            nonce_deadline: NONCE_DEADLINE.min(ttl),
         }
+    }
+
+    /// [`NONCE_DEADLINE`] replaced (tests).
+    pub fn with_nonce_deadline(mut self, d: Duration) -> Self {
+        self.nonce_deadline = d.min(self.ttl);
+        self
     }
 
     fn expired(&self, r: &Request, now: Instant) -> bool {
@@ -119,9 +286,22 @@ impl Pairing {
     }
 
     fn gc(&mut self, now: Instant) {
-        let ttl = self.ttl;
+        let (ttl, deadline) = (self.ttl, self.nonce_deadline);
+        self.requests.retain(|_, r| {
+            let age = now.duration_since(r.created);
+            if unrevealed(r) {
+                age < deadline
+            } else {
+                age < ttl + LINGER
+            }
+        });
+    }
+
+    /// Forget the v2 requests still waiting under another Host key than `s`: their TVs pinned a
+    /// key that is gone. Plain requests stay.
+    pub fn drop_other_keys(&mut self, s: &[u8; 32]) {
         self.requests
-            .retain(|_, r| now.duration_since(r.created) < ttl + LINGER);
+            .retain(|_, r| r.state != State::Pending || r.v2.as_ref().is_none_or(|v| v.s == *s));
     }
 
     pub fn request(
@@ -143,6 +323,114 @@ impl Pairing {
         device_name: &str,
         moonlight_cert: Option<&str>,
     ) -> Result<NewRequest> {
+        let (request_id, code) = self.add(source, device_id, device_name, moonlight_cert, None)?;
+        Ok(NewRequest {
+            request_id,
+            code,
+            expires_in: self.ttl.as_secs(),
+        })
+    }
+
+    /// A pairing v2 request over TLS: `s` is the Host's key hash, `cert_c` the hash of the
+    /// client certificate of the handshake. The Host commits to its nonce now and reveals it
+    /// with [`Self::nonce`]; the request is listed only after that. The same limits as
+    /// [`Self::request_from`].
+    pub fn request_v2(
+        &mut self,
+        source: Option<std::net::IpAddr>,
+        s: [u8; 32],
+        cert_c: [u8; 32],
+        device_id: &str,
+        device_name: &str,
+        moonlight_cert: Option<&str>,
+    ) -> Result<NewRequestV2> {
+        let nh = rand::random::<[u8; 32]>();
+        let v2 = V2 {
+            s,
+            cert_c,
+            nh,
+            nt: None,
+        };
+        let (request_id, _) = self.add(source, device_id, device_name, moonlight_cert, Some(v2))?;
+        Ok(NewRequestV2 {
+            request_id,
+            pair: 2,
+            commit: hex(&pair_commit(&s, &cert_c, &nh)),
+            expires_in: self.ttl.as_secs(),
+        })
+    }
+
+    /// The TV's nonce `nt` for v2 request `request_id`, sent with client certificate `cert_c`:
+    /// the Host's nonce, and the device name when this was the reveal (the request is now
+    /// listed with its code). A repeat with the same `nt` gets the same answer and costs
+    /// nothing; another certificate or an unknown id is `404`; another `nt` after the reveal,
+    /// a request no longer pending, or a spent `budget` is `409`.
+    pub fn nonce(
+        &mut self,
+        request_id: &str,
+        cert_c: [u8; 32],
+        nt: [u8; 32],
+        budget: &mut RevealBudget,
+    ) -> Result<([u8; 32], Option<String>)> {
+        let now = Instant::now();
+        self.gc(now);
+        let ttl = self.ttl;
+        let r = self
+            .requests
+            .get_mut(request_id)
+            .filter(|r| r.v2.as_ref().is_some_and(|v| v.cert_c == cert_c))
+            .ok_or_else(|| Error::not_found("Unknown pairing request"))?;
+        if r.state != State::Pending || now.duration_since(r.created) >= ttl {
+            return Err(Error::conflict("Request is no longer pending"));
+        }
+        let v = r.v2.as_ref().expect("filtered on v2");
+        match v.nt {
+            Some(seen) if seen == nt => return Ok((v.nh, None)),
+            Some(_) => return Err(Error::conflict("This request has its nonce already")),
+            None => {}
+        }
+        // Listed now: it replaces the listed requests of its TV and its address, as a v1
+        // request does, and needs room among them. Both before the budget, so a full list
+        // spends no reveal
+        let (device_id, source) = (r.device_id.clone(), r.source);
+        let others = |o: &Request| replaced_by(o, &device_id, source);
+        if self.listed_pending(now, others) >= MAX_PENDING {
+            return Err(Error::conflict("Too many pending pairing requests"));
+        }
+        if !budget.allow(now) {
+            return Err(Error::conflict(
+                "Too many pairing attempts. Wait a few minutes.",
+            ));
+        }
+        self.requests.retain(|id, o| {
+            id == request_id || !(o.state == State::Pending && listed(o) && others(o))
+        });
+        let r = self
+            .requests
+            .get_mut(request_id)
+            .expect("kept by the retain");
+        let v = r.v2.as_mut().expect("filtered on v2");
+        v.nt = Some(nt);
+        r.code = pair_code(&v.s, &v.cert_c, &nt, &v.nh);
+        Ok((v.nh, Some(r.device_name.clone())))
+    }
+
+    /// Listed pending requests not yet expired, leaving out those `skip` picks.
+    fn listed_pending(&self, now: Instant, skip: impl Fn(&Request) -> bool) -> usize {
+        self.requests
+            .values()
+            .filter(|r| r.state == State::Pending && listed(r) && !self.expired(r, now) && !skip(r))
+            .count()
+    }
+
+    fn add(
+        &mut self,
+        source: Option<std::net::IpAddr>,
+        device_id: &str,
+        device_name: &str,
+        moonlight_cert: Option<&str>,
+        v2: Option<V2>,
+    ) -> Result<(String, String)> {
         let device_id = device_id.trim();
         if device_id.is_empty() || device_id.len() > 128 {
             return Err(Error::bad_request("device_id must be 1-128 characters"));
@@ -181,19 +469,44 @@ impl Pairing {
         }
         let now = Instant::now();
         self.gc(now);
-        // A TV that asks again replaces its own pending request, and so does any other
-        // request from the same address.
-        self.requests.retain(|_, r| {
-            !(r.state == State::Pending
-                && (r.device_id == device_id || (source.is_some() && r.source == source)))
-        });
-        let pending = self
-            .requests
-            .values()
-            .filter(|r| r.state == State::Pending && !self.expired(r, now))
-            .count();
-        if pending >= MAX_PENDING {
-            return Err(Error::conflict("Too many pending pairing requests"));
+        if let Some(v) = &v2 {
+            // Hidden until its nonce comes, so it displaces nothing listed (T4 review I1): only
+            // a request of its own address or its own TV still waiting for the nonce. Its
+            // reveal replaces the listed ones as a v1 request does.
+            self.requests.retain(|_, r| {
+                !(unrevealed(r)
+                    && ((source.is_some() && r.source == source)
+                        || (r.device_id == device_id
+                            && r.v2.as_ref().is_some_and(|w| w.cert_c == v.cert_c))))
+            });
+            // Its own TV's listed request makes room at the reveal
+            if self.listed_pending(now, |r| replaced_by(r, device_id, source)) >= MAX_PENDING {
+                return Err(Error::conflict("Too many pending pairing requests"));
+            }
+            // A full set pushes out its oldest, not the newcomer: a flood from many addresses
+            // can't keep a real TV out, whose nonce follows within a second
+            let waiting: Vec<(&String, &Request)> = self
+                .requests
+                .iter()
+                .filter(|(_, r)| unrevealed(r))
+                .collect();
+            if waiting.len() >= MAX_UNREVEALED {
+                if let Some(oldest) = waiting
+                    .iter()
+                    .min_by_key(|(_, r)| r.created)
+                    .map(|(id, _)| (*id).clone())
+                {
+                    self.requests.remove(&oldest);
+                }
+            }
+        } else {
+            // A TV that asks again replaces its own pending request, and so does any other
+            // request from the same address.
+            self.requests
+                .retain(|_, r| !(r.state == State::Pending && replaced_by(r, device_id, source)));
+            if self.listed_pending(now, |_| false) >= MAX_PENDING {
+                return Err(Error::conflict("Too many pending pairing requests"));
+            }
         }
         let request_id = hex(&rand::random::<[u8; 16]>());
         // Unique among the pending ones: `pyrovision-headless pair approve <code>` names a
@@ -204,7 +517,12 @@ impl Pairing {
             .filter(|r| r.state == State::Pending && !self.expired(r, now))
             .map(|r| r.code.as_str())
             .collect();
-        let code = fresh_code(&taken, draw_code);
+        // A v2 request's code comes from both nonces, so it can't be kept unique
+        let code = if v2.is_some() {
+            String::new()
+        } else {
+            fresh_code(&taken, draw_code)
+        };
         self.requests.insert(
             request_id.clone(),
             Request {
@@ -212,17 +530,14 @@ impl Pairing {
                 device_name: device_name.into(),
                 moonlight_cert: moonlight_cert.map(String::from),
                 code: code.clone(),
+                v2,
                 source,
                 created: now,
                 state: State::Pending,
                 expiry_logged: false,
             },
         );
-        Ok(NewRequest {
-            request_id,
-            code,
-            expires_in: self.ttl.as_secs(),
-        })
+        Ok((request_id, code))
     }
 
     /// What the TV sees when it polls. An approved token is handed out once.
@@ -239,12 +554,27 @@ impl Pairing {
         source: Option<std::net::IpAddr>,
         request_id: &str,
     ) -> Result<PollStatus> {
+        self.poll_with(source, None, request_id)
+    }
+
+    /// [`Self::poll_from`] with the TLS client certificate's hash `cert_c`, if any. A v2
+    /// request answers only its own certificate, from any address; a v1 request answers
+    /// only its address.
+    pub fn poll_with(
+        &mut self,
+        source: Option<std::net::IpAddr>,
+        cert_c: Option<[u8; 32]>,
+        request_id: &str,
+    ) -> Result<PollStatus> {
         let now = Instant::now();
         self.gc(now);
         let r = self
             .requests
             .get(request_id)
-            .filter(|r| same_source(r.source, source))
+            .filter(|r| match &r.v2 {
+                Some(v) => cert_c == Some(v.cert_c),
+                None => same_source(r.source, source),
+            })
             .ok_or_else(|| Error::not_found("Unknown pairing request"))?;
         let status = match &r.state {
             State::Approved { token, engine } => PollStatus::Approved {
@@ -268,6 +598,7 @@ impl Pairing {
             device_id: r.device_id.clone(),
             device_name: r.device_name.clone(),
             moonlight_cert: r.moonlight_cert.clone(),
+            tls_cert_sha256: r.v2.as_ref().map(|v| v.cert_c),
         })
     }
 
@@ -275,6 +606,7 @@ impl Pairing {
         let r = self
             .requests
             .get(request_id)
+            .filter(|r| listed(r))
             .ok_or_else(|| Error::not_found("Unknown pairing request"))?;
         if r.state != State::Pending {
             return Err(Error::conflict("Request is no longer pending"));
@@ -306,6 +638,7 @@ impl Pairing {
             device_name: r.device_name.clone(),
             token,
             source: r.source.map(|ip| ip.to_canonical()),
+            link_spki: r.v2.as_ref().map(|v| v.s),
         })
     }
 
@@ -330,7 +663,11 @@ impl Pairing {
         let now = Instant::now();
         let ttl = self.ttl;
         let r = self.requests.get_mut(request_id)?;
-        if r.state == State::Pending && now.duration_since(r.created) >= ttl && !r.expiry_logged {
+        if r.state == State::Pending
+            && listed(r)
+            && now.duration_since(r.created) >= ttl
+            && !r.expiry_logged
+        {
             r.expiry_logged = true;
             return Some(r.device_name.clone());
         }
@@ -348,6 +685,7 @@ impl Pairing {
             .values_mut()
             .filter(|r| {
                 r.state == State::Pending
+                    && listed(r)
                     && now.duration_since(r.created) >= ttl
                     && !r.expiry_logged
             })
@@ -364,6 +702,7 @@ impl Pairing {
         let r = self
             .requests
             .get_mut(request_id)
+            .filter(|r| listed(r))
             .ok_or_else(|| Error::not_found("Unknown pairing request"))?;
         if r.state == State::Pending {
             r.state = State::Denied;
@@ -377,7 +716,7 @@ impl Pairing {
         let mut v: Vec<(&String, &Request)> = self
             .requests
             .iter()
-            .filter(|(_, r)| r.state == State::Pending && !self.expired(r, now))
+            .filter(|(_, r)| r.state == State::Pending && listed(r) && !self.expired(r, now))
             .collect();
         v.sort_by_key(|(_, r)| r.created);
         v.into_iter()
@@ -421,6 +760,23 @@ impl RequestLog {
         self.window.push(now);
         true
     }
+}
+
+/// Whether the user may see a request: a v2 one only once the TV's nonce came, since its code
+/// depends on it.
+fn listed(r: &Request) -> bool {
+    r.v2.as_ref().is_none_or(|v| v.nt.is_some())
+}
+
+/// A v2 request still waiting for the TV's nonce.
+fn unrevealed(r: &Request) -> bool {
+    r.state == State::Pending && !listed(r)
+}
+
+/// Whether a new or newly listed request of `device_id` from `source` replaces `r`: one
+/// request per TV, and one per address.
+fn replaced_by(r: &Request, device_id: &str, source: Option<std::net::IpAddr>) -> bool {
+    r.device_id == device_id || (source.is_some() && r.source == source)
 }
 
 /// Whether a poll from `poll` may see a request made from `made`: always for a request made
@@ -658,6 +1014,50 @@ mod tests {
             Default::default();
     }
 
+    /// The shared PIN-gate vector (plan P, Global constraints): a Moonlight-style certificate
+    /// whose DER digest the engine (patch 0260) and CI compute the same way.
+    const VECTOR_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+        MIIDBjCCAe6gAwIBAgIUbO03zHwQ4VO/zin2n2tti6Vr7YIwDQYJKoZIhvcNAQEL\n\
+        BQAwIzEhMB8GA1UEAwwYTlZJRElBIEdhbWVTdHJlYW0gQ2xpZW50MB4XDTI2MTIy\n\
+        MDIzMDYzMVoXDTQ2MTIxNTIzMDYzMVowIzEhMB8GA1UEAwwYTlZJRElBIEdhbWVT\n\
+        dHJlYW0gQ2xpZW50MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzGqB\n\
+        n/iBJKQw4UMjWsV/+brp4P/l3FNmVPqU50RtMLPZ4UTRM7hSXHhMr4XpyhT7+WSg\n\
+        SNqfpdDm1CBSyAuMXo0B73IrbNzR/KHBoiIstd7/GU0rrS64wkvUf9buQ5loOCF8\n\
+        aI5RQHY3BRWS/MLtCZgC60az7obj8GCYG8Vh+Cmt3znC7alTM9Lapr9mLt1xT/w8\n\
+        ibK0fWevGmsokVaBc6CuMwyYWvPmfS5J4TGRU7ffkynjZqgMDoLk7FGfrc488wua\n\
+        /dJgvFmUHKAqUyV55QU3auf7bxZiXI7knnOzHGzIyBhvjW9LmmuiExlEkyBXlSlB\n\
+        alpCKXoCZQM4wbL68QIDAQABozIwMDAdBgNVHQ4EFgQUAJrwXv102VhgXCupvaq8\n\
+        kC7cYXAwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEApLypWROL\n\
+        LGiVOuAtN8i7RzE/YdmTrmVtKKIdc+iUL29E/fFaupSiemlTfhB37PKKciCYpGYN\n\
+        7vf1VQVs43uGbdAHoJ8JezmAfg+yowH+em8j/Hr/ZDOkeD49nWN3Q1FsZXKc6e0e\n\
+        tdQiAr/twWqnR9ZzPWndy7xPS1jd38ltvW5wtQ68k0nrBSSW8LWpwJe2GUMIXyhU\n\
+        EpfXbPlYsj0lbvasOYtFRPurzSGfdqwDOT4LqXHD9yF+RJYj1SzKLZ/nOeQmzgEh\n\
+        ysxlVRqsON9zHYnIPTr7Kbh4exPXOQm5hM0+aVY0SeEWMDJvlZ0Rv5bXbOheGzmn\n\
+        z5sTNCgSBIabKA==\n\
+        -----END CERTIFICATE-----\n";
+    const VECTOR_SHA256: &str = "178d6500d283ee0fa251504b6300a9ab6027347fcbdb904cb7f71d7f7f0375bf";
+
+    #[test]
+    fn cert_sha256_is_the_der_digest() {
+        assert_eq!(cert_sha256(VECTOR_PEM).as_deref(), Some(VECTOR_SHA256));
+        let crlf = VECTOR_PEM.replace('\n', "\r\n");
+        assert_eq!(
+            cert_sha256(&format!("\n  {crlf}\n")).as_deref(),
+            Some(VECTOR_SHA256)
+        );
+        assert_eq!(
+            cert_sha256("-----BEGIN CERTIFICATE-----\nVFYgQ0VSVA==\n-----END CERTIFICATE-----\n")
+                .as_deref(),
+            Some("a7ca7df30206a2a1c650ff65ca2a16de99709956be2c2b389d87d6931a88452f")
+        );
+        assert_eq!(cert_sha256(""), None);
+        assert_eq!(
+            cert_sha256("-----BEGIN CERTIFICATE-----\n%%%\n-----END CERTIFICATE-----\n"),
+            None
+        );
+        assert_eq!(cert_sha256(&format!("{VECTOR_PEM}{VECTOR_PEM}")), None);
+    }
+
     #[test]
     fn a_second_request_never_gets_a_pending_code() {
         let mut p = Pairing::default();
@@ -768,6 +1168,95 @@ mod tests {
             p.request("", "TV", None).unwrap_err().code,
             crate::error::Code::BadRequest
         );
+    }
+
+    fn ip(s: &str) -> Option<std::net::IpAddr> {
+        Some(s.parse().unwrap())
+    }
+
+    fn v2(p: &mut Pairing, from: &str, cert: u8, device_id: &str) -> Result<NewRequestV2> {
+        p.request_v2(ip(from), [1; 32], [cert; 32], device_id, "TV", None)
+    }
+
+    /// Review I1: a v2 request waiting for its nonce is hidden, so it neither fills
+    /// [`MAX_PENDING`] nor pushes out a listed request. Its reveal does both.
+    #[test]
+    fn unrevealed_requests_stay_apart_from_the_listed_ones() {
+        use crate::error::Code;
+        let mut p = Pairing::default();
+        let mut b = RevealBudget::new(REVEAL_WINDOW);
+        let real = p
+            .request_from(ip("192.0.2.1"), "tv-real", "Real", None)
+            .unwrap();
+        let mut waiting = Vec::new();
+        for i in 0..MAX_PENDING + 1 {
+            let id = format!("x-{i}");
+            waiting.push(
+                v2(&mut p, &format!("198.51.100.{i}"), 2, &id)
+                    .unwrap()
+                    .request_id,
+            );
+        }
+        // The listed TV's id, and its address: it stays listed
+        let by_id = v2(&mut p, "192.0.2.2", 3, "tv-real").unwrap().request_id;
+        v2(&mut p, "192.0.2.1", 4, "rogue").unwrap();
+        for i in 1..MAX_PENDING {
+            let id = format!("tv-{i}");
+            p.request_from(ip(&format!("203.0.113.{i}")), &id, "TV", None)
+                .unwrap();
+        }
+        let listed: Vec<String> = p.pending().into_iter().map(|r| r.request_id).collect();
+        assert_eq!(listed.len(), MAX_PENDING);
+        assert!(listed.contains(&real.request_id));
+        // A reveal for a full list: 409, and the budget is not spent
+        let e = p.nonce(&waiting[0], [2; 32], [9; 32], &mut b).unwrap_err();
+        assert_eq!(e.code, Code::Conflict);
+        // The reveal of the same device id replaces the listed request, as a v1 request does
+        p.nonce(&by_id, [3; 32], [9; 32], &mut b).unwrap();
+        let listed: Vec<String> = p.pending().into_iter().map(|r| r.request_id).collect();
+        assert_eq!(listed.len(), MAX_PENDING);
+        assert!(listed.contains(&by_id) && !listed.contains(&real.request_id));
+        let now = Instant::now();
+        assert!(b.allow(now) && b.allow(now) && !b.allow(now));
+    }
+
+    #[test]
+    fn unrevealed_requests_are_capped_and_wait_briefly() {
+        use crate::error::Code;
+        let mut p = Pairing::default();
+        let mut b = RevealBudget::new(REVEAL_WINDOW);
+        let ids: Vec<String> = (0..=MAX_UNREVEALED)
+            .map(|i| {
+                let id = format!("x-{i}");
+                v2(&mut p, &format!("198.51.100.{i}"), 2, &id)
+                    .unwrap()
+                    .request_id
+            })
+            .collect();
+        // One per address: a second from it, another TV and certificate, replaces the first
+        let first = v2(&mut p, "192.0.2.9", 5, "y-1").unwrap().request_id;
+        v2(&mut p, "192.0.2.9", 6, "y-2").unwrap();
+        let e = p.nonce(&first, [5; 32], [9; 32], &mut b).unwrap_err();
+        assert_eq!(e.code, Code::NotFound);
+        // One past the cap pushes out the oldest: a flood can't keep a real TV out
+        let e = p.nonce(&ids[0], [2; 32], [9; 32], &mut b).unwrap_err();
+        assert_eq!(e.code, Code::NotFound);
+        p.nonce(&ids[MAX_UNREVEALED], [2; 32], [9; 32], &mut b)
+            .unwrap();
+        // A real v1 TV is listed beside them
+        p.request_from(ip("192.0.2.1"), "tv-real", "Real", None)
+            .unwrap();
+        assert_eq!(p.pending().len(), 2);
+
+        let mut q = Pairing::default().with_nonce_deadline(Duration::from_millis(20));
+        let r = v2(&mut q, "198.51.100.1", 2, "tv-late").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let e = q
+            .nonce(&r.request_id, [2; 32], [9; 32], &mut b)
+            .unwrap_err();
+        assert_eq!(e.code, Code::NotFound);
+        let e = q.poll_with(None, Some([2; 32]), &r.request_id).unwrap_err();
+        assert_eq!(e.code, Code::NotFound);
     }
 
     const CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";

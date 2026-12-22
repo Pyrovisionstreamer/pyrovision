@@ -44,7 +44,8 @@
 # STOP_TEST_LIMIT (default 8, under the watchdog's 10) bounds every stop. STOP_TEST_PORT is the
 # engine's base port (default: a free base below the ephemeral range, per case; a runner's jobs
 # share one network namespace, so a fixed base can clash, and an engine that cannot bind stops
-# itself). Token values never reach a log: the stand-in prints a hash.
+# itself). Token values never reach a log: the stand-in prints a hash. threads-<run>.txt
+# (engine-threads.sh) says what an engine that had to be killed was waiting on.
 set -euo pipefail
 
 (($# >= 2)) || { echo "usage: $0 <engine binary> <out dir> [restore|stop|stale|layout|locked|locked-new|locked-refuse|late-inhibit|inhibited|rd-refused|no-rd...]" >&2; exit 2; }
@@ -71,7 +72,7 @@ cc -O1 -o "$work/portal-token-store" "$here/portal-token-store.c" $(pkg-config -
 # $T/run.txt.
 cat > "$work/inner.sh" <<'EOF'
 set -uo pipefail
-T=$1 bin=$2 limit=$3 case=$4 portal_bin=$5
+T=$1 bin=$2 limit=$3 case=$4 portal_bin=$5 here=$6
 export HOME=$T/home XDG_CONFIG_HOME=$T/xdg XDG_DATA_HOME=$T/data XDG_STATE_HOME=$T/state \
   XDG_CACHE_HOME=$T/cache XDG_RUNTIME_DIR=$T/run PORTAL_STORE=$T/store.txt
 unset CONFIGURATION_DIRECTORY VIBEPOLLO_MIGRATE_CONFIG WAYLAND_DISPLAY DISPLAY
@@ -102,6 +103,7 @@ stop_engine() { # <tag>: SIGTERM, then status and time
   for ((i = 0; i < limit * 10; i++)); do kill -0 "$engine" 2> /dev/null || break; sleep 0.1; done
   if kill -0 "$engine" 2> /dev/null; then
     r "$1-stopped" "running after ${limit} s"
+    bash "$here/engine-threads.sh" "$engine" "$T/threads-$1.txt"
     kill -KILL "$engine" 2> /dev/null
     wait "$engine"
     r "$1-status" "SIGKILL by the test"
@@ -285,12 +287,12 @@ CONF
   else
     printf '%s' "$token" > "$T/xdg/pyrovision/engine/portal_token"
   fi
-  timeout 240 dbus-run-session -- bash "$work/inner.sh" "$T" "$bin" "$limit" "$c" "$work/portal-token-store" || true
+  timeout 240 dbus-run-session -- bash "$work/inner.sh" "$T" "$bin" "$limit" "$c" "$work/portal-token-store" "$here" || true
   mkdir -p "$out/$c"
   log=$(ls -t "$T"/logs/engine-*.log 2> /dev/null | head -n 1) || true
   [[ -n $log && -f $log ]] || log=$T/engine.log
   [[ -f $log ]] && cp "$log" "$out/$c/engine.log"
-  for f in engine.out portal.log run.txt; do [[ -f $T/$f ]] && cp "$T/$f" "$out/$c/$f"; done
+  for f in engine.out portal.log run.txt threads-run1.txt threads-run2.txt; do [[ -f $T/$f ]] && cp "$T/$f" "$out/$c/$f"; done
   touch "$T/run.txt"
   val() { sed -n "s/^$1 //p" "$T/run.txt" | head -n 1; }
   ok_is() { [[ $(val "$2") == "$3" ]] && check ok "$c-$1" || check fail "$c-$1" "$4 (got '$(val "$2")'; $out/$c/)"; }

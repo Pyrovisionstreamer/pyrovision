@@ -55,19 +55,19 @@ Tests: test_windows_installer_policy.py (sections uninstall_choices,
 uninstall_leftovers, source_offer; pure_remove accepts an OR inside
 parentheses); test_layout.ps1 renders the done page with kept items.
 ---
- .../bootstrapper/VibeshineInstaller.cs        | 1265 ++++++++++++++---
+ .../bootstrapper/VibeshineInstaller.cs        | 1266 ++++++++++++++---
  .../bootstrapper/build_bootstrapper.ps1       |   21 +
  .../windows/bootstrapper/test_layout.ps1      |   16 +-
  packaging/windows/wix/custom_actions.wxs      |   24 +-
  .../windows/wix/patch_custom_actions.wxs      |   53 +-
  .../misc/migration/driver-ownership.ps1       |   40 +-
  .../misc/migration/factory-reset-appdata.ps1  |  249 +++-
- .../windows/misc/migration/pyrovision-app.ps1 |  186 ++-
+ .../windows/misc/migration/pyrovision-app.ps1 |  190 ++-
  tests/unit/test_windows_installer_policy.py   |  218 ++-
- 9 files changed, 1768 insertions(+), 304 deletions(-)
+ 9 files changed, 1771 insertions(+), 306 deletions(-)
 
 diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
-index 6bb3f2c..acc86d4 100644
+index 6bb3f2c..8101d47 100644
 --- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
 +++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
 @@ -9,6 +9,7 @@ using Microsoft.Win32;
@@ -936,7 +936,7 @@ index 6bb3f2c..acc86d4 100644
      private static void TryDeleteDirectoryIfEmpty(string path) {
        try {
          if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path)) {
-@@ -7981,9 +8221,650 @@ namespace VibepolloInstaller {
+@@ -7981,9 +8221,651 @@ namespace VibepolloInstaller {
        "UPGRADINGPRODUCTCODE=1",
        "FACTORYRESET=0",
        "REMOVEVIRTUALDISPLAYDRIVER=0",
@@ -992,7 +992,8 @@ index 6bb3f2c..acc86d4 100644
 +    private const string DisplayRestoreTaskName = "VibepolloDisplayRestore";
 +    // The app's files in a profile, by kind (pyrovision-app.ps1 -Action RemoveUserData).
 +    private static readonly string[] AppSettingsFiles = {
-+      @"AppData\Roaming\Pyrovision\host.json", @"AppData\Roaming\Pyrovision\host.json.tmp", @"AppData\Roaming\Pyrovision\app-icons"
++      @"AppData\Roaming\Pyrovision\host.json", @"AppData\Roaming\Pyrovision\host.json.tmp", @"AppData\Roaming\Pyrovision\app-icons",
++      @"AppData\Roaming\Pyrovision\link-identity.key", @"AppData\Roaming\Pyrovision\link-identity.key.tmp"
 +    };
 +    private static readonly string[] AppLogFiles = {
 +      @"AppData\Local\Pyrovision\host.log", @"AppData\Local\Pyrovision\host.log.1", @"AppData\Local\Pyrovision\reports",
@@ -1588,7 +1589,7 @@ index 6bb3f2c..acc86d4 100644
      // Pyrovision: the setup extracts its MSI to ProgramData\Pyrovision\InstallerCache\<sha256>\
      // Pyrovision.msi (elevated) or %TEMP%\PyrovisionInstaller since 0.2.0 (ProgramData\Pyrovision\
      // Engine\InstallerCache\<sha256>\Vibepollo.msi and %TEMP%\PyrovisionEngineInstaller before); an
-@@ -7997,7 +8878,7 @@ namespace VibepolloInstaller {
+@@ -7997,7 +8879,7 @@ namespace VibepolloInstaller {
        foreach (var root in GetEmbeddedMsiExtractRoots()) {
          try {
            if (Directory.Exists(root)) {
@@ -1597,7 +1598,7 @@ index 6bb3f2c..acc86d4 100644
              AppendInstallerLogMessage(logPath, "Removed the installer cache " + root + ".");
            }
          } catch (Exception ex) {
-@@ -8009,18 +8890,9 @@ namespace VibepolloInstaller {
+@@ -8009,18 +8891,9 @@ namespace VibepolloInstaller {
          if (!Directory.Exists(root)) {
            continue;
          }
@@ -1618,7 +1619,7 @@ index 6bb3f2c..acc86d4 100644
              AppendInstallerLogMessage(logPath, "Removed this product's installer cache " + entry + ".");
            } catch (Exception ex) {
              AppendInstallerLogMessage(logPath, "Could not remove the installer cache " + entry + ": " + ex.Message);
-@@ -8030,6 +8902,25 @@ namespace VibepolloInstaller {
+@@ -8030,6 +8903,25 @@ namespace VibepolloInstaller {
        }
      }
  
@@ -1644,7 +1645,7 @@ index 6bb3f2c..acc86d4 100644
      private static IEnumerable<string> SafeGetDirectories(string root) {
        try {
          return Directory.GetDirectories(root);
-@@ -8824,18 +9715,14 @@ namespace VibepolloInstaller {
+@@ -8824,18 +9716,14 @@ namespace VibepolloInstaller {
  
      private static InstallerResult RunElevatedBootstrapperUninstall(
        InstallerArguments arguments,
@@ -1668,7 +1669,7 @@ index 6bb3f2c..acc86d4 100644
          "--internal-uninstall-result-path",
          resultPath
        };
-@@ -8860,7 +9747,8 @@ namespace VibepolloInstaller {
+@@ -8860,7 +9748,8 @@ namespace VibepolloInstaller {
            : snapshot.Message,
          UserDetail = snapshot == null ? string.Empty : snapshot.UserDetail,
          LogPath = uninstallLogPath,
@@ -1678,7 +1679,7 @@ index 6bb3f2c..acc86d4 100644
        };
      }
  
-@@ -8894,6 +9782,9 @@ namespace VibepolloInstaller {
+@@ -8894,6 +9783,9 @@ namespace VibepolloInstaller {
            "UserDetailB64=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(result.UserDetail ?? string.Empty)),
            "LogPathB64=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(result.LogPath ?? string.Empty)),
            "ComponentFailuresB64=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(failures)),
@@ -1688,7 +1689,7 @@ index 6bb3f2c..acc86d4 100644
            "InstallDeferredForRestart=" + (result.InstallDeferredForRestart ? "1" : "0")
          };
          File.WriteAllLines(resultPath, lines, Encoding.UTF8);
-@@ -8932,7 +9823,15 @@ namespace VibepolloInstaller {
+@@ -8932,7 +9824,15 @@ namespace VibepolloInstaller {
            .Where(item => item.Length > 0)
            .ToList();
  
@@ -2275,7 +2276,7 @@ index e5381a9..dcee3a9 100644
 +}
 +exit 0
 diff --git a/src_assets/windows/misc/migration/pyrovision-app.ps1 b/src_assets/windows/misc/migration/pyrovision-app.ps1
-index 4b5bd47..bf31187 100644
+index 58043f6..8d8698c 100644
 --- a/src_assets/windows/misc/migration/pyrovision-app.ps1
 +++ b/src_assets/windows/misc/migration/pyrovision-app.ps1
 @@ -8,21 +8,33 @@ Pyrovision: the app's part of the one install (what the separate Host's NSIS hoo
@@ -2382,7 +2383,7 @@ index 4b5bd47..bf31187 100644
  $me = "$env:USERDOMAIN\$env:USERNAME"
  $console = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
  if (-not $console -or $console -ine $me) {
-@@ -187,37 +233,109 @@ if (-not $console -or $console -ine $me) {
+@@ -187,39 +233,111 @@ if (-not $console -or $console -ine $me) {
  }
  $roaming = Join-Path $env:APPDATA 'Pyrovision'
  $local = Join-Path $env:LOCALAPPDATA 'Pyrovision'
@@ -2390,6 +2391,8 @@ index 4b5bd47..bf31187 100644
 -    (Join-Path $roaming 'host.json'),
 -    (Join-Path $roaming 'host.json.tmp'),
 -    (Join-Path $roaming 'app-icons'),
+-    (Join-Path $roaming 'link-identity.key'),
+-    (Join-Path $roaming 'link-identity.key.tmp'),
 -    (Join-Path $local 'host.log'),
 -    (Join-Path $local 'host.log.1'),
 -    (Join-Path $local 'sessions.jsonl'),
@@ -2412,7 +2415,9 @@ index 4b5bd47..bf31187 100644
 +    $files += @(
 +        (Join-Path $roaming 'host.json'),
 +        (Join-Path $roaming 'host.json.tmp'),
-+        (Join-Path $roaming 'app-icons')
++        (Join-Path $roaming 'app-icons'),
++        (Join-Path $roaming 'link-identity.key'),
++        (Join-Path $roaming 'link-identity.key.tmp')
 +    )
 +}
 +if (Test-On $Logs) {

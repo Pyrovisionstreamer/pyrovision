@@ -7,6 +7,7 @@ import java.util.concurrent.TimeUnit;
 import ca.pyrovision.tv.link.LinkModels.ClientStats;
 import ca.pyrovision.tv.link.LinkModels.Display;
 import ca.pyrovision.tv.link.LinkModels.Hello;
+import ca.pyrovision.tv.link.LinkModels.PairNonce;
 import ca.pyrovision.tv.link.LinkModels.PairPoll;
 import ca.pyrovision.tv.link.LinkModels.PairTicket;
 import ca.pyrovision.tv.link.LinkModels.SelectResult;
@@ -28,12 +29,20 @@ public class LinkClient {
     static final long MAX_JSON_BYTES = 2L << 20;
     static final long MAX_IMAGE_BYTES = 8L << 20;
     static final int CALL_TIMEOUT_S = 20;
+    static final int SELECT_TIMEOUT_S = 10;
 
     private final OkHttpClient http;
     private final HttpUrl base;
     private final String token;
+    private final boolean pinned;
+    private volatile boolean retired;
 
     public LinkClient(OkHttpClient http, String baseUrl, String token) {
+        this(http, baseUrl, token, false);
+    }
+
+    /** pinned: the TV holds this Host's key, so nothing goes out on plain http (design §7). */
+    public LinkClient(OkHttpClient http, String baseUrl, String token, boolean pinned) {
         HttpUrl parsed = HttpUrl.parse(baseUrl);
         if (parsed == null) {
             throw new IllegalArgumentException("Bad link URL: " + baseUrl);
@@ -41,6 +50,7 @@ public class LinkClient {
         this.http = http;
         this.base = parsed;
         this.token = token;
+        this.pinned = pinned;
     }
 
     public static OkHttpClient defaultHttpClient() {
@@ -56,8 +66,12 @@ public class LinkClient {
     }
 
     public static String baseUrlFor(String address, int port) {
+        return baseUrlFor(address, port, false);
+    }
+
+    public static String baseUrlFor(String address, int port, boolean tls) {
         String host = address.contains(":") && !address.startsWith("[") ? "[" + address + "]" : address;
-        return "http://" + host + ":" + port;
+        return (tls ? "https://" : "http://") + host + ":" + port;
     }
 
     public String baseUrl() {
@@ -69,8 +83,26 @@ public class LinkClient {
         return token;
     }
 
+    public boolean isPinned() {
+        return pinned;
+    }
+
+    /** After the move: calls still queued on this plain client must not send the old token over http. */
+    void retire() {
+        retired = true;
+    }
+
+    okhttp3.Interceptor retiredGate() {
+        return chain -> {
+            if (retired && !chain.request().isHttps() && chain.request().header("Authorization") != null) {
+                throw LinkTls.plainRefused();
+            }
+            return chain.proceed(chain.request());
+        };
+    }
+
     public LinkClient withToken(String newToken) {
-        return new LinkClient(http, base.toString(), newToken);
+        return new LinkClient(http, base.toString(), newToken, pinned);
     }
 
     HttpUrl url(String path) {
@@ -104,7 +136,12 @@ public class LinkClient {
         return u;
     }
 
-    private Request.Builder req(HttpUrl url, boolean auth) {
+    private Request.Builder req(HttpUrl url, boolean auth) throws LinkException {
+        if ((pinned || retired && auth) && !url.isHttps()) throw LinkTls.plainRefused();
+        return builder(url, auth);
+    }
+
+    private Request.Builder builder(HttpUrl url, boolean auth) {
         Request.Builder b = new Request.Builder().url(url).header("Accept", "application/json");
         if (auth && token != null) {
             b.header("Authorization", "Bearer " + token);
@@ -136,8 +173,20 @@ public class LinkClient {
         }
     }
 
+    private Response call(OkHttpClient c, Request request) throws IOException {
+        String where = request.url().host() + ":" + request.url().port();
+        Response r;
+        try {
+            r = c.newCall(request).execute();
+        } catch (IOException e) {
+            throw pinned ? LinkTls.classify(e, where) : e;
+        }
+        if (pinned) LinkTls.handshakeOk(where);
+        return r;
+    }
+
     private String execute(Request request) throws IOException {
-        try (Response resp = http.newCall(request).execute()) {
+        try (Response resp = call(http, request)) {
             ResponseBody body = resp.body();
             if (!resp.isSuccessful()) {
                 String text = errorText(body);
@@ -168,6 +217,31 @@ public class LinkClient {
         return LinkJson.pairTicket(execute(req(url("v1/pair/request"), false).post(body).build()));
     }
 
+    /** Pairing v2 (design §5): only on a first-contact TLS client, which presents the TV's certificate. */
+    public PairTicket requestPairingV2(String deviceId, String deviceName, String moonlightCert) throws IOException {
+        RequestBody body = RequestBody.create(LinkJson.pairRequestBody(deviceId, deviceName, moonlightCert), JSON);
+        return LinkJson.pairTicketV2(execute(req(url("v1/pair/request"), false).post(body).build()));
+    }
+
+    public PairNonce pairNonce(String requestId, String ntHex) throws IOException {
+        HttpUrl u = url("v1/pair/request").newBuilder().addPathSegment(requestId).addPathSegment("nonce").build();
+        RequestBody body = RequestBody.create(LinkJson.pairNonceBody(ntHex), JSON);
+        return LinkJson.pairNonce(execute(req(u, false).post(body).build()));
+    }
+
+    /** Design §6 fallback: no token; the Host keys the proof with the token's hash. */
+    public String prove(String deviceId, String nonceHex) throws IOException {
+        RequestBody body = RequestBody.create(LinkJson.proveBody(deviceId, nonceHex), JSON);
+        return LinkJson.proof(execute(req(url("v1/link/prove"), false).post(body).build()));
+    }
+
+    /** Trades this client's token for a new one; only on a pinned client. */
+    public String upgrade() throws IOException {
+        if (!pinned) throw LinkTls.plainRefused();
+        RequestBody body = RequestBody.create("{}", JSON);
+        return LinkJson.upgradeToken(execute(req(url("v1/link/upgrade"), true).post(body).build()));
+    }
+
     public PairPoll pollPairing(String requestId) throws IOException {
         HttpUrl u = url("v1/pair/request").newBuilder().addPathSegment(requestId).build();
         return LinkJson.pairPoll(execute(req(u, false).get().build()));
@@ -187,8 +261,9 @@ public class LinkClient {
 
     public SelectResult select(SourceRef ref, ca.pyrovision.tv.stream.StreamMode stream) throws IOException {
         RequestBody body = RequestBody.create(LinkJson.selectBody(ref, stream), JSON);
+        OkHttpClient slow = http.newBuilder().readTimeout(SELECT_TIMEOUT_S, TimeUnit.SECONDS).build();
         Request r = req(url("v1/sources/select"), true).post(body).build();
-        try (Response resp = http.newCall(r).execute()) {
+        try (Response resp = call(slow, r)) {
             ResponseBody b = resp.body();
             if (!resp.isSuccessful()) throw LinkJson.error(resp.code(), errorText(b));
             return LinkJson.selectResult(resp.code(), text(b));
@@ -229,7 +304,7 @@ public class LinkClient {
                 .callTimeout(MOONLIGHT_PIN_TIMEOUT_S + 5, TimeUnit.SECONDS)
                 .build();
         Request r = req(url("v1/moonlight/pin"), true).post(body).build();
-        try (Response resp = slow.newCall(r).execute()) {
+        try (Response resp = call(slow, r)) {
             ResponseBody b = resp.body();
             if (!resp.isSuccessful()) throw LinkJson.error(resp.code(), errorText(b));
             text(b);
@@ -267,7 +342,7 @@ public class LinkClient {
     public byte[] thumbnail(String relativePath) throws IOException {
         HttpUrl u = sameOrigin(relativePath);
         if (u == null) return null;
-        try (Response resp = http.newCall(req(u, true).header("Accept", "image/jpeg, image/png").get().build()).execute()) {
+        try (Response resp = call(http, req(u, true).header("Accept", "image/jpeg, image/png").get().build())) {
             if (resp.code() == 404) return null;
             ResponseBody body = resp.body();
             if (!resp.isSuccessful()) throw LinkJson.error(resp.code(), errorText(body));
@@ -276,7 +351,11 @@ public class LinkClient {
     }
 
     public LinkEventStream openEvents(LinkEventStream.Listener listener, ScheduledExecutorService scheduler) {
-        OkHttpClient events = http.newBuilder().addInterceptor(new EventSocketCap()).build();
+        OkHttpClient.Builder b = http.newBuilder();
+        // The request carries the token, so the refusal sits in the chain, before any I/O.
+        if (pinned) b.addInterceptor(LinkTls.HTTPS_ONLY);
+        b.addInterceptor(retiredGate());
+        OkHttpClient events = b.addInterceptor(new EventSocketCap()).build();
         LinkEventStream s = new LinkEventStream(events, eventsRequest(), listener, scheduler);
         s.start();
         return s;
@@ -284,6 +363,6 @@ public class LinkClient {
 
     Request eventsRequest() {
         HttpUrl u = url("v1/events");
-        return req(u, true).build();
+        return builder(u, true).build();
     }
 }

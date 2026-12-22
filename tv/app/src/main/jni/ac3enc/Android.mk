@@ -4,6 +4,9 @@
 # tv/app/build.gradle leaves these three libraries out of release APKs.
 LOCAL_PATH := $(call my-dir)
 
+# set by tv/app/build.gradle when prebuilt/ has no library (the public source)
+ifndef PYRO_NO_AC3
+
 include $(CLEAR_VARS)
 LOCAL_MODULE := pyro-avutil
 LOCAL_SRC_FILES := prebuilt/$(TARGET_ARCH_ABI)/libavutil.so
@@ -25,3 +28,5 @@ LOCAL_SHARED_LIBRARIES := pyro-avcodec pyro-avutil
 LOCAL_LDLIBS := -llog
 LOCAL_LDFLAGS += -Wl,-z,max-page-size=16384
 include $(BUILD_SHARED_LIBRARY)
+
+endif

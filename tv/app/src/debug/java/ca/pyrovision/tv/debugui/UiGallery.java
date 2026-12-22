@@ -10,6 +10,8 @@ import android.widget.TextView;
 import ca.pyrovision.tv.R;
 import ca.pyrovision.tv.core.utils.Dialog;
 import ca.pyrovision.tv.core.utils.SpinnerDialog;
+import ca.pyrovision.tv.link.LinkManager;
+import ca.pyrovision.tv.link.LinkModels;
 
 public class UiGallery extends Activity {
     private ca.pyrovision.tv.stream.StreamOverlay overlay;
@@ -41,6 +43,10 @@ public class UiGallery extends Activity {
                         getString(R.string.conn_error_msg_code, "video stream establishment", -1) + "\n\n"
                                 + getString(R.string.check_ports_msg) + "\nUDP 47998", true);
                 break;
+            case "cant_open":
+                ca.pyrovision.tv.ui.PyroDialogs.cantOpen(this, getString(R.string.pyro_status_failed, "Discord"),
+                        getString(R.string.pyro_link_error_no_host), this::finish, this::finish);
+                break;
             case "gpu_memory":
             case "gpu_memory_ended": {
                 String detail = screen.equals("gpu_memory") ? ca.pyrovision.tv.stream.GpuMemory.hostDetail(
@@ -52,8 +58,11 @@ public class UiGallery extends Activity {
             }
             case "menu":
             case "menu_other":
+            case "menu_full":
+            case "menu_sources":
             case "cards":
             case "quit": {
+                if (screen.startsWith("menu_") && !"menu_other".equals(screen)) sampleSources();
                 ca.pyrovision.tv.stream.StreamOverlay o = new ca.pyrovision.tv.stream.StreamOverlay(this,
                         new ca.pyrovision.tv.stream.StreamOverlay.Host() {
                             @Override
@@ -91,6 +100,16 @@ public class UiGallery extends Activity {
                         o.openMenu();
                         o.askQuit();
                     }, 1500);
+                } else if ("menu_full".equals(screen)) {
+                    root.postDelayed(() -> {
+                        o.openMenu();
+                        showEveryRow();
+                    }, 1500);
+                } else if ("menu_sources".equals(screen)) {
+                    root.postDelayed(() -> {
+                        o.openMenu();
+                        getCurrentFocus().performClick();
+                    }, 1500);
                 } else {
                     root.postDelayed(o::openMenu, 1500);
                 }
@@ -108,6 +127,47 @@ public class UiGallery extends Activity {
                 cards.setReady(true);
                 cards.notice("connection", getString(R.string.poor_connection_msg), R.color.pyro_amber, null, 0);
                 break;
+            }
+        }
+    }
+
+    private static Object field(Class<?> type, Object of, String name, Object value) {
+        try {
+            java.lang.reflect.Field f = type.getDeclaredField(name);
+            f.setAccessible(true);
+            if (value != null) f.set(of, value);
+            return f.get(of);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private void sampleSources() {
+        java.util.List<LinkModels.App> apps = java.util.Arrays.asList(
+                new LinkModels.App("a1", "Balatro", LinkModels.App.RUNNING, null, null),
+                new LinkModels.App("a2", "Hades II", "stopped", null, null));
+        java.util.List<LinkModels.Display> displays = java.util.Arrays.asList(
+                new LinkModels.Display("d1", "Desk left", "", "DP-1", 3840, 2160, 60, false, null),
+                new LinkModels.Display("d2", "Desk right", "", "DP-2", 2560, 1440, 144, false, null));
+        java.util.List<LinkModels.Program> programs = new java.util.ArrayList<>();
+        for (String name : new String[]{"Discord", "Firefox", "foot", "Files", "Text editor", "Music", "Calculator"}) {
+            programs.add(new LinkModels.Program("p" + programs.size(), name, name + " - a window title that is long",
+                    name, name.equals("Discord"), null));
+        }
+        field(LinkManager.class, LinkManager.get(this), "lastSources",
+                new LinkModels.Sources(displays, programs, apps, null));
+    }
+
+    private void showEveryRow() {
+        android.view.ViewGroup menu = (android.view.ViewGroup) field(
+                ca.pyrovision.tv.stream.StreamOverlay.class, overlay, "menu", null);
+        for (int i = 0; i < menu.getChildCount(); i++) {
+            View row = menu.getChildAt(i);
+            if (row.getVisibility() != View.GONE) continue;
+            row.setVisibility(View.VISIBLE);
+            if (row instanceof TextView && ((TextView) row).length() == 0) {
+                ((TextView) row).setText(row.isFocusable() ? getString(R.string.pyro_mode_menu_reconnect, "1080p")
+                        : getString(R.string.pyro_menu_focus_desk_monitor));
             }
         }
     }

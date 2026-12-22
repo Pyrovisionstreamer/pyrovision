@@ -1,7 +1,8 @@
 //! The Pyrovision link: HTTP + WebSocket API for the TV app.
 
 use crate::error::{Code, Error};
-use crate::host::{AppSelect, FocusTarget, Host};
+use crate::host::{AppSelect, FocusTarget, Host, LinkCut};
+use crate::link_tls::LinkConn;
 use crate::model::{
     ClientApp, ClientDisplay, ClientStats, Event, NetworkTest, SourceKind, SourceRef,
 };
@@ -13,12 +14,13 @@ use axum::http::{header, request::Parts, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
 impl IntoResponse for Error {
@@ -253,7 +255,9 @@ impl FromRequestParts<Host> for Device {
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0.ip());
-        if let Some(id) = host.authenticate_from(token, peer) {
+        // Router-only tests have no LinkConn: plain
+        let tls = parts.extensions.get::<LinkConn>().and_then(|c| c.tls);
+        if let Some(id) = host.authenticate_link(token, peer, tls.as_ref())? {
             return Ok(Device(id));
         }
         if host.link_not_ready() {
@@ -264,7 +268,7 @@ impl FromRequestParts<Host> for Device {
             ));
         }
         // link_not_ready may just have taken settings restored on disk
-        host.authenticate_from(token, peer)
+        host.authenticate_link(token, peer, tls.as_ref())?
             .map(Device)
             .ok_or_else(unknown)
     }
@@ -356,14 +360,17 @@ async fn apps_only(State(host): State<Host>, mut req: Request, next: Next) -> Re
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip());
+    let tls = req.extensions().get::<LinkConn>().and_then(|c| c.tls);
     let device = bearer(req.headers())
         .filter(|t| t.len() == TOKEN_LEN)
-        .and_then(|t| host.authenticate_from(t, peer));
+        .map(|t| host.authenticate_link(t, peer, tls.as_ref()));
     match device {
-        Some(id) => {
+        Some(Ok(Some(id))) => {
             req.extensions_mut().insert(Authenticated(id));
         }
-        None => {
+        // A paired device's token, refused on this connection: the route's Device says why
+        Some(Err(_)) => {}
+        Some(Ok(None)) | None => {
             let refused = req
                 .headers()
                 .get(header::HOST)
@@ -445,6 +452,9 @@ pub fn router(host: Host) -> Router {
         .route("/v1/hello", get(hello))
         .route("/v1/pair/request", post(pair_request))
         .route("/v1/pair/request/{request_id}", get(pair_poll))
+        .route("/v1/pair/request/{request_id}/nonce", post(pair_nonce))
+        .route("/v1/link/prove", post(link_prove))
+        .route("/v1/link/upgrade", post(link_upgrade))
         .route("/v1/status", get(status))
         .route("/v1/sources", get(sources))
         .route("/v1/sources/select", post(select))
@@ -484,9 +494,11 @@ pub struct LinkLimits {
     pub paired_reserve: usize,
     /// A new connection that sends nothing for this long is closed.
     pub first_byte: Duration,
-    /// A request's headers must be in within this time, counted from the connection or from
-    /// the end of the previous answer on it (so a connection waiting for its next request is
-    /// also closed after it). However slowly bytes come, a connection can't sit in its
+    /// A request's headers must be in within this time, counted from the end of the previous
+    /// answer on the connection (so a connection waiting for its next request is also closed
+    /// after it). For the first request it counts from the first byte (plain) or the
+    /// handshake's end (TLS), which must themselves come within this time of the open: up to
+    /// twice this from the open. However slowly bytes come, a connection can't sit in its
     /// headers longer.
     pub header_read: Duration,
     /// A request's body must be in within this time, counted from the end of its headers;
@@ -518,54 +530,168 @@ pub async fn serve(host: Host, listener: TcpListener) -> std::io::Result<()> {
     serve_with(host, listener, LinkLimits::default()).await
 }
 
-/// Serve the link on `listener` with `limits` on its connections: HTTP/1.1 with upgrades
-/// (the event socket), each request with its peer's address as `ConnectInfo`.
+/// Serve the link on `listener` with `limits` on its connections ([`serve_app`] with
+/// [`router`]).
 pub async fn serve_with(
     host: Host,
     listener: TcpListener,
     limits: LinkLimits,
 ) -> std::io::Result<()> {
+    serve_app(router(host.clone()), host, listener, limits).await
+}
+
+/// Serve `app` on `listener` with `limits` on its connections: HTTP/1.1 with upgrades (the
+/// event socket), plain or inside TLS 1.3 on the same port (design link-encryption.md §4).
+/// Each request carries its peer's address as `ConnectInfo` and a [`LinkConn`].
+pub async fn serve_app(
+    app: Router,
+    host: Host,
+    listener: TcpListener,
+    limits: LinkLimits,
+) -> std::io::Result<()> {
     use axum::serve::Listener;
-    use hyper_util::rt::{TokioIo, TokioTimer};
-    use tower_service::Service;
     let paired = {
         let host = host.clone();
         std::sync::Arc::new(move |ip: IpAddr| host.is_paired_address(ip))
     };
     let mut listener = limits::Limited::new(listener, limits, paired);
-    let app = router(host);
+    let mut tls = Tls::default();
     loop {
         let (io, addr) = listener.accept().await;
         let app = app.clone();
+        // Before the config: a reset after this is seen, one before it gives the new key
+        let cuts = host.link_cuts();
+        let config = tls.config(&host);
         tokio::spawn(async move {
-            let service = hyper::service::service_fn(
-                move |mut req: hyper::Request<hyper::body::Incoming>| {
-                    req.extensions_mut().insert(ConnectInfo(addr));
-                    let mut app = app.clone();
-                    let body = limits::TimedBody::new(limits.body_read);
-                    let late = body.late();
-                    let req = req.map(|b| axum::body::Body::new(body.wrap(b)));
-                    async move {
-                        let answer = app.call(req).await;
-                        // The handler saw a failed body read: say why, and close the
-                        // connection (the rest of the body would hold it)
-                        if late.load(std::sync::atomic::Ordering::Relaxed) {
-                            return Ok(body_too_slow());
-                        }
-                        answer
-                    }
-                },
-            );
-            let mut http = hyper::server::conn::http1::Builder::new();
-            http.timer(TokioTimer::new())
-                .header_read_timeout(limits.header_read);
-            // A connection's end (closed, timed out, unreadable) is not worth a line
-            let _ = http
-                .serve_connection(TokioIo::new(io), service)
-                .with_upgrades()
-                .await;
+            // The first byte and a TLS handshake get the headers' time: a silent or stalled
+            // client can't hold a place longer than a plain one
+            let opened = tokio::time::timeout(limits.header_read, open(io, addr, config, cuts));
+            let Ok(Some((io, conn))) = opened.await else {
+                return;
+            };
+            serve_connection(io, conn, app, limits).await;
         });
     }
+}
+
+/// The TLS config for the Host's current link identity, made again when the identity changes
+/// (a reset, or a restore adopted at run time). A new config also drops the old key's
+/// sessions, so none resumes under it.
+#[derive(Default)]
+struct Tls {
+    id: Option<std::sync::Arc<crate::link_identity::LinkIdentity>>,
+    config: Option<std::sync::Arc<rustls::ServerConfig>>,
+}
+
+impl Tls {
+    /// With the hash of the key it serves.
+    fn config(&mut self, host: &Host) -> Option<(std::sync::Arc<rustls::ServerConfig>, [u8; 32])> {
+        let id = host.link_identity();
+        if self
+            .id
+            .as_ref()
+            .is_none_or(|old| !std::sync::Arc::ptr_eq(old, &id))
+        {
+            self.config = match crate::link_tls::server_config(&id) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    crate::hlog!("pyrovision: link: TLS is off, the link key can't be used: {e}");
+                    None
+                }
+            };
+            self.id = Some(id.clone());
+        }
+        Some((self.config.clone()?, id.spki_sha256))
+    }
+}
+
+/// A connection, plain or inside TLS.
+enum Conn {
+    Plain(limits::Stream),
+    Tls(Box<tokio_rustls::server::TlsStream<limits::Stream>>),
+}
+
+/// The connection behind `io`: TLS when its first byte starts a handshake record (`0x16`),
+/// else plain. `None` when it closed first, or the handshake failed or TLS is off.
+async fn open(
+    mut io: limits::Stream,
+    peer: SocketAddr,
+    config: Option<(std::sync::Arc<rustls::ServerConfig>, [u8; 32])>,
+    cuts: broadcast::Receiver<LinkCut>,
+) -> Option<(Conn, LinkConn)> {
+    if io.first_byte().await.ok()?? != 0x16 {
+        return Some((Conn::Plain(io), LinkConn { peer, tls: None }));
+    }
+    let (config, link_spki) = config?;
+    let mut tls = tokio_rustls::TlsAcceptor::from(config)
+        .accept(io)
+        .await
+        .ok()?;
+    let info = crate::link_tls::TlsInfo::of(tls.get_ref().1, link_spki);
+    // The events socket too: it keeps this stream after the upgrade
+    let cert = info.client.map(|p| p.cert_sha256);
+    tls.get_mut().0.cut_on(cut_when(cuts, cert));
+    let conn = LinkConn {
+        peer,
+        tls: Some(info),
+    };
+    Some((Conn::Tls(Box::new(tls)), conn))
+}
+
+/// Resolves when a connection made under the current key with client certificate `cert` must
+/// close: the link identity changed, or that certificate's device was unpaired. Missed cuts
+/// count as one.
+async fn cut_when(mut cuts: broadcast::Receiver<LinkCut>, cert: Option<[u8; 32]>) {
+    loop {
+        match cuts.recv().await {
+            Ok(LinkCut::All) | Err(RecvError::Lagged(_)) => return,
+            Ok(LinkCut::Cert(c)) if Some(c) == cert => return,
+            Ok(LinkCut::Cert(_)) => {}
+            Err(RecvError::Closed) => std::future::pending::<()>().await,
+        }
+    }
+}
+
+async fn serve_connection(io: Conn, conn: LinkConn, app: Router, limits: LinkLimits) {
+    match io {
+        Conn::Plain(io) => serve_http(io, conn, app, limits).await,
+        Conn::Tls(io) => serve_http(*io, conn, app, limits).await,
+    }
+}
+
+/// HTTP/1.1 with upgrades on `io`, each request with `conn` and its `ConnectInfo`.
+async fn serve_http<I>(io: I, conn: LinkConn, app: Router, limits: LinkLimits)
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    use tower_service::Service;
+    let service =
+        hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+            req.extensions_mut().insert(ConnectInfo(conn.peer));
+            req.extensions_mut().insert(conn);
+            let mut app = app.clone();
+            let body = limits::TimedBody::new(limits.body_read);
+            let late = body.late();
+            let req = req.map(|b| axum::body::Body::new(body.wrap(b)));
+            async move {
+                let answer = app.call(req).await;
+                // The handler saw a failed body read: say why, and close the
+                // connection (the rest of the body would hold it)
+                if late.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(body_too_slow());
+                }
+                answer
+            }
+        });
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(limits.header_read);
+    // A connection's end (closed, timed out, unreadable) is not worth a line
+    let _ = http
+        .serve_connection(TokioIo::new(io), service)
+        .with_upgrades()
+        .await;
 }
 
 /// The answer to a request whose body wasn't in within [`LinkLimits::body_read`].
@@ -700,6 +826,8 @@ mod limits {
                         _slot: slot,
                         idle: self.limits.idle,
                         timer: Box::pin(tokio::time::sleep_until(deadline)),
+                        cut: None,
+                        was_cut: false,
                     },
                     addr,
                 );
@@ -812,15 +940,53 @@ mod limits {
         }
     }
 
-    /// A connection that ends with `TimedOut` once nothing moved on it for its time.
+    /// A connection that ends with `TimedOut` once nothing moved on it for its time, or with
+    /// `ConnectionAborted` once its cut ([`Stream::cut_on`]) resolves.
     pub struct Stream {
         io: TcpStream,
         _slot: Slot,
         idle: std::time::Duration,
         timer: Pin<Box<tokio::time::Sleep>>,
+        cut: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+        was_cut: bool,
     }
 
     impl Stream {
+        /// End the connection, reads and writes alike, when `cut` resolves.
+        pub fn cut_on(&mut self, cut: impl Future<Output = ()> + Send + 'static) {
+            self.cut = Some(Box::pin(cut));
+        }
+
+        /// Whether the cut resolved (polling it registers this task's waker).
+        fn is_cut(&mut self, cx: &mut Context<'_>) -> bool {
+            if !self.was_cut {
+                if let Some(c) = self.cut.as_mut() {
+                    if c.as_mut().poll(cx).is_ready() {
+                        self.was_cut = true;
+                        self.cut = None;
+                    }
+                }
+            }
+            self.was_cut
+        }
+
+        /// The first byte the peer sends, without taking it from the stream; `None` when it
+        /// closes first. Under the stream's own timer, which this doesn't restart.
+        pub async fn first_byte(&mut self) -> io::Result<Option<u8>> {
+            std::future::poll_fn(|cx| {
+                let mut byte = [0u8; 1];
+                let mut buf = ReadBuf::new(&mut byte);
+                match self.io.poll_peek(cx, &mut buf) {
+                    Poll::Ready(Ok(0)) => Poll::Ready(Ok(None)),
+                    Poll::Ready(Ok(_)) => Poll::Ready(Ok(Some(byte[0]))),
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                    Poll::Pending if self.quiet_too_long(cx) => Poll::Ready(Err(timed_out())),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+        }
+
         fn moved(&mut self) {
             let next = tokio::time::Instant::now() + self.idle;
             self.timer.as_mut().reset(next);
@@ -830,6 +996,10 @@ mod limits {
         fn quiet_too_long(&mut self, cx: &mut Context<'_>) -> bool {
             self.timer.as_mut().poll(cx).is_ready()
         }
+    }
+
+    fn cut_off() -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionAborted, "link connection cut")
     }
 
     fn timed_out() -> io::Error {
@@ -845,6 +1015,9 @@ mod limits {
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
+            if self.is_cut(cx) {
+                return Poll::Ready(Err(cut_off()));
+            }
             let before = buf.filled().len();
             match Pin::new(&mut self.io).poll_read(cx, buf) {
                 Poll::Ready(Ok(())) => {
@@ -865,6 +1038,9 @@ mod limits {
             cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
+            if self.is_cut(cx) {
+                return Poll::Ready(Err(cut_off()));
+            }
             match Pin::new(&mut self.io).poll_write(cx, buf) {
                 Poll::Ready(Ok(n)) => {
                     if n > 0 {
@@ -883,6 +1059,9 @@ mod limits {
             cx: &mut Context<'_>,
             bufs: &[io::IoSlice<'_>],
         ) -> Poll<io::Result<usize>> {
+            if self.is_cut(cx) {
+                return Poll::Ready(Err(cut_off()));
+            }
             match Pin::new(&mut self.io).poll_write_vectored(cx, bufs) {
                 Poll::Ready(Ok(n)) => {
                     if n > 0 {
@@ -961,17 +1140,52 @@ struct PairRequestBody {
     moonlight_cert: Option<String>,
 }
 
+/// The TLS client certificate's hash: `Ok(None)` on plain HTTP (a router without a
+/// [`LinkConn`] counts as plain), `400` over TLS without one.
+fn tls_client(conn: &Option<Extension<LinkConn>>) -> ApiResult<Option<[u8; 32]>> {
+    match conn.as_ref().and_then(|Extension(c)| c.tls) {
+        None => Ok(None),
+        Some(t) => t
+            .client
+            .map(|p| Some(p.cert_sha256))
+            .ok_or_else(|| Error::bad_request("Pairing over TLS needs the TV's certificate")),
+    }
+}
+
 async fn pair_request(
     State(host): State<Host>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    conn: Option<Extension<LinkConn>>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     // A body that can't be read is refused before it counts: it can't make a request
     let b: PairRequestBody = parse_body(&body)?;
+    let cert_c = tls_client(&conn)?;
+    // Over TLS the handshake's certificate is the TV's; a PEM sent beside it must be the same
+    if let (Some(c), Some(pem)) = (cert_c, b.moonlight_cert.as_deref()) {
+        let pem = pem.trim();
+        if !pem.is_empty()
+            && crate::pairing::cert_sha256(pem).as_deref() != Some(crate::util::hex(&c).as_str())
+        {
+            return Err(Error::bad_request(
+                "moonlight_cert is not the certificate of this connection",
+            ));
+        }
+    }
     if !host.allow_pair_request_from(addr.ip()) {
         return Err(Error::conflict(
             "Too many pairing requests. Wait a minute and try again.",
         ));
+    }
+    if let Some(c) = cert_c {
+        let r = host.pair_request_v2(
+            Some(addr.ip()),
+            c,
+            &b.device_id,
+            &b.device_name,
+            b.moonlight_cert.as_deref(),
+        )?;
+        return Ok(Json(serde_json::to_value(r).unwrap_or_default()));
     }
     let r = host.pair_request_from(
         Some(addr.ip()),
@@ -985,11 +1199,96 @@ async fn pair_request(
 async fn pair_poll(
     State(host): State<Host>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    conn: Option<Extension<LinkConn>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    // Only the address that made the request is answered (any other: 404, nothing taken)
-    let s = host.pair_poll_from(Some(addr.ip()), &id)?;
+    // Only the address (v1) or the certificate (v2) that made the request is answered (any
+    // other: 404, nothing taken)
+    let cert_c = conn.and_then(|Extension(c)| c.tls?.client.map(|p| p.cert_sha256));
+    let s = host.pair_poll_with(Some(addr.ip()), cert_c, &id)?;
     Ok(Json(serde_json::to_value(s).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct PairNonceBody {
+    nt: String,
+}
+
+/// Pairing v2: the TV's nonce, answered with the Host's (link API "Encrypted link").
+async fn pair_nonce(
+    State(host): State<Host>,
+    conn: Option<Extension<LinkConn>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let b: PairNonceBody = parse_body(&body)?;
+    let cert_c = tls_client(&conn)?
+        .ok_or_else(|| Error::bad_request("The nonce goes over TLS with the TV's certificate"))?;
+    let nt = crate::pairing::parse_hex32(&b.nt)
+        .ok_or_else(|| Error::bad_request("nt must be 64 lowercase hex characters"))?;
+    let nh = host.pair_nonce(&id, cert_c, nt)?;
+    Ok(Json(json!({"nh": crate::util::hex(&nh)})))
+}
+
+/// The hashes of the TLS client certificate and of the Host key the connection was made under:
+/// the move-over routes run over TLS with a client certificate only.
+fn link_client_cert(conn: &Option<Extension<LinkConn>>) -> ApiResult<([u8; 32], [u8; 32])> {
+    conn.as_ref()
+        .and_then(|Extension(c)| c.tls)
+        .and_then(|t| Some((t.client?.cert_sha256, t.link_spki)))
+        .ok_or_else(|| Error::bad_request("This goes over TLS with the TV's certificate"))
+}
+
+#[derive(Deserialize)]
+struct LinkProveBody {
+    device_id: String,
+    nonce: String,
+}
+
+/// v1.18: the token-keyed proof of the Host's key for a TV moving over (design
+/// link-encryption.md §6). No token: the TV doesn't trust this TLS key yet.
+async fn link_prove(
+    State(host): State<Host>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    conn: Option<Extension<LinkConn>>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let b: LinkProveBody = parse_body(&body)?;
+    let (cert_c, _) = link_client_cert(&conn)?;
+    let nonce = crate::pairing::parse_hex32(&b.nonce)
+        .ok_or_else(|| Error::bad_request("nonce must be 64 lowercase hex characters"))?;
+    if !host.allow_prove_from(addr.ip()) {
+        return Err(Error::conflict(
+            "Too many requests. Wait a minute and try again.",
+        ));
+    }
+    let proof = host.link_prove(&b.device_id, cert_c, nonce);
+    Ok(Json(json!({"proof": crate::util::hex(&proof)})))
+}
+
+/// v1.18: a new token for the bearer's device, over the TLS link it pinned (design §6). The
+/// body is ignored (the TV sends `{}`).
+async fn link_upgrade(
+    State(host): State<Host>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    conn: Option<Extension<LinkConn>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let (cert_c, link_spki) = link_client_cert(&conn)?;
+    let token =
+        bearer(&headers).ok_or_else(|| Error::new(Code::MissingToken, "Missing bearer token"))?;
+    match host
+        .link_upgrade(token, cert_c, link_spki, Some(addr.ip()))
+        .await
+    {
+        Ok(t) => Ok(Json(json!({"token": t}))),
+        // As Device: a token this Host may not know yet is never a 401
+        Err(e) if e.code == Code::UnknownToken && host.link_not_ready() => Err(Error::new(
+            Code::NotReady,
+            "Pyrovision Host isn't ready yet. Try again in a moment.",
+        )),
+        Err(e) => Err(e),
+    }
 }
 
 /// v1.7: the status as this device sees it (its own stream's latency and numbers).
@@ -1360,13 +1659,15 @@ async fn events(
     State(host): State<Host>,
     device: Device,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    conn: Option<Extension<LinkConn>>,
     ws: WebSocketUpgrade,
 ) -> Response {
     let peer = addr.ip();
+    let plain = conn.is_none_or(|c| c.tls.is_none());
     // The device only pings on it: a message of a request body's size is plenty
     ws.max_message_size(BODY_LIMIT)
         .max_frame_size(BODY_LIMIT)
-        .on_upgrade(move |socket| event_loop(host, device.0, peer, socket))
+        .on_upgrade(move |socket| event_loop(host, device.0, peer, plain, socket))
 }
 
 fn event_json(host: &Host, e: &Event, device_id: &str, peer: IpAddr) -> Option<Value> {
@@ -1392,11 +1693,24 @@ fn event_json(host: &Host, e: &Event, device_id: &str, peer: IpAddr) -> Option<V
     }
 }
 
-async fn event_loop(host: Host, device_id: String, peer: IpAddr, mut socket: WebSocket) {
+async fn event_loop(
+    host: Host,
+    device_id: String,
+    peer: IpAddr,
+    plain: bool,
+    mut socket: WebSocket,
+) {
     // A TV with the Pyrovision app open: keep the Host polling at the normal rate
     host.link_socket(true);
     let _closed = SocketGuard(host.clone());
     let mut rx = host.subscribe();
+    // A plain socket was opened with a token sent in clear; after the device moved to the
+    // encrypted link (first_use emits Pairing) that token is retired, and so is the socket
+    let moved = || plain && host.link_is_encrypted(&device_id);
+    if moved() {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
     // Start the client off with the current status.
     let status = host.status_for_device(&host.status().await, &device_id, Some(peer));
     let mut last_status = Some((Instant::now(), status.streaming));
@@ -1417,6 +1731,10 @@ async fn event_loop(host: Host, device_id: String, peer: IpAddr, mut socket: Web
                     Err(RecvError::Lagged(_)) => Event::Sources,
                     Err(RecvError::Closed) => break,
                 };
+                if matches!(ev, Event::Pairing | Event::Sources) && moved() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
                 if let Event::Status(s) = &ev {
                     // At most one status per second, unless streaming started or stopped.
                     if let Some((at, streaming)) = last_status {
@@ -1444,7 +1762,7 @@ async fn event_loop(host: Host, device_id: String, peer: IpAddr, mut socket: Web
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     Some(Ok(_)) => {}
                 }
-                if !host.is_paired(&device_id) {
+                if !host.is_paired(&device_id) || moved() {
                     break;
                 }
             }

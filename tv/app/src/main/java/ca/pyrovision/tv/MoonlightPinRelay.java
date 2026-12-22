@@ -63,12 +63,20 @@ public final class MoonlightPinRelay {
 
             @Override
             public void onError(Exception e) {
-                String why = e instanceof LinkException && ((LinkException) e).isNotFound()
-                        ? "host too old for single pairing" : e.getMessage();
-                LimeLog.warning("Pyrovision: PIN via link failed (" + why + "), showing the PIN dialog");
+                LimeLog.warning("Pyrovision: PIN via link failed (" + reason(e) + "), showing the PIN dialog");
                 fallBack();
             }
         });
+    }
+
+    static String reason(Exception e) {
+        if (e instanceof LinkException) {
+            LinkException le = (LinkException) e;
+            if (le.isNotFound()) return "host too old for single pairing";
+            // The Host could not match this TV's certificate to the waiting pairing.
+            if ("confirm_on_pc".equals(le.code)) return "the PC asks for the code";
+        }
+        return e.getMessage();
     }
 
     public static boolean isLinkHost(ComputerDetails computer, String moonlightUuid, String hostAddress) {

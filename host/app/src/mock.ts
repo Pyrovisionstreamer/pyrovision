@@ -1,5 +1,5 @@
 // In-memory backend for working on the UI in a browser (npm run dev). Not used in the app.
-import type { AppDetail, AppEntry, Check, PickerApp, PvEvent, RedactGroup, ReportFile, ReportPreview, SteamLibrary, UiState } from "./api";
+import type { AppDetail, AppEntry, Check, MoonlightRequest, PickerApp, PvEvent, RedactGroup, ReportFile, ReportPreview, SteamLibrary, UiState } from "./api";
 
 const listeners: ((e: PvEvent) => void)[] = [];
 const emit = (t: string | PvEvent) => listeners.forEach((l) => l(typeof t === "string" ? { type: t } : t));
@@ -38,10 +38,12 @@ const state: UiState = {
   devices: [
     { device_id: "tv-1", device_name: "Basement Fire TV", paired_at: 1760900000, last_seen: Math.floor(Date.now() / 1000) - 30,
       network_test: { transport: "ethernet", link_mbps: 95, clean_mbps: 0, at_least: false, host_limited: false,
-        verdict: "slow_100", tested_at: Math.floor(Date.now() / 1000) - 7200 } },
+        verdict: "slow_100", tested_at: Math.floor(Date.now() / 1000) - 7200 },
+      encrypted: true, pair_again: false },
     { device_id: "phone-1", device_name: "Android phone", paired_at: 1761100000, last_seen: Math.floor(Date.now() / 1000) - 600,
       network_test: { transport: "ethernet", link_mbps: 171, clean_mbps: 0, at_least: false, host_limited: false,
-        verdict: "slow_hub", tested_at: Math.floor(Date.now() / 1000) - 900 } },
+        verdict: "slow_hub", tested_at: Math.floor(Date.now() / 1000) - 900 },
+      encrypted: false, pair_again: false },
   ],
   profiles: [
     { id: "couch", name: "Couch gaming", description: "40 Mbps · Big Picture", max_bitrate_kbps: 40000, app: "Steam Big Picture", engine_config: {} },
@@ -152,7 +154,8 @@ const checks: Check[] = [
   { id: "package", title: "Engine package pinned", state: "ok", detail: "The package is pinned in /etc/pacman.conf", fix: null },
 ];
 
-// Screenshot presets (mock only): ?state=streaming (default) | healthy | idle | engine-down | empty
+// Screenshot presets (mock only): ?state=streaming (default) | healthy | idle | engine-down | empty |
+// pair-again
 function applyPreset(name: string | null) {
   const allOk = () => checks.forEach((c) => { if (c.state !== "ok") { c.state = "ok"; c.fix = null; c.detail = "OK"; } });
   const notStreaming = () => {
@@ -206,6 +209,9 @@ function applyPreset(name: string | null) {
       state.sources.apps[3].state = "stopped";
       state.status.launch = { app_id: "app:7f3a0004", name: "RetroArch", state: "failed", message: "RetroArch did not open a window within 30 s", elapsed_s: 30 };
       break;
+    case "pair-again":
+      for (const d of state.devices) d.pair_again = d.encrypted;
+      break;
     case "empty":
       allOk();
       notStreaming();
@@ -254,10 +260,18 @@ function thumb(label: string, hue: number): string {
 const later = (ms: number, f: () => void) => setTimeout(f, ms);
 
 /** Moonlight waiting for a PIN: 1234 pairs, anything else is wrong. */
-let moonlightWaiting = [{ id: "0123456789abcdef0123456789abcdef", name: "Surface laptop", address: "192.0.2.60" }];
-/** ?moonlight=churn: the client asks again before every poll. ?moonlight=flaky: every other poll fails. */
+let moonlightWaiting: MoonlightRequest[] = [{ id: "0123456789abcdef0123456789abcdef", name: "Surface laptop", address: "192.0.2.60", asked_by: null, asked_by_why: null }];
+/** ?moonlight=churn: the client asks again before every poll. ?moonlight=flaky: every other poll fails.
+ * ?moonlight=refused: a paired TV's relayed PIN was refused for it (&why= another reason). */
 let mockCodeDevices = [{ uuid: "c0de", name: "Surface laptop" }];
 const moonlightMode = new URLSearchParams(location.search).get("moonlight");
+if (moonlightMode === "refused") {
+  const why = new URLSearchParams(location.search).get("why");
+  moonlightWaiting.forEach((m) => {
+    m.asked_by = "Living room Fire TV";
+    m.asked_by_why = why === "no_stored_cert" || why === "engine_no_fingerprint" ? why : "mismatch";
+  });
+}
 let moonlightAsks = 0;
 
 export async function invoke(cmd: string, args: Record<string, any> = {}): Promise<unknown> {
@@ -348,7 +362,7 @@ export async function invoke(cmd: string, args: Record<string, any> = {}): Promi
     case "deny_pairing": {
       const r = s.pending.find((x) => x.request_id === args.requestId);
       s.pending = s.pending.filter((x) => x.request_id !== args.requestId);
-      if (cmd === "approve_pairing" && r) s.devices.push({ device_id: r.device_id, device_name: r.device_name, paired_at: Date.now() / 1000, last_seen: Date.now() / 1000 });
+      if (cmd === "approve_pairing" && r) s.devices.push({ device_id: r.device_id, device_name: r.device_name, paired_at: Date.now() / 1000, last_seen: Date.now() / 1000, encrypted: true, pair_again: false });
       emit("pairing");
       return null;
     }
@@ -358,6 +372,10 @@ export async function invoke(cmd: string, args: Record<string, any> = {}): Promi
       return null;
     case "unpair_device":
       s.devices = s.devices.filter((d) => d.device_id !== args.deviceId);
+      emit("pairing");
+      return null;
+    case "reset_link_identity":
+      for (const d of s.devices) d.pair_again ||= d.encrypted;
       emit("pairing");
       return null;
     case "run_health":

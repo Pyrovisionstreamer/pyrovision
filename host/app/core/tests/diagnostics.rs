@@ -1491,3 +1491,27 @@ fn two_amd_gpus_stay_two_chips() {
     );
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[tokio::test]
+async fn bundle_never_lists_the_link_identity_key() {
+    use pyrovision_host_core::diagnostics::NEVER_INCLUDED;
+    use pyrovision_host_core::link_identity::KEY_FILE;
+    // A file store, so the key is on disk beside host.json
+    let settings = temp("linkkey");
+    std::fs::create_dir_all(&settings).unwrap();
+    let store = Store::open(&settings.join("host.json"))
+        .unwrap()
+        .without_fsync();
+    let h = Harness::with_store(store, |_| {}).await;
+    let key = std::fs::read_to_string(settings.join(KEY_FILE)).unwrap();
+    let body: String = key.lines().filter(|l| !l.starts_with("-----")).collect();
+    for redact in [Some(true), Some(false)] {
+        let (dir, out) = bundle(&h, &Personal::default(), redact).await;
+        let files = read_bundle(&dir);
+        for (name, text) in with_stdout(&files, &out) {
+            assert!(!name.contains(KEY_FILE), "{name}");
+            assert!(!text.contains(&body[..40]), "{name} holds the key");
+        }
+    }
+    assert!(NEVER_INCLUDED.contains("the encryption key"));
+}

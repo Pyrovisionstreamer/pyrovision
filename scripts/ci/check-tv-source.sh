@@ -2,7 +2,8 @@
 # Check the TV app's own source as it ships next to the APK (its Corresponding Source: a
 # `git archive` of tv/ and LICENSE) for personal details:
 #
-#   check-tv-source.sh [<ref>]       (default HEAD; run from the repository's top folder)
+#   check-tv-source.sh [--public-tree] [<ref>]
+#                                    (default HEAD; run from the repository's top folder)
 #
 # Unpacks `git archive <ref> tv LICENSE`, no prefix, into $CHECK_DIR (default
 # ./.tv-app-source-check, removed after a pass) and runs scripts/public-export.py scrub
@@ -16,6 +17,10 @@
 #     the whole history (CI: actions/checkout with fetch-depth: 0);
 #   - with a CHECK_DIR that is a symlink, can't be listed, or holds anything but this script's
 #     marker, tv and LICENSE (it only ever empties a folder it made).
+#
+# --public-tree: the repository is a public source snapshot (scripts/ci/public-tree.sh; refused in
+# the private one). Only the archive's shape is checked: the export scrubbed its content. <ref>
+# must be HEAD.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -23,21 +28,37 @@ fail() {
   echo "FAIL: $*" >&2
   exit 1
 }
+# shellcheck source=scripts/ci/public-tree.sh
+source "$here/scripts/ci/public-tree.sh"
+public_tree=0
+if [[ ${1:-} == --public-tree ]]; then
+  public_tree=1
+  shift
+fi
 ref=${1:-HEAD}
 top=$(git rev-parse --show-toplevel 2> /dev/null) || fail "not in a git repository"
 sha=$(git rev-parse --verify "$ref^{commit}" 2> /dev/null) || fail "$ref is not a commit"
 
-for repo in "$top" "$here"; do
-  [[ $(git -C "$repo" rev-parse --is-shallow-repository) == false ]] \
-    || fail "$repo is a shallow clone: the scrub's forbidden author names come from the whole history (CI: fetch-depth: 0)"
-done
+if ((public_tree)); then
+  for repo in "$top" "$here"; do
+    why=$(not_public_tree "$repo")
+    [[ -z $why ]] || fail "--public-tree: $why"
+  done
+  [[ $sha == "$(git rev-parse HEAD)" ]] || fail "--public-tree checks HEAD only, not $ref"
+else
+  [[ -f $here/scripts/public-export.py ]] \
+    || fail "scripts/public-export.py isn't here, so nothing can scrub the source (in a public source snapshot: --public-tree)"
+  for repo in "$top" "$here"; do
+    [[ $(git -C "$repo" rev-parse --is-shallow-repository) == false ]] \
+      || fail "$repo is a shallow clone: the scrub's forbidden author names come from the whole history (CI: fetch-depth: 0)"
+  done
 
-if [[ -n ${CI:-} && -z ${PYROVISION_PUBLIC_DENYLIST:-} ]]; then
-  fail "no denylist for the scrub: the PYROVISION_PUBLIC_DENYLIST secret is unset or empty in this job"
-fi
-# The denylist as public-export.py's denylist_lines resolves it; only blank/comment lines is none
-rc=0
-python3 -I -B - "$here/scripts/public-export.py" << 'EOF2' || rc=$?
+  if [[ -n ${CI:-} && -z ${PYROVISION_PUBLIC_DENYLIST:-} ]]; then
+    fail "no denylist for the scrub: the PYROVISION_PUBLIC_DENYLIST secret is unset or empty in this job"
+  fi
+  # The denylist as public-export.py's denylist_lines resolves it; only blank/comment lines is none
+  rc=0
+  python3 -I -B - "$here/scripts/public-export.py" << 'EOF2' || rc=$?
 import importlib.util, sys
 try:
     spec = importlib.util.spec_from_file_location("public_export", sys.argv[1])
@@ -49,11 +70,12 @@ except Exception as e:  # noqa: BLE001
     sys.exit(2)
 sys.exit(0 if found else 1)
 EOF2
-case $rc in
-  0) ;;
-  1) fail "no denylist for the scrub: PYROVISION_PUBLIC_DENYLIST (CI: the repository secret) has no token (unset, empty, or blank and comment lines only), and when unset ~/.config/pyrovision/public-denylist has none" ;;
-  *) fail "the denylist pre-check itself failed (the error is above); the scrub does not run without it" ;;
-esac
+  case $rc in
+    0) ;;
+    1) fail "no denylist for the scrub: PYROVISION_PUBLIC_DENYLIST (CI: the repository secret) has no token (unset, empty, or blank and comment lines only), and when unset ~/.config/pyrovision/public-denylist has none" ;;
+    *) fail "the denylist pre-check itself failed (the error is above); the scrub does not run without it" ;;
+  esac
+fi
 
 check_dir=${CHECK_DIR:-$top/.tv-app-source-check}
 while [[ $check_dir == ?*/ ]]; do check_dir=${check_dir%/}; done
@@ -80,7 +102,11 @@ mkdir -p -- "$check_dir"
 git -C "$top" archive "$sha" tv LICENSE | tar -x -C "$check_dir"
 [[ -d $check_dir/tv && -f $check_dir/LICENSE ]] || fail "the archive of $ref has no tv/ or LICENSE"
 
-python3 "$here/scripts/public-export.py" scrub --check-only "$check_dir" \
-  || fail "personal details in the TV app's source at ${sha:0:12} (the places are above)"
+if ((public_tree)); then
+  skipped_scrub "the TV app's source"
+else
+  python3 "$here/scripts/public-export.py" scrub --check-only "$check_dir" \
+    || fail "personal details in the TV app's source at ${sha:0:12} (the places are above)"
+fi
 rm -rf -- "$check_dir"
 echo "PASS: the TV app's source at ${sha:0:12} (tv/ and LICENSE)"

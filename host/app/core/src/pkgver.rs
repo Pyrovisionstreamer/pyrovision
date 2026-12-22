@@ -543,6 +543,8 @@ mod tests {
         // release.py's pkgver for VERSION 0.2.4-rc.1
         assert_eq!(product_version("2:0.2.4rc.1-1"), "0.2.4-rc.1");
         assert_eq!(product_version("0.2.4rc.10"), "0.2.4-rc.10");
+        // A tester drop's package
+        assert_eq!(product_version("2:0.2.5e01-1"), "0.2.5-e01");
     }
 
     #[test]

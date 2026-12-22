@@ -21,8 +21,17 @@ public class LinkException extends IOException {
         return httpStatus == 401;
     }
 
+    /** The Host's refusal of this device's token over plain http (it is on the encrypted link). */
+    public boolean isTlsRequired() {
+        return httpStatus == 403 && "tls_required".equals(code);
+    }
+
     public boolean isNoSession() {
         return "no_session".equals(code);
+    }
+
+    public boolean isBadResponse() {
+        return httpStatus == 0 && "bad_response".equals(code);
     }
 
     public boolean isNotFound() {

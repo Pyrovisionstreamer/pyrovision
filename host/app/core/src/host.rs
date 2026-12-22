@@ -10,9 +10,10 @@ use crate::engine::{
 use crate::error::{Code, Error, Result};
 use crate::health::{self, CheckState, HealthCheck};
 use crate::leftovers;
+use crate::link_identity::{self, LinkIdentity, Loaded};
 use crate::model::*;
 use crate::names;
-use crate::pairing::{NewRequest, PendingRequest, PollStatus};
+use crate::pairing::{cert_sha256, NewRequest, Pairing, PendingRequest, PollStatus};
 use crate::platform::command;
 use crate::platform::win_firewall::MDNS_PORT;
 use crate::platform::{
@@ -28,8 +29,8 @@ use crate::updates::{self, InstallResult, InstallerStatus, PackageFile, UpdateSe
 use crate::util::{ct_eq, encode_segment, now_unix, sha256_hex};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
@@ -66,6 +67,9 @@ pub(crate) use update_watch::{SAVED_MANIFEST, SAVED_SIGNATURE};
 #[cfg(test)]
 pub(crate) use vd_screen::DESKTOP_SINCE_FILE;
 
+/// The link API minor version `/v1/hello` sends (docs/link-api.md "Versions"); it moves with
+/// `x-link-minor` in link-schema/link-api.schema.json (tests/link_contract.rs checks it).
+pub const LINK_MINOR: u32 = 18;
 pub const SCREEN_PRESETS: [[u32; 2]; 4] = [[1280, 720], [1920, 1080], [2560, 1440], [3840, 2160]];
 pub const FPS_CHOICES: [u32; 3] = [30, 60, 120];
 pub const THUMB_MAX_WIDTH: u32 = 480;
@@ -113,7 +117,6 @@ const RESTORE_QUIT_BUDGET: Duration = Duration::from_secs(10);
 /// The engine log lines the window shows; the most `GET /api/logs?tail=` takes.
 const LOG_VIEW_LINES: usize = 10_000;
 const PIN_POLL: Duration = Duration::from_millis(250);
-const PIN_ADDRESS_GRACE: Duration = Duration::from_millis(1000);
 /// What a waiting device is called when it gives no name of its own.
 const MOONLIGHT_NAME: &str = "Device";
 /// The name Moonlight sends for every device and what engines before patch 0067 named a client
@@ -122,9 +125,15 @@ const MOONLIGHT_NAME: &str = "Device";
 const MOONLIGHT_STOCK_NAMES: [&str; 3] = ["roth", "Legacy Moonlight Client", "Moonlight Client"];
 /// The longest client name the engine takes.
 const MOONLIGHT_NAME_MAX: usize = 128;
-/// How long `POST /v1/moonlight/pin` waits for a pairing from the TV's address that
+/// How long `POST /v1/moonlight/pin` waits for a pairing with the TV's certificate that
 /// wasn't pending yet when the PIN arrived, before taking an older one.
 const PIN_FRESH_GRACE: Duration = Duration::from_millis(2000);
+/// A refused relayed PIN is kept as long as the engine keeps the pending pairing.
+const PIN_REFUSAL_KEPT: Duration = Duration::from_secs(600);
+const PIN_REFUSALS_MAX: usize = 8;
+/// A device's refusals raise the window at most once in this time: a token holder can't
+/// flash it every few seconds.
+const PIN_REFUSAL_NOTICE_GAP: Duration = Duration::from_secs(60);
 /// A paired device's last address keeps the link's places for paired devices
 /// ([`Host::is_paired_address`]) until the device was unseen this long (seconds): by then
 /// the router may have given the address to another device.
@@ -138,6 +147,73 @@ pub enum QuitStop {
     Skip,
 }
 
+/// How long a new link token from `POST /v1/link/upgrade` waits for its first use; then the
+/// old token alone stays valid (design link-encryption.md §6).
+pub const UPGRADE_TOKEN_TTL: Duration = Duration::from_secs(600);
+/// New link tokens one device may get in an [`UPGRADE_WINDOW`]: the TV's three recoveries
+/// back to back and one forced move (`LinkMove`). A repeat that answers the pending token
+/// costs nothing.
+pub const UPGRADES_PER_WINDOW: usize = 4;
+pub const UPGRADE_WINDOW: Duration = Duration::from_secs(300);
+
+/// Which live TLS connections must close ([`Host::link_cuts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkCut {
+    /// The link identity changed: every connection made under the old key.
+    All,
+    /// A device was unpaired: the connections with this client certificate.
+    Cert([u8; 32]),
+}
+
+/// A new link token waiting for its first use. Memory only: a restart drops it and the old
+/// token stays valid.
+struct PendingToken {
+    /// The `token_sha256` it was issued against: the swap happens only if it is still the
+    /// device's (an unpair or a new pairing meanwhile cancels it).
+    old_sha256: String,
+    token: String,
+    sha256: String,
+    cert: [u8; 32],
+    issued: Instant,
+}
+
+/// Link upgrades: pending tokens and the times new ones were issued, by device id.
+#[derive(Default)]
+struct Moves {
+    pending: HashMap<String, PendingToken>,
+    issued: HashMap<String, Vec<Instant>>,
+}
+
+/// An encrypted device's token on plain HTTP (`403 tls_required`).
+const TLS_REQUIRED: &str = "This TV uses the encrypted link. Update Pyrovision on the TV.";
+/// A device's token over TLS with another client certificate (`403 wrong_client`).
+const WRONG_CLIENT: &str = "This isn't the TV this PC paired with. Pair the TV again.";
+
+/// Whether `d`'s token may be used on this connection (`cert`: `None` on plain HTTP, else the
+/// TLS client certificate's hash, if any). An encrypted device needs TLS with its own
+/// certificate; a plain device whose certificate the Host knows can't use another over TLS.
+fn link_allowed(d: &PairedDevice, cert: Option<&Option<String>>) -> Result<()> {
+    match cert {
+        None if d.link_tls => Err(Error::new(Code::TlsRequired, TLS_REQUIRED)),
+        None => Ok(()),
+        Some(c) => {
+            let same = match (&d.client_cert_sha256, c) {
+                (Some(want), Some(got)) => ct_eq(want.as_bytes(), got.as_bytes()),
+                (Some(_), None) => false,
+                (None, _) => !d.link_tls,
+            };
+            if same {
+                Ok(())
+            } else {
+                Err(Error::new(Code::WrongClient, WRONG_CLIENT))
+            }
+        }
+    }
+}
+
+/// A plain pairing for a device whose link is encrypted (`403 tls_required`).
+const PLAIN_FOR_ENCRYPTED: &str =
+    "This TV pairs over the encrypted link. Update Pyrovision on the TV.";
 /// Why an action that asks for approval (Windows' UAC) waits while something streams.
 const APPROVAL_ON_STREAM: &str =
     "Windows asks for approval on the device that's streaming. End the stream first.";
@@ -285,6 +361,14 @@ pub struct HostOptions {
     /// How long a pairing or status op on `pyrovision-headless`'s socket may take before the
     /// CLI is told it took too long ([`crate::vdisplay::PAIR_BUDGET`]; tests set less).
     pub pair_op_budget: Duration,
+    /// Pairing v2's reveal budget window ([`crate::pairing::REVEAL_WINDOW`]).
+    pub reveal_window: Duration,
+    /// How long a pairing v2 request waits for its nonce ([`crate::pairing::NONCE_DEADLINE`]).
+    pub nonce_deadline: Duration,
+    /// How long a new link token waits for its first use ([`UPGRADE_TOKEN_TTL`]).
+    pub upgrade_token_ttl: Duration,
+    /// The window [`UPGRADES_PER_WINDOW`] counts in ([`UPGRADE_WINDOW`]).
+    pub upgrade_window: Duration,
     /// Tests: the clock (unix seconds) signing times are compared with; `None` is this PC's.
     pub update_clock: Option<u64>,
     /// With a signed release list loaded, still install a picked package it doesn't list (a
@@ -339,6 +423,10 @@ impl Default for HostOptions {
             update_retry_after: Duration::from_secs(3600),
             removal_drain_wait: Duration::from_secs(30),
             pair_op_budget: crate::vdisplay::PAIR_BUDGET,
+            reveal_window: crate::pairing::REVEAL_WINDOW,
+            nonce_deadline: crate::pairing::NONCE_DEADLINE,
+            upgrade_token_ttl: UPGRADE_TOKEN_TTL,
+            upgrade_window: UPGRADE_WINDOW,
             update_clock: None,
             allow_unlisted_packages: std::env::var_os(ALLOW_UNLISTED_ENV).is_some_and(|v| v == "1"),
             update_button: crate::release_update::default_button(Some(crate::store::state_dir())),
@@ -476,6 +564,11 @@ struct Runtime {
     firewall: Option<ShownFirewall>,
     /// The Health fixes running now, by check id ([`FixRunning`]).
     fixes_running: HashSet<String>,
+    /// The engine start (a digest of its per-start key) and the link keys it was given, or
+    /// found it can't take ([`Host::tell_engine_link_identity`]).
+    link_identity_told: Option<(String, Vec<String>)>,
+    /// The engine start whose failed post was logged: one line per start.
+    link_identity_failure_logged: Option<String>,
 }
 
 impl Runtime {
@@ -583,6 +676,12 @@ struct Inner {
     pairing: Mutex<crate::pairing::Pairing>,
     /// Pairing requests per source address in the last minute (review 2 H1)
     pair_rate: Mutex<crate::pairing::AddressRate>,
+    /// Pairing v2 nonce reveals, all addresses and certificates together.
+    reveals: Mutex<crate::pairing::RevealBudget>,
+    /// `POST /v1/link/prove` per source address, apart from pairing's budget.
+    prove_rate: Mutex<crate::pairing::AddressRate>,
+    moves: Mutex<Moves>,
+    link_cuts: broadcast::Sender<LinkCut>,
     thumbs: Mutex<HashMap<String, Thumb>>,
     /// One capture per thumbnail at a time (requests for the same one wait and share it),
     /// at most `THUMB_CAPTURES` captures at once, and a failed capture isn't retried for
@@ -600,6 +699,8 @@ struct Inner {
     engine_sync: tokio::sync::Mutex<()>,
     switch_lock: tokio::sync::Mutex<()>,
     status_lock: tokio::sync::Mutex<()>,
+    /// One link key post at a time ([`Host::tell_engine_link_identity`]).
+    link_identity_post: tokio::sync::Mutex<()>,
     /// What decides between the normal and the idle poll rate (`run`).
     activity: Mutex<Activity>,
     /// Cuts an idle wait short when something starts watching.
@@ -611,6 +712,13 @@ struct Inner {
     update_wake: tokio::sync::Notify,
     /// One update check at a time (automatic or "Check now").
     update_lock: tokio::sync::Mutex<()>,
+    /// Relayed PINs refused lately, oldest first ([`Host::pin_refusals`]).
+    pin_refusals: Mutex<Vec<PinRefusal>>,
+    /// One reset at a time: the key file, host.json and memory change together
+    /// ([`Host::reset_link_identity`]).
+    link_identity_reset: Mutex<()>,
+    /// The link's key and certificate ([`Host::link_identity`]).
+    link_identity: Mutex<Arc<LinkIdentity>>,
     opts: HostOptions,
 }
 
@@ -662,6 +770,11 @@ pub struct DeviceView {
     pub display: Option<ClientDisplay>,
     /// Its app version (link v1.12 `POST /v1/client/app`), `null` before it said.
     pub app: Option<crate::model::ClientApp>,
+    /// Its link is encrypted: it uses TLS with the pinned link key.
+    pub encrypted: bool,
+    /// Encrypted under a link key this Host no longer has: it can't connect until it pairs
+    /// again.
+    pub pair_again: bool,
 }
 
 impl From<&PairedDevice> for DeviceView {
@@ -675,6 +788,8 @@ impl From<&PairedDevice> for DeviceView {
             screen: d.screen.clone(),
             display: None,
             app: d.app.clone(),
+            encrypted: d.link_tls,
+            pair_again: d.pair_again,
         }
     }
 }
@@ -823,12 +938,15 @@ pub fn resolve_engine_name(mon: &Monitor, displays: &[EngineDisplay]) -> Option<
 
 /// A Moonlight waiting for its PIN, as the window lists it. `name` is the engine's name for
 /// it (the client's own claim: anyone on the network can ask to pair, under any name) or
-/// [`MOONLIGHT_NAME`]; the window shows it as a claim, next to `address`.
+/// [`MOONLIGHT_NAME`]; the window shows it as a claim, next to `address`. `asked_by` is the
+/// stored name of a paired device whose relayed PIN was refused for this request, with why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MoonlightRequest {
     pub id: String,
     pub name: String,
     pub address: String,
+    pub asked_by: Option<String>,
+    pub asked_by_why: Option<PinRefusalWhy>,
 }
 
 /// A name as a DNS label: its first label, lower case, anything but letters and digits as
@@ -947,35 +1065,65 @@ fn is_pin(pin: &str) -> bool {
     pin.len() == 4 && pin.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn address_matches(p: &EnginePairing, ip: std::net::IpAddr) -> bool {
-    p.address
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|a| a.to_canonical() == ip.to_canonical())
-}
-
-/// The pending Moonlight pairing meant for this TV: the newest from its address, else
-/// the newest with its name, else the newest (the engine lists them oldest first).
-/// Newest, because an older one from the same address is a leftover of an attempt
-/// the TV gave up on (the app was killed mid-pairing): the engine keeps it for 10
-/// minutes and the PIN the TV sends now belongs to its latest attempt.
-pub fn pick_pairing(
+/// The pending Moonlight pairing meant for this TV: the newest with the TV's certificate
+/// fingerprint that wasn't pending when the PIN arrived (not in `before`), else, once
+/// `fresh_grace_over`, the newest older one. An older one with the same certificate is a
+/// leftover of an attempt the TV gave up on (the app was killed mid-pairing): the engine keeps
+/// it for 10 minutes and the PIN the TV sends now belongs to its latest attempt. An empty
+/// fingerprint (an engine without patch 0260, a device paired without a certificate) never
+/// matches.
+pub fn pick_pin_pairing(
     pending: &[EnginePairing],
-    peer: Option<std::net::IpAddr>,
-    name: &str,
+    cert_sha256: &str,
+    before: &HashSet<String>,
+    fresh_grace_over: bool,
 ) -> Option<EnginePairing> {
-    if let Some(peer) = peer {
-        if let Some(p) = pending.iter().rev().find(|p| address_matches(p, peer)) {
-            return Some(p.clone());
-        }
+    if cert_sha256.is_empty() {
+        return None;
     }
-    pending
+    let mut ours = pending
         .iter()
         .rev()
-        .find(|p| !p.name.is_empty() && p.name == name)
-        .or_else(|| pending.last())
+        .filter(|p| p.client_cert_sha256 == cert_sha256);
+    let newest = ours.clone().next();
+    ours.find(|p| !before.contains(&p.id))
+        .or(newest.filter(|_| fresh_grace_over))
         .cloned()
+}
+
+/// Why a relayed PIN went to no pairing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinRefusalWhy {
+    /// The device was paired without a Moonlight certificate (before link v1.4, or its TV
+    /// sent none): nothing to match until it pairs again.
+    NoStoredCert,
+    /// Pairings were pending, none with the device's certificate.
+    Mismatch,
+    /// The newest pending pairing has no fingerprint: an engine without patch 0260, or a
+    /// certificate the engine couldn't parse. Its owner is unknown, which is not the same as
+    /// another device's: the PC must neither vouch for it nor call it someone else's.
+    EngineNoFingerprint,
+}
+
+/// A relayed PIN the Host didn't hand to the engine, for the PC prompt.
+#[derive(Clone, Debug)]
+pub struct PinRefusal {
+    /// The newest pending pairing when it was refused.
+    pub pairing_id: String,
+    pub device_id: String,
+    /// The stored name, never the one the request sent (the token holder chooses that).
+    pub device_name: String,
+    pub why: PinRefusalWhy,
+    pub at: Instant,
+    /// The window was raised for it, or it came within a minute of the device's last
+    /// refusal and raises nothing.
+    pub announced: bool,
+}
+
+/// At most `n` characters, for a log line (the value may be short or empty).
+fn head(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
 }
 
 /// The firewall check's text: the closed ports by name, the link port first because
@@ -1031,6 +1179,119 @@ fn program_thumb_path(id: &str) -> String {
     format!("/v1/thumbnails/program/{}", encode_segment(id))
 }
 
+/// The link key for `store` ([`link_identity::load_or_create`]). A new one is recorded in
+/// host.json. A pathless store (memory, the read-only diagnostics run) gets a key in memory
+/// and is left as it is. A key file that can't be read, or a new key that can't be written,
+/// gives a key in memory, unrecorded: the Host still starts, the file is left as it is, and the
+/// next start tries again.
+fn start_link_identity(store: &Store) -> Result<Arc<LinkIdentity>> {
+    let memory = || Ok(Arc::new(link_identity::load_or_create(None, None)?.0));
+    let Some(dir) = store.path().and_then(Path::parent) else {
+        return memory();
+    };
+    // Settings a restore already put back are taken first: the key is checked against their
+    // `link_spki`, not the fresh one's
+    store.adopt_restored();
+    let (host_id, recorded) = store.read(|c| (c.host_id.clone(), c.link_spki.clone()));
+    let (id, reason) = match link_identity::load_or_create(Some(dir), recorded.as_deref()) {
+        Ok((id, Loaded::Kept)) => return Ok(Arc::new(id)),
+        Ok((id, Loaded::Created)) => (Arc::new(id), None),
+        Ok((id, Loaded::Replaced(r))) => (Arc::new(id), Some(r)),
+        Err(e) => {
+            crate::hlog!(
+                "pyrovision: WARNING: couldn't read or write the link identity key ({e}): \
+                 using one in memory until the Host restarts"
+            );
+            return memory();
+        }
+    };
+    match record_link_identity(store, &id, reason.as_deref(), Some(&host_id)) {
+        Ok(true) => {}
+        // A restore was taken by the save: its own key, if it is on disk
+        Ok(false) => return Ok(adopted_link_identity(store, id)),
+        Err(e) => {
+            crate::hlog!("pyrovision: couldn't save the link identity in the Host settings: {e}")
+        }
+    }
+    Ok(id)
+}
+
+/// Record `id` as host.json's `link_spki`. With `reason` (a key existed and was not used),
+/// or when host.json recorded another key, every encrypted device must pair again: it pinned
+/// the old key. One log line says so. False, and nothing changed, when the settings are no
+/// longer `host_id`'s (a restore was taken meanwhile); `None` records in whichever settings
+/// there are. A failed save keeps the change in memory, written by the next save.
+fn record_link_identity(
+    store: &Store,
+    id: &LinkIdentity,
+    reason: Option<&str>,
+    host_id: Option<&str>,
+) -> std::io::Result<bool> {
+    let spki = link_identity::spki_hex(id);
+    let apply = |c: &mut HostConfig| {
+        if host_id.is_some_and(|h| c.host_id != h) {
+            return None;
+        }
+        let stale = reason.is_some() || c.link_spki.as_ref().is_some_and(|r| *r != spki);
+        let mut n = 0;
+        for d in c.devices.iter_mut().filter(|d| d.link_tls) {
+            d.pair_again |= stale;
+            n += usize::from(d.pair_again);
+        }
+        c.link_spki = Some(spki.clone());
+        Some((stale, n))
+    };
+    let (saved, applied) = match store.update(apply) {
+        Ok(r) => (Ok(r.is_some()), r),
+        Err(e) => (Err(e), store.update_quiet(apply)),
+    };
+    if let Some((true, n)) = applied {
+        let reason = reason.unwrap_or("the Host settings recorded another key");
+        crate::hlog!(
+            "pyrovision: made a new link identity ({reason}); {n} encrypted devices must pair \
+             again"
+        );
+    }
+    saved
+}
+
+/// Whether `c` records another link key than `pinned`, so a TV that pinned `pinned` must pair
+/// again. Restored settings can name a key the Host doesn't serve yet. Ask in the save itself,
+/// which can take them.
+fn names_other_key(c: &HostConfig, pinned: &[u8; 32]) -> bool {
+    c.link_spki
+        .as_ref()
+        .is_some_and(|r| *r != crate::util::hex(pinned))
+}
+
+/// The link key after `store` took restored settings: their key when the file beside them
+/// holds it, else `current` (the next start decides; the restore may still be copying the
+/// key). Reads only: the key file and the restored devices are left as they are.
+fn adopted_link_identity(store: &Store, current: Arc<LinkIdentity>) -> Arc<LinkIdentity> {
+    let Some(dir) = store.path().and_then(Path::parent) else {
+        return current;
+    };
+    let Some(spki) = store.read(|c| c.link_spki.clone()) else {
+        // Settings from before the link key: this key is theirs now
+        let hex = link_identity::spki_hex(&current);
+        store.update_quiet(|c| c.link_spki = Some(hex));
+        return current;
+    };
+    if spki == link_identity::spki_hex(&current) {
+        return current;
+    }
+    match link_identity::load(dir, &spki) {
+        Some(id) => Arc::new(id),
+        None => {
+            crate::hlog!(
+                "pyrovision: the restored Host settings name a link key that isn't on disk \
+                 yet; the next start checks again"
+            );
+            current
+        }
+    }
+}
+
 impl Host {
     pub fn new(platform: Platform, store: Store, opts: HostOptions) -> Result<Host> {
         let engine = Arc::new(Self::make_engine(&platform, &opts)?);
@@ -1038,22 +1299,22 @@ impl Host {
             session_log::sweep_temp(dir);
         }
         let (events, _) = broadcast::channel(256);
-        // Settings restored on disk taken in place of a new id (Store::adopt_restored): the
-        // window shows the restored devices and name, and the mDNS advertisement follows
-        let adopt_events = events.clone();
-        store.on_adopt(move || {
-            let _ = adopt_events.send(Event::Pairing);
-            let _ = adopt_events.send(Event::Config);
-        });
-        Ok(Host(Arc::new(Inner {
+        let link_identity = Mutex::new(start_link_identity(&store)?);
+        let host = Host(Arc::new(Inner {
             platform,
             store,
             engine,
             events,
             rt: Mutex::new(Runtime::default()),
             engine_ops: Arc::new(tokio::sync::RwLock::new(())),
-            pairing: Mutex::new(Default::default()),
+            pairing: Mutex::new(
+                crate::pairing::Pairing::default().with_nonce_deadline(opts.nonce_deadline),
+            ),
             pair_rate: Mutex::new(Default::default()),
+            reveals: Mutex::new(crate::pairing::RevealBudget::new(opts.reveal_window)),
+            prove_rate: Mutex::new(Default::default()),
+            moves: Mutex::new(Moves::default()),
+            link_cuts: broadcast::channel(64).0,
             thumbs: Mutex::new(HashMap::new()),
             thumb_keys: Mutex::new(HashMap::new()),
             thumb_gate: Arc::new(tokio::sync::Semaphore::new(THUMB_CAPTURES)),
@@ -1064,14 +1325,95 @@ impl Host {
             engine_sync: tokio::sync::Mutex::new(()),
             switch_lock: tokio::sync::Mutex::new(()),
             status_lock: tokio::sync::Mutex::new(()),
+            link_identity_post: tokio::sync::Mutex::new(()),
+            link_identity_reset: Mutex::new(()),
             activity: Mutex::new(Activity::default()),
             wake: tokio::sync::Notify::new(),
             ui_watch: tokio::sync::watch::Sender::new(false),
             update_wake: tokio::sync::Notify::new(),
             update_lock: tokio::sync::Mutex::new(()),
+            pin_refusals: Mutex::new(Vec::new()),
+            link_identity,
             opts,
-        }))
-        .loaded())
+        }));
+        // Settings restored on disk taken in place of a new id (Store::adopt_restored): the
+        // window shows the restored devices and name, the mDNS advertisement follows, and
+        // the link key is checked against the restored `link_spki`
+        let weak = Arc::downgrade(&host.0);
+        host.0.store.on_adopt(move || {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let host = Host(inner);
+            // Locked from the read to the write, so a reset at the same time isn't undone. Not
+            // the reset's lock: a reset's own save can run this hook
+            let changed = {
+                let mut current = host.0.link_identity.lock().unwrap();
+                let id = adopted_link_identity(&host.0.store, current.clone());
+                let changed = !Arc::ptr_eq(&current, &id);
+                *current = id;
+                changed
+            };
+            // Other settings: no pending token was issued against them
+            *host.0.moves.lock().unwrap() = Moves::default();
+            if changed {
+                host.cut(LinkCut::All);
+                // The engine gets the restored key now, not at the next idle tick
+                host.0.wake.notify_one();
+            }
+            host.emit(Event::Pairing);
+            host.emit(Event::Config);
+        });
+        Ok(host.loaded())
+    }
+
+    /// The link's TLS key and certificate (design link-encryption.md §3).
+    pub fn link_identity(&self) -> Arc<LinkIdentity> {
+        self.0.link_identity.lock().unwrap().clone()
+    }
+
+    /// Whether hello and the mDNS TXT say `tls` ([`crate::link_tls::ADVERTISE_LINK_TLS`]).
+    pub fn link_tls_advertised(&self) -> bool {
+        crate::link_tls::advertise(crate::link_tls::ADVERTISE_LINK_TLS, &self.link_identity())
+    }
+
+    /// The pairing requests, without the v2 requests that wait under a key the Host no longer
+    /// has: their TVs pinned that key. Checked at each use: [`Store::on_adopt`]'s hook can run while an
+    /// approval holds this lock, so it can't drop them itself.
+    fn pairing(&self) -> MutexGuard<'_, Pairing> {
+        let mut pairing = self.0.pairing.lock().unwrap();
+        pairing.drop_other_keys(&self.link_identity().spki_sha256);
+        pairing
+    }
+
+    /// Settings › Advanced › "Encryption key": a new key, and every encrypted device must pair
+    /// again. When host.json can't be saved, the error says that the key was changed: it is in
+    /// use, and the next start finds the mismatch and marks the devices again.
+    pub fn reset_link_identity(&self) -> Result<()> {
+        let _one = self.0.link_identity_reset.lock().unwrap();
+        let store = &self.0.store;
+        let id = match store.path().and_then(Path::parent) {
+            Some(dir) => link_identity::create(dir)?,
+            None => link_identity::load_or_create(None, None)?.0,
+        };
+        let id = Arc::new(id);
+        *self.0.link_identity.lock().unwrap() = id.clone();
+        // Waits for an approval that is saving its device, so the marks below include it
+        drop(self.pairing());
+        // Also in settings restored meanwhile: their key file was just replaced
+        let saved = record_link_identity(store, &id, Some("reset in Settings"), None);
+        // A reset may answer a leaked key: nothing goes on under the old one (T3 review M3)
+        self.cut(LinkCut::All);
+        // The engine stops giving TVs the old key now, not at the next idle tick
+        self.0.wake.notify_one();
+        self.emit(Event::Pairing);
+        saved.map(|_| ()).map_err(|e| {
+            Error::internal(
+                "The encryption key was changed, but the settings couldn't be saved. \
+                 Check the disk, then reset again.",
+            )
+            .with_detail(e)
+        })
     }
 
     /// With what an earlier run left on the desktop (the screen's state file).
@@ -1148,12 +1490,17 @@ impl Host {
             .0
             .store
             .read(|c| (c.host_id.clone(), c.host_name.clone()));
-        serde_json::json!({
+        let mut hello = serde_json::json!({
             "api": 1,
             "id": id,
             "name": name,
             "version": env!("CARGO_PKG_VERSION"),
-        })
+            "minor": LINK_MINOR,
+        });
+        if self.link_tls_advertised() {
+            hello["tls"] = 1.into();
+        }
+        hello
     }
 
     /// This PC's own names, in the form [`crate::link::host_header_ok`] compares: the Host's
@@ -2550,9 +2897,16 @@ impl Host {
         HostRestart::Returned
     }
 
-    /// One status tick: detect stream start/stop, run the power watchdog and send
-    /// `status` events (every tick while streaming, on change otherwise).
+    /// One status tick, then the link key to an engine that doesn't hold it yet.
     pub async fn poll_status(&self) {
+        if self.tick_status().await {
+            self.tell_engine_link_identity().await;
+        }
+    }
+
+    /// Detect stream start/stop, run the power watchdog and send `status` events (every tick
+    /// while streaming, on change otherwise). Returns whether the engine runs.
+    async fn tick_status(&self) -> bool {
         let _guard = self.0.status_lock.lock().await;
         let status = self.status().await;
         let (was, changed) = {
@@ -2593,8 +2947,88 @@ impl Host {
         self.tick_engine_screen(&status).await;
         self.tick_screen_input(&status).await;
         self.0.rt.lock().unwrap().ticked = true;
+        let running = status.engine.running;
         if status.streaming || changed {
             self.emit(Event::Status(Box::new(status)));
+        }
+        running
+    }
+
+    /// Give the engine the link key's SPKI hash (patch 0261), which it keeps in memory only:
+    /// once per engine start, and again when the key changes. The per-start API key tells the
+    /// starts apart, as a restart between two polls never reads as down. The Host keeps no
+    /// previous link key, so the list has one entry.
+    async fn tell_engine_link_identity(&self) {
+        let posted = {
+            let Ok(_one) = self.0.link_identity_post.try_lock() else {
+                return;
+            };
+            let id = self.link_identity();
+            self.post_link_identity(&id).await;
+            id
+        };
+        // Changed during the post, when the tick that wanted to send the new key found it busy
+        if posted.spki_sha256 != self.link_identity().spki_sha256 {
+            self.0.wake.notify_one();
+        }
+    }
+
+    async fn post_link_identity(&self, id: &LinkIdentity) {
+        let engine = self.engine();
+        let start = || {
+            engine
+                .current_key()
+                .map(|k| crate::util::sha256_hex(k.as_bytes()))
+        };
+        let spki = vec![link_identity::spki_hex(id)];
+        let told = |start: &str| {
+            self.0
+                .rt
+                .lock()
+                .unwrap()
+                .link_identity_told
+                .as_ref()
+                .is_some_and(|(s, l)| s == start && *l == spki)
+        };
+        if start().is_some_and(|s| told(&s)) {
+            return;
+        }
+        // A post that fails may still have landed: nothing is known until one succeeds
+        self.0.rt.lock().unwrap().link_identity_told = None;
+        let r = engine.post_link_identity(&spki).await;
+        // Read after the call: a 401 to it rereads the control file
+        let Some(now) = start() else {
+            return;
+        };
+        let done = match &r {
+            Ok(()) => {
+                crate::hlog!("pyrovision: the engine holds the link key");
+                true
+            }
+            Err(e) if crate::engine::is_no_route(e) => {
+                crate::hlog!(
+                    "pyrovision: the engine at {} has no link-identity route; TVs prove the link key instead",
+                    engine.base_url().unwrap_or_default()
+                );
+                true
+            }
+            // Anything but a refusal may pass: the next tick asks again
+            Err(e) => crate::engine::is_refused(e),
+        };
+        let mut rt = self.0.rt.lock().unwrap();
+        if let Err(e) = &r {
+            if !crate::engine::is_no_route(e)
+                && rt.link_identity_failure_logged.as_deref() != Some(now.as_str())
+            {
+                crate::hlog!(
+                    "pyrovision: couldn't give the engine the link key: {}",
+                    e.full()
+                );
+                rt.link_identity_failure_logged = Some(now.clone());
+            }
+        }
+        if done {
+            rt.link_identity_told = Some((now, spki));
         }
     }
 
@@ -2963,7 +3397,11 @@ impl Host {
                 last_reason = Some(reason);
             }
             if Instant::now() >= next_status {
-                self.poll_status().await;
+                if self.tick_status().await {
+                    // On its own: an engine slow to take it doesn't hold the next tick
+                    let host = self.clone();
+                    tokio::spawn(async move { host.tell_engine_link_identity().await });
+                }
                 let was = down_ticks;
                 let down = self.engine_down();
                 down_ticks = next_down_ticks(down_ticks, down, self.polling_is_active());
@@ -3174,16 +3612,47 @@ impl Host {
         Some(ClientStatus { device_name, stats })
     }
 
-    /// Note the engine client a PIN pairing made for a device (it had none, or another).
-    fn remember_engine_client(&self, device_id: &str, uuid: &str) {
+    /// Note the engine client a PIN pairing made for a device (it had none, or another). With
+    /// `keep_listed`, a noted client the engine still lists stays: Forget removes that one, and
+    /// a wrong guess must not take another device's pairing with it.
+    fn remember_engine_client(
+        &self,
+        device_id: &str,
+        uuid: &str,
+        keep_listed: Option<&HashSet<String>>,
+    ) {
+        let mut kept = None;
         let r = self.0.store.update(|c| {
             if let Some(d) = c.devices.iter_mut().find(|d| d.device_id == device_id) {
-                d.engine_client_uuid = Some(uuid.to_string());
+                match (&d.engine_client_uuid, keep_listed) {
+                    (Some(old), Some(listed)) if listed.contains(old) => kept = Some(old.clone()),
+                    _ => d.engine_client_uuid = Some(uuid.to_string()),
+                }
             }
         });
         if let Err(e) = r {
             crate::hlog!("pyrovision: couldn't note the engine client of {device_id}: {e}");
         }
+        if let Some(old) = kept {
+            crate::hlog!(
+                "pyrovision: {device_id} paired on the PC as {uuid}, kept its client {old}"
+            );
+        }
+    }
+
+    /// Whether another device without a certificate holds a live refusal, for any request.
+    /// Then neither can be named: the card would offer one device's name for the other's code.
+    fn another_cert_less_asker(&self, device_id: &str) -> bool {
+        let refusals = self.pin_refusals();
+        self.0.store.read(|c| {
+            refusals.iter().any(|r| {
+                r.device_id != device_id
+                    && c.devices.iter().any(|d| {
+                        d.device_id == r.device_id
+                            && d.client_cert_sha256.as_deref().is_none_or(str::is_empty)
+                    })
+            })
+        })
     }
 
     /// The device's own report from the last 5 s.
@@ -3209,6 +3678,11 @@ impl Host {
     /// `POST /v1/moonlight/pin`: hand the PIN Moonlight generated on the TV to the
     /// engine, so the user doesn't type it on the PC. Waits up to
     /// `moonlight_pin_wait` for the engine to list the pending pairing.
+    ///
+    /// The PIN goes only to a pairing whose client certificate is the one the person
+    /// approved at link pairing (engine patch 0260 lists its fingerprint). A token holder
+    /// can't name another certificate: the request carries none. Anything else is
+    /// `confirm_on_pc` and noted in [`Host::pin_refusals`]; `peer` only goes in the log.
     pub async fn moonlight_pin(
         &self,
         device_id: &str,
@@ -3223,13 +3697,21 @@ impl Host {
         // bidi and line-separator characters are taken out (never a refusal, which would
         // stop the TV pairing), and a name left empty falls back as a missing one does
         let clean = crate::pairing::safe_text;
+        let (stored_name, want) = self.0.store.read(|c| {
+            c.devices
+                .iter()
+                .find(|d| d.device_id == device_id)
+                .map(|d| {
+                    let name = Some(clean(&d.device_name)).filter(|n| !n.is_empty());
+                    (name, d.client_cert_sha256.clone())
+                })
+                .unwrap_or_default()
+        });
+        let want = want.filter(|w| !w.is_empty());
+        let stored_name = stored_name.unwrap_or_else(|| "Pyrovision TV".to_string());
         let name = match name.map(clean).filter(|n| !n.is_empty()) {
             Some(n) => n,
-            None => self
-                .device_name(device_id)
-                .map(|n| clean(&n))
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "Pyrovision TV".to_string()),
+            None => stored_name.clone(),
         };
         if name.len() > 128 {
             return Err(Error::bad_request("name must be 1-128 bytes"));
@@ -3238,36 +3720,55 @@ impl Host {
         let started = Instant::now();
         let deadline = started + self.0.opts.moonlight_pin_wait;
         // The TV sends the PIN just before Moonlight asks the engine to pair
-        // (PcView.doPair starts the relay, then pairs), so a pairing from the TV's
-        // address that was already pending when the PIN arrived is most likely a
-        // leftover of an attempt killed mid-pairing. Prefer the newest one from the
-        // TV's address that shows up after the PIN; take the newest older one from that
-        // address only after PIN_FRESH_GRACE (Moonlight may have been quicker). Another
-        // client's pairing (by name, else the newest) only after PIN_ADDRESS_GRACE.
+        // (PcView.doPair starts the relay, then pairs), so a pairing with the TV's
+        // certificate that was already pending when the PIN arrived is most likely a
+        // leftover of an attempt killed mid-pairing: see pick_pin_pairing. Pairings
+        // pending but none of the TV's: keep waiting to the deadline, the TV's own may
+        // still show up (the engine holds one at a time).
         let mut before: Option<HashSet<String>> = None;
         let (pairing, pending) = loop {
             let pending = engine.pending_pairings().await?;
             let before =
                 before.get_or_insert_with(|| pending.iter().map(|p| p.id.clone()).collect());
-            let waited = started.elapsed();
             let out_of_time = Instant::now() >= deadline;
-            let from_peer: Vec<&EnginePairing> = match peer {
-                Some(ip) => pending.iter().filter(|p| address_matches(p, ip)).collect(),
-                None => vec![],
-            };
-            let choice = match from_peer.iter().rev().find(|p| !before.contains(&p.id)) {
-                Some(fresh) => Some((*fresh).clone()),
-                None => match from_peer.last() {
-                    Some(older) => {
-                        (waited >= PIN_FRESH_GRACE || out_of_time).then(|| (*older).clone())
+            let fresh_grace_over = started.elapsed() >= PIN_FRESH_GRACE || out_of_time;
+            let refuse = match &want {
+                None => pending.last().map(|p| {
+                    let why = if p.client_cert_sha256.is_empty() {
+                        PinRefusalWhy::EngineNoFingerprint
+                    } else {
+                        PinRefusalWhy::NoStoredCert
+                    };
+                    (p, why)
+                }),
+                Some(want) => {
+                    if let Some(p) = pick_pin_pairing(&pending, want, before, fresh_grace_over) {
+                        break (p, pending);
                     }
-                    None => (peer.is_none() || waited >= PIN_ADDRESS_GRACE || out_of_time)
-                        .then(|| pick_pairing(&pending, None, &name))
-                        .flatten(),
-                },
+                    pending.last().filter(|_| out_of_time).map(|p| {
+                        let why = if p.client_cert_sha256.is_empty() {
+                            PinRefusalWhy::EngineNoFingerprint
+                        } else {
+                            PinRefusalWhy::Mismatch
+                        };
+                        (p, why)
+                    })
+                }
             };
-            if let Some(p) = choice {
-                break (p, pending);
+            if let Some((seen, why)) = refuse {
+                crate::hlog!(
+                    "pyrovision: relayed PIN from {stored_name} ({}) refused for pairing {}: \
+                     wanted {:?}, seen {:?}",
+                    peer.map_or_else(|| "-".to_string(), |ip| ip.to_string()),
+                    head(&seen.id, 8),
+                    head(want.as_deref().unwrap_or(""), 12),
+                    head(&seen.client_cert_sha256, 12),
+                );
+                self.note_pin_refusal(&seen.id, device_id, &stored_name, why);
+                return Err(Error::new(
+                    Code::ConfirmOnPc,
+                    "Type the code on the PC, in Pyrovision Host under Devices.",
+                ));
             }
             if out_of_time {
                 return Err(Error::new(
@@ -3277,18 +3778,17 @@ impl Host {
             }
             tokio::time::sleep(PIN_POLL).await;
         };
-        // Clear the leftovers from the same address (all older than the chosen one): a
-        // stale pairing holds the engine's slot for Moonlight's fixed client id, so the
-        // next attempt would be refused while it lasts.
-        if let Some(ip) = peer.filter(|ip| address_matches(&pairing, *ip)) {
-            for stale in pending
-                .iter()
-                .take_while(|p| p.id != pairing.id)
-                .filter(|p| address_matches(p, ip))
-            {
-                if let Err(e) = engine.cancel_pairing(&stale.id).await {
-                    crate::hlog!("pyrovision: couldn't cancel a stale Moonlight pairing: {e}");
-                }
+        // Clear the TV's own leftovers (all older than the chosen one, same certificate, any
+        // address): a stale pairing holds the engine's slot for Moonlight's fixed client id,
+        // so the next attempt would be refused while it lasts. Another certificate's pairing
+        // may be someone pairing by code on the PC: never cancelled here.
+        for stale in pending
+            .iter()
+            .take_while(|p| p.id != pairing.id)
+            .filter(|p| p.client_cert_sha256 == pairing.client_cert_sha256)
+        {
+            if let Err(e) = engine.cancel_pairing(&stale.id).await {
+                crate::hlog!("pyrovision: couldn't cancel a stale Moonlight pairing: {e}");
             }
         }
         // The engine clients before the pairing: the one it adds is this TV's, which tells
@@ -3306,15 +3806,99 @@ impl Host {
                     .filter(|u| !u.is_empty() && !known.contains(u))
                     .collect();
                 if let [uuid] = added.as_slice() {
-                    self.remember_engine_client(device_id, uuid);
+                    self.remember_engine_client(device_id, uuid, None);
                 }
             }
+            // An earlier refusal would keep the PC asking for a device that is paired now
+            self.0
+                .pin_refusals
+                .lock()
+                .unwrap()
+                .retain(|r| r.device_id != device_id);
             Ok(())
         } else {
             Err(Error::new(
                 Code::PairingFailed,
                 "Pairing didn't finish. Pair again on the device.",
             ))
+        }
+    }
+
+    /// The relayed PINs refused in the last 10 minutes, oldest first.
+    pub fn pin_refusals(&self) -> Vec<PinRefusal> {
+        let mut list = self.0.pin_refusals.lock().unwrap();
+        list.retain(|r| r.at.elapsed() < PIN_REFUSAL_KEPT);
+        list.clone()
+    }
+
+    /// The newest refusal the card shows for this pending pairing. A device without a
+    /// certificate is named only while no other such device asks
+    /// ([`Self::another_cert_less_asker`]).
+    fn pin_refusal_for(&self, pairing_id: &str) -> Option<PinRefusal> {
+        let r = self
+            .pin_refusals()
+            .into_iter()
+            .rev()
+            .find(|r| r.pairing_id == pairing_id)?;
+        let cert_less = self.0.store.read(|c| {
+            c.devices.iter().any(|d| {
+                d.device_id == r.device_id
+                    && d.client_cert_sha256.as_deref().is_none_or(str::is_empty)
+            })
+        });
+        (!cert_less || !self.another_cert_less_asker(&r.device_id)).then_some(r)
+    }
+
+    /// The device name for the window's prompt, once: the newest refusal not yet announced.
+    /// All of them count as announced now, so an older one can't raise the window later on
+    /// an unrelated pairing event.
+    pub fn take_pin_refusal_notice(&self) -> Option<String> {
+        let mut list = self.0.pin_refusals.lock().unwrap();
+        list.retain(|r| r.at.elapsed() < PIN_REFUSAL_KEPT);
+        let name = list
+            .iter()
+            .rfind(|r| !r.announced)
+            .map(|r| r.device_name.clone());
+        for r in list.iter_mut() {
+            r.announced = true;
+        }
+        name
+    }
+
+    fn note_pin_refusal(
+        &self,
+        pairing_id: &str,
+        device_id: &str,
+        device_name: &str,
+        why: PinRefusalWhy,
+    ) {
+        let announce = {
+            let mut list = self.0.pin_refusals.lock().unwrap();
+            list.retain(|r| r.at.elapsed() < PIN_REFUSAL_KEPT);
+            let announce = !list
+                .iter()
+                .any(|r| r.device_id == device_id && r.at.elapsed() < PIN_REFUSAL_NOTICE_GAP);
+            // A retry for a pairing not yet shown on the PC keeps it unshown. Per device: a
+            // second device without a certificate asking for it must stay visible
+            let replaced = list
+                .iter()
+                .position(|r| r.pairing_id == pairing_id && r.device_id == device_id)
+                .map(|i| list.remove(i));
+            let announced = !announce && replaced.is_none_or(|r| r.announced);
+            list.push(PinRefusal {
+                pairing_id: pairing_id.to_string(),
+                device_id: device_id.to_string(),
+                device_name: device_name.to_string(),
+                why,
+                at: Instant::now(),
+                announced,
+            });
+            let over = list.len().saturating_sub(PIN_REFUSALS_MAX);
+            list.drain(..over);
+            announce
+        };
+        if announce {
+            self.emit(Event::Pairing);
         }
     }
 
@@ -3330,11 +3914,16 @@ impl Host {
         match self.engine().pending_pairings().await {
             Ok(pending) => MoonlightRequests {
                 waiting: pending
-                    .into_iter()
-                    .map(|p| MoonlightRequest {
-                        name: moonlight_name(&p.name),
-                        address: moonlight_address(&p.address),
-                        id: p.id,
+                    .iter()
+                    .map(|p| {
+                        let refusal = self.pin_refusal_for(&p.id);
+                        MoonlightRequest {
+                            name: moonlight_name(&p.name),
+                            address: moonlight_address(&p.address),
+                            id: p.id.clone(),
+                            asked_by: refusal.as_ref().map(|r| r.device_name.clone()),
+                            asked_by_why: refusal.map(|r| r.why),
+                        }
                     })
                     .collect(),
                 ..Default::default()
@@ -3403,7 +3992,7 @@ impl Host {
                 .collect::<Vec<_>>()
         });
         for (device_id, uuid) in adopt {
-            self.remember_engine_client(&device_id, &uuid);
+            self.remember_engine_client(&device_id, &uuid, None);
         }
     }
 
@@ -3456,7 +4045,7 @@ impl Host {
             ));
         }
         // That name would make it pass for a paired device without a noted client
-        if self.name_of_unlinked_device(&name) {
+        if self.name_of_unlinked_device(&name, None) {
             return Err(Error::bad_request(
                 "A paired device has that name. Use another.",
             ));
@@ -3466,11 +4055,13 @@ impl Host {
     }
 
     /// Whether a paired device with no engine client noted has this name (`owned_clients` knows
-    /// such a device's client by its name).
-    fn name_of_unlinked_device(&self, name: &str) -> bool {
+    /// such a device's client by its name), leaving out `except`.
+    fn name_of_unlinked_device(&self, name: &str, except: Option<&str>) -> bool {
         self.0.store.read(|c| {
             c.devices.iter().any(|d| {
-                d.engine_client_uuid.is_none() && clean_moonlight_name(&d.device_name) == name
+                d.engine_client_uuid.is_none()
+                    && Some(d.device_id.as_str()) != except
+                    && clean_moonlight_name(&d.device_name) == name
             })
         })
     }
@@ -3545,10 +4136,28 @@ impl Host {
                 "That request expired. Pair again on the device.",
             ));
         };
+        // A device without a stored certificate relayed its PIN for this request and the card
+        // names it: a person typing the code here under its own name is pairing that device,
+        // so its engine client is noted (Forget removes it). Never its certificate: only
+        // approve_pairing stores one. Not for the other reasons: the request is known to be
+        // another device's, or nobody can say whose.
+        let asker = self
+            .pin_refusal_for(id)
+            .filter(|r| r.why == PinRefusalWhy::NoStoredCert)
+            .and_then(|r| {
+                let name = self.device_name(&r.device_id)?;
+                Some((r.device_id, clean_moonlight_name(&name)))
+            })
+            .filter(|(_, n)| !n.is_empty());
         let name = match clean_moonlight_name(name) {
-            n if n.is_empty() => moonlight_name(&request.name),
+            n if n.is_empty() => match &asker {
+                Some((_, own)) => own.clone(),
+                None => moonlight_name(&request.name),
+            },
             n => n,
         };
+        // Only under its own name: another name says the person isn't pairing that device
+        let asker = asker.filter(|(_, own)| *own == name).map(|(d, _)| d);
         if name.len() > MOONLIGHT_NAME_MAX {
             return Err(Error::bad_request(
                 "That name is too long. Use a shorter one.",
@@ -3556,12 +4165,38 @@ impl Host {
         }
         // As rename_code_device: that name would make it pass for a paired device without a
         // noted client, and unpairing that device would then take this one's pairing too
-        if self.name_of_unlinked_device(&name) {
+        if self.name_of_unlinked_device(&name, asker.as_deref()) {
             return Err(Error::bad_request(
                 "A paired device has that name. Use another.",
             ));
         }
+        let known: Option<HashSet<String>> = match asker {
+            Some(_) => engine
+                .clients()
+                .await
+                .ok()
+                .map(|c| c.into_iter().map(|c| c.uuid).collect()),
+            None => None,
+        };
         if engine.submit_pin(id, pin, &name).await? {
+            if let (Some(device_id), Some(known), Ok(now)) =
+                (asker.as_deref(), known, engine.clients().await)
+            {
+                let added: Vec<String> = now
+                    .into_iter()
+                    .map(|c| c.uuid)
+                    .filter(|u| !u.is_empty() && !known.contains(u))
+                    .collect();
+                if let [uuid] = added.as_slice() {
+                    self.remember_engine_client(device_id, uuid, Some(&known));
+                }
+            }
+            // The request is gone, and the device's older refusals are for requests it gave up
+            self.0
+                .pin_refusals
+                .lock()
+                .unwrap()
+                .retain(|r| r.pairing_id != id && Some(r.device_id.as_str()) != asker.as_deref());
             Ok(name)
         } else {
             Err(Error::new(
@@ -3574,7 +4209,13 @@ impl Host {
     /// Cancel on the window's Devices page; the waiting Moonlight is told. A request already
     /// gone is what the person asked for.
     pub async fn cancel_moonlight(&self, id: &str) -> Result<()> {
-        self.engine().cancel_pairing(id).await.map(|_| ())
+        self.engine().cancel_pairing(id).await?;
+        self.0
+            .pin_refusals
+            .lock()
+            .unwrap()
+            .retain(|r| r.pairing_id != id);
+        Ok(())
     }
 
     // ------------------------------------------------------------ thumbnails
@@ -3698,6 +4339,23 @@ impl Host {
         self.pair_request_from(None, device_id, device_name, moonlight_cert)
     }
 
+    /// The name a pairing request goes on with. One with nothing left once cleaned: this
+    /// device's name when it paired before (as the name with a PIN), else the default. No
+    /// name at all stays as sent, and the request refuses it.
+    fn pairing_name(&self, device_id: &str, sent: &str) -> String {
+        let cleaned = crate::pairing::safe_text(sent);
+        if sent.trim().is_empty() {
+            return sent.to_string();
+        }
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+        self.device_name(device_id.trim())
+            .map(|n| crate::pairing::safe_text(&n))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| crate::pairing::DEFAULT_DEVICE_NAME.to_string())
+    }
+
     /// A pairing request from the link's peer `source`: one pending request per address
     /// (`pairing::Pairing::request_from`).
     pub fn pair_request_from(
@@ -3707,29 +4365,11 @@ impl Host {
         device_name: &str,
         moonlight_cert: Option<&str>,
     ) -> Result<NewRequest> {
-        // A name with nothing left once cleaned: this device's name when it paired before
-        // (as the name with a PIN), else the default
-        let sent = device_name;
-        let mut device_name = crate::pairing::safe_text(sent);
-        if device_name.is_empty() && !sent.trim().is_empty() {
-            device_name = self
-                .device_name(device_id.trim())
-                .map(|n| crate::pairing::safe_text(&n))
-                .filter(|n| !n.is_empty())
-                .unwrap_or_default();
-        }
-        // No name at all is refused below, as before
-        let device_name = match (device_name.is_empty(), sent.trim().is_empty()) {
-            (_, true) => sent,
-            (true, false) => crate::pairing::DEFAULT_DEVICE_NAME,
-            (false, false) => device_name.as_str(),
-        };
-        let r = self.0.pairing.lock().unwrap().request_from(
-            source,
-            device_id,
-            device_name,
-            moonlight_cert,
-        )?;
+        self.refuse_plain_for_encrypted(device_id, moonlight_cert)?;
+        let device_name = self.pairing_name(device_id, device_name);
+        let r = self
+            .pairing()
+            .request_from(source, device_id, &device_name, moonlight_cert)?;
         // Never the code or the token; a TV asking again within the minute isn't repeated
         if PAIR_REQUEST_LOG
             .lock()
@@ -3744,6 +4384,68 @@ impl Host {
         }
         self.emit(Event::Pairing);
         Ok(r)
+    }
+
+    /// A plain (v1) pairing for a device whose link is encrypted, by its id or its
+    /// certificate: `403 tls_required` (T4 review M1). Its TV never pairs plain again, so only
+    /// an old app or another machine asks, and approving would take its pinned token away.
+    fn refuse_plain_for_encrypted(
+        &self,
+        device_id: &str,
+        moonlight_cert: Option<&str>,
+    ) -> Result<()> {
+        let device_id = device_id.trim();
+        let cert = moonlight_cert.and_then(cert_sha256);
+        let encrypted = self.0.store.read(|c| {
+            c.devices.iter().any(|d| {
+                d.link_tls
+                    && (d.device_id == device_id
+                        || (cert.is_some() && d.client_cert_sha256 == cert))
+            })
+        });
+        if encrypted {
+            return Err(Error::new(Code::TlsRequired, PLAIN_FOR_ENCRYPTED));
+        }
+        Ok(())
+    }
+
+    /// A pairing v2 request over TLS, whose handshake showed client certificate `cert_c`
+    /// (`pairing::Pairing::request_v2`). Nothing is logged or shown until the TV's nonce comes
+    /// ([`Self::pair_nonce`]).
+    pub fn pair_request_v2(
+        &self,
+        source: Option<std::net::IpAddr>,
+        cert_c: [u8; 32],
+        device_id: &str,
+        device_name: &str,
+        moonlight_cert: Option<&str>,
+    ) -> Result<crate::pairing::NewRequestV2> {
+        let device_name = self.pairing_name(device_id, device_name);
+        let mut pairing = self.pairing();
+        // Read under the lock: a key replaced before it isn't used, one replaced after it is
+        // found by the next `pairing()`
+        let s = self.link_identity().spki_sha256;
+        let r = pairing.request_v2(source, s, cert_c, device_id, &device_name, moonlight_cert)?;
+        // Not listed, and it replaced nothing listed: the reveal says so
+        Ok(r)
+    }
+
+    /// The TV's nonce for a v2 request: the Host's nonce. The first time the request is
+    /// listed, with its code (`pairing::Pairing::nonce`).
+    pub fn pair_nonce(&self, request_id: &str, cert_c: [u8; 32], nt: [u8; 32]) -> Result<[u8; 32]> {
+        let (nh, revealed) = {
+            let mut pairing = self.pairing();
+            let mut budget = self.0.reveals.lock().unwrap_or_else(|p| p.into_inner());
+            pairing.nonce(request_id, cert_c, nt, &mut budget)?
+        };
+        if let Some(name) = revealed {
+            crate::hlog!(
+                "pyrovision: pairing: {} asks to pair over the encrypted link",
+                name
+            );
+            self.emit(Event::Pairing);
+        }
+        Ok(nh)
     }
 
     /// Whether a pairing request from this address may go on (`pairing::AddressRate`): the link
@@ -3767,8 +4469,19 @@ impl Host {
         source: Option<std::net::IpAddr>,
         request_id: &str,
     ) -> Result<PollStatus> {
-        let mut pairing = self.0.pairing.lock().unwrap();
-        let status = pairing.poll_from(source, request_id)?;
+        self.pair_poll_with(source, None, request_id)
+    }
+
+    /// [`Self::pair_poll_from`] with the TLS client certificate's hash, if any: a v2 request
+    /// answers only its own certificate (`pairing::Pairing::poll_with`).
+    pub fn pair_poll_with(
+        &self,
+        source: Option<std::net::IpAddr>,
+        cert_c: Option<[u8; 32]>,
+        request_id: &str,
+    ) -> Result<PollStatus> {
+        let mut pairing = self.pairing();
+        let status = pairing.poll_with(source, cert_c, request_id)?;
         if status == PollStatus::Expired {
             if let Some(name) = pairing.note_expired(request_id) {
                 drop(pairing);
@@ -3784,7 +4497,7 @@ impl Host {
     /// down by itself and never poll again (VM 0021 #9).
     pub fn pending_pairings(&self) -> Vec<PendingRequest> {
         let (pending, expired) = {
-            let mut pairing = self.0.pairing.lock().unwrap();
+            let mut pairing = self.pairing();
             (pairing.pending(), pairing.take_newly_expired())
         };
         for name in expired {
@@ -3799,7 +4512,22 @@ impl Host {
     /// engine failure (an engine without the API, down, refused) only leaves that out: the
     /// TV then pairs the stream with the PIN relay.
     pub async fn approve_pairing(&self, request_id: &str) -> Result<DeviceView> {
-        let approving = self.0.pairing.lock().unwrap().approving(request_id)?;
+        let approving = self.pairing().approving(request_id)?;
+        // A plain request made before its device paired encrypted
+        if approving.tls_cert_sha256.is_none() {
+            self.refuse_plain_for_encrypted(
+                &approving.device_id,
+                approving.moonlight_cert.as_deref(),
+            )?;
+        }
+        // Kept whatever the engine answers: a TV whose registration failed relays its PIN,
+        // and the relay matches on this
+        // Pairing v2: the handshake's certificate, which the link checked a sent PEM against
+        let client_cert_sha256 = match approving.tls_cert_sha256 {
+            Some(c) => Some(crate::util::hex(&c)),
+            None => approving.moonlight_cert.as_deref().and_then(cert_sha256),
+        };
+        let link_tls = approving.tls_cert_sha256.is_some();
         let registered = match &approving.moonlight_cert {
             Some(cert) => match self
                 .register_stream_client(&approving.device_name, cert)
@@ -3827,7 +4555,9 @@ impl Host {
         };
         // The pairing stays locked until the device is saved: a TV polling meanwhile
         // never gets a token that isn't saved, and a failed save takes the approval back
-        let mut pairing = self.0.pairing.lock().unwrap();
+        // Settings restored meanwhile are taken now: their key may refuse this request
+        self.0.store.adopt_restored();
+        let mut pairing = self.pairing();
         let a = pairing.approve(request_id, engine)?;
         let now = now_unix();
         let mut dev = PairedDevice {
@@ -3837,18 +4567,26 @@ impl Host {
             paired_at: now,
             last_seen: now,
             engine_client_uuid,
+            client_cert_sha256,
             network_test: None,
             screen: None,
             knows_screen: false,
             display: None,
             app: None,
             last_address: a.source,
+            link_tls,
+            pair_again: false,
         };
         let saved = self.0.store.update(|c| {
+            dev.pair_again = a.link_spki.is_some_and(|s| names_other_key(c, &s));
             let old = c.devices.iter().find(|d| d.device_id == a.device_id);
             // A re-pair that fell back to the PIN keeps the engine client it had
             if dev.engine_client_uuid.is_none() {
                 dev.engine_client_uuid = old.and_then(|d| d.engine_client_uuid.clone());
+            }
+            // And an old TV app that re-pairs without a certificate keeps its fingerprint
+            if dev.client_cert_sha256.is_none() {
+                dev.client_cert_sha256 = old.and_then(|d| d.client_cert_sha256.clone());
             }
             // The same device on the same network: its last network test still holds
             dev.network_test = old.and_then(|d| d.network_test.clone());
@@ -3870,6 +4608,7 @@ impl Host {
             });
         }
         drop(pairing);
+        self.0.moves.lock().unwrap().pending.remove(&dev.device_id);
         crate::hlog!("pyrovision: pairing: {} approved", dev.device_name);
         self.emit(Event::Pairing);
         Ok(DeviceView::from(&dev))
@@ -3897,7 +4636,7 @@ impl Host {
 
     pub fn deny_pairing(&self, request_id: &str) -> Result<()> {
         let name = {
-            let mut pairing = self.0.pairing.lock().unwrap();
+            let mut pairing = self.pairing();
             pairing.deny(request_id)?;
             pairing.device_name(request_id)
         };
@@ -3991,6 +4730,16 @@ impl Host {
         let Some((gone, engine_uuid)) = removed else {
             return Err(Error::not_found("Unknown device"));
         };
+        let pending = self.0.moves.lock().unwrap().pending.remove(device_id);
+        let certs = gone
+            .client_cert_sha256
+            .as_deref()
+            .and_then(crate::pairing::parse_hex32)
+            .into_iter()
+            .chain(pending.map(|p| p.cert));
+        for c in certs {
+            self.cut(LinkCut::Cert(c));
+        }
         self.emit(Event::Unpaired {
             device_id: device_id.to_string(),
         });
@@ -4039,25 +4788,50 @@ impl Host {
     }
 
     /// [`Host::authenticate`] for a request from `peer`: also remembers that address as the
-    /// device's ([`Host::is_paired_address`]).
+    /// device's ([`Host::is_paired_address`]). Plain HTTP ([`Host::authenticate_link`]): an
+    /// encrypted device's token is `None` here.
     pub fn authenticate_from(&self, token: &str, peer: Option<std::net::IpAddr>) -> Option<String> {
+        self.authenticate_link(token, peer, None).ok().flatten()
+    }
+
+    /// The paired device for a bearer token on a link connection whose TLS side is `tls`
+    /// (`None`: plain HTTP). `Ok(None)` for a token no device has (the link answers `401`).
+    /// An encrypted device, or a new token from `POST /v1/link/upgrade`, on plain HTTP gets
+    /// `403 tls_required`; over TLS without the device's certificate, `403 wrong_client`
+    /// (design link-encryption.md §7). A new token's first use moves the device over.
+    pub fn authenticate_link(
+        &self,
+        token: &str,
+        peer: Option<std::net::IpAddr>,
+        tls: Option<&crate::link_tls::TlsInfo>,
+    ) -> Result<Option<String>> {
         if token.len() != 64 {
-            return None;
+            return Ok(None);
         }
         let hash = sha256_hex(token.as_bytes());
+        // Over TLS: the client certificate's hash, if one was sent
+        let cert = tls.map(|t| t.client.map(|p| crate::util::hex(&p.cert_sha256)));
+        let moved = self.first_use(&hash, cert.as_ref(), tls.map(|t| t.link_spki))?;
         let now = now_unix();
         let device = self.0.store.update_quiet(|c| {
-            c.devices
+            let d = c
+                .devices
                 .iter_mut()
-                .find(|d| ct_eq(d.token_sha256.as_bytes(), hash.as_bytes()))
-                .map(|d| {
-                    d.last_seen = now;
-                    if let Some(ip) = peer {
-                        d.last_address = Some(ip.to_canonical());
-                    }
-                    d.device_id.clone()
-                })
+                .find(|d| ct_eq(d.token_sha256.as_bytes(), hash.as_bytes()))?;
+            if let Err(e) = link_allowed(d, cert.as_ref()) {
+                return Some(Err(e));
+            }
+            d.last_seen = now;
+            if let Some(ip) = peer {
+                d.last_address = Some(ip.to_canonical());
+            }
+            Some(Ok(d.device_id.clone()))
         });
+        let device = device.transpose()?;
+        if moved.is_some() && device.is_none() {
+            // Unpaired between the swap and here
+            return Ok(None);
+        }
         if device.is_some() {
             let was_idle = !self.polling_is_active();
             self.0.activity.lock().unwrap().last_link_request = Some(Instant::now());
@@ -4065,7 +4839,263 @@ impl Host {
                 self.0.wake.notify_one();
             }
         }
-        device
+        Ok(device)
+    }
+
+    /// When `hash` is a pending new token: its first use, over TLS with the certificate it
+    /// was issued to. Swaps the device's token, binds the certificate and sets `link_tls`, in
+    /// one save, and only if the device still has the token it was issued against. Some(id)
+    /// once swapped. A failed save swaps nothing and keeps the token pending, so a restart
+    /// can't bring back an old token the TV has dropped. `link_spki`: the Host key the TV
+    /// accepted on this connection.
+    fn first_use(
+        &self,
+        hash: &str,
+        cert: Option<&Option<String>>,
+        link_spki: Option<[u8; 32]>,
+    ) -> Result<Option<String>> {
+        let mut moves = self.0.moves.lock().unwrap();
+        let ttl = self.0.opts.upgrade_token_ttl;
+        moves.pending.retain(|_, p| p.issued.elapsed() < ttl);
+        let Some((id, p)) = moves
+            .pending
+            .iter()
+            .find(|(_, p)| ct_eq(p.sha256.as_bytes(), hash.as_bytes()))
+        else {
+            return Ok(None);
+        };
+        let bound = crate::util::hex(&p.cert);
+        match cert {
+            None => return Err(Error::new(Code::TlsRequired, TLS_REQUIRED)),
+            Some(c) if c.as_deref() != Some(bound.as_str()) => {
+                return Err(Error::new(Code::WrongClient, WRONG_CLIENT))
+            }
+            Some(_) => {}
+        }
+        let id = id.clone();
+        let old = p.old_sha256.clone();
+        let new = p.sha256.clone();
+        // Not held over the save: taking restored settings there runs on_adopt, which locks it
+        drop(moves);
+        let saved = self.0.store.update(|c| {
+            let pair_again = link_spki.is_some_and(|s| names_other_key(c, &s));
+            let d = c
+                .devices
+                .iter_mut()
+                .find(|d| d.device_id == id && d.token_sha256 == old)?;
+            d.token_sha256 = new.clone();
+            d.client_cert_sha256 = Some(bound);
+            d.link_tls = true;
+            d.pair_again = pair_again;
+            Some(d.device_name.clone())
+        });
+        let name = match saved {
+            Ok(name) => name,
+            Err(e) => {
+                crate::hlog!(
+                    "pyrovision: link: couldn't save {id}'s move to the encrypted link: {e}"
+                );
+                return Err(Error::internal(
+                    "Pyrovision Host couldn't save its settings. Try again in a moment.",
+                ));
+            }
+        };
+        {
+            let mut moves = self.0.moves.lock().unwrap();
+            if moves.pending.get(&id).is_some_and(|p| p.sha256 == new) {
+                moves.pending.remove(&id);
+            }
+        }
+        let Some(name) = name else {
+            return Ok(None);
+        };
+        crate::hlog!("pyrovision: link: {name} moved to the encrypted link");
+        self.emit(Event::Pairing);
+        Ok(Some(id))
+    }
+
+    /// `POST /v1/link/prove`: HMAC under the device's stored token hash over the Host's key,
+    /// the TV's certificate `cert_c` and its `nonce` (`pairing::link_proof`). An unknown
+    /// `device_id` gets one under a key derived from the saved link key: it looks the same and,
+    /// like a real one, stays the same across restarts.
+    pub fn link_prove(&self, device_id: &str, cert_c: [u8; 32], nonce: [u8; 32]) -> [u8; 32] {
+        use sha2::Digest;
+        let identity = self.link_identity();
+        let s = identity.spki_sha256;
+        let k = self
+            .0
+            .store
+            .read(|c| {
+                c.devices
+                    .iter()
+                    .find(|d| d.device_id == device_id)
+                    .and_then(|d| crate::pairing::parse_hex32(&d.token_sha256))
+            })
+            .unwrap_or_else(|| {
+                let mut h = sha2::Sha256::new();
+                h.update(b"pyrovision unknown device proof v1\0");
+                h.update(&identity.key_pkcs8);
+                h.update(device_id.as_bytes());
+                h.finalize().into()
+            });
+        crate::pairing::link_proof(&k, &s, &cert_c, &nonce)
+    }
+
+    /// Whether a `POST /v1/link/prove` from this address may go on (`pairing::AddressRate`).
+    pub fn allow_prove_from(&self, addr: std::net::IpAddr) -> bool {
+        self.0
+            .prove_rate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .allow(addr, Instant::now())
+    }
+
+    /// `POST /v1/link/upgrade` over TLS with client certificate `cert_c`, on a connection made
+    /// under the Host key `link_spki`: a new token for the device whose token is `old_token`.
+    /// The device's record is unchanged until the new token's first use
+    /// ([`Host::authenticate_link`]); until then a repeat answers the same token, and after
+    /// [`HostOptions::upgrade_token_ttl`] or a restart the next call issues another. The
+    /// certificate must be the one the Host knows for the device: its record's, else its engine
+    /// client's, else whichever comes first (design §6); another gets `403 wrong_client`.
+    pub async fn link_upgrade(
+        &self,
+        old_token: &str,
+        cert_c: [u8; 32],
+        link_spki: [u8; 32],
+        peer: Option<std::net::IpAddr>,
+    ) -> Result<String> {
+        let tls = crate::link_tls::TlsInfo {
+            link_spki,
+            client: Some(crate::link_tls::PeerCert {
+                cert_sha256: cert_c,
+            }),
+        };
+        let id = match self.authenticate_link(old_token, peer, Some(&tls)) {
+            Err(e) if e.code == Code::WrongClient => {
+                crate::hlog!(
+                    "pyrovision: link: refused a move to the encrypted link: another client \
+                     certificate than the device's recorded one"
+                );
+                return Err(e);
+            }
+            r => r?.ok_or_else(|| Error::new(Code::UnknownToken, "Unknown token"))?,
+        };
+        let hash = sha256_hex(old_token.as_bytes());
+        let cert = crate::util::hex(&cert_c);
+        if let Some(t) = self.pending_for(&id, &hash, cert_c)? {
+            return Ok(t);
+        }
+        let (name, recorded, engine_uuid) = self
+            .0
+            .store
+            .read(|c| {
+                c.devices.iter().find(|d| d.device_id == id).map(|d| {
+                    (
+                        d.device_name.clone(),
+                        d.client_cert_sha256.clone(),
+                        d.engine_client_uuid.clone(),
+                    )
+                })
+            })
+            .ok_or_else(|| Error::new(Code::UnknownToken, "Unknown token"))?;
+        let known = match (recorded, engine_uuid) {
+            (Some(c), _) => Some(c),
+            (None, Some(uuid)) => self.engine_client_cert(&uuid).await?,
+            (None, None) => None,
+        };
+        if known.is_some_and(|k| !k.eq_ignore_ascii_case(&cert)) {
+            crate::hlog!(
+                "pyrovision: link: refused {name}'s move to the encrypted link: another client \
+                 certificate than the one the Host knows for it"
+            );
+            return Err(Error::new(Code::WrongClient, WRONG_CLIENT));
+        }
+        // Again, under the lock that inserts: another upgrade may have issued one meanwhile
+        let mut moves = self.0.moves.lock().unwrap();
+        if let Some(t) = self.pending_in(&mut moves, &id, &hash, cert_c)? {
+            return Ok(t);
+        }
+        let window = self.0.opts.upgrade_window;
+        let now = Instant::now();
+        let issued = moves.issued.entry(id.clone()).or_default();
+        issued.retain(|t| now.duration_since(*t) < window);
+        if issued.len() >= UPGRADES_PER_WINDOW {
+            return Err(Error::conflict(
+                "Too many link upgrades. Wait a few minutes.",
+            ));
+        }
+        issued.push(now);
+        moves.issued.retain(|_, v| !v.is_empty());
+        let token = crate::pairing::new_token();
+        moves.pending.insert(
+            id,
+            PendingToken {
+                old_sha256: hash,
+                sha256: sha256_hex(token.as_bytes()),
+                token: token.clone(),
+                cert: cert_c,
+                issued: now,
+            },
+        );
+        Ok(token)
+    }
+
+    /// The pending token issued against `hash`, while it lasts: for `cert_c` the same token
+    /// again (a lost answer), for another certificate `403 wrong_client`.
+    fn pending_for(&self, id: &str, hash: &str, cert_c: [u8; 32]) -> Result<Option<String>> {
+        let mut moves = self.0.moves.lock().unwrap();
+        self.pending_in(&mut moves, id, hash, cert_c)
+    }
+
+    fn pending_in(
+        &self,
+        moves: &mut Moves,
+        id: &str,
+        hash: &str,
+        cert_c: [u8; 32],
+    ) -> Result<Option<String>> {
+        let ttl = self.0.opts.upgrade_token_ttl;
+        moves.pending.retain(|_, p| p.issued.elapsed() < ttl);
+        match moves.pending.get(id) {
+            Some(p) if p.old_sha256 == hash && p.cert == cert_c => Ok(Some(p.token.clone())),
+            Some(p) if p.old_sha256 == hash => {
+                crate::hlog!(
+                    "pyrovision: link: refused a move to the encrypted link for {id}: another \
+                     client certificate than the one its pending token was issued to"
+                );
+                Err(Error::new(Code::WrongClient, WRONG_CLIENT))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The certificate hash the engine lists for client `uuid` (engine patch 0261), `None`
+    /// when it lists none or no such client. An engine that can't answer binds nothing:
+    /// `503`, and the TV tries again later.
+    async fn engine_client_cert(&self, uuid: &str) -> Result<Option<String>> {
+        let clients = self.engine().clients().await.map_err(|e| {
+            crate::hlog!(
+                "pyrovision: link: couldn't ask the engine for a TV's certificate: {}",
+                e.full()
+            );
+            Error::new(
+                Code::EngineUnavailable,
+                "The streaming engine isn't answering. Try again in a moment.",
+            )
+        })?;
+        Ok(clients
+            .into_iter()
+            .find(|c| c.uuid.eq_ignore_ascii_case(uuid))
+            .and_then(|c| c.cert_sha256))
+    }
+
+    /// Ends of live TLS connections: each takes [`LinkCut`]s from here (`link::serve_app`).
+    pub fn link_cuts(&self) -> broadcast::Receiver<LinkCut> {
+        self.0.link_cuts.subscribe()
+    }
+
+    fn cut(&self, c: LinkCut) {
+        let _ = self.0.link_cuts.send(c);
     }
 
     /// Whether `ip` is a paired device's last address (`PairedDevice::last_address`) and
@@ -4110,6 +5140,16 @@ impl Host {
             store.adopt_restored_limited();
         }
         false
+    }
+
+    /// Whether this device's link is encrypted: its plain WebSockets, opened with a token it
+    /// has since left behind, must close.
+    pub fn link_is_encrypted(&self, device_id: &str) -> bool {
+        self.0.store.read(|c| {
+            c.devices
+                .iter()
+                .any(|d| d.device_id == device_id && d.link_tls)
+        })
     }
 
     /// Is this device still paired (for open WebSockets)?

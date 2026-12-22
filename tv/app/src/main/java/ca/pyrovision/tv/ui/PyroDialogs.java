@@ -38,7 +38,7 @@ public final class PyroDialogs {
         return d;
     }
 
-    public static AlertDialog inStreamMenu(AlertDialog d, int columnDp, int insetDp) {
+    public static <D extends android.app.Dialog> D inStreamMenu(D d, int columnDp, int insetDp) {
         if (d == null || d.getWindow() == null) return d;
         android.view.Window w = d.getWindow();
         float density = d.getContext().getResources().getDisplayMetrics().density;
@@ -48,6 +48,17 @@ public final class PyroDialogs {
         lp.x = Math.round(insetDp * density);
         lp.width = Math.round((columnDp - 2 * insetDp) * density);
         w.setAttributes(lp);
+        return d;
+    }
+
+    public static AlertDialog cantOpen(Context c, String title, String msg, Runnable retry, Runnable monitor) {
+        AlertDialog d = show(new AlertDialog.Builder(c)
+                .setTitle(title)
+                .setMessage(msg)
+                .setPositiveButton(R.string.pyro_retry, (x, w) -> retry.run())
+                .setNegativeButton(R.string.pyro_close, null)
+                .setNeutralButton(R.string.pyro_show_monitor, (x, w) -> monitor.run()));
+        d.getButton(AlertDialog.BUTTON_POSITIVE).requestFocus();
         return d;
     }
 

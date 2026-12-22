@@ -23,7 +23,7 @@ final class JmdnsBrowser {
     static final long RESOLVE_MS = 3000;
 
     interface Callback {
-        void resolved(String serviceName, String address, int port, String txtName, String txtId);
+        void resolved(String serviceName, String address, int port, String txtName, String txtId, boolean txtTls);
     }
 
     private final WifiManager.MulticastLock multicastLock;
@@ -120,10 +120,11 @@ final class JmdnsBrowser {
             String id = info.getPropertyString("id");
             String name = info.getPropertyString("name");
             if (name == null || name.isEmpty()) name = info.getName();
+            boolean tls = "1".equals(info.getPropertyString("tls"));
             for (Inet4Address a : info.getInet4Addresses()) {
                 LimeLog.info("Pyrovision: resolved " + info.getName() + " id=" + id + " at " + a.getHostAddress()
                         + ":" + info.getPort());
-                callback.resolved(info.getName(), a.getHostAddress(), info.getPort(), name, id);
+                callback.resolved(info.getName(), a.getHostAddress(), info.getPort(), name, id, tls);
             }
         }
     };

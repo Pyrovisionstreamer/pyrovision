@@ -230,4 +230,104 @@ public class LinkManagerTest {
         assertEquals(PinnedEngine.DEFAULT_HTTPS_PORT, new HostMove.Pin(engine.cert, 0).httpsPort);
         assertEquals(47990, new HostMove.Pin(engine.cert, 47990).httpsPort);
     }
+
+    /**
+     * LinkManager needs a Looper and a Context, so this drives the calls its migration and move paths make:
+     * pinWithToken, then rebuildClient's clientFor and checkMove's pinned probe after a move.
+     */
+    @Test
+    public void aMigratedTvUsesThePinnedLinkAfterAMove() throws Exception {
+        MockWebServer plainHost = new MockWebServer();
+        for (int i = 0; i < 4; i++) {
+            plainHost.enqueue(new MockResponse().setResponseCode(200).setHeader("Content-Type", "application/json")
+                    .setBody("{\"api\": 1, \"id\": \"" + HOST_ID + "\", \"name\": \"gaming-pc\", \"version\": \"0.9.0\", \"tls\": 1}"));
+        }
+        plainHost.start();
+        servers.add(plainHost);
+        String newToken = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+        MockWebServer tlsHost = new MockWebServer();
+        tlsHost.useHttps(TestTls.serverSocketFactory(engine), false);
+        tlsHost.requestClientAuth();
+        tlsHost.enqueue(new MockResponse().setResponseCode(200).setHeader("Content-Type", "application/json")
+                .setBody("{\"token\": \"" + newToken + "\"}"));
+        tlsHost.enqueue(new MockResponse().setResponseCode(200).setHeader("Content-Type", "application/json")
+                .setBody("{\"health\": \"ok\", \"engine\": {\"state\": \"running\"}, \"streaming\": false}"));
+        tlsHost.enqueue(new MockResponse().setResponseCode(200).setHeader("Content-Type", "application/json")
+                .setBody("{\"api\": 1, \"id\": \"" + HOST_ID + "\", \"name\": \"gaming-pc\", \"version\": \"0.9.0\"}"));
+        tlsHost.enqueue(new MockResponse().setResponseCode(200).setHeader("Content-Type", "application/json")
+                .setBody("{\"health\": \"ok\", \"engine\": {\"state\": \"running\"}, \"streaming\": false}"));
+        tlsHost.start();
+        servers.add(tlsHost);
+        MockWebServer rogue = new MockWebServer();
+        rogue.useHttps(TestTls.serverSocketFactory(stranger), false);
+        rogue.start();
+        servers.add(rogue);
+
+        // The Host serves plain and TLS on one port; here they are two servers, so the store holds the TLS one.
+        LinkStore store = new LinkStore(new LinkStoreTest.MemPrefs());
+        store.savePairing(HOST_ID, "gaming-pc", "127.0.0.1", tlsHost.getPort(), "old-token");
+        okhttp3.OkHttpClient http = LinkClient.defaultHttpClient();
+        javax.net.ssl.X509KeyManager key = LinkTls.clientKey(stranger.cert, stranger.keys.getPrivate());
+        assertFalse(LinkTls.clientFor(http, store, key).isPinned());
+        LinkClient[] current = {new LinkClient(http, LinkClient.baseUrlFor("127.0.0.1", plainHost.getPort()), "old-token")};
+
+        // LinkManager.migrate: the engine vouches for the key, upgrade, commit, rebuild, one status at once.
+        LinkMove move = new LinkMove(store, new LinkMove.Host() {
+            @Override
+            public LinkClient client() {
+                return current[0];
+            }
+
+            @Override
+            public LinkMigration newMigration() {
+                return new LinkMigration(http, store.deviceId(),
+                        LinkClient.baseUrlFor(store.hostAddress(), store.hostPort(), true));
+            }
+
+            @Override
+            public LinkMigration.EngineChannel engineChannel() {
+                return () -> java.util.Collections.singletonList(LinkTls.spkiSha256Hex(engine.cert));
+            }
+
+            @Override
+            public void moved() {
+                current[0] = LinkTls.clientFor(http, store, key);
+            }
+
+            @Override
+            public void unauthorized(LinkClient c) {
+                org.junit.Assert.fail("401 on " + c.baseUrl());
+            }
+        }, key, Runnable::run, Runnable::run, () -> 0L);
+        move.migrate(false);
+        assertTrue(store.isPinned());
+        LinkClient pinned = current[0];
+        assertTrue(pinned.isPinned());
+        assertEquals(newToken, pinned.token());
+        assertTrue(pinned.baseUrl().startsWith("https://"));
+        assertEquals("/v1/link/upgrade", tlsHost.takeRequest(5, TimeUnit.SECONDS).getPath());
+        RecordedRequest confirm = tlsHost.takeRequest(5, TimeUnit.SECONDS);
+        assertEquals("/v1/status", confirm.getPath());
+        assertEquals("Bearer " + newToken, confirm.getHeader("Authorization"));
+        assertNull(store.previousToken());
+
+        // checkMove's pinned branch: only the pinned key proves the new address.
+        HostMove.AddressProbe probe = LinkTls.addressProbe(LinkTls.pinnedOrRefusing(http, store.hostSpki(), key));
+        assertEquals(HostMove.Proof.NOT_PINNED_KEY,
+                HostMove.provePinned("127.0.0.1", rogue.getPort(), "127.0.0.1", plainHost.getPort(), probe));
+        assertEquals(0, rogue.getRequestCount());
+        assertEquals(HostMove.Proof.PROVEN,
+                HostMove.provePinned("127.0.0.1", tlsHost.getPort(), "127.0.0.1", plainHost.getPort(), probe));
+        RecordedRequest hello = tlsHost.takeRequest(5, TimeUnit.SECONDS);
+        assertNull("the probe sends no token", hello.getHeader("Authorization"));
+
+        // onMoveProof: updateAddress, then rebuildClient.
+        store.updateAddress("127.0.0.1", tlsHost.getPort());
+        LinkClient moved = LinkTls.clientFor(http, store, key);
+        moved.status();
+        RecordedRequest status = tlsHost.takeRequest(5, TimeUnit.SECONDS);
+        assertEquals("/v1/status", status.getPath());
+        assertEquals("Bearer " + newToken, status.getHeader("Authorization"));
+        assertNoTokenSent(plainHost);
+    }
 }

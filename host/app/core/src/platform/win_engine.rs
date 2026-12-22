@@ -1499,6 +1499,8 @@ mod tests {
             crate::store::CONFIG_FILE.to_string(),
             tmp(crate::store::CONFIG_FILE, "json.tmp"),
             crate::host::ICON_DIR.to_string(),
+            crate::link_identity::KEY_FILE.to_string(),
+            tmp(crate::link_identity::KEY_FILE, "key.tmp"),
         ];
         let local = [
             crate::hostlog::FILE.to_string(),
@@ -1519,11 +1521,25 @@ mod tests {
             .iter()
             .map(|f| format!("(Join-Path $roaming '{f}')"))
             .chain(local.iter().map(|f| format!("(Join-Path $local '{f}')")));
-        for f in named {
+        // 0086 splits the list by kind (the script) and names it again for the setup EXE's done
+        // screen: what ships
+        let by_kind = super::super::engine_patch("0086-");
+        let added = |s: &str| by_kind.lines().any(|l| l.starts_with('+') && l.contains(s));
+        let shown = roaming
+            .iter()
+            .map(|f| format!(r#"@"AppData\Roaming\Pyrovision\{f}""#))
+            .chain(
+                local
+                    .iter()
+                    .map(|f| format!(r#"@"AppData\Local\Pyrovision\{f}""#)),
+            );
+        for (f, cs) in named.zip(shown) {
             assert!(
                 hooks.contains(&format!("+    {f},")),
                 "{f} not in pyrovision-app.ps1"
             );
+            assert!(added(&f), "{f} not in 0086's pyrovision-app.ps1");
+            assert!(added(&cs), "{cs} not in 0086's VibeshineInstaller.cs");
         }
         // The folders themselves only when empty (no -Recurse on them)
         assert!(hooks.contains(

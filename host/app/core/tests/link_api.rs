@@ -28,6 +28,7 @@ async fn hello_needs_no_auth() {
     assert_eq!(v["name"], "testpc");
     assert_eq!(v["id"].as_str().unwrap().len(), 36);
     assert!(v["version"].is_string());
+    assert!(v["minor"].is_u64());
 }
 
 #[tokio::test]
@@ -720,12 +721,14 @@ const PAIR_A: &str = "0123456789abcdef0123456789abcdef";
 const PAIR_B: &str = "fedcba9876543210fedcba9876543210";
 
 #[tokio::test]
-async fn moonlight_pin_goes_to_the_pairing_from_the_tvs_address() {
+async fn moonlight_pin_goes_to_the_pairing_with_the_tvs_certificate() {
     let h = Harness::new().await;
-    let token = h.pair("tv-pin").await;
-    // Ours (the link sees the TV as 127.0.0.1) is older than another client's.
-    h.engine.add_pairing(PAIR_A, "roth", "::ffff:127.0.0.1");
-    h.engine.add_pairing(PAIR_B, "roth", "192.0.2.77");
+    let token = h.pair_tv("tv-pin").await;
+    // Ours is older than another client's.
+    h.engine
+        .add_pairing_with_cert(PAIR_A, "roth", "::ffff:127.0.0.1", TV_CERT_SHA256);
+    h.engine
+        .add_pairing_with_cert(PAIR_B, "roth", "192.0.2.77", OTHER_CERT_SHA256);
     let r = h
         .post(
             &token,
@@ -746,35 +749,17 @@ async fn moonlight_pin_goes_to_the_pairing_from_the_tvs_address() {
 }
 
 #[tokio::test]
-async fn moonlight_pin_falls_back_to_the_newest_and_the_device_name() {
-    let h = Harness::new().await;
-    let token = h.pair("tv-pin").await;
-    h.engine.add_pairing(PAIR_A, "roth", "192.0.2.76");
-    h.engine.add_pairing(PAIR_B, "roth", "192.0.2.77");
-    let r = h
-        .post(&token, "/v1/moonlight/pin", json!({"pin": "0042"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200);
-    let s = h.engine.state.lock().unwrap();
-    assert_eq!(
-        s.pins,
-        vec![(PAIR_B.into(), "0042".into(), "Living room Fire TV".into())]
-    );
-}
-
-#[tokio::test]
 async fn moonlight_pin_skips_a_stale_pairing_from_the_same_tv() {
     let h = Harness::new().await;
-    let token = h.pair("tv-pin").await;
+    let token = h.pair_tv("tv-pin").await;
     // The TV was killed mid-pairing: its old pairing is still pending. The new
-    // attempt's pairing reaches the engine just after the PIN.
-    h.engine.add_pairing(PAIR_A, "roth", "127.0.0.1");
+    // attempt's pairing reaches the engine just after the PIN, from another address.
+    h.engine
+        .add_pairing_with_cert(PAIR_A, "roth", "127.0.0.1", TV_CERT_SHA256);
     let engine = h.engine.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        engine.add_pairing(PAIR_B, "roth", "127.0.0.1");
+        engine.add_pairing_with_cert(PAIR_B, "roth", "192.0.2.50", TV_CERT_SHA256);
     });
     let r = h
         .post(&token, "/v1/moonlight/pin", json!({"pin": "4321"}))
@@ -783,8 +768,11 @@ async fn moonlight_pin_skips_a_stale_pairing_from_the_same_tv() {
         .unwrap();
     assert_eq!(r.status(), 200);
     let s = h.engine.state.lock().unwrap();
-    assert_eq!(s.pins.len(), 1);
-    assert_eq!(s.pins[0].0, PAIR_B);
+    // No name sent: the device's own
+    assert_eq!(
+        s.pins,
+        vec![(PAIR_B.into(), "4321".into(), "Living room Fire TV".into())]
+    );
     assert_eq!(s.cancels, vec![PAIR_A.to_string()]);
     assert!(s.pairings.is_empty());
 }
@@ -792,12 +780,15 @@ async fn moonlight_pin_skips_a_stale_pairing_from_the_same_tv() {
 #[tokio::test]
 async fn moonlight_pin_takes_the_newest_of_two_pending_from_the_same_tv() {
     let h = Harness::new().await;
-    let token = h.pair("tv-pin").await;
+    let token = h.pair_tv("tv-pin").await;
     const PAIR_C: &str = "00112233445566778899aabbccddeeff";
     // Both already pending when the PIN arrives, plus another client's newer one.
-    h.engine.add_pairing(PAIR_A, "roth", "127.0.0.1");
-    h.engine.add_pairing(PAIR_B, "roth", "::ffff:127.0.0.1");
-    h.engine.add_pairing(PAIR_C, "roth", "192.0.2.77");
+    h.engine
+        .add_pairing_with_cert(PAIR_A, "roth", "127.0.0.1", TV_CERT_SHA256);
+    h.engine
+        .add_pairing_with_cert(PAIR_B, "roth", "::ffff:127.0.0.1", TV_CERT_SHA256);
+    h.engine
+        .add_pairing_with_cert(PAIR_C, "roth", "192.0.2.77", OTHER_CERT_SHA256);
     let r = h
         .post(&token, "/v1/moonlight/pin", json!({"pin": "4321"}))
         .send()
@@ -815,44 +806,14 @@ async fn moonlight_pin_takes_the_newest_of_two_pending_from_the_same_tv() {
     assert_eq!(s.pairings[0].id, PAIR_C);
 }
 
-#[test]
-fn pick_pairing_prefers_address_then_name_then_newest() {
-    use pyrovision_host_core::engine::EnginePairing;
-    use pyrovision_host_core::host::pick_pairing;
-    let p = |id: &str, name: &str, addr: &str| EnginePairing {
-        id: id.into(),
-        name: name.into(),
-        address: addr.into(),
-    };
-    let list = vec![
-        p("a", "Couch TV", "192.0.2.5"),
-        p("b", "roth", "[2001:db8::1]"),
-        p("c", "roth", "192.0.2.9"),
-    ];
-    let ip = |s: &str| Some(s.parse().unwrap());
-    assert_eq!(pick_pairing(&list, ip("2001:db8::1"), "x").unwrap().id, "b");
-    assert_eq!(
-        pick_pairing(&list, ip("::ffff:192.0.2.9"), "x").unwrap().id,
-        "c"
-    );
-    assert_eq!(
-        pick_pairing(&list, ip("198.51.100.1"), "Couch TV")
-            .unwrap()
-            .id,
-        "a"
-    );
-    assert_eq!(pick_pairing(&list, None, "x").unwrap().id, "c");
-    assert!(pick_pairing(&[], None, "x").is_none());
-}
-
 #[tokio::test]
 async fn moonlight_pin_waits_for_the_pairing_to_show_up() {
     let h = Harness::new().await;
-    let token = h.pair("tv-pin").await;
+    let token = h.pair_tv("tv-pin").await;
     let engine = h.engine.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        engine.add_pairing(PAIR_A, "roth", "127.0.0.1");
+        engine.add_pairing_with_cert(PAIR_A, "roth", "127.0.0.1", TV_CERT_SHA256);
     });
     let r = h
         .post(&token, "/v1/moonlight/pin", json!({"pin": "9876"}))
@@ -866,7 +827,7 @@ async fn moonlight_pin_waits_for_the_pairing_to_show_up() {
 #[tokio::test]
 async fn moonlight_pin_errors() {
     let h = Harness::new().await;
-    let token = h.pair("tv-pin").await;
+    let token = h.pair_tv("tv-pin").await;
     let call = |body: Value| {
         let h = &h;
         let token = token.clone();
@@ -908,11 +869,21 @@ async fn moonlight_pin_errors() {
     assert!(started.elapsed() >= Duration::from_millis(500));
     // Wrong PIN: the engine says the pairing didn't complete.
     h.engine.state.lock().unwrap().expected_pin = Some("1111".into());
-    h.engine.add_pairing(PAIR_A, "roth", "127.0.0.1");
+    h.engine
+        .add_pairing_with_cert(PAIR_A, "roth", "127.0.0.1", TV_CERT_SHA256);
     assert_eq!(
         call(json!({"pin": "2222"})).await,
         (409, "pairing_failed".into())
     );
+    // Another client's pairing: the code is typed on the PC, and it stays pending.
+    h.engine
+        .add_pairing_with_cert(PAIR_B, "roth", "127.0.0.1", OTHER_CERT_SHA256);
+    assert_eq!(
+        call(json!({"pin": "1111"})).await,
+        (409, "confirm_on_pc".into())
+    );
+    assert_eq!(h.engine.state.lock().unwrap().pairings.len(), 1);
+    h.engine.state.lock().unwrap().pairings.clear();
     // An engine without the pairing API.
     h.engine.state.lock().unwrap().no_pin_api = true;
     assert_eq!(

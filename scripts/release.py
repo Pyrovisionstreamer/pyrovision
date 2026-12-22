@@ -17,10 +17,10 @@
     scripts/release.py notes [--tag vX.Y.Z]   print the release manifest (the tag message);
                                               its previous release is never --tag nor a
                                               v* tag on HEAD (a tag run's own tag)
-    scripts/release.py tag [--drop] [--dry-run] [--unsigned]
+    scripts/release.py tag [--drop NN] [--dry-run] [--unsigned]
                                               check, then create the signed tag vX.Y.Z
-                                              (public) or drop-X.Y.Z-eNN (--drop: a tester
-                                              drop, NN the engine release) at HEAD with
+                                              (public) or drop-X.Y.Z-eNN (--drop NN: a tester
+                                              drop, 01 to 98, one up each time) at HEAD with
                                               `git tag -s`: the key and the format (SSH or
                                               OpenPGP) come from git config. It refuses to
                                               make an unsigned tag unless --unsigned (tests
@@ -49,7 +49,7 @@
 The scheme (docs/release.md, "Versions"):
   - VERSION (repo root) is the product version, X.Y.Z (SemVer; a pre-release such as
     0.2.0-rc.1 is allowed). The release tag is vX.Y.Z; a tester drop's is drop-X.Y.Z-eNN,
-    NN the engine release. Both are signed by the owner (docs/release.md, "Signed tags").
+    NN a counter from 01 to 98 within one X.Y.Z. Both are signed by the owner (docs/release.md, "Signed tags").
   - Host: tauri.conf.json, the Cargo workspace version, package.json and the two lock
     files all equal VERSION.
   - TV: versionName equals VERSION; versionCode is an integer that goes up by at least
@@ -87,7 +87,7 @@ CARGO_TOML = "host/app/Cargo.toml"
 CARGO_LOCK = "host/app/Cargo.lock"
 PACKAGE_JSON = "host/app/package.json"
 PACKAGE_LOCK = "host/app/package-lock.json"
-HOST_CRATES = ("pyrovision-host", "pyrovision-host-core")
+HOST_CRATES = ("pyrovision-host", "pyrovision-host-core", "pyrovision-headless")
 TV_GRADLE = "tv/app/build.gradle"
 TV_UPSTREAM = "tv/UPSTREAM"
 # Every TV versionCode Google Play has been given, one line per upload (docs/release.md, D5)
@@ -254,12 +254,11 @@ def last_installed_tag(exclude=None, pattern="pyrovision-*"):
     return next((t for t in tags if t != exclude), None)
 
 
-def drop_tag_name(v):
-    """A tester drop's tag: drop-<VERSION>-e<engine release> (plan GH-0.3, decision 17)."""
-    release = v.get("engine.release") or ""
-    if not release.isdigit():
-        raise Problem(f"engine release {release!r} in {ENGINE_UPSTREAM} isn't a number")
-    return f"drop-{v['product']}-e{release}"
+def drop_tag_name(v, number):
+    """A tester drop's tag: drop-<VERSION>-e<NN> (docs/design/release-json.md section 6)."""
+    if not re.fullmatch(r"0[1-9]|[1-8][0-9]|9[0-8]", number):
+        raise Problem(f"--drop {number}: a drop's number is two digits, 01 to 98")
+    return f"drop-{v['product']}-e{number}"
 
 
 SIGNATURE_STARTS = ("-----BEGIN SSH SIGNATURE-----", "-----BEGIN PGP SIGNATURE-----",
@@ -658,7 +657,7 @@ def main():
     n.add_argument("--tag")
     t = sub.add_parser("tag")
     t.add_argument("--dry-run", action="store_true")
-    t.add_argument("--drop", action="store_true", help="a tester drop: drop-X.Y.Z-eNN")
+    t.add_argument("--drop", metavar="NN", help="a tester drop: drop-X.Y.Z-eNN, NN 01 to 98")
     t.add_argument("--unsigned", action="store_true",
                    help="an unsigned annotated tag, for tests only: the release pipeline refuses it")
     hl = sub.add_parser("host-licence")
@@ -716,11 +715,11 @@ def main():
             sys.stdout.write(notes(v, previous_release_tag(args.tag)))
             return 0
         # tag
-        v, prev, errors = check(drop=args.drop)
+        v, prev, errors = check(drop=args.drop is not None)
         report(v, prev, errors)
         if errors:
             return 1
-        tag = drop_tag_name(v) if args.drop else f"v{v['product']}"
+        tag = drop_tag_name(v, args.drop) if args.drop is not None else f"v{v['product']}"
         if git("status", "--porcelain", "--untracked-files=no").strip():
             raise Problem("the working tree has uncommitted changes; commit them first")
         if git("rev-parse", "-q", "--verify", f"refs/tags/{tag}", check=False).strip():

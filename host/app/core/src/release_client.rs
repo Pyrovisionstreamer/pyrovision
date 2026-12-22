@@ -22,6 +22,8 @@ use crate::release_manifest::{
     self as rm, verify_manifest, Channel, Manifest, ReleaseFile, VerifiedManifest, Version,
 };
 use crate::release_root::{self, Chain};
+#[cfg(feature = "staging")]
+use crate::release_sig::staging_pin;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -29,13 +31,36 @@ use std::future::Future;
 use std::path::Path;
 
 /// R2 behind the custom domain (section 4.1).
+#[cfg(not(feature = "staging"))]
 pub const R2_BASE: &str = "https://pkg.pyrovision.app/updates/v2/";
-/// The updates repo on GitHub, read raw (section 4.2; Q3 may move it to a new repo).
+/// R2 behind the custom domain (section 4.1).
+#[cfg(feature = "staging")]
+pub const R2_BASE: &str = staging_pin(
+    option_env!("PYROVISION_STAGING_R2_BASE"),
+    "https://pkg.pyrovision.app/updates/v2/",
+);
+/// The releases repo's `updates` branch on GitHub, read raw (section 4.2).
+#[cfg(not(feature = "staging"))]
 pub const GITHUB_BASE: &str =
-    "https://raw.githubusercontent.com/Pyrovisionstreamer/pyrovision-updates/main/v2/";
-/// The public release list, for the freeze check only (section 4.3, unsigned).
+    "https://raw.githubusercontent.com/Pyrovisionstreamer/pyrovision-releases/updates/v2/";
+/// The releases repo's `updates` branch on GitHub, read raw (section 4.2).
+#[cfg(feature = "staging")]
+pub const GITHUB_BASE: &str = staging_pin(
+    option_env!("PYROVISION_STAGING_GITHUB_BASE"),
+    "https://raw.githubusercontent.com/Pyrovisionstreamer/pyrovision-releases/updates/v2/",
+);
+/// The release list, for the freeze check only (section 4.3, unsigned). It holds the drops too,
+/// so a full page: ten drops would push a public release off a short one.
+#[cfg(not(feature = "staging"))]
 pub const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/Pyrovisionstreamer/pyrovision/releases?per_page=10";
+    "https://api.github.com/repos/Pyrovisionstreamer/pyrovision-releases/releases?per_page=100";
+/// The release list, for the freeze check only (section 4.3, unsigned). It holds the drops too,
+/// so a full page: ten drops would push a public release off a short one.
+#[cfg(feature = "staging")]
+pub const GITHUB_RELEASES_API: &str = staging_pin(
+    option_env!("PYROVISION_STAGING_GITHUB_API"),
+    "https://api.github.com/repos/Pyrovisionstreamer/pyrovision-releases/releases?per_page=100",
+);
 /// At most this many new roots per check.
 pub const MAX_PROBE_STEPS: usize = 32;
 /// The warning after this much time without a complete check.
@@ -49,7 +74,8 @@ pub const FREEZE_EVERY_S: u64 = 86_400;
 /// The state file, in the Host's state directory.
 pub const STATE_FILE: &str = "update-state.json";
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_RELEASE_LIST_BYTES: usize = 1024 * 1024;
+/// About 2 KB per asset and 15 assets per release make a full page 3 to 4 MB.
+const MAX_RELEASE_LIST_BYTES: usize = 8 * 1024 * 1024;
 
 /// The Health texts (section 3.4, 4.3, 7).
 pub mod text {
@@ -548,8 +574,8 @@ pub struct HealthLine {
     pub text: String,
 }
 
-/// What the Host offers (the highest `versionCode` among the accepted manifests of the
-/// channels it reads, above the installed one and not revoked).
+/// What the Host offers: a release of an accepted manifest of the channels it offers from, above
+/// the installed one and not revoked ([`Client::offer_with`] says which).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
     pub channel: Channel,
@@ -1051,7 +1077,8 @@ impl<F: Fetcher, C: Clock> Client<F, C> {
         )
     }
 
-    /// The non-draft public versionCodes of the public GitHub release list.
+    /// The non-draft public versionCodes of the GitHub release list. A page over the size limit is
+    /// asked for again with the 30 newest, which fit even at 64 files each.
     async fn read_release_list(&mut self) -> Option<Vec<u64>> {
         #[derive(Deserialize)]
         struct Release {
@@ -1059,10 +1086,14 @@ impl<F: Fetcher, C: Clock> Client<F, C> {
             #[serde(default)]
             draft: bool,
         }
-        let Answer::Body(body) = self
+        let mut answer = self
             .get(GITHUB_RELEASES_API, MAX_RELEASE_LIST_BYTES, false)
-            .await
-        else {
+            .await;
+        if answer == Answer::TooLarge {
+            let shorter = GITHUB_RELEASES_API.replace("per_page=100", "per_page=30");
+            answer = self.get(&shorter, MAX_RELEASE_LIST_BYTES, false).await;
+        }
+        let Answer::Body(body) = answer else {
             return None;
         };
         let list: Vec<Release> = serde_json::from_slice(&body).ok()?;
@@ -1138,18 +1169,25 @@ impl<F: Fetcher, C: Clock> Client<F, C> {
         ))
     }
 
-    fn newest_accepted(&self) -> Option<&Manifest> {
+    fn newest_accepted(&self, wanted: impl Fn(&[ReleaseFile]) -> bool) -> Option<&Manifest> {
         self.offer_channels()
             .into_iter()
             .filter_map(|ch| self.accepted.get(&ch))
             .map(|v| &v.manifest)
-            .filter(|m| !self.revoked(m.version_code))
+            .filter(|m| !self.revoked(m.version_code) && wanted(&m.files))
             .max_by_key(|m| m.version_code)
     }
 
-    /// The release to offer, if any (sections 4.3 and 6).
+    /// The newest release to offer, whatever its files (sections 4.3 and 6).
     pub fn offer(&self) -> Option<Offer> {
-        let m = self.newest_accepted()?;
+        self.offer_with(|_| true)
+    }
+
+    /// The newest release to offer whose files are `wanted`: a newer release on the other
+    /// channel without a file for this platform must not hide the one that has it. `wanted`
+    /// only narrows the choice: every pair, withdrawal and freeze check counts all manifests.
+    pub fn offer_with(&self, wanted: impl Fn(&[ReleaseFile]) -> bool) -> Option<Offer> {
+        let m = self.newest_accepted(wanted)?;
         (m.version_code > self.build.version_code).then(|| Offer {
             channel: m.channel,
             version: m.version.clone(),
@@ -1203,7 +1241,7 @@ impl<F: Fetcher, C: Clock> Client<F, C> {
         if self.state.hidden_for > WARN_AFTER_S {
             out.push(note(text::HIDDEN));
         }
-        if let Some(m) = self.newest_accepted() {
+        if let Some(m) = self.newest_accepted(|_| true) {
             out.push(note(&format!("newest release {}", &m.date[..10])));
         }
         out
@@ -2002,6 +2040,79 @@ mod tests {
         assert_eq!(c.state().hidden_for, 0);
     }
 
+    /// A release list as GitHub writes it: `drops` drops above one public release, each with
+    /// `assets` files of about 2 KB of JSON.
+    fn release_list(drops: usize, assets: usize) -> Vec<u8> {
+        let entry = |tag: String| {
+            let files: Vec<_> = (0..assets)
+                .map(|i| serde_json::json!({"name": format!("file-{i}"), "uploader": "x".repeat(2000)}))
+                .collect();
+            serde_json::json!({"tag_name": tag, "draft": false, "assets": files})
+        };
+        let mut list: Vec<_> = (1..=drops)
+            .rev()
+            .map(|n| entry(format!("drop-0.2.7-e{n:02}")))
+            .collect();
+        list.push(entry("v0.2.6".into()));
+        serde_json::to_vec(&list).unwrap()
+    }
+
+    #[test]
+    fn freeze_check_sees_a_public_release_behind_many_drops() {
+        assert!(GITHUB_RELEASES_API.ends_with("?per_page=100"));
+        let shorter = GITHUB_RELEASES_API.replace("per_page=100", "per_page=30");
+        let full = release_list(99, 15);
+        assert!(full.len() > 2 * 1024 * 1024 && full.len() < MAX_RELEASE_LIST_BYTES);
+        let over = release_list(99, 64);
+        assert!(over.len() > MAX_RELEASE_LIST_BYTES);
+        let short = release_list(29, 64);
+        assert!(short.len() < MAX_RELEASE_LIST_BYTES);
+        for (page, shorter_page, asked) in [(full, None, false), (over.clone(), Some(short), true)]
+        {
+            let e = env();
+            let serve = |u: &str, b: Vec<u8>| {
+                e.f.map.borrow_mut().insert(u.into(), Answer::Body(b));
+            };
+            serve(GITHUB_RELEASES_API, page);
+            if let Some(b) = shorter_page {
+                serve(&shorter, b);
+            }
+            put_both(
+                &e,
+                Channel::Public,
+                &manifest(Channel::Public, "0.2.5", 3, 1, &[]),
+                1,
+            );
+            let mut c = public_host(&e);
+            run(c.check());
+            for _ in 0..3 {
+                e.c.run(DAY);
+                run(c.check());
+            }
+            assert!(notes(&c).contains(&text::HIDDEN.to_string()));
+            assert_eq!(e.f.asked(&shorter), asked);
+        }
+        // Both pages over the limit: the list counts as unread, no note.
+        let e = env();
+        for u in [GITHUB_RELEASES_API, &shorter] {
+            e.f.map
+                .borrow_mut()
+                .insert(u.into(), Answer::Body(over.clone()));
+        }
+        put_both(
+            &e,
+            Channel::Public,
+            &manifest(Channel::Public, "0.2.5", 3, 1, &[]),
+            1,
+        );
+        let mut c = public_host(&e);
+        for _ in 0..4 {
+            run(c.check());
+            e.c.run(DAY);
+        }
+        assert_eq!(c.state().hidden_for, 0);
+    }
+
     #[test]
     fn v49_only_listed_unrevoked_files_install() {
         let e = env();
@@ -2059,6 +2170,107 @@ mod tests {
         assert!(msi_to_install(&c).is_err());
     }
 
+    /// A release for Linux and TV only: a Windows Host takes the manifest and its `seq`, warns
+    /// about nothing and offers no installer; the next release with an MSI is offered.
+    #[test]
+    fn a_release_without_windows_files_is_quiet_on_windows() {
+        use crate::release_install::msi_to_install;
+        use crate::release_update::offered_msi;
+        let e = env();
+        let mut c = tester(&e);
+        let linux_tv = mt::fixture("drop-linux-tv.json");
+        put_both(&e, Channel::Testers, linux_tv.as_bytes(), 1);
+        for _ in 0..4 {
+            run(c.check());
+            assert_eq!(pair(&c, Channel::Testers), Some((1, 3)));
+            assert_eq!(offered_msi(&c), None);
+            assert!(msi_to_install(&c).is_err());
+            assert_eq!(warnings(&c), Vec::<String>::new());
+            e.c.run(DAY);
+        }
+        put_both(
+            &e,
+            Channel::Testers,
+            &manifest(Channel::Testers, "0.2.5-e02", 4, 1, &[]),
+            1,
+        );
+        run(c.check());
+        assert_eq!(
+            offered_msi(&c).map(|(_, v)| v).as_deref(),
+            Some("0.2.5-e02")
+        );
+        assert!(msi_to_install(&c).is_ok());
+    }
+
+    /// Vector 76: a newer drop without a Windows file does not hide the public release's MSI,
+    /// and the drop's `seq` and withdrawals still count.
+    #[test]
+    fn v76_a_newer_release_without_an_msi_does_not_hide_an_older_msi() {
+        use crate::release_install::msi_to_install;
+        use crate::release_update::{offered_msi, plan};
+        let code = |v: &str| crate::release_manifest::Version::parse(v).unwrap().code();
+        let msi = |c: &C<'_>| offered_msi(c).map(|(_, v)| v);
+        let linux_tv = |version: &str, seq: u64, revoked: &[&str]| {
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&manifest(Channel::Testers, version, seq, 1, revoked))
+                    .unwrap();
+            v["files"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|f| f["platform"] != "windows-x64");
+            mt::write(v.as_object().unwrap())
+        };
+        let public = manifest(Channel::Public, "0.2.5", 7, 1, &[]);
+        // (revoked by the drop, installed withdrawn, what Windows is offered)
+        for (revoked, withdrawn, want) in [
+            (&[][..], false, Some("0.2.5")),
+            (&["0.2.4"][..], true, Some("0.2.5")),
+            (&["0.2.5"][..], false, None),
+        ] {
+            let e = env();
+            let mut c = tester(&e);
+            put_both(&e, Channel::Public, &public, 1);
+            run(c.check());
+            assert_eq!(msi(&c).as_deref(), Some("0.2.5"));
+            put_both(&e, Channel::Testers, &linux_tv("0.2.6-e01", 9, revoked), 1);
+            run(c.check());
+            assert_eq!(
+                offered(&c).as_deref(),
+                Some("0.2.6-e01"),
+                "the newest of all"
+            );
+            assert_eq!(msi(&c).as_deref(), want, "{revoked:?}");
+            assert_eq!(msi_to_install(&c).is_ok(), want.is_some());
+            assert_eq!(plan(&c, code("0.2.5")).is_ok(), want.is_some());
+            assert!(plan(&c, code("0.2.6-e01")).is_err());
+            assert_eq!(
+                warnings(&c).contains(&text::WITHDRAWN.to_string()),
+                withdrawn
+            );
+            // The drop's pair is the floor: an older drop with an MSI is refused.
+            assert_eq!(pair(&c, Channel::Testers), Some((1, 9)));
+            put_both(
+                &e,
+                Channel::Testers,
+                &manifest(Channel::Testers, "0.2.6-e02", 8, 1, &[]),
+                1,
+            );
+            run(c.check());
+            assert_eq!(pair(&c, Channel::Testers), Some((1, 9)));
+            assert_eq!(msi(&c).as_deref(), want);
+        }
+        // Never at or below the installed version.
+        for installed in ["0.2.5", "0.2.6-e01"] {
+            let e = env();
+            let mut c = client(&e, build(installed, Channel::Testers), None, true);
+            put_both(&e, Channel::Public, &public, 1);
+            put_both(&e, Channel::Testers, &linux_tv("0.2.6-e01", 9, &[]), 1);
+            run(c.check());
+            assert_eq!(msi(&c), None, "{installed}");
+            assert!(msi_to_install(&c).is_err());
+        }
+    }
+
     // ---------------------------------------------------------------- vectors 54-64
 
     #[test]
@@ -2106,7 +2318,7 @@ mod tests {
         assert_eq!(R2_BASE, "https://pkg.pyrovision.app/updates/v2/");
         assert_eq!(
             GITHUB_BASE,
-            "https://raw.githubusercontent.com/Pyrovisionstreamer/pyrovision-updates/main/v2/"
+            "https://raw.githubusercontent.com/Pyrovisionstreamer/pyrovision-releases/updates/v2/"
         );
         let e = env();
         let mut c = tester(&e);
@@ -2120,9 +2332,9 @@ mod tests {
         }
         for want in [
             "https://pkg.pyrovision.app/updates/v2/root/2.json",
-            "https://raw.githubusercontent.com/Pyrovisionstreamer/pyrovision-updates/main/v2/root/2.json",
+            "https://raw.githubusercontent.com/Pyrovisionstreamer/pyrovision-releases/updates/v2/root/2.json",
             "https://pkg.pyrovision.app/updates/v2/testers.json",
-            "https://raw.githubusercontent.com/Pyrovisionstreamer/pyrovision-updates/main/v2/public.json",
+            "https://raw.githubusercontent.com/Pyrovisionstreamer/pyrovision-releases/updates/v2/public.json",
         ] {
             assert!(log.iter().any(|u| u == want), "{want}");
         }
@@ -2296,7 +2508,7 @@ mod tests {
         e.c.run(2 * DAY);
         run(c.check());
         let w = blocked(&c).unwrap();
-        assert!(w.contains("raw.githubusercontent.com answers HTTP 403 for /Pyrovisionstreamer/pyrovision-updates/main/v2/public.json"), "{w}");
+        assert!(w.contains("raw.githubusercontent.com answers HTTP 403 for /Pyrovisionstreamer/pyrovision-releases/updates/v2/public.json"), "{w}");
         // Both origins time out for 3 days: the warning.
         let e = env();
         let mut c = public_ok(&e);

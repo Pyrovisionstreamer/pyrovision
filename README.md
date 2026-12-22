@@ -1,7 +1,7 @@
 # Pyrovision
 
-Low-latency game streaming from a PC to the TV. Named after the Team Fortress 2
-Pyrovision goggles.
+Pyrovision shows your PC's screen and sound on your TV or phone over your home network, with
+low latency: the desktop, your apps and your games.
 
 Pyrovision has three parts:
 

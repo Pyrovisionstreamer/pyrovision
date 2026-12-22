@@ -41,6 +41,9 @@
 #                             build then uses: /usr/include/openssl-3, /usr/lib/openssl-3).
 #                             system: whatever the build system has; Gitea's engine.yml builds
 #                             and tests with that (OpenSSL 4 in its image), and never packages it
+#   PYROVISION_DROP=e01       a tester drop's number, e01 to e98, from its tag (drop-0.2.5-e01):
+#                             pkgver becomes 0.2.5e01, which sorts below 0.2.5, and makepkg sets
+#                             pkgrel to 1. Unset or empty: pkgver is VERSION's
 # The engine work tree is fetched by engine/scripts/fetch.sh (a shallow fetch of the
 # pinned commit and its submodules, about 200 MB) during prepare(); the Host's npm and
 # cargo dependencies are fetched there too (by their lock files).
@@ -58,6 +61,9 @@ case $_ci_part in all|engine|host) ;; *) echo "_ci_part=$_ci_part: all, engine o
 : "${_cuda_architectures:=}"
 : "${_openssl:=3}"
 case $_openssl in 3|system) ;; *) echo "_openssl=$_openssl: 3 or system" >&2; exit 1 ;; esac
+: "${PYROVISION_DROP:=}"
+[[ -z $PYROVISION_DROP || $PYROVISION_DROP =~ ^e(0[1-9]|[1-8][0-9]|9[0-8])$ ]] \
+  || { echo "PYROVISION_DROP=$PYROVISION_DROP: e01 to e98" >&2; exit 1; }
 # ctest -E regex: pyrowave_linux_gpu and vulkan_drm_node_gpu need a GPU; machine_tray_metadata is
 # registered upstream without an interpreter (ctest reports "Not Run"; it passes when run by hand)
 _skip_tests='pyrowave_linux_gpu|vulkan_drm_node_gpu|machine_tray_metadata'
@@ -83,13 +89,13 @@ fi
 
 pkgname='pyrovision'
 # pkgver() keeps it in sync with VERSION
-pkgver=0.2.4
-pkgrel=30
+pkgver=0.2.5
+pkgrel=1
 # The engine-only package was 1:2.0.2.daily.d20261019.1.6.g7ff7975.pyrovision.N, and before
 # it the Sunshine-based 2026.914.233613.pyrovision.N; the product version needs epoch 2 to
 # count as an upgrade of both
 epoch=2
-pkgdesc="Pyrovision: stream your PC to the TV"
+pkgdesc="Pyrovision: your PC's screen on your TV or phone"
 arch=('x86_64')
 url='https://pyrovision.app'
 license=('GPL-3.0-only')
@@ -198,7 +204,7 @@ pkgver() {
   local product
   product=$(< "$srcdir/pyrovision/VERSION")
   # pacman versions can't hold '-': 0.2.0-rc.1 becomes 0.2.0rc.1, which sorts before 0.2.0
-  printf '%s' "${product//-/}"
+  printf '%s%s' "${product//-/}" "$PYROVISION_DROP"
 }
 
 # Which programs this run builds (_ci_part)

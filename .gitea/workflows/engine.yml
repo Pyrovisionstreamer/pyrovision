@@ -44,6 +44,8 @@ on:
     paths:
       - 'engine/**'
       - '!engine/README.md'
+      - '!engine/scripts/fork-branch'
+      - '!engine/scripts/forkbranch/**'
       - 'host/app/**'
       - '!host/app/README.md'
       - 'VERSION'
@@ -54,6 +56,8 @@ on:
     paths:
       - 'engine/**'
       - '!engine/README.md'
+      - '!engine/scripts/fork-branch'
+      - '!engine/scripts/forkbranch/**'
       - 'host/app/**'
       - '!host/app/README.md'
       - 'VERSION'
@@ -110,7 +114,7 @@ jobs:
   #   PKGBUILD (its _skip_tests and build options), the build scripts
   # - x11-smoke: as gpu, plus the encoder and capture code it probes (NVENC, X11, video, the
   #   encoder probe's "linux" patches are too many to name: the nightly covers them), its
-  #   scripts and the container's engine.conf
+  #   scripts and the container's engine.conf, and the pairing patches its pin-cert check tests
   # Every list has this file: a change to a job's steps runs that job. engine/UPSTREAM and the
   # PKGBUILD don't count when the branch only bumps their release= and pkgrel= lines (every
   # engine patch does: the versions check asks for it).
@@ -156,6 +160,7 @@ jobs:
               'engine/patches/*-video-*' \
               'engine/packaging/arch/PKGBUILD' 'engine/packaging/container/engine.conf' 'engine/UPSTREAM' \
               'engine/scripts/**' '!engine/scripts/loopback/**' 'scripts/ci/engine-x11-smoke.sh' 'scripts/ci/with-xvfb.sh' 'scripts/ci/free-port.py' \
+              'engine/patches/*-pairing-*' 'scripts/ci/pin-cert-check.py' 'scripts/ci/link-identity-check.py' 'scripts/ci/fixtures/pin-gate-client-cert.pem' \
               '.gitea/workflows/engine.yml'
   # The engine and its unit tests against the image's OpenSSL 4 (_openssl=system), with makepkg's
   # own flags; the tests are built and listed (ctest -N), the test job runs them. Listed only,
@@ -532,6 +537,7 @@ jobs:
             bind-exit-test/engine-*.out
             bind-exit-test/portal-*.log
             bind-exit-test/holder-*.log
+            bind-exit-test/threads-*.txt
             bind-exit-test/run.txt
             bind-exit-test/checks.txt
           if-no-files-found: warn
@@ -696,8 +702,9 @@ jobs:
   # x11 capture, nvenc_legacy, PyroWave) on an Xvfb screen of 1920x1080, on the GPU runner's
   # card: scripts/ci/engine-x11-smoke.sh checks in engine.log that the X11 capture, the start-up
   # probe's NVENC encoder and the PyroWave probe came up, and that the control file's key opens
-  # the API, which lists the Desktop app. Like gpu: only while PV_GPU_LABEL is set, and not in
-  # done's needs (docs/ci.md, "The x11 smoke test")
+  # the API, which lists the Desktop app and a test pairing's certificate fingerprint, and answers
+  # the link-identity routes (link-identity-check.py). Like gpu:
+  # only while PV_GPU_LABEL is set, and not in done's needs (docs/ci.md, "The x11 smoke test")
   x11-smoke:
     needs: [build, changes]
     if: vars.PV_GPU_LABEL != '' && needs.changes.outputs.x11 == 'true'
@@ -772,6 +779,12 @@ jobs:
       - name: "Check: the API lists Desktop"
         if: always()
         run: grep -qx 'ok api' x11-smoke/checks.txt
+      - name: "Check: GET /api/pin lists the client certificate fingerprint"
+        if: always()
+        run: grep -qx 'ok pin-cert' x11-smoke/checks.txt
+      - name: "Check: the link-identity routes and cert_sha256"
+        if: always()
+        run: grep -qx 'ok link-identity' x11-smoke/checks.txt
 
       # Advisory (patch 0199): a PyroWave 1920x1080@60 stream of the Xvfb screen to pvclient for
       # 45 s per arm, the upload of a capture in RAM as before 0199 (a new image a frame,

@@ -8,7 +8,8 @@
 
 **Not in release builds** until counsel clears the AC-3 patents (owner decision 2026-12-07):
 `tv/app/build.gradle` leaves these and `libpyroac3.so` out of release APKs and sets
-`BuildConfig.AC3_OUTPUT` false there.
+`BuildConfig.AC3_OUTPUT` false there. The public source leaves the libraries out too; a debug
+build without them has no AC-3 output.
 
 ## Provenance
 

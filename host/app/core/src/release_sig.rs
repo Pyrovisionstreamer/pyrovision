@@ -38,6 +38,16 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256, Sha512};
 use std::fmt;
 
+/// A staging build's pin: the build-time setting, else `unset`. Only `staging` builds read
+/// these settings (`PYROVISION_STAGING_*`, `tools/dev/staging-app/`).
+#[cfg(feature = "staging")]
+pub(crate) const fn staging_pin(set: Option<&'static str>, unset: &'static str) -> &'static str {
+    match set {
+        Some(v) => v,
+        None => unset,
+    }
+}
+
 /// The namespace of `release.json` signatures.
 #[cfg(not(feature = "staging"))]
 pub const RELEASE_NAMESPACE: &str = "pyrovision-release";

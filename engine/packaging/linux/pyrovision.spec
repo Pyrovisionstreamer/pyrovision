@@ -8,7 +8,7 @@ Name:           pyrovision
 Epoch:          @EPOCH@
 Version:        @VERSION@
 Release:        @PKGREL@%{?dist}
-Summary:        Pyrovision: stream your PC to the TV
+Summary:        Pyrovision: your PC's screen on your TV or phone
 License:        GPL-3.0-only
 URL:            @URL@
 ExclusiveArch:  x86_64
@@ -32,7 +32,7 @@ Pyrovision Host picks what devices see (a whole monitor, or single programs on t
 own display), shows latency and health, and pairs them.
 
 %package -n pyrovision-engine
-Summary:        Pyrovision Engine: stream your PC to the TV
+Summary:        Pyrovision Engine: sends your PC's screen to your TV or phone
 License:        GPL-3.0-only
 # udev for the rule, and what the engine loads at run time with dlopen, which rpm's generator
 # cannot see (as build-deb.sh), by soname: EGL through libglvnd, avahi's client libraries (mDNS),
@@ -65,8 +65,8 @@ Conflicts:      Sunshine
 Conflicts:      vibepollo
 
 %description -n pyrovision-engine
-The streaming engine of Pyrovision (a Vibepollo fork, GPL-3.0), run as the user unit
-pyrovision-engine.service. Pyrovision Host (the package pyrovision) is its app.
+Captures the PC's screen and sound and sends them to your devices (a Vibepollo fork, GPL-3.0),
+as the user unit pyrovision-engine.service. Pyrovision Host (the package pyrovision) is its app.
 
 %install
 cp -a @STAGE@/pyrovision-engine/. %{buildroot}/

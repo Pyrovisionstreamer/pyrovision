@@ -21,9 +21,10 @@ How it works (pure Python + ffmpeg, no packages):
   3. Edges: each trace is thresholded with hysteresis; each flip is timed where the
      brightness crosses 50 % between its local before/after plateaus, linearly
      interpolated between camera frames (sub-frame).
-  4. Pairing: the global lag is the one that pairs the most same-polarity flips (the
-     marker's random 300-700 ms intervals make it unique); each reference flip is then
-     paired with the nearest same-polarity flip on the other screen inside +-W.
+  4. Pairing: the lag that pairs the most same-polarity flips is found first (the marker's
+     random 300-700 ms intervals make it unique). The global lag is the median delay of
+     those flips. Each reference flip is then paired with the nearest same-polarity flip on
+     the other screen inside +-W of it.
   5. Output: per-event CSV, and n / mean / sd / p50 / p95 / min / max overall and per
      polarity (LCD rise and fall times differ).
 
@@ -35,12 +36,13 @@ import argparse
 import bisect
 import csv
 import json
-import math
 import os
 import statistics
 import subprocess
 import sys
 import tempfile
+
+from g2g_core import centred_lag, edges_timed, fmt_stats, hysteresis, pair_rows, percentile, stats
 
 
 def die(msg):
@@ -74,36 +76,6 @@ def read_pgm(path):
     w, h = int(fields[1]), int(fields[2])
     pos += 1
     return w, h, data[pos:pos + w * h]
-
-
-def percentile(values, q):
-    if not values:
-        return float("nan")
-    s = sorted(values)
-    k = (len(s) - 1) * q / 100.0
-    lo, hi = math.floor(k), math.ceil(k)
-    return s[lo] + (s[hi] - s[lo]) * (k - lo)
-
-
-def stats(values):
-    if not values:
-        return {"n": 0}
-    return {
-        "n": len(values),
-        "mean": statistics.fmean(values),
-        "sd": statistics.stdev(values) if len(values) > 1 else 0.0,
-        "min": min(values),
-        "p50": percentile(values, 50),
-        "p95": percentile(values, 95),
-        "max": max(values),
-    }
-
-
-def fmt_stats(name, s):
-    if s["n"] == 0:
-        return "%-14s n=0" % name
-    return "%-14s n=%-4d mean %6.1f  sd %5.1f  p50 %6.1f  p95 %6.1f  min %6.1f  max %6.1f ms" % (
-        name, s["n"], s["mean"], s["sd"], s["p50"], s["p95"], s["min"], s["max"])
 
 
 # ---------------------------------------------------------------------------------------
@@ -265,109 +237,6 @@ def marker_score(trace):
 
 
 # ---------------------------------------------------------------------------------------
-# Edge timing
-
-
-def hysteresis(trace, lo, hi, low=0.3, high=0.7):
-    span = hi - lo
-    state = None
-    edges = []
-    for i, v in enumerate(trace):
-        u = (v - lo) / span
-        if state is None:
-            if u > high:
-                state = 1
-            elif u < low:
-                state = 0
-            continue
-        if state == 0 and u > high:
-            state = 1
-            edges.append((i, 1))
-        elif state == 1 and u < low:
-            state = 0
-            edges.append((i, -1))
-    return edges
-
-
-def edges_timed(trace, times, min_hold_s=0.1):
-    lo, hi = percentile(trace, 5), percentile(trace, 95)
-    raw = hysteresis(trace, lo, hi)
-    # drop flips that undo themselves faster than any marker state (glitches, reflections)
-    clean = []
-    for e in raw:
-        if clean and times[e[0]] - times[clean[-1][0]] < min_hold_s and e[1] != clean[-1][1]:
-            clean.pop()
-            continue
-        clean.append(e)
-    out = []
-    n = len(trace)
-    for k, pol in clean:
-        tk = times[k]
-        before = [trace[j] for j in range(max(0, k - 40), k) if 0.020 <= tk - times[j] <= 0.080]
-        after = [trace[j] for j in range(k, min(n, k + 40)) if 0.020 <= times[j] - tk <= 0.080]
-        if not before:
-            before = [trace[max(0, k - 3)]]
-        if not after:
-            after = [trace[min(n - 1, k + 2)]]
-        b, a = statistics.median(before), statistics.median(after)
-        if a == b:
-            continue
-        u = lambda j: (trace[j] - b) / (a - b)
-        best = None
-        for j in range(max(1, k - 12), min(n, k + 3)):
-            if u(j - 1) < 0.5 <= u(j):
-                if best is None or abs(j - k) < abs(best - k):
-                    best = j
-        if best is None:
-            best = k
-            frac = 0.0
-        else:
-            u0, u1 = u(best - 1), u(best)
-            frac = (0.5 - u0) / (u1 - u0)
-        t = times[best - 1] + frac * (times[best] - times[best - 1]) if best > 0 else times[best]
-        out.append({"t": t, "pol": pol, "frame": k, "contrast": abs(a - b) / (hi - lo)})
-    return out
-
-
-# ---------------------------------------------------------------------------------------
-# Pairing
-
-
-def best_lag(ref, dut, max_lag=1.0, tol=0.020, step=0.001):
-    by_pol = {1: sorted(e["t"] for e in dut if e["pol"] == 1), -1: sorted(e["t"] for e in dut if e["pol"] == -1)}
-    best = (-1, 0.0)
-    nsteps = int(max_lag / step)
-    for s in range(-nsteps, nsteps + 1):
-        lag = s * step
-        hits = 0
-        for e in ref:
-            ts = by_pol[e["pol"]]
-            i = bisect.bisect_left(ts, e["t"] + lag - tol)
-            if i < len(ts) and ts[i] <= e["t"] + lag + tol:
-                hits += 1
-        if hits > best[0] or (hits == best[0] and abs(lag) < abs(best[1])):
-            best = (hits, lag)
-    return best[1], best[0]
-
-
-def pair(ref, dut, lag, window):
-    cands = []
-    for i, e in enumerate(ref):
-        for j, f in enumerate(dut):
-            if f["pol"] == e["pol"] and abs(f["t"] - (e["t"] + lag)) <= window:
-                cands.append((abs(f["t"] - (e["t"] + lag)), i, j))
-    cands.sort()
-    used_i, used_j, pairs = set(), set(), {}
-    for _, i, j in cands:
-        if i in used_i or j in used_j:
-            continue
-        used_i.add(i)
-        used_j.add(j)
-        pairs[i] = j
-    return pairs
-
-
-# ---------------------------------------------------------------------------------------
 
 
 def parse_box(s, fw, fh, gw, gh):
@@ -457,10 +326,13 @@ def main():
 
     n = len(chosen[0][1])
     times, container_fps, capture_fps = frame_times(a.video, n, a.capture_fps, a.allow_low_fps)
-    ev = [edges_timed(t, times) for _, t in chosen]
+    try:
+        ev = [edges_timed(t, times, channel=ch) for ch, (_, t) in zip(("ref", "dut"), chosen)]
+    except ValueError as e:
+        die(str(e))
     if len(ev[0]) < 2 or len(ev[1]) < 2:
         die("too few flips found (%d, %d)" % (len(ev[0]), len(ev[1])))
-    lag, hits = best_lag(ev[0], ev[1], a.max_lag / 1000.0)
+    lag, hits = centred_lag(ev[0], ev[1], a.max_lag / 1000.0)
     if lag < 0 and not fixed_roles:
         chosen.reverse()
         ev.reverse()
@@ -470,19 +342,7 @@ def main():
     if a.rs_readout_ms:
         ycen = lambda r: (r[1] + r[3]) / 2.0 / gh
         rs = (ycen(dut_roi) - ycen(ref_roi)) * a.rs_readout_ms / 1000.0
-    pairs = pair(ev[0], ev[1], lag, a.window / 1000.0)
-
-    rows = []
-    for i, e in enumerate(ev[0]):
-        j = pairs.get(i)
-        f = ev[1][j] if j is not None else None
-        rows.append({
-            "event": i, "polarity": "rise" if e["pol"] == 1 else "fall",
-            "ref_t_s": round(e["t"], 6), "ref_frame": e["frame"],
-            "dut_t_s": round(f["t"], 6) if f else "", "dut_frame": f["frame"] if f else "",
-            "delay_ms": round((f["t"] - e["t"] + rs) * 1000, 3) if f else "",
-            "ref_contrast": round(e["contrast"], 2), "dut_contrast": round(f["contrast"], 2) if f else "",
-        })
+    rows, lag, hits, unpaired = pair_rows(ev[0], ev[1], window_s=a.window / 1000.0, rs_s=rs, lag_hits=(lag, hits))
     delays = [r["delay_ms"] for r in rows if r["delay_ms"] != ""]
     rise = [r["delay_ms"] for r in rows if r["delay_ms"] != "" and r["polarity"] == "rise"]
     fall = [r["delay_ms"] for r in rows if r["delay_ms"] != "" and r["polarity"] == "fall"]
@@ -496,7 +356,6 @@ def main():
           % (len(ev[0]), len(ev[1]), lag * 1000, hits, len(ev[0]), len(delays)))
     if rs:
         print("rolling      %+.2f ms added for the markers' height difference" % (rs * 1000))
-    unpaired = len(ev[0]) - len(delays)
     if unpaired:
         print("warning      %d reference flips have no TV flip within +-%.0f ms of the lag" % (unpaired, a.window))
     low = [r for r in rows if r["dut_contrast"] != "" and r["dut_contrast"] < 0.5]

@@ -37,13 +37,20 @@ public class LinkDiscovery {
         public final String address;
         public final int port;
         public final String via;
+        /** mDNS TXT tls=1: an unauthenticated hint for an unpinned TV; a pinned TV never reads it. */
+        public final boolean tls;
 
         public Found(String id, String name, String address, int port, String via) {
+            this(id, name, address, port, via, false);
+        }
+
+        public Found(String id, String name, String address, int port, String via, boolean tls) {
             this.id = id;
             this.name = name;
             this.address = address;
             this.port = port;
             this.via = via;
+            this.tls = tls;
         }
     }
 
@@ -113,8 +120,8 @@ public class LinkDiscovery {
         this.listener = listener;
         this.main = main;
         this.jmdns = platformMdns ? null : new JmdnsBrowser(context,
-                (service, address, port, txtName, txtId) -> probe(address,
-                        port > 0 ? port : LinkClient.DEFAULT_PORT, "mdns", txtName, txtId));
+                (service, address, port, txtName, txtId, txtTls) -> probe(address,
+                        port > 0 ? port : LinkClient.DEFAULT_PORT, "mdns", txtName, txtId, txtTls));
     }
 
     LinkDiscovery(NsdManager nsd, OkHttpClient http, Listener listener, Executor main) {
@@ -203,6 +210,11 @@ public class LinkDiscovery {
     }
 
     void probe(final String address, final int port, final String via, final String name, final String id) {
+        probe(address, port, via, name, id, false);
+    }
+
+    void probe(final String address, final int port, final String via, final String name, final String id,
+               final boolean tlsHint) {
         if (address == null) return;
         final String key = address + ":" + port;
         synchronized (lock) {
@@ -222,7 +234,7 @@ public class LinkDiscovery {
                     if (hello != null) unreachable.remove(key);
                 }
                 if (hello != null) {
-                    if (hello.api >= 1) report(new Found(hello.id, hello.name, address, port, via));
+                    if (hello.api >= 1) report(new Found(hello.id, hello.name, address, port, via, tlsHint));
                 } else {
                     unreachable(new Unreachable(address, port, name, id, via, failure.getMessage()));
                 }
@@ -290,6 +302,7 @@ public class LinkDiscovery {
                     InetAddress host = serviceInfo.getHost();
                     String txtId = txt(serviceInfo.getAttributes(), "id");
                     String txtName = txt(serviceInfo.getAttributes(), "name");
+                    boolean txtTls = "1".equals(txt(serviceInfo.getAttributes(), "tls"));
                     if (txtName == null || txtName.isEmpty()) txtName = serviceInfo.getServiceName();
                     LimeLog.info("Pyrovision: resolved " + serviceInfo.getServiceName() + " id=" + txtId
                             + " at " + host + ":" + serviceInfo.getPort());
@@ -299,7 +312,7 @@ public class LinkDiscovery {
                             addr = addr.substring(0, addr.indexOf('%'));
                         }
                         probe(addr, serviceInfo.getPort() > 0 ? serviceInfo.getPort() : LinkClient.DEFAULT_PORT,
-                                "mdns", txtName, txtId);
+                                "mdns", txtName, txtId, txtTls);
                     }
                     attempt.done();
                 }

@@ -5,6 +5,9 @@ import ca.pyrovision.tv.core.LimeLog;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.UUID;
 
 import ca.pyrovision.tv.link.LinkModels.SourceRef;
@@ -18,6 +21,7 @@ public class LinkStore {
     private static final String HOST_ADDRESS = "host_address";
     private static final String HOST_PORT = "host_port";
     private static final String TOKEN = "token";
+    private static final String PREVIOUS_TOKEN = "previous_token";
     private static final String MOONLIGHT_UUID = "moonlight_uuid";
     private static final String PENDING_ENGINE = "pending_engine";
     private static final String LAST_KIND = "last_source_kind";
@@ -34,6 +38,11 @@ public class LinkStore {
     private static final String GAME_MODE_HINT = "game_mode_hint_shown";
     private static final String PICTURE_TIP = "picture_tip_shown";
     private static final String BITRATE_MODE = "bitrate_mode";
+    private static final String HOST_SPKI = "host_spki";
+    private static final String LINK_SECURITY = "link_security";
+    private static final String SECURITY_TLS = "tls1";
+    // Engine patch 0261 takes up to 8 link keys from the Host; the pin holds any of them.
+    static final int MAX_PINS = 8;
 
     public static final int BITRATE_AUTO = 0;
 
@@ -88,24 +97,138 @@ public class LinkStore {
 
     public String baseUrl() {
         String addr = hostAddress();
-        return addr == null ? null : LinkClient.baseUrlFor(addr, hostPort());
+        return addr == null ? null : LinkClient.baseUrlFor(addr, hostPort(), isPinned());
     }
 
+    /** SHA-256 hex of each pinned Host key; empty when the link is plain or the stored pin is broken. */
+    public Set<String> hostSpki() {
+        String v = prefs.getString(HOST_SPKI, null);
+        if (v == null || !SECURITY_TLS.equals(prefs.getString(LINK_SECURITY, null))) return Collections.emptySet();
+        Set<String> out = new LinkedHashSet<>();
+        for (String s : v.split(",")) {
+            if (!isKeyHash(s)) return Collections.emptySet();
+            out.add(s);
+        }
+        return out.size() > MAX_PINS ? Collections.<String>emptySet() : Collections.unmodifiableSet(out);
+    }
+
+    /** Pinned when either pin key is stored: a half-written pin is pinned and broken, never plain. */
+    public boolean isPinned() {
+        return prefs.getString(LINK_SECURITY, null) != null || prefs.getString(HOST_SPKI, null) != null;
+    }
+
+    private static boolean isKeyHash(String s) {
+        return s != null && s.matches("[0-9a-f]{64}");
+    }
+
+    /** A v1 (plain) pairing would drop the pin, so a pinned TV refuses it until the PC is forgotten. */
+    public void requirePlainPairingAllowed() throws LinkException {
+        if (isPinned()) throw LinkTls.plainPairingRefused();
+    }
+
+    /**
+     * "Pair again" forgets first only when nothing is pinned. A pinned pairing stays until a v2 pairing
+     * replaces it or the user picks Forget, so a rogue that prompts Pair again can't get a v1 pairing.
+     */
+    public boolean pairAgainForgetsFirst() {
+        return !isPinned();
+    }
+
+    /** At most two keys, so a later Host can announce its next key before it switches (§3.3). */
+    public void setHostSpki(Set<String> spkiHex) {
+        // Unpinning with the token kept would send it on plain http; forget() is the only way out.
+        if (spkiHex == null || spkiHex.isEmpty()) throw new IllegalArgumentException("no pinned key");
+        SharedPreferences.Editor e = prefs.edit();
+        pin(e, spkiHex);
+        if (!e.commit()) {
+            LimeLog.warning("Pyrovision: the Host's link key couldn't be written to the disk");
+        }
+    }
+
+    private static void pin(SharedPreferences.Editor e, Set<String> spkiHex) {
+        if (spkiHex == null || spkiHex.isEmpty()) {
+            e.remove(HOST_SPKI).remove(LINK_SECURITY);
+            return;
+        }
+        if (spkiHex.size() > MAX_PINS) throw new IllegalArgumentException("more than " + MAX_PINS + " pinned keys");
+        for (String s : spkiHex) {
+            if (!isKeyHash(s)) throw new IllegalArgumentException("not a key hash: " + s);
+        }
+        e.putString(HOST_SPKI, String.join(",", spkiHex)).putString(LINK_SECURITY, SECURITY_TLS);
+    }
+
+    /** A plain pairing; callers check requirePlainPairingAllowed first, as it never replaces a pin. */
     public boolean savePairing(String hostId, String hostName, String address, int port, String token) {
-        boolean ok = prefs.edit()
+        if (isPinned()) throw new IllegalStateException("a plain pairing would drop the pin");
+        return savePairing(hostId, hostName, address, port, token, null);
+    }
+
+    /** Writes the token and the pin in one commit. A pin is replaced, never cleared: forget() does that. */
+    public boolean savePairing(String hostId, String hostName, String address, int port, String token,
+                               Set<String> spkiHex) {
+        if ((spkiHex == null || spkiHex.isEmpty()) && isPinned()) {
+            throw new IllegalStateException("a pairing without a key would drop the pin");
+        }
+        SharedPreferences.Editor e = prefs.edit()
                 .putString(HOST_ID, hostId)
                 .putString(HOST_NAME, hostName)
                 .putString(HOST_ADDRESS, address)
                 .putInt(HOST_PORT, port)
                 .putString(TOKEN, token)
+                .remove(PREVIOUS_TOKEN)
                 .remove(MOONLIGHT_UUID)
-                .remove(PENDING_ENGINE)
-                .commit();
+                .remove(PENDING_ENGINE);
+        // Bare keys belong to an earlier PC without an id; a pinned Pair again doesn't forget() first.
+        String oldId = hostId();
+        if (oldId == null || oldId.isEmpty()) {
+            for (String k : PER_PC) e.remove(k);
+        }
+        pin(e, spkiHex);
+        boolean ok = e.commit();
         ca.pyrovision.tv.stream.NetBinding.pcMoved(address);
         if (!ok) {
             LimeLog.warning("Pyrovision: the pairing with Pyrovision Host couldn't be written to the disk");
         }
         return ok;
+    }
+
+    /**
+     * Design §6: the move to the pinned link keeps the pairing and its Moonlight entry, so only the
+     * token and the pin change, in one commit. False when the pairing changed or got a pin meanwhile.
+     */
+    public synchronized boolean pinWithToken(String oldToken, String newToken, Set<String> spkiHex) {
+        if (spkiHex == null || spkiHex.isEmpty()) throw new IllegalArgumentException("no pinned key");
+        SharedPreferences.Editor e = prefs.edit().putString(TOKEN, newToken).putString(PREVIOUS_TOKEN, oldToken);
+        pin(e, spkiHex); // throws on a bad set before anything is written
+        if (!isPaired() || isPinned() || oldToken == null || !oldToken.equals(token()) || newToken == null) {
+            return false;
+        }
+        if (!e.commit()) {
+            LimeLog.warning("Pyrovision: the encrypted link couldn't be written to the disk");
+            return false;
+        }
+        return true;
+    }
+
+    /** The plain-era token, kept from the move until the new token's first use (design §6). */
+    public String previousToken() { return prefs.getString(PREVIOUS_TOKEN, null); }
+
+    /** The old token upgraded again: the new token replaces {@code current}; the old one stays. */
+    public synchronized boolean replaceToken(String current, String next) {
+        if (!isPinned() || previousToken() == null || current == null || !current.equals(token()) || next == null) {
+            return false;
+        }
+        if (!prefs.edit().putString(TOKEN, next).commit()) {
+            LimeLog.warning("Pyrovision: the new link token couldn't be written to the disk");
+            return false;
+        }
+        return true;
+    }
+
+    /** The token in use worked, so the Host has dropped the old one too. */
+    public synchronized void dropPreviousToken(String current) {
+        if (current == null || !current.equals(token()) || previousToken() == null) return;
+        prefs.edit().remove(PREVIOUS_TOKEN).apply();
     }
 
     public boolean savePendingEngine(String uniqueId, String identityJson) {
@@ -154,7 +277,8 @@ public class LinkStore {
         SharedPreferences.Editor e = prefs.edit();
         for (String k : PER_PC) e.remove(pc(k));
         e.remove(HOST_ID).remove(HOST_NAME).remove(HOST_ADDRESS).remove(HOST_PORT)
-                .remove(TOKEN).remove(MOONLIGHT_UUID).remove(PENDING_ENGINE)
+                .remove(TOKEN).remove(PREVIOUS_TOKEN).remove(MOONLIGHT_UUID).remove(PENDING_ENGINE)
+                .remove(HOST_SPKI).remove(LINK_SECURITY)
                 .apply();
     }
 

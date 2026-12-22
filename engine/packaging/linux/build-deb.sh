@@ -136,10 +136,10 @@ Suggests: nvidia-driver, xdg-desktop-portal-gnome, xdg-desktop-portal-kde, libks
 Conflicts: sunshine, vibepollo
 Section: video
 Priority: optional
-Description: Pyrovision Engine: stream your PC to the TV${pv_test_suffix:+ (TEST ONLY build, never ship)}
- The streaming engine of Pyrovision (a Vibepollo fork, GPL-3.0), run as the
- user unit pyrovision-engine.service. Pyrovision Host (the package pyrovision)
- is its app." "$engine_depends, udev, libegl1, libavahi-client3, libavahi-common3, libx11-6, libxcb1, libxcb-shm0, libxfixes3, libxrandr2"
+Description: Pyrovision Engine: sends your PC's screen to your TV or phone${pv_test_suffix:+ (TEST ONLY build, never ship)}
+ Captures the PC's screen and sound and sends them to your devices (a Vibepollo
+ fork, GPL-3.0), as the user unit pyrovision-engine.service. Pyrovision Host
+ (the package pyrovision) is its app." "$engine_depends, udev, libegl1, libavahi-client3, libavahi-common3, libx11-6, libxcb1, libxcb-shm0, libxfixes3, libxrandr2"
 
 # The Host: the engine of exactly this version (on Arch both are one package), the tray's
 # libayatana-appindicator (loaded at run time) and hicolor-icon-theme (it owns the icon
@@ -155,7 +155,7 @@ Replaces: pyrovision-host
 Provides: pyrovision-host (= $version)
 Section: video
 Priority: optional
-Description: Pyrovision: stream your PC to the TV
+Description: Pyrovision: your PC's screen on your TV or phone
  Pyrovision Host picks what devices see (a whole monitor, or single programs
  on the device's own display), shows latency and health, and pairs them." \
   "$pv_engine_name (= $version), $host_depends, libayatana-appindicator3-1, hicolor-icon-theme"

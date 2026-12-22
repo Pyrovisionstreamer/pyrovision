@@ -8,6 +8,7 @@ use common::*;
 use futures_util::StreamExt;
 use pyrovision_host_core::engine::EngineSessionInfo;
 use pyrovision_host_core::host::match_tv_session;
+use pyrovision_host_core::store::{HostConfig, PairedDevice, Store};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -536,9 +537,13 @@ async fn a_switch_says_how_many_devices_it_applies_to() {
 #[tokio::test]
 async fn a_pin_pairing_notes_the_engine_client() {
     let h = Harness::new().await;
-    let token = h.pair("pin-tv").await;
-    h.engine
-        .add_pairing("0123456789abcdef0123456789abcdef", "roth", "127.0.0.1");
+    let token = h.pair_tv("pin-tv").await;
+    h.engine.add_pairing_with_cert(
+        "0123456789abcdef0123456789abcdef",
+        "roth",
+        "127.0.0.1",
+        TV_CERT_SHA256,
+    );
     let r = h
         .post(&token, "/v1/moonlight/pin", json!({"pin": "1234"}))
         .send()
@@ -586,4 +591,75 @@ fn match_tv_follows_the_device_that_asked_else_the_largest() {
         "phone"
     );
     assert!(match_tv_session(&[], None).is_none());
+}
+
+/// Settings with one device whose link is encrypted and one on plain HTTP.
+fn encrypted_and_plain() -> Store {
+    let device = |id: &str, link_tls: bool| PairedDevice {
+        device_id: id.into(),
+        device_name: id.into(),
+        token_sha256: "a".repeat(64),
+        paired_at: 1,
+        last_seen: 2,
+        engine_client_uuid: None,
+        client_cert_sha256: None,
+        network_test: None,
+        screen: None,
+        knows_screen: false,
+        display: None,
+        app: None,
+        last_address: None,
+        link_tls,
+        pair_again: false,
+    };
+    Store::memory(HostConfig {
+        devices: vec![device("tv-1", true), device("tv-old", false)],
+        ..Default::default()
+    })
+}
+
+/// (device, encrypted, pair_again) as the window reads them.
+fn link_labels(h: &Harness) -> Vec<(String, bool, bool)> {
+    let v = serde_json::to_value(h.host.devices()).unwrap();
+    let mut out: Vec<_> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["device_id"].as_str().unwrap().to_string(),
+                d["encrypted"].as_bool().unwrap(),
+                d["pair_again"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn device_view_shows_encryption() {
+    let h = Harness::with_store(encrypted_and_plain(), |_| {}).await;
+    assert_eq!(
+        link_labels(&h),
+        [
+            ("tv-1".to_string(), true, false),
+            ("tv-old".to_string(), false, false)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reset_marks_encrypted_devices_pair_again() {
+    let h = Harness::with_store(encrypted_and_plain(), |_| {}).await;
+    let before = h.host.link_identity().spki_sha256;
+    h.host.reset_link_identity().unwrap();
+    assert_ne!(h.host.link_identity().spki_sha256, before);
+    assert_eq!(
+        link_labels(&h),
+        [
+            ("tv-1".to_string(), true, true),
+            ("tv-old".to_string(), false, false)
+        ]
+    );
 }

@@ -1,0 +1,364 @@
+From 0190057ec7e90a0403611ee44eb54fa1cab7a794 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:13:58 +0000
+Subject: [PATCH] nvhttp: a stop that comes before a listener has started ends
+ it too
+
+rtsp_stream::start runs beside nvhttp::start. A taken RTSP port raises the
+shutdown event at once, and nvhttp::start then stopped its HTTPS and HTTP
+servers once. Simple-Web-Server's stop() does nothing before start() has
+opened the acceptor, so a listener thread that came later served on, its
+join never returned, and the shutdown watchdog ended the engine after 10 s
+with SIGTRAP (status 133) instead of 69. A SIGTERM or a taken HTTP port in
+the same window did the same.
+
+0253 fixed this in confighttp::start: stop again every 50 ms until the
+server's thread has ended. That loop moves to
+src/pyrovision_server_stop.h, and nvhttp::start uses it for both servers.
+
+Tests: test_component_pyrovision_server_stop (a real server that starts
+after the first stop; the same beside one whose port is taken),
+regression_confighttp_stop_wiring (source checks, now also nvhttp.cpp).
+Windows and macOS: not run.
+---
+ cmake/compile_definitions/common.cmake        |   1 +
+ src/confighttp.cpp                            |  12 +-
+ src/nvhttp.cpp                                |  22 +++-
+ src/pyrovision_server_stop.h                  |  28 +++++
+ tests/CMakeLists.txt                          |   7 +-
+ .../test_pyrovision_confighttp_stop_wiring.py |  49 +++++----
+ tests/unit/test_pyrovision_server_stop.cpp    | 104 ++++++++++++++++++
+ 7 files changed, 192 insertions(+), 31 deletions(-)
+ create mode 100644 src/pyrovision_server_stop.h
+ create mode 100644 tests/unit/test_pyrovision_server_stop.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index b4e9a35..d6585aa 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -144,6 +144,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_control_key.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_quiet_host.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_pair_expiry.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_server_stop.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_output_mode.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_wlr_capture.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_probe_cache.h"
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 0b934de..538a5d9 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -53,6 +53,7 @@
+ #include "pyrovision_client_record.h"
+ #include "pyrovision_control_key.h"
+ #include "pyrovision_reconnect_guard.h"
++#include "pyrovision_server_stop.h"
+ #include "crypto.h"
+ #include "file_handler.h"
+ #include "globals.h"
+@@ -1790,14 +1791,11 @@ namespace confighttp {
+     // Wait for any event
+     shutdown_event->view();
+ 
+-    // Pyrovision (0253): a stop before the server's start() has opened its acceptor does nothing,
+-    // and start() then serves until the shutdown watchdog fires (a stop early in start-up waited
+-    // the full 10 s). Stop again every 50 ms until the server's thread has ended.
+-    server.stop();
+-    while (!tcp_finished) {
+-      std::this_thread::sleep_for(50ms);
++    // Pyrovision (0253, 0270): the server's thread may not have reached start() yet
++    const auto stop_server = [&]() {
+       server.stop();
+-    }
++    };
++    pyrovision_server_stop::stop_until_finished(stop_server, tcp_finished);
+ 
+     tcp.join();
+     blocking_route_pool.stop();
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 5ea6221..cfd8295 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -62,6 +62,7 @@
+ #include "pyrovision_pair_expiry.h"
+ #include "pyrovision_quiet_host.h"
+ #include "pyrovision_reconnect_guard.h"
++#include "pyrovision_server_stop.h"
+ #include "pyrovision_vram_check.h"
+ #include "pyrovision_pairing.h"
+ #include "tls_client_identity_native.h"
+@@ -7370,8 +7371,16 @@ namespace nvhttp {
+         return;
+       }
+     };
+-    std::thread ssl {accept_and_run, &https_server};
+-    std::thread tcp {accept_and_run, &http_server};
++    std::atomic_bool ssl_finished {false};
++    std::atomic_bool tcp_finished {false};
++    std::thread ssl {[&]() {
++      accept_and_run(&https_server);
++      ssl_finished = true;
++    }};
++    std::thread tcp {[&]() {
++      accept_and_run(&http_server);
++      tcp_finished = true;
++    }};
+ 
+     std::jthread pairing_expiry_worker([](std::stop_token stop_token) {
+       platf::set_thread_name("pair_expiry");
+@@ -7410,8 +7419,13 @@ namespace nvhttp {
+       std::lock_guard pairing_lock {pairing_sessions_mutex};
+       map_id_sess.clear();
+     }
+-    https_server.stop();
+-    http_server.stop();
++    // Pyrovision (0270): a stop in start-up, or a taken RTSP or HTTP port, can come before a
++    // server's thread has reached start()
++    const auto stop_servers = [&]() {
++      https_server.stop();
++      http_server.stop();
++    };
++    pyrovision_server_stop::stop_until_finished(stop_servers, ssl_finished, tcp_finished);
+ 
+     ssl.join();
+     tcp.join();
+diff --git a/src/pyrovision_server_stop.h b/src/pyrovision_server_stop.h
+new file mode 100644
+index 0000000..dd187db
+--- /dev/null
++++ b/src/pyrovision_server_stop.h
+@@ -0,0 +1,28 @@
++/**
++ * @file src/pyrovision_server_stop.h
++ * @brief Pyrovision: stop Simple-Web-Server servers that may not have started yet.
++ */
++#pragma once
++
++// standard includes
++#include <atomic>
++#include <chrono>
++#include <thread>
++
++namespace pyrovision_server_stop {
++  /**
++   * @brief Call @p stop, then again every 50 ms until each server's thread has ended.
++   * @details ServerBase::stop() does nothing before start() has opened the acceptor, and start()
++   *          then serves until the shutdown watchdog fires.
++   * @param stop Stops every server; safe to repeat.
++   * @param finished One flag per server, set by its thread once start() has returned or thrown.
++   */
++  template<class Stop, class... Finished>
++  void stop_until_finished(Stop stop, const Finished &...finished) {
++    stop();
++    while (!(finished && ...)) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(50));
++      stop();
++    }
++  }
++}  // namespace pyrovision_server_stop
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index e265b81..8688d8c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -945,6 +945,11 @@ sunshine_register_component(NAME test_component_pyrovision_gpu_memory TEST_SOURC
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_gpu_memory.cpp")
+ sunshine_register_component(NAME test_component_pyrovision_admission_wait TEST_SOURCE unit/test_pyrovision_admission_wait.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_pair_expiry TEST_SOURCE unit/test_pyrovision_pair_expiry.cpp)
++sunshine_register_component(NAME test_component_pyrovision_server_stop TEST_SOURCE unit/test_pyrovision_server_stop.cpp
++    LINK_LIBRARIES sunshine_test_simple_web_headers ${SUNSHINE_TEST_SOCKET_LIBRARIES})
++if(TARGET test_component_pyrovision_server_stop)
++    set_tests_properties(test_component_pyrovision_server_stop PROPERTIES TIMEOUT 60)
++endif()
+ sunshine_register_component(NAME test_component_pyrovision_control_key TEST_SOURCE unit/test_pyrovision_control_key.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_stream_size TEST_SOURCE unit/test_pyrovision_stream_size.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_close_app TEST_SOURCE unit/test_pyrovision_close_app.cpp
+@@ -1508,7 +1513,7 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision: a keyframe at once when the PC's own socket refuses a frame
+     add_test(NAME regression_send_refusal_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_send_refusal_wiring.py")
+-    # Pyrovision (0253): a stop early in start-up ends the configuration server at once
++    # Pyrovision (0253, 0270): a stop early in start-up ends the web servers at once
+     add_test(NAME regression_confighttp_stop_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_confighttp_stop_wiring.py")
+     # Pyrovision: each stream's 5 s timings line
+diff --git a/tests/unit/test_pyrovision_confighttp_stop_wiring.py b/tests/unit/test_pyrovision_confighttp_stop_wiring.py
+index c8e6424..e1911cf 100644
+--- a/tests/unit/test_pyrovision_confighttp_stop_wiring.py
++++ b/tests/unit/test_pyrovision_confighttp_stop_wiring.py
+@@ -1,12 +1,14 @@
+ #!/usr/bin/env python3
+-"""Pyrovision (0253): a stop early in start-up ends the configuration server at once (confighttp.cpp).
++"""Pyrovision (0253, 0270): a stop early in start-up ends confighttp's and nvhttp's servers at once.
+ 
+ Simple-Web-Server's stop() does nothing before start() has opened the acceptor, and start() then
+-restarts its io_context and serves until the shutdown watchdog fires (10 s). confighttp::start
+-is not built into a unit test, so these are source checks:
+-- the server's thread records when it has ended;
+-- after the shutdown event, start() stops the server, then stops it again every 50 ms until that
+-  thread has ended, and only then joins it.
++serves until the shutdown watchdog fires (10 s). test_component_pyrovision_server_stop tests the
++repeated stop itself; the two start() functions are not built into a unit test, so these are
++source checks:
++- each server's thread records when it has ended;
++- after the shutdown event, stop_until_finished() stops every server and waits for every flag, and
++  only then are the threads joined;
++- no other stop of a server.
+ """
+ 
+ import pathlib
+@@ -21,20 +23,29 @@ def check(condition, message):
+         failures.append(message)
+ 
+ 
+-text = (ROOT / "src/confighttp.cpp").read_text(encoding="utf-8")
+-first = text.find("auto accept_and_run = [&](auto *server) {")
+-last = text.find("blocking_route_pool.stop();", first) if first >= 0 else -1
+-part = text[first:last] if last >= 0 else ""
++def check_start(name, end, servers):
++    text = (ROOT / "src" / name).read_text(encoding="utf-8")
++    first = text.find("auto accept_and_run = [&](auto *")
++    last = text.find(end, first) if first >= 0 else -1
++    part = text[first:last] if last >= 0 else ""
++    for thread, server in servers:
++        check(f"std::thread {thread} {{[&]() {{\n      accept_and_run(&{server});\n      {thread}_finished = true;\n    }}}};" in part,
++              f"{name}: the thread of {server} sets {thread}_finished when accept_and_run returns")
++        check(part.count(f"    {server}.stop();") == 1, f"{name}: {server} is stopped in one place only")
++    stops = "".join(f"      {server}.stop();\n" for _, server in servers)
++    flags = ", ".join(f"{thread}_finished" for thread, _ in servers)
++    stop = "stop_server" if len(servers) == 1 else "stop_servers"
++    call = (f"    const auto {stop} = [&]() {{\n{stops}    }};\n"
++            f"    pyrovision_server_stop::stop_until_finished({stop}, {flags});\n")
++    wait = part.find("shutdown_event->view();")
++    loop = part.find(call)
++    check(0 <= wait < loop, f"{name}: after the shutdown event, stop_until_finished stops every server until its thread has ended")
++    for thread, _ in servers:
++        check(loop < part.find(f"{thread}.join();"), f"{name}: {thread} is joined after the stops")
+ 
+-check("std::thread tcp {[&]() {\n      accept_and_run(&server);\n      tcp_finished = true;\n    }};" in part,
+-      "confighttp.cpp: the server's thread sets tcp_finished when accept_and_run returns")
+-wait = part.find("shutdown_event->view();")
+-loop = part.find("    server.stop();\n    while (!tcp_finished) {\n      std::this_thread::sleep_for(50ms);\n      server.stop();\n    }\n")
+-join = part.find("tcp.join();")
+-check(0 <= wait < loop < join,
+-      "confighttp.cpp: after the shutdown event the server is stopped until its thread has ended, then joined")
+-check(part.count("server.stop();") == 2,
+-      "confighttp.cpp: no other stop of the server (the retry loop is the only one after the first)")
++
++check_start("confighttp.cpp", "blocking_route_pool.stop();", [("tcp", "server")])
++check_start("nvhttp.cpp", "blocking_route_pool.stop();", [("ssl", "https_server"), ("tcp", "http_server")])
+ 
+ for failure in failures:
+     print("FAIL:", failure)
+diff --git a/tests/unit/test_pyrovision_server_stop.cpp b/tests/unit/test_pyrovision_server_stop.cpp
+new file mode 100644
+index 0000000..6e4d1b2
+--- /dev/null
++++ b/tests/unit/test_pyrovision_server_stop.cpp
+@@ -0,0 +1,104 @@
++/**
++ * @file tests/unit/test_pyrovision_server_stop.cpp
++ * @brief A stop that comes before a Simple-Web-Server's start() still ends the server.
++ */
++#include "src/pyrovision_server_stop.h"
++
++#include <atomic>
++#include <boost/asio.hpp>
++#include <chrono>
++#include <gtest/gtest.h>
++#include <Simple-Web-Server/server_http.hpp>
++#include <thread>
++
++namespace {
++  using namespace std::chrono_literals;
++  using server_t = SimpleWeb::Server<SimpleWeb::HTTP>;
++
++  void serve(server_t &server, std::atomic_bool &finished) {
++    try {
++      server.start();
++    } catch (const boost::system::system_error &) {
++      // The port is taken, or the stop came while start() was opening the listener
++    }
++    finished = true;
++  }
++
++  // Waits 5 s for the threads; a server still running then is stopped so that the test ends
++  bool ended(server_t &server, const std::atomic_bool &finished) {
++    const auto until = std::chrono::steady_clock::now() + 5s;
++    while (!finished && std::chrono::steady_clock::now() < until) {
++      std::this_thread::sleep_for(10ms);
++    }
++    const bool in_time = finished;
++    while (!finished) {
++      server.stop();
++      std::this_thread::sleep_for(10ms);
++    }
++    return in_time;
++  }
++
++  void localhost(server_t &server, const unsigned short port) {
++    server.config.address = "127.0.0.1";
++    server.config.port = port;
++  }
++}  // namespace
++
++TEST(PyrovisionServerStop, AServerThatStartsAfterTheFirstStopEnds) {
++  server_t server;
++  localhost(server, 0);
++  std::atomic_bool stopped {false};
++  std::atomic_bool finished {false};
++  std::thread thread([&] {
++    stopped.wait(false);
++    serve(server, finished);
++  });
++
++  std::thread stopper([&] {
++    const auto stop = [&] {
++      server.stop();
++      stopped = true;
++      stopped.notify_all();
++    };
++    pyrovision_server_stop::stop_until_finished(stop, finished);
++  });
++  EXPECT_TRUE(ended(server, finished)) << "the server still serves 5 s after the stop";
++  stopper.join();
++  thread.join();
++}
++
++// nvhttp with its HTTP port taken: that thread ends by itself, the HTTPS one starts after the stop
++TEST(PyrovisionServerStop, ALateServerEndsWhenTheOtherFailedToBind) {
++  boost::asio::io_context io;
++  boost::asio::ip::tcp::acceptor holder(io, {boost::asio::ip::address_v4::loopback(), 0});
++  server_t failed;
++  server_t late;
++  localhost(failed, holder.local_endpoint().port());
++  failed.config.reuse_address = false;
++  localhost(late, 0);
++  std::atomic_bool stopped {false};
++  std::atomic_bool failed_finished {false};
++  std::atomic_bool late_finished {false};
++  std::thread failed_thread([&] {
++    serve(failed, failed_finished);
++  });
++  failed_thread.join();
++  ASSERT_TRUE(failed_finished);
++  std::thread late_thread([&] {
++    stopped.wait(false);
++    serve(late, late_finished);
++  });
++
++  std::thread stopper([&] {
++    const auto stop = [&] {
++      failed.stop();
++      late.stop();
++      stopped = true;
++      stopped.notify_all();
++    };
++    pyrovision_server_stop::stop_until_finished(stop, failed_finished, late_finished);
++  });
++  EXPECT_TRUE(ended(late, late_finished)) << "the late server still serves 5 s after the stop";
++  stopper.join();
++  late_thread.join();
++}
+-- 
+2.56.1
+

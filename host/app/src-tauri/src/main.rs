@@ -224,6 +224,7 @@ fn main() {
             commands::restore_displays,
             commands::rename_device,
             commands::unpair_device,
+            commands::reset_link_identity,
             commands::run_health,
             commands::run_fix,
             commands::save_settings,
@@ -375,7 +376,7 @@ fn main() {
             }
             // (The engine's screen config is synced once the engine runs, above.)
             // What is advertised; `None` after a failed start, so the next event retries
-            let mut advertised = match Advertisement::start(&id, &name, port) {
+            let mut advertised = match Advertisement::start(&id, &name, port, host.link_tls_advertised()) {
                 Ok(ad) => {
                     *app.state::<Mdns>().0.lock().unwrap() = Some(ad);
                     Some((id, name))
@@ -491,7 +492,7 @@ fn main() {
                         let mut slot = mdns.0.lock().unwrap();
                         // The old one withdraws before the new one starts
                         *slot = None;
-                        match Advertisement::start(&now.0, &now.1, port) {
+                        match Advertisement::start(&now.0, &now.1, port, ev_host.link_tls_advertised()) {
                             Ok(ad) => {
                                 *slot = Some(ad);
                                 advertised = Some(now);
@@ -515,13 +516,18 @@ fn main() {
                             tray::ask_to_pair(&handle, &r.device_name);
                         }
                         // Nothing waits any more (approved, denied, expired): a Devices page
-                        // asked for by a request that nobody opened goes too (review 5 L-c)
-                        if pending.is_empty() {
+                        // asked for by a request that nobody opened goes too (review 5 L-c). A
+                        // refused relayed PIN still waits for its code there.
+                        if pending.is_empty() && ev_host.pin_refusals().is_empty() {
                             let pending_page = handle.state::<commands::PendingPage>();
                             let mut page = pending_page.0.lock().unwrap();
                             if page.as_deref() == Some("tvs") {
                                 *page = None;
                             }
+                        }
+                        // After that clear, which would take away the page this asks for
+                        if let Some(name) = ev_host.take_pin_refusal_notice() {
+                            tray::ask_to_pair(&handle, &name);
                         }
                         if let Some(t) = retry_timer.take() {
                             t.abort();

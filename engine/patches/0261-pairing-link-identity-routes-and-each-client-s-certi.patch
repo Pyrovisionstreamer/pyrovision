@@ -1,0 +1,496 @@
+From 4d6cb8a23fc483aaf25a80b84917c354274d7988 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:53:45 +0000
+Subject: [PATCH] pairing: link-identity routes and each client's certificate
+ digest
+
+A TV paired with the engine moves its Host link to TLS without re-pairing by
+reading the Host's link key over the engine's mutually authenticated HTTPS
+(docs/design/link-encryption.md, step E1). The Host needs the engine to hold
+that key, and to name each client's certificate so it can bind the TV's link
+certificate to the one paired here.
+
+POST /api/pyrovision/link-identity takes {"spki": ["<hex>", ...]}: SHA-256
+digests of the Host's link keys, 64 lower-case hex characters each, at most 8,
+no repeats.
+It is behind the API's per-start key and on its route list, replaces the list
+held before, and keeps it in memory only: the Host posts again at its start and
+whenever the engine runs again. A malformed body or entry gets 400.
+
+GET /pyrovision/link-identity on the GameStream HTTPS port answers the same
+body to a paired client. The certificate check turns an unpaired client away
+before any route runs, as for the other HTTPS routes; the plain HTTP port has
+no such route. Before the Host posts it answers {"spki": []}.
+
+Each GET /api/clients/list entry gets cert_sha256: SHA-256 over the DER
+certificate, lower-case hex, the value GET /api/pin gives (0260). It is not a
+setting, so POST /api/clients/update never copies it.
+
+Test: test_component_pyrovision_pairing, test_component_pyrovision_control_key,
+test_component_pyrovision_client_record, regression_link_identity_wiring
+---
+ src/confighttp.cpp                            |  2 +
+ src/confighttp_pyrovision.cpp                 | 32 ++++++++++
+ src/nvhttp.cpp                                | 23 +++++++
+ src/pyrovision_client_record.h                |  2 +-
+ src/pyrovision_control_key.h                  |  1 +
+ src/pyrovision_pairing.cpp                    | 55 ++++++++++++++++
+ src/pyrovision_pairing.h                      | 25 ++++++++
+ tests/CMakeLists.txt                          |  3 +
+ tests/unit/test_pyrovision_client_record.cpp  |  2 +
+ tests/unit/test_pyrovision_control_key.cpp    |  3 +
+ .../test_pyrovision_link_identity_wiring.py   | 59 +++++++++++++++++
+ tests/unit/test_pyrovision_pairing.cpp        | 63 +++++++++++++++++++
+ 12 files changed, 269 insertions(+), 1 deletion(-)
+ create mode 100644 tests/unit/test_pyrovision_link_identity_wiring.py
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index dbbeaf4..0b934de 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -318,6 +318,7 @@ namespace confighttp {
+   void getStats(resp_https_t response, req_https_t request);
+   void getPyrovisionIdentity(resp_https_t response, req_https_t request);
+   void registerPyrovisionClient(resp_https_t response, req_https_t request);
++  void postPyrovisionLinkIdentity(resp_https_t response, req_https_t request);
+ 
+   enum class op_e {
+     ADD,  ///< Add client
+@@ -1738,6 +1739,7 @@ namespace confighttp {
+     register_api_route("^/api/clients/unpair$", "POST", unpair);
+     register_api_route("^/api/pyrovision/identity$", "GET", getPyrovisionIdentity);
+     register_api_route("^/api/pyrovision/clients$", "POST", registerPyrovisionClient);
++    register_api_route("^/api/pyrovision/link-identity$", "POST", postPyrovisionLinkIdentity);
+     register_api_route("^/api/clients/disconnect$", "POST", disconnectClient);
+     // Wayland output discovery is a compositor round trip; keep it off the HTTPS event loop.
+     register_blocking_api_route("^/api/displays$", "GET", getDisplays);
+diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
+index ec67bf1..b6e2fb2 100644
+--- a/src/confighttp_pyrovision.cpp
++++ b/src/confighttp_pyrovision.cpp
+@@ -645,6 +645,38 @@ namespace confighttp {
+       bad_request(response, request, e.what());
+     }
+   }
++
++  /**
++   * @brief Take the SHA-256 digests of the Pyrovision Host's link keys, for paired TVs to read.
++   * @param response The HTTP response object.
++   * @param request The HTTP request object.
++   *
++   * The body is `{"spki": ["<64 lower-case hex>", ...]}`, at most 8 entries, no repeats. It replaces the list
++   * held before; an empty list clears it. Memory only: the Host posts it again at its start and
++   * whenever the engine is running again. A client paired with this engine reads it with
++   * GET /pyrovision/link-identity on the GameStream HTTPS port and pins the Host's link to it,
++   * so nothing it trusts comes over the plain link. 400 for a malformed body.
++   *
++   * @api_examples{/api/pyrovision/link-identity| POST| {"spki":["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]}}
++   */
++  void postPyrovisionLinkIdentity(resp_https_t response, req_https_t request) {
++    if (!check_content_type(response, request, "application/json") || !authenticate(response, request)) {
++      return;
++    }
++
++    std::stringstream ss;
++    ss << request->content.rdbuf();
++    auto spki = pyrovision_pairing::link_identity_from_json(ss.str());
++    if (!spki) {
++      bad_request(response, request, "spki must be a list of at most " + std::to_string(pyrovision_pairing::max_link_identity_entries) + " distinct SHA-256 digests in lower-case hex");
++      return;
++    }
++    BOOST_LOG(info) << "Pyrovision Host link identity: "sv << spki->size() << " key(s)"sv;
++    pyrovision_pairing::set_link_identity(std::move(*spki));
++    nlohmann::json output_tree;
++    output_tree["status"] = true;
++    send_response(response, output_tree);
++  }
+ }  // namespace confighttp
+ 
+ namespace pyrovision_control_key {
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 89b4043..5ea6221 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -4273,6 +4273,8 @@ namespace nvhttp {
+         nlohmann::json named_cert_node;
+         named_cert_node["name"] = named_cert->name;
+         named_cert_node["uuid"] = named_cert->uuid;
++        // Pyrovision (0261): the Host binds a TV's link certificate to the one paired here
++        named_cert_node["cert_sha256"] = pyrovision_pairing::client_cert_sha256(named_cert->cert);
+         named_cert_node["display_mode"] = named_cert->display_mode;
+         if (!named_cert->hdr_profile.empty()) {
+           named_cert_node["hdr_profile"] = named_cert->hdr_profile;
+@@ -6615,6 +6617,26 @@ namespace nvhttp {
+     response->close_connection_after_response = true;
+   }
+ 
++  /**
++   * Pyrovision (0261): the SHA-256 digests of the Pyrovision Host's link keys, as the Host posted
++   * them (POST /api/pyrovision/link-identity), so a TV paired here can pin the Host's link over
++   * this mutually authenticated channel. HTTPS only: the certificate check turns an unpaired
++   * client away before any route runs. `{"spki": []}` until the Host posts.
++   */
++  void getPyrovisionLinkIdentity(resp_https_t response, req_https_t request) {
++    print_req<SunshineHTTPS>(request);
++
++    if (!get_verified_cert(request)) {
++      response->write(SimpleWeb::StatusCode::client_error_unauthorized);
++      response->close_connection_after_response = true;
++      return;
++    }
++    SimpleWeb::CaseInsensitiveMultimap headers;
++    headers.emplace("Content-Type", "application/json");
++    response->write(SimpleWeb::StatusCode::success_ok, pyrovision_pairing::link_identity_json(pyrovision_pairing::link_identity()), headers);
++    response->close_connection_after_response = true;
++  }
++
+   void getClipboard(resp_https_t response, req_https_t request) {
+     print_req<SunshineHTTPS>(request);
+ 
+@@ -7282,6 +7304,7 @@ namespace nvhttp {
+     https_server.resource["^/actions/clipboard$"]["POST"] = setClipboard;
+     https_server.resource["^/bitrate$"]["GET"] = setBitrate;
+     https_server.resource["^/api/abr/capabilities$"]["GET"] = getAbrCapabilities;
++    https_server.resource["^/pyrovision/link-identity$"]["GET"] = getPyrovisionLinkIdentity;
+     https_server.resource["^/pyrowave-bandwidth-probe$"]["GET"] = getPyroWaveBandwidthProbe;
+     https_server.resource["^/pyrowave-udp-probe$"]["GET"] = [run_blocking_nvhttp](auto resp, auto req) {
+       run_blocking_nvhttp(resp, "pyrowaveprobe", [resp, req = std::move(req)]() mutable {
+diff --git a/src/pyrovision_client_record.h b/src/pyrovision_client_record.h
+index 99886e1..76bede5 100644
+--- a/src/pyrovision_client_record.h
++++ b/src/pyrovision_client_record.h
+@@ -13,7 +13,7 @@
+ 
+ namespace pyrovision_client_record {
+   /** What `/api/clients/list` shows that isn't the client's settings. */
+-  inline constexpr std::array<std::string_view, 3> not_settings {"uuid", "connected", "last_seen"};
++  inline constexpr std::array<std::string_view, 4> not_settings {"uuid", "connected", "last_seen", "cert_sha256"};
+ 
+   /** The fields where a null means "clear it". */
+   inline constexpr std::array<std::string_view, 2> nullable {"config_overrides", "hdr_profile"};
+diff --git a/src/pyrovision_control_key.h b/src/pyrovision_control_key.h
+index 7875af7..baa39f0 100644
+--- a/src/pyrovision_control_key.h
++++ b/src/pyrovision_control_key.h
+@@ -48,6 +48,7 @@ namespace pyrovision_control_key {
+     route_t {"/api/pin", "DELETE"},
+     route_t {"/api/pyrovision/clients", "POST"},
+     route_t {"/api/pyrovision/identity", "GET"},
++    route_t {"/api/pyrovision/link-identity", "POST"},
+     route_t {"/api/restart", "POST"},
+     route_t {"/api/session", "GET"},
+     route_t {"/api/stats", "GET"},
+diff --git a/src/pyrovision_pairing.cpp b/src/pyrovision_pairing.cpp
+index 68ee9f7..eb9d0ee 100644
+--- a/src/pyrovision_pairing.cpp
++++ b/src/pyrovision_pairing.cpp
+@@ -7,7 +7,12 @@
+ 
+ #include "http_pairing_policy.h"
+ 
++// standard includes
++#include <algorithm>
++#include <mutex>
++
+ // lib includes
++#include <nlohmann/json.hpp>
+ #include <openssl/crypto.h>
+ #include <openssl/x509.h>
+ 
+@@ -74,6 +79,56 @@ namespace pyrovision_pairing {
+     return out;
+   }
+ 
++  namespace {
++    // The API's worker posts, the GameStream HTTPS worker reads
++    std::mutex link_identity_mutex;
++    std::vector<std::string> link_identity_spki;
++
++    bool sha256_hex(const std::string &text) {
++      return text.size() == 64 && text.find_first_not_of("0123456789abcdef") == std::string::npos;
++    }
++  }  // namespace
++
++  std::optional<std::vector<std::string>> link_identity_from_json(const std::string_view body) {
++    const auto tree = nlohmann::json::parse(body, nullptr, false);
++    if (!tree.is_object()) {
++      return std::nullopt;
++    }
++    const auto field = tree.find("spki");
++    if (field == tree.end() || !field->is_array() || field->size() > max_link_identity_entries) {
++      return std::nullopt;
++    }
++    std::vector<std::string> spki;
++    spki.reserve(field->size());
++    for (const auto &entry : *field) {
++      if (!entry.is_string() || !sha256_hex(entry.get_ref<const std::string &>())) {
++        return std::nullopt;
++      }
++      // A repeat is a Host bug; refusing it shows the bug in the Host's tests
++      if (std::find(spki.begin(), spki.end(), entry.get_ref<const std::string &>()) != spki.end()) {
++        return std::nullopt;
++      }
++      spki.push_back(entry.get<std::string>());
++    }
++    return spki;
++  }
++
++  std::string link_identity_json(const std::vector<std::string> &spki) {
++    nlohmann::json tree;
++    tree["spki"] = spki;
++    return tree.dump();
++  }
++
++  void set_link_identity(std::vector<std::string> spki) {
++    std::lock_guard lock(link_identity_mutex);
++    link_identity_spki = std::move(spki);
++  }
++
++  std::vector<std::string> link_identity() {
++    std::lock_guard lock(link_identity_mutex);
++    return link_identity_spki;
++  }
++
+   std::optional<std::string> client_name(const std::string_view name) {
+     const auto trimmed = trim(name);
+     if (trimmed.empty() || trimmed.size() > max_client_name_bytes) {
+diff --git a/src/pyrovision_pairing.h b/src/pyrovision_pairing.h
+index 2383c20..3a4a45d 100644
+--- a/src/pyrovision_pairing.h
++++ b/src/pyrovision_pairing.h
+@@ -13,6 +13,7 @@
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <vector>
+ 
+ // local includes
+ #include "crypto.h"
+@@ -40,6 +41,30 @@ namespace pyrovision_pairing {
+    */
+   std::string client_cert_sha256(std::string_view pem);
+ 
++  /// Most link-key digests the Host may post at once (its key and spares).
++  inline constexpr std::size_t max_link_identity_entries = 8;
++
++  /**
++   * @brief Read the body of POST /api/pyrovision/link-identity.
++   * @param body `{"spki": ["<hex>", ...]}`: SHA-256 digests of the Host's link keys
++   *        (SubjectPublicKeyInfo), 64 lower-case hex characters each, at most
++   *        max_link_identity_entries, no repeats. An empty list clears the one held.
++   * @return The list, or nullopt when the body or any one entry is malformed or repeated.
++   */
++  std::optional<std::vector<std::string>> link_identity_from_json(std::string_view body);
++
++  /** @brief The body GET /pyrovision/link-identity answers: `{"spki": [...]}`. */
++  std::string link_identity_json(const std::vector<std::string> &spki);
++
++  /**
++   * @brief Replace the Host's link-key digests. Memory only: the Host posts them again at its
++   *        own start and whenever the engine runs again.
++   */
++  void set_link_identity(std::vector<std::string> spki);
++
++  /** @brief The digests the Host posted last; empty before its first post. */
++  std::vector<std::string> link_identity();
++
+   /**
+    * @brief Validate a client name: trimmed, 1 to max_client_name_bytes bytes, no control
+    *        characters, not a placeholder name ("self"); parentheses become brackets as in
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 2476e27..e265b81 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1571,6 +1571,9 @@ if(Python3_Interpreter_FOUND)
+     # Pyrovision (0123): the stream's display held 15 s after a dropped session
+     add_test(NAME regression_display_hold_wiring
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_display_hold_wiring.py")
++    # Pyrovision (0261): the link-identity routes and the client list's cert_sha256
++    add_test(NAME regression_link_identity_wiring
++        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_link_identity_wiring.py")
+     # Pyrovision (0252, 0256): both PyroWave cores refuse a frame with more blocks than 16 bits index
+     add_test(NAME regression_pyrowave_block_count_guard
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrowave_block_count_guard.py")
+diff --git a/tests/unit/test_pyrovision_client_record.cpp b/tests/unit/test_pyrovision_client_record.cpp
+index 6a6b975..4bf3e2d 100644
+--- a/tests/unit/test_pyrovision_client_record.cpp
++++ b/tests/unit/test_pyrovision_client_record.cpp
+@@ -21,6 +21,7 @@ namespace {
+       {"enable_legacy_ordering", true},
+       {"connected", true},
+       {"last_seen", 1794147897},
++      {"cert_sha256", "178d6500d283ee0fa251504b6300a9ab6027347fcbdb904cb7f71d7f7f0375bf"},
+     };
+   }
+ }  // namespace
+@@ -49,6 +50,7 @@ TEST(PyrovisionClientRecord, OnlySettingsAreCopied) {
+   record::keep_unsent(request, stored());
+   EXPECT_FALSE(request.contains("connected"));
+   EXPECT_FALSE(request.contains("last_seen"));
++  EXPECT_FALSE(request.contains("cert_sha256"));
+   EXPECT_EQ(request["uuid"], "D611");
+ }
+ 
+diff --git a/tests/unit/test_pyrovision_control_key.cpp b/tests/unit/test_pyrovision_control_key.cpp
+index a460765..0f1d0d7 100644
+--- a/tests/unit/test_pyrovision_control_key.cpp
++++ b/tests/unit/test_pyrovision_control_key.cpp
+@@ -49,6 +49,9 @@ TEST(PyrovisionControlKey, RegisteredPatternsFollowTheRoutes) {
+   EXPECT_FALSE(key::pattern_allowed("^/api/csrf-token$", "GET"));
+   EXPECT_FALSE(key::pattern_allowed("^/api/apps/([0-9]+)$", "DELETE"));
+   EXPECT_FALSE(key::pattern_allowed("^/api/config$", "POST"));
++  // The Host posts its link key (patch 0261); nothing reads it back over the API
++  EXPECT_TRUE(key::pattern_allowed("^/api/pyrovision/link-identity$", "POST"));
++  EXPECT_FALSE(key::pattern_allowed("^/api/pyrovision/link-identity$", "GET"));
+ }
+ 
+ TEST(PyrovisionControlKey, AnUnknownRouteIsNotFoundOnlyWithTheKey) {
+diff --git a/tests/unit/test_pyrovision_link_identity_wiring.py b/tests/unit/test_pyrovision_link_identity_wiring.py
+new file mode 100644
+index 0000000..3c0efeb
+--- /dev/null
++++ b/tests/unit/test_pyrovision_link_identity_wiring.py
+@@ -0,0 +1,59 @@
++#!/usr/bin/env python3
++"""Pyrovision (0261): the link-identity routes and the client list's certificate digest.
++
++Source checks (neither HTTP server is built into a unit test; test_pyrovision_pairing covers the
++body rules and the store):
++- GET /pyrovision/link-identity is on the GameStream HTTPS server only, whose certificate check
++  turns away an unpaired client before any route runs, and its handler wants a verified client.
++- POST /api/pyrovision/link-identity goes through register_api_route, which answers 401 without
++  the per-start key and drops a route that is not on pyrovision_control_key's list.
++- each GET /api/clients/list entry carries cert_sha256 from the record's certificate.
++"""
++
++import pathlib
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++failures = []
++
++
++def read(rel):
++    return (ROOT / rel).read_text(encoding="utf-8")
++
++
++def body(text, start, end):
++    """From start to end; empty (so the checks on it fail) when either is missing."""
++    first = text.find(start)
++    last = text.find(end, first) if first >= 0 else -1
++    return text[first:last] if last >= 0 else ""
++
++
++def check(condition, message):
++    if not condition:
++        failures.append(message)
++
++
++nvhttp = read("src/nvhttp.cpp")
++check('https_server.resource["^/pyrovision/link-identity$"]["GET"] = getPyrovisionLinkIdentity;' in nvhttp,
++      "nvhttp.cpp: the HTTPS server answers GET /pyrovision/link-identity")
++check('http_server.resource["^/pyrovision/link-identity' not in nvhttp,
++      "nvhttp.cpp: the plain HTTP server has no link-identity route")
++handler = body(nvhttp, "void getPyrovisionLinkIdentity(", "\n  }\n")
++check("get_verified_cert(request)" in handler, "nvhttp.cpp: the link-identity handler wants a verified client")
++check("pyrovision_pairing::link_identity_json(pyrovision_pairing::link_identity())" in handler,
++      "nvhttp.cpp: the link-identity handler answers the posted list")
++clients = body(nvhttp, "nlohmann::json get_all_clients() {", "named_cert_nodes.push_back(")
++check('named_cert_node["cert_sha256"] = pyrovision_pairing::client_cert_sha256(named_cert->cert);' in clients,
++      "nvhttp.cpp: each client list entry carries cert_sha256")
++
++confighttp = read("src/confighttp.cpp")
++check('register_api_route("^/api/pyrovision/link-identity$", "POST", postPyrovisionLinkIdentity);' in confighttp,
++      "confighttp.cpp: POST /api/pyrovision/link-identity is registered behind the key")
++api = read("src/confighttp_pyrovision.cpp")
++post = body(api, "void postPyrovisionLinkIdentity(", "\n  }\n")
++check("authenticate(response, request)" in post, "confighttp_pyrovision.cpp: the link-identity post checks the key")
++check("pyrovision_pairing::set_link_identity(" in post, "confighttp_pyrovision.cpp: the link-identity post stores the list")
++
++for failure in failures:
++    print("FAIL:", failure)
++sys.exit(1 if failures else 0)
+diff --git a/tests/unit/test_pyrovision_pairing.cpp b/tests/unit/test_pyrovision_pairing.cpp
+index 07bbcf5..da180f0 100644
+--- a/tests/unit/test_pyrovision_pairing.cpp
++++ b/tests/unit/test_pyrovision_pairing.cpp
+@@ -7,6 +7,7 @@
+  */
+ #include <gtest/gtest.h>
+ #include <src/pyrovision_pairing.h>
++#include <vector>
+ 
+ namespace {
+   using crypto::PERM;
+@@ -98,6 +99,68 @@ TEST(PyrovisionPairingCert, ClientCertSha256IsTheDerDigest) {
+   EXPECT_EQ(other.find_first_not_of("0123456789abcdef"), std::string::npos);
+ }
+ 
++TEST(PyrovisionPairingCert, ClientListDigestOfARegisteredCertificate) {
++  // The client list hashes the record's PEM, which registration stored in canonical form
++  const auto stored = pp::canonical_client_cert("\r\n" + crlf(kVectorPem));
++  ASSERT_TRUE(stored);
++  EXPECT_EQ(pp::client_cert_sha256(*stored), kVectorSha256);
++}
++
++namespace {
++  const std::string kSpkiA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
++  const std::string kSpkiB = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
++}  // namespace
++
++TEST(PyrovisionLinkIdentity, AcceptsLowerCaseHexDigests) {
++  EXPECT_EQ(pp::link_identity_from_json(R"({"spki":[")" + kSpkiA + R"("]})"), std::vector<std::string>({kSpkiA}));
++  EXPECT_EQ(pp::link_identity_from_json(R"({"spki":[")" + kSpkiA + R"(",")" + kSpkiB + R"("]})"), std::vector<std::string>({kSpkiA, kSpkiB}));
++  // An empty list clears what the Host posted before
++  EXPECT_EQ(pp::link_identity_from_json(R"({"spki":[]})"), std::vector<std::string>());
++}
++
++TEST(PyrovisionLinkIdentity, RefusesTheWholeBodyOnOneBadEntry) {
++  std::string upper = kSpkiA;
++  upper[10] = 'A';
++  for (const auto &entry : {upper, kSpkiA.substr(1), kSpkiA + "0", std::string(64, 'g'), std::string()}) {
++    EXPECT_FALSE(pp::link_identity_from_json(R"({"spki":[")" + kSpkiA + R"(",")" + entry + R"("]})")) << entry;
++  }
++  EXPECT_FALSE(pp::link_identity_from_json(R"({"spki":[")" + kSpkiA + R"(",7]})"));
++  // A repeated digest
++  EXPECT_FALSE(pp::link_identity_from_json(R"({"spki":[")" + kSpkiA + R"(",")" + kSpkiB + R"(",")" + kSpkiA + R"("]})"));
++  EXPECT_FALSE(pp::link_identity_from_json(R"({"spki":")" + kSpkiA + R"("})"));
++  EXPECT_FALSE(pp::link_identity_from_json(R"({"keys":[]})"));
++  EXPECT_FALSE(pp::link_identity_from_json(R"([")" + kSpkiA + R"("])"));
++  EXPECT_FALSE(pp::link_identity_from_json("not json"));
++  EXPECT_FALSE(pp::link_identity_from_json(""));
++  // Distinct digests: the limit holds, and one more is refused
++  const auto distinct = [](const std::size_t count) {
++    std::string body = R"({"spki":[)";
++    for (std::size_t i = 0; i < count; ++i) {
++      std::string digest = kSpkiA;
++      digest[63] = "0123456789abcdef"[i];
++      body += (i ? ",\"" : "\"") + digest + "\"";
++    }
++    return body + "]}";
++  };
++  ASSERT_TRUE(pp::link_identity_from_json(distinct(pp::max_link_identity_entries)));
++  EXPECT_EQ(pp::link_identity_from_json(distinct(pp::max_link_identity_entries))->size(), pp::max_link_identity_entries);
++  EXPECT_FALSE(pp::link_identity_from_json(distinct(pp::max_link_identity_entries + 1)));
++}
++
++TEST(PyrovisionLinkIdentity, StoreReplacesAndAnswersTheList) {
++  // The store is process-wide: start from empty whatever ran before
++  pp::set_link_identity({});
++  EXPECT_EQ(pp::link_identity_json(pp::link_identity()), R"({"spki":[]})");
++  pp::set_link_identity({kSpkiA, kSpkiB});
++  EXPECT_EQ(pp::link_identity(), std::vector<std::string>({kSpkiA, kSpkiB}));
++  EXPECT_EQ(pp::link_identity_json(pp::link_identity()), R"({"spki":[")" + kSpkiA + R"(",")" + kSpkiB + R"("]})");
++  // A second post replaces the list, it doesn't add to it
++  pp::set_link_identity({kSpkiB});
++  EXPECT_EQ(pp::link_identity(), std::vector<std::string>({kSpkiB}));
++  pp::set_link_identity({});
++  EXPECT_EQ(pp::link_identity_json(pp::link_identity()), R"({"spki":[]})");
++}
++
+ TEST(PyrovisionPairingName, TrimsAndReplacesParentheses) {
+   EXPECT_EQ(pp::client_name("  Living room Fire TV "), "Living room Fire TV");
+   EXPECT_EQ(pp::client_name("TV (basement)"), "TV [basement]");
+-- 
+2.56.1
+

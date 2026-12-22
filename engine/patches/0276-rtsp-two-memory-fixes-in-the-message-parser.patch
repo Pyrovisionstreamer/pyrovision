@@ -1,0 +1,671 @@
+From 6f64f51a8ed279df8f68330c12b336867faa2dd2 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:25:49 +0000
+Subject: [PATCH] rtsp: two memory fixes in the message parser
+
+Two memory fixes in moonlight-common-c's RTSP message parser. Valid messages
+parse as before.
+
+moonlight-common-c is a submodule, so the queue can't change the file in
+place. The engine builds src/pyrovision_rtsp_parser.c instead: the pinned
+file with the two changes, marked "Pyrovision". Drop the copy when the
+submodule moves to a parser with both fixes.
+
+Tests: test_component_pyrovision_rtsp_parser. Not built on Windows or macOS.
+---
+ cmake/compile_definitions/common.cmake      |   2 +-
+ src/pyrovision_rtsp_parser.c                | 450 ++++++++++++++++++++
+ tests/CMakeLists.txt                        |   4 +
+ tests/support/pyrovision_rtsp_parser_heap.c |  38 ++
+ tests/unit/test_pyrovision_rtsp_parser.cpp  | 109 +++++
+ 5 files changed, 602 insertions(+), 1 deletion(-)
+ create mode 100644 src/pyrovision_rtsp_parser.c
+ create mode 100644 tests/support/pyrovision_rtsp_parser_heap.c
+ create mode 100644 tests/unit/test_pyrovision_rtsp_parser.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index d6585aa..27662dd 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -60,7 +60,7 @@ list(APPEND PLATFORM_TARGET_FILES ${NVENC_SOURCES})
+ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/Input.h"
+         "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/Rtsp.h"
+-        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/RtspParser.c"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_rtsp_parser.c"
+         "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/Video.h"
+         "${CMAKE_SOURCE_DIR}/third-party/tray/src/tray.h"
+         "${CMAKE_SOURCE_DIR}/src/upnp.cpp"
+diff --git a/src/pyrovision_rtsp_parser.c b/src/pyrovision_rtsp_parser.c
+new file mode 100644
+index 0000000..9591c4c
+--- /dev/null
++++ b/src/pyrovision_rtsp_parser.c
+@@ -0,0 +1,450 @@
++/**
++ * @file src/pyrovision_rtsp_parser.c
++ * @brief RtspParser.c of moonlight-common-c 4ea115e8 (GPL-3.0) with two memory fixes, marked "Pyrovision".
++ *
++ * The original is in a submodule, which the patch queue can't change. Drop this copy when the
++ * submodule moves to a parser that has both fixes.
++ */
++#include <moonlight-common-c/src/Platform.h>
++#include <moonlight-common-c/src/Rtsp.h>
++
++// Check if String s begins with the given prefix
++static bool startsWith(const char* s, const char* prefix) {
++    return strncmp(s, prefix, strlen(prefix)) == 0;
++}
++
++// Gets the length of the message
++static int getMessageLength(PRTSP_MESSAGE msg) {
++    POPTION_ITEM current;
++
++    // Initialize to 1 for null terminator
++    size_t count = 1;
++
++    // Add the length of the protocol
++    count += strlen(msg->protocol);
++
++    // Add length of request-specific strings
++    if (msg->type == TYPE_REQUEST) {
++        count += strlen(msg->message.request.command);
++        count += strlen(msg->message.request.target);
++
++        // two spaces and \r\n
++        count += MESSAGE_END_LENGTH;
++    }
++    // Add length of response-specific strings
++    else {
++        char statusCodeStr[16];
++        snprintf(statusCodeStr, sizeof(statusCodeStr), "%d", msg->message.response.statusCode);
++        count += strlen(statusCodeStr);
++        count += strlen(msg->message.response.statusString);
++        // two spaces and \r\n
++        count += MESSAGE_END_LENGTH;
++    }
++    // Count the size of the options
++    current = msg->options;
++
++    while (current != NULL) {
++        count += strlen(current->option);
++        count += strlen(current->content);
++        // :[space] and \r\n
++        count += MESSAGE_END_LENGTH;
++        current = current->next;
++    }
++    // /r/n ending
++    count += CRLF_LENGTH;
++
++    count += msg->payloadLength;
++
++    return (int)count;
++}
++
++// Given an RTSP message string rtspMessage, parse it into an RTSP_MESSAGE struct msg
++int parseRtspMessage(PRTSP_MESSAGE msg, char* rtspMessage, int length) {
++    char* token;
++    char* protocol;
++    char* endCheck;
++    char* target;
++    char* statusStr;
++    char* command;
++    char* sequence;
++    char flag;
++    bool messageEnded = false;
++
++    char* strtokCtx = NULL;
++    char* payload = NULL;
++    char* opt = NULL;
++    int statusCode = 0;
++    int sequenceNum;
++    int exitCode;
++    POPTION_ITEM options = NULL;
++    POPTION_ITEM newOpt;
++
++    // Delimeter sets for strtok()
++    char* delim = " \r\n";
++    char* end = "\r\n";
++    char* optDelim = " :\r\n";
++    char typeFlag = TOKEN_OPTION;
++
++    // Put the raw message into a string we can use
++    char* messageBuffer = malloc(length + 1);
++    if (messageBuffer == NULL) {
++        exitCode = RTSP_ERROR_NO_MEMORY;
++        goto ExitFailure;
++    }
++    memcpy(messageBuffer, rtspMessage, length);
++
++    // The payload logic depends on a null-terminator at the end
++    messageBuffer[length] = 0;
++
++    // Get the first token of the message
++    token = strtok_r(messageBuffer, delim, &strtokCtx);
++    if (token == NULL) {
++        exitCode = RTSP_ERROR_MALFORMED;
++        goto ExitFailure;
++    }
++
++    // The message is a response
++    if (startsWith(token, "RTSP")) {
++        flag = TYPE_RESPONSE;
++        // The current token is the protocol
++        protocol = token;
++
++        // Get the status code
++        token = strtok_r(NULL, delim, &strtokCtx);
++        if (token == NULL) {
++            exitCode = RTSP_ERROR_MALFORMED;
++            goto ExitFailure;
++        }
++        statusCode = atoi(token);
++
++        // Get the status string
++        statusStr = strtok_r(NULL, end, &strtokCtx);
++        if (statusStr == NULL) {
++            exitCode = RTSP_ERROR_MALFORMED;
++            goto ExitFailure;
++        }
++
++        // Request fields - we don't care about them here
++        target = NULL;
++        command = NULL;
++    }
++
++    // The message is a request
++    else {
++        flag = TYPE_REQUEST;
++        command = token;
++        target = strtok_r(NULL, delim, &strtokCtx);
++        if (target == NULL) {
++            exitCode = RTSP_ERROR_MALFORMED;
++            goto ExitFailure;
++        }
++        protocol = strtok_r(NULL, delim, &strtokCtx);
++        if (protocol == NULL) {
++            exitCode = RTSP_ERROR_MALFORMED;
++            goto ExitFailure;
++        }
++        // Response field - we don't care about it here
++        statusStr = NULL;
++    }
++    if (strcmp(protocol, "RTSP/1.0")) {
++        exitCode = RTSP_ERROR_MALFORMED;
++        goto ExitFailure;
++    }
++    // Parse remaining options
++    while (token != NULL)
++    {
++        token = strtok_r(NULL, typeFlag == TOKEN_OPTION ? optDelim : end, &strtokCtx);
++        if (token != NULL) {
++            if (typeFlag == TOKEN_OPTION) {
++                opt = token;
++            }
++            // The token is content
++            else {
++                // Create a new node containing the option and content
++                newOpt = (POPTION_ITEM)malloc(sizeof(OPTION_ITEM));
++                if (newOpt == NULL) {
++                    exitCode = RTSP_ERROR_NO_MEMORY;
++                    goto ExitFailure;
++                }
++                newOpt->flags = 0;
++                newOpt->option = opt;
++                newOpt->content = token + 1; // Skip the protocol defined blank space
++                newOpt->next = NULL;
++                insertOption(&options, newOpt);
++
++                // Check if we're at the end of the message portion marked by \r\n\r\n
++                // endCheck points to the remainder of messageBuffer after the token
++                endCheck = &token[0] + strlen(token) + 1;
++
++                // Pyrovision: the token ended at the buffer's own terminator, so nothing follows it
++                if (endCheck > messageBuffer + length) {
++                    break;
++                }
++
++                // See if we've hit the end of the message. The first \r is missing because it's been tokenized
++                if (startsWith(endCheck, "\n") && endCheck[1] == '\0') {
++                    // RTSP over ENet doesn't always have the second CRLF for some reason
++                    messageEnded = true;
++
++                    break;
++                }
++                else if (startsWith(endCheck, "\n\r") && endCheck[2] == '\0') {
++                    // Previous `if` statement already handle situation when two bytes are missing.
++                    // This is the workaround for the same problem, but for only one byte missing.
++                    // Sometimes on android emulators last byte or two bytes are missing.
++                    // This is link to this bug in Goggle Issue Tracker:
++                    // https://issuetracker.google.com/issues/150758736?pli=1
++                    messageEnded = true;
++
++                    break;
++                }
++                else if (startsWith(endCheck, "\n\r\n")) {
++                    // We've encountered the end of the message - mark it thus
++                    messageEnded = true;
++
++                    // The payload is the remainder of messageBuffer. If none, then payload = null
++                    if (endCheck[3] != '\0')
++                        payload = &endCheck[3];
++
++                    break;
++                }
++            }
++        }
++        typeFlag ^= 1; // flip the flag
++    }
++    // If we never encountered the double CRLF, then the message is malformed!
++    if (!messageEnded) {
++        exitCode = RTSP_ERROR_MALFORMED;
++        goto ExitFailure;
++    }
++
++    // Get sequence number as an integer
++    sequence = getOptionContent(options, "CSeq");
++    if (sequence != NULL) {
++        sequenceNum = atoi(sequence);
++    }
++    else {
++        sequenceNum = SEQ_INVALID;
++    }
++    // Package the new parsed message into the struct
++    if (flag == TYPE_REQUEST) {
++        createRtspRequest(msg, messageBuffer, FLAG_ALLOCATED_MESSAGE_BUFFER | FLAG_ALLOCATED_OPTION_ITEMS, command, target,
++            protocol, sequenceNum, options, payload, payload ? length - (int)(payload - messageBuffer) : 0);
++    }
++    else {
++        createRtspResponse(msg, messageBuffer, FLAG_ALLOCATED_MESSAGE_BUFFER | FLAG_ALLOCATED_OPTION_ITEMS, protocol, statusCode,
++            statusStr, sequenceNum, options, payload, payload ? length - (int)(payload - messageBuffer) : 0);
++    }
++    return RTSP_ERROR_SUCCESS;
++
++ExitFailure:
++    if (options) {
++        freeOptionList(options);
++    }
++    if (messageBuffer) {
++        free(messageBuffer);
++    }
++    return exitCode;
++}
++
++// Create new RTSP message struct with response data
++void createRtspResponse(PRTSP_MESSAGE msg, char* message, int flags, char* protocol,
++    int statusCode, char* statusString, int sequenceNumber, POPTION_ITEM optionsHead, char* payload, int payloadLength) {
++    msg->type = TYPE_RESPONSE;
++    msg->flags = flags;
++    msg->messageBuffer = message;
++    msg->protocol = protocol;
++    msg->options = optionsHead;
++    msg->payload = payload;
++    msg->payloadLength = payloadLength;
++    msg->sequenceNumber = sequenceNumber;
++    msg->message.response.statusString = statusString;
++    msg->message.response.statusCode = statusCode;
++}
++
++// Create new RTSP message struct with request data
++void createRtspRequest(PRTSP_MESSAGE msg, char* message, int flags,
++    char* command, char* target, char* protocol, int sequenceNumber, POPTION_ITEM optionsHead, char* payload, int payloadLength) {
++    msg->type = TYPE_REQUEST;
++    msg->flags = flags;
++    msg->protocol = protocol;
++    msg->messageBuffer = message;
++    msg->options = optionsHead;
++    msg->payload = payload;
++    msg->payloadLength = payloadLength;
++    msg->sequenceNumber = sequenceNumber;
++    msg->message.request.command = command;
++    msg->message.request.target = target;
++}
++
++// Retrieves option content from the linked list given the option title
++char* getOptionContent(POPTION_ITEM optionsHead, char* option) {
++    POPTION_ITEM current = optionsHead;
++    while (current != NULL) {
++        // Check if current node is what we're looking for
++        if (!strcmp(current->option, option)) {
++            return current->content;
++        }
++        current = current->next;
++    }
++    // Not found
++    return NULL;
++}
++
++// Adds new option opt to the struct's option list
++void insertOption(POPTION_ITEM* optionsHead, POPTION_ITEM opt) {
++    POPTION_ITEM current = *optionsHead;
++    opt->next = NULL;
++
++    // Empty options list
++    if (*optionsHead == NULL) {
++        *optionsHead = opt;
++        return;
++    }
++
++    // Traverse the list and insert the new option at the end
++    while (current != NULL) {
++        // Check for duplicate option; if so, replace the option currently there
++        if (!strcmp(current->option, opt->option)) {
++            // Pyrovision: the list owns opt, so take over its fields and free it
++            if (current->flags & FLAG_ALLOCATED_OPTION_FIELDS) {
++                free(current->option);
++                free(current->content);
++            }
++            current->option = opt->option;
++            current->content = opt->content;
++            current->flags = opt->flags;
++            free(opt);
++            return;
++        }
++        if (current->next == NULL) {
++            current->next = opt;
++            return;
++        }
++        current = current->next;
++    }
++}
++
++// Free every node in the message's option list
++void freeOptionList(POPTION_ITEM optionsHead) {
++    POPTION_ITEM current = optionsHead;
++    POPTION_ITEM temp;
++    while (current != NULL) {
++        temp = current;
++        current = current->next;
++        if (temp->flags & FLAG_ALLOCATED_OPTION_FIELDS) {
++            free(temp->option);
++            free(temp->content);
++        }
++        free(temp);
++    }
++}
++
++bool appendString(char* dest, int* destOffset, int* destRemainingLength, char* source) {
++    int ret = snprintf(&dest[*destOffset], *destRemainingLength, "%s", source);
++    if (ret < 0 || ret >= *destRemainingLength) {
++        LC_ASSERT(false);
++        return false;
++    }
++
++    *destOffset += ret;
++    *destRemainingLength -= ret;
++    return true;
++}
++
++// Serialize the message struct into a string containing the RTSP message
++char* serializeRtspMessage(PRTSP_MESSAGE msg, int* serializedLength) {
++    int size = getMessageLength(msg);
++    int offset = 0;
++    char* serializedMessage;
++    POPTION_ITEM current = msg->options;
++    char statusCodeStr[16];
++
++    serializedMessage = malloc(size);
++    if (serializedMessage == NULL) {
++        return NULL;
++    }
++
++    if (msg->type == TYPE_REQUEST) {
++        // command [space]
++        if (!appendString(serializedMessage, &offset, &size, msg->message.request.command) || !appendString(serializedMessage, &offset, &size, " ")) {
++            goto fail;
++        }
++        // target [space]
++        if (!appendString(serializedMessage, &offset, &size, msg->message.request.target) || !appendString(serializedMessage, &offset, &size, " ")) {
++            goto fail;
++        }
++        // protocol \r\n
++        if (!appendString(serializedMessage, &offset, &size, msg->protocol) || !appendString(serializedMessage, &offset, &size, "\r\n")) {
++            goto fail;
++        }
++    }
++    else {
++        // protocol [space]
++        if (!appendString(serializedMessage, &offset, &size, msg->protocol) || !appendString(serializedMessage, &offset, &size, " ")) {
++            goto fail;
++        }
++        // status code [space]
++        snprintf(statusCodeStr, sizeof(statusCodeStr), "%d", msg->message.response.statusCode);
++        if (!appendString(serializedMessage, &offset, &size, statusCodeStr) || !appendString(serializedMessage, &offset, &size, " ")) {
++            goto fail;
++        }
++        // status str\r\n
++        if (!appendString(serializedMessage, &offset, &size, msg->message.response.statusString) || !appendString(serializedMessage, &offset, &size, "\r\n")) {
++            goto fail;
++        }
++    }
++    // option content\r\n
++    while (current != NULL) {
++        if (!appendString(serializedMessage, &offset, &size, current->option) || !appendString(serializedMessage, &offset, &size, ": ")) {
++            goto fail;
++        }
++        if (!appendString(serializedMessage, &offset, &size, current->content) || !appendString(serializedMessage, &offset, &size, "\r\n")) {
++            goto fail;
++        }
++        current = current->next;
++    }
++    // Final \r\n
++    if (!appendString(serializedMessage, &offset, &size, "\r\n")) {
++        goto fail;
++    }
++
++    // payload
++    if (msg->payload != NULL) {
++        if (msg->payloadLength > size) {
++            goto fail;
++        }
++
++        // Add the payload after
++        memcpy(&serializedMessage[offset], msg->payload, msg->payloadLength);
++
++        *serializedLength = offset + msg->payloadLength;
++    }
++    else {
++        *serializedLength = offset;
++    }
++
++    return serializedMessage;
++
++fail:
++    free(serializedMessage);
++    return NULL;
++}
++
++// Free everything in a msg struct
++void freeMessage(PRTSP_MESSAGE msg) {
++    // If we've allocated the message buffer
++    if (msg->flags & FLAG_ALLOCATED_MESSAGE_BUFFER) {
++        free(msg->messageBuffer);
++    }
++
++    // If we've allocated any option items
++    if (msg->flags & FLAG_ALLOCATED_OPTION_ITEMS) {
++        freeOptionList(msg->options);
++    }
++
++    // If we've allocated the payload
++    if (msg->flags & FLAG_ALLOCATED_PAYLOAD) {
++        free(msg->payload);
++    }
++}
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 8688d8c..87d8133 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -486,6 +486,10 @@ sunshine_register_component(NAME test_component_remote_session TEST_SOURCE unit/
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/remote_session.cpp")
+ sunshine_register_component(NAME test_component_rtsp_pending_policy TEST_SOURCE unit/test_rtsp_pending_policy.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/rtsp_pending_policy.cpp")
++# The support file includes src/pyrovision_rtsp_parser.c, on a malloc and free of its own
++sunshine_register_component(NAME test_component_pyrovision_rtsp_parser TEST_SOURCE unit/test_pyrovision_rtsp_parser.cpp
++    SUPPORT_SOURCES "${CMAKE_CURRENT_LIST_DIR}/support/pyrovision_rtsp_parser_heap.c"
++    LINK_LIBRARIES sunshine_test_moonlight_headers sunshine_test_enet_headers)
+ sunshine_register_component(NAME test_component_stream_params_policy TEST_SOURCE unit/test_stream_params_policy.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_params_policy.cpp")
+ # Pyrovision (D10): the test settings the engine reports
+diff --git a/tests/support/pyrovision_rtsp_parser_heap.c b/tests/support/pyrovision_rtsp_parser_heap.c
+new file mode 100644
+index 0000000..bae4e79
+--- /dev/null
++++ b/tests/support/pyrovision_rtsp_parser_heap.c
+@@ -0,0 +1,38 @@
++/**
++ * @file tests/support/pyrovision_rtsp_parser_heap.c
++ * @brief The RTSP parser on a heap that counts its blocks and puts a message end behind each one.
++ */
++#include <stdlib.h>
++#include <string.h>
++
++// Before the macros below. Rtsp.h has no include guard, so only the parser includes it
++#include <moonlight-common-c/src/Platform.h>
++
++int pyrovision_rtsp_live_blocks = 0;
++
++// A parser that reads past its buffer finds the end of a message there and accepts the text
++static void *test_malloc(size_t size) {
++  static const char behind[] = "\n\r\n";
++  char *block = malloc(size + sizeof(behind));
++  if (block != NULL) {
++    memcpy(block + size, behind, sizeof(behind));
++    ++pyrovision_rtsp_live_blocks;
++  }
++  return block;
++}
++
++static void test_free(void *block) {
++  if (block != NULL) {
++    --pyrovision_rtsp_live_blocks;
++  }
++  free(block);
++}
++
++// For options that the test hands to insertOption
++void *pyrovision_rtsp_test_malloc(size_t size) {
++  return test_malloc(size);
++}
++
++#define malloc test_malloc
++#define free test_free
++#include <src/pyrovision_rtsp_parser.c>
+diff --git a/tests/unit/test_pyrovision_rtsp_parser.cpp b/tests/unit/test_pyrovision_rtsp_parser.cpp
+new file mode 100644
+index 0000000..f66581a
+--- /dev/null
++++ b/tests/unit/test_pyrovision_rtsp_parser.cpp
+@@ -0,0 +1,109 @@
++/**
++ * @file tests/unit/test_pyrovision_rtsp_parser.cpp
++ * @brief Test src/pyrovision_rtsp_parser.c: no read past the message, no lost option, valid messages as before.
++ */
++#include <cstring>
++#include <gtest/gtest.h>
++#include <string>
++
++extern "C" {
++#include <moonlight-common-c/src/Limelight-internal.h>
++#include <moonlight-common-c/src/Rtsp.h>
++
++extern int pyrovision_rtsp_live_blocks;
++void *pyrovision_rtsp_test_malloc(size_t size);
++}
++
++namespace {
++  class PyrovisionRtspParser: public ::testing::Test {
++  protected:
++    void SetUp() override {
++      pyrovision_rtsp_live_blocks = 0;
++    }
++
++    void TearDown() override {
++      if (parsed) {
++        freeMessage(&message);
++      }
++      EXPECT_EQ(pyrovision_rtsp_live_blocks, 0);
++    }
++
++    int parse(std::string text) {
++      const int error = parseRtspMessage(&message, text.data(), static_cast<int>(text.size()));
++      parsed = error == RTSP_ERROR_SUCCESS;
++      return error;
++    }
++
++    std::string option(const char *name) {
++      std::string key = name;
++      const char *content = getOptionContent(message.options, key.data());
++      return content ? content : "(none)";
++    }
++
++    RTSP_MESSAGE message {};
++    bool parsed = false;
++  };
++
++  char *text_block(const char *text) {
++    auto *block = static_cast<char *>(pyrovision_rtsp_test_malloc(std::strlen(text) + 1));
++    std::strcpy(block, text);
++    return block;
++  }
++
++  POPTION_ITEM owned_option(const char *name, const char *content) {
++    auto *item = static_cast<POPTION_ITEM>(pyrovision_rtsp_test_malloc(sizeof(OPTION_ITEM)));
++    item->flags = FLAG_ALLOCATED_OPTION_FIELDS;
++    item->option = text_block(name);
++    item->content = text_block(content);
++    item->next = nullptr;
++    return item;
++  }
++}  // namespace
++
++TEST_F(PyrovisionRtspParser, TextThatEndsInsideAHeaderIsMalformed) {
++  EXPECT_EQ(parse("OPTIONS rtsp://host RTSP/1.0\r\nCSeq: 1"), RTSP_ERROR_MALFORMED);
++}
++
++TEST_F(PyrovisionRtspParser, ARepeatedHeaderKeepsTheLastValueAndLosesNoMemory) {
++  ASSERT_EQ(parse("OPTIONS rtsp://host RTSP/1.0\r\nCSeq: 1\r\nHost: a\r\nCSeq: 2\r\n\r\n"), RTSP_ERROR_SUCCESS);
++  EXPECT_EQ(message.sequenceNumber, 2);
++  EXPECT_EQ(option("Host"), "a");
++  // The message and one item for each name
++  EXPECT_EQ(pyrovision_rtsp_live_blocks, 3);
++}
++
++TEST_F(PyrovisionRtspParser, ARepeatedOptionThatOwnsItsTextReplacesTheFirst) {
++  POPTION_ITEM options = nullptr;
++  insertOption(&options, owned_option("Session", "first"));
++  insertOption(&options, owned_option("Session", "second"));
++  EXPECT_STREQ(options->content, "second");
++  EXPECT_EQ(options->next, nullptr);
++  freeOptionList(options);
++}
++
++TEST_F(PyrovisionRtspParser, ARequest) {
++  ASSERT_EQ(parse("DESCRIBE rtsp://host:48010 RTSP/1.0\r\nCSeq: 3\r\nAccept: application/sdp\r\n\r\n"), RTSP_ERROR_SUCCESS);
++  EXPECT_EQ(message.type, TYPE_REQUEST);
++  EXPECT_STREQ(message.message.request.command, "DESCRIBE");
++  EXPECT_STREQ(message.message.request.target, "rtsp://host:48010");
++  EXPECT_EQ(message.sequenceNumber, 3);
++  EXPECT_EQ(option("Accept"), "application/sdp");
++  EXPECT_EQ(message.payload, nullptr);
++}
++
++TEST_F(PyrovisionRtspParser, AResponseWithAPayload) {
++  ASSERT_EQ(parse("RTSP/1.0 200 OK\r\nCSeq: 4\r\nContent-length: 5\r\n\r\nv=0\r\n"), RTSP_ERROR_SUCCESS);
++  EXPECT_EQ(message.type, TYPE_RESPONSE);
++  EXPECT_EQ(message.message.response.statusCode, 200);
++  EXPECT_STREQ(message.message.response.statusString, "OK");
++  ASSERT_EQ(message.payloadLength, 5);
++  EXPECT_EQ(std::string(message.payload, 5), "v=0\r\n");
++}
++
++TEST_F(PyrovisionRtspParser, ARequestWithoutTheLastLineEnd) {
++  // RTSP over ENet can leave it out
++  ASSERT_EQ(parse("PLAY / RTSP/1.0\r\nCSeq: 5\r\nSession: DEADBEEF\r\n"), RTSP_ERROR_SUCCESS);
++  EXPECT_EQ(message.sequenceNumber, 5);
++  EXPECT_EQ(option("Session"), "DEADBEEF");
++  EXPECT_EQ(message.payload, nullptr);
++}
+-- 
+2.56.1
+

@@ -300,7 +300,8 @@ public class PairActivity extends Activity {
         }
         LinkClient anon = link.anonymousClient(host.address, host.port);
         final android.content.Context app = getApplicationContext();
-        session = new PairingSession(anon, link.store().deviceId(), deviceName(),
+        session = new PairingSession(anon, link.firstContact(host.address, host.port), link.store().isPinned(),
+                link.store().deviceId(), deviceName(),
                 () -> OnePairing.clientCertificatePem(ca.pyrovision.tv.core.binding.PlatformBinding
                         .getCryptoProvider(app).getPemEncodedClientCertificate()),
                 pairExecutor, s -> main.post(() -> render(s)));
@@ -317,7 +318,16 @@ public class PairActivity extends Activity {
                 main.post(ticker);
                 break;
             case APPROVED:
-                link.completePairing(pairingWith, s.token(), s.engine());
+                try {
+                    if (s.hostSpki() != null) {
+                        link.completePairing(pairingWith, s.token(), s.engine(), s.hostSpki());
+                    } else {
+                        link.completePairing(pairingWith, s.token(), s.engine());
+                    }
+                } catch (ca.pyrovision.tv.link.LinkException e) {
+                    showRetry(e.getMessage());
+                    break;
+                }
                 android.widget.Toast.makeText(this, getString(R.string.pyro_pair_approved, pairingWith.name),
                         android.widget.Toast.LENGTH_LONG).show();
                 Intent home = new Intent(this, HomeActivity.class);
@@ -357,6 +367,10 @@ public class PairActivity extends Activity {
                 return getString(R.string.pyro_pair_error_unreachable);
             case PC_ERROR:
                 return getString(R.string.pyro_pair_error_pc, code);
+            case INTERFERED:
+                return getString(R.string.pyro_pair_error_interfered);
+            case ENCRYPTED_ONLY:
+                return getString(R.string.pyro_pair_error_encrypted_only);
             case LOST:
             default:
                 return getString(R.string.pyro_pair_error_lost);

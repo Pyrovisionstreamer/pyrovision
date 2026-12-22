@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""The engine patch queue as a git branch and back.
+
+    fork-branch export       the patch files onto the pin, one commit per file
+    fork-branch regen        the patch files back from the branch
+    fork-branch roundtrip    export, regen and compare with engine/patches
+    fork-branch rebase-try   try the branch on a newer upstream commit
+    fork-branch rerere-save  keep the conflict resolutions of a try
+    fork-branch numbers      patch-number reservations
+
+Each command lives in forkbranch/<module>.py as main(argv) -> int. argv is what follows the
+command; a module that serves two commands (rebase) gets the command first. Exit 0 ok, 1 a
+check failed, 2 usage or tool error.
+"""
+
+import importlib
+import os
+import sys
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from forkbranch.gitx import GitError  # noqa: E402
+
+COMMANDS = {
+    "export": "export",
+    "regen": "regen",
+    "roundtrip": "roundtrip",
+    "rebase-try": "rebase",
+    "rerere-save": "rebase",
+    "numbers": "numbers",
+}
+USAGE = "usage: fork-branch {" + "|".join(COMMANDS) + "} [args...]"
+
+
+def main(argv):
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    if not argv or argv[0] not in COMMANDS:
+        if argv:
+            print(f"fork-branch: unknown command {argv[0]!r}", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
+        return 2
+    cmd, rest = argv[0], argv[1:]
+    try:
+        return run(cmd, rest)
+    except (GitError, OSError, ValueError) as e:
+        print(f"fork-branch {cmd}: {e}", file=sys.stderr)
+        return 2
+    except Exception:
+        # Uncaught, Python exits 1, which means "check failed"
+        traceback.print_exc()
+        return 2
+
+
+def run(cmd, rest):
+    mod = COMMANDS[cmd]
+    try:
+        module = importlib.import_module("forkbranch." + mod)
+    except ModuleNotFoundError as e:
+        # Only the command's own module missing means "not built"; a broken import inside a
+        # built module must show as itself.
+        if e.name != "forkbranch." + mod:
+            raise
+        print(f"fork-branch: {cmd} is not built yet", file=sys.stderr)
+        return 2
+    shared = list(COMMANDS.values()).count(mod) > 1
+    return module.main([cmd, *rest] if shared else rest)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

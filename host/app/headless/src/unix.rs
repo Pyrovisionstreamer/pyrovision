@@ -384,7 +384,7 @@ async fn keep_advertised(host: Host, id: String, name: String, port: u16) {
     let mut rx = host.subscribe();
     let mut slot: Option<Advertisement> = None;
     // What is advertised; `None` after a failed start, so the next event retries
-    let mut advertised = match Advertisement::start(&id, &name, port) {
+    let mut advertised = match Advertisement::start(&id, &name, port, host.link_tls_advertised()) {
         Ok(ad) => {
             slot = Some(ad);
             Some((id, name))
@@ -412,7 +412,7 @@ async fn keep_advertised(host: Host, id: String, name: String, port: u16) {
             mdns_tried = Some(Instant::now());
             // The old one withdraws before the new one starts
             slot = None;
-            match Advertisement::start(&now.0, &now.1, port) {
+            match Advertisement::start(&now.0, &now.1, port, host.link_tls_advertised()) {
                 Ok(ad) => {
                     slot = Some(ad);
                     advertised = Some(now);
@@ -496,6 +496,29 @@ pub fn pair_cli(args: &[String]) -> i32 {
     0
 }
 
+/// The op of `link-identity <args>`; `None` is a usage error.
+fn parse_link_identity(args: &[String]) -> Option<Request> {
+    match args {
+        [verb] if verb == "reset" => Some(Request::LinkIdentityReset),
+        _ => None,
+    }
+}
+
+/// `link-identity reset`: a new link key. The exit code as [`pair_cli`]'s.
+pub fn link_identity_cli(args: &[String]) -> i32 {
+    let Some(req) = parse_link_identity(args) else {
+        eprintln!("usage: pyrovision-headless link-identity reset");
+        return 2;
+    };
+    match ask(&req) {
+        Ok(_) => {
+            println!("Encryption key reset. Every encrypted device has to be paired again.");
+            0
+        }
+        Err(code) => code,
+    }
+}
+
 /// `status`: what the running Host reports, as JSON. The exit code as [`pair_cli`]'s.
 pub fn status_cli(args: &[String]) -> i32 {
     if !args.is_empty() {
@@ -564,6 +587,18 @@ mod tests {
         assert!(a(&["--link-port", "80"]).is_err());
         assert!(a(&["--bind", "pc.lan"]).is_err());
         assert!(a(&["--approve"]).is_err());
+    }
+
+    #[test]
+    fn link_identity_reset_parses() {
+        let a =
+            |s: &[&str]| parse_link_identity(&s.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(a(&["reset"]), Some(Request::LinkIdentityReset));
+        assert_eq!(a(&[]), None);
+        assert_eq!(a(&["show"]), None);
+        assert_eq!(a(&["reset", "now"]), None);
+        // Usage before anything is asked
+        assert_eq!(link_identity_cli(&["show".into()]), 2);
     }
 
     #[test]

@@ -40,12 +40,13 @@ fn desktop() -> SourceRef {
     }
 }
 
-/// The engine requests that weren't a GET.
+/// The engine requests that weren't a GET, apart from the link key (memory only in the
+/// engine, no setting).
 fn writes(h: &Harness) -> Vec<(String, String)> {
     let s = h.engine.state.lock().unwrap();
     s.calls
         .iter()
-        .filter(|(m, _)| m != "GET")
+        .filter(|(m, p)| m != "GET" && p != "/api/pyrovision/link-identity")
         .cloned()
         .collect()
 }

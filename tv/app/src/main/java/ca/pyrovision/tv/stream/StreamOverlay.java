@@ -2,7 +2,9 @@ package ca.pyrovision.tv.stream;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Context;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
@@ -10,11 +12,13 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -27,16 +31,17 @@ import ca.pyrovision.tv.core.LimeLog;
 import ca.pyrovision.tv.PyroStream;
 import ca.pyrovision.tv.R;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.IntConsumer;
 
 import ca.pyrovision.tv.link.LaunchTracker;
 import ca.pyrovision.tv.link.LinkException;
 import ca.pyrovision.tv.link.LinkManager;
-import ca.pyrovision.tv.link.LinkModels.App;
 import ca.pyrovision.tv.link.LinkModels.Display;
-import ca.pyrovision.tv.link.LinkModels.Program;
 import ca.pyrovision.tv.link.LinkModels.SourceRef;
 import ca.pyrovision.tv.link.LinkModels.Sources;
 import ca.pyrovision.tv.link.LinkModels.Status;
@@ -145,9 +150,15 @@ public class StreamOverlay implements LinkManager.Listener {
     private final LinearLayout badge;
     private final TextView badgeNumber, badgeLabel, badgeDetails, badgeMore;
     private final LinearLayout menu;
+    private final ScrollView menuPane;
     private final TextView statusLine;
-    private final LinearLayout displaysList, programsList, appsList;
-    private final TextView displaysHeader, programsHeader, appsHeader, renameHint, noLinkNote;
+    private final LinearLayout sourcePickers;
+    private final TextView sourceButton, noLinkNote;
+    private final View[] menuRows;
+    private Dialog picker;
+    private LinearLayout pickerOptions;
+    private boolean pickingSource;
+    private SourcePick.Open sourceList;
     private final StreamCards cards;
     private TextView suggestButton;
     private static final String CARD_LAUNCH = "launch", CARD_MODE = "mode";
@@ -198,6 +209,7 @@ public class StreamOverlay implements LinkManager.Listener {
     private final Runnable askExpired = () -> asked = null;
     private static final long ASK_GRACE_MS = 5000;
     private boolean switchFailed;
+    private SourcePick.Miss miss = SourcePick.Miss.NONE;
     private final PadKeysGames padKeys;
     private PadKeys.Mode padKeysMode = PadKeys.Mode.OFF;
     private String padKeysGame;
@@ -283,12 +295,19 @@ public class StreamOverlay implements LinkManager.Listener {
         menu.setOrientation(LinearLayout.VERTICAL);
         menu.setBackgroundColor(c.getColor(R.color.pyro_charcoal));
         menu.setPadding(dp(28), dp(32), dp(28), dp(28));
-        menu.setVisibility(View.GONE);
         menu.setClipChildren(false);
         menu.setClipToPadding(false);
         if (touch) menu.setOnTouchListener((v, e) -> true);
         FrameLayout.LayoutParams mlp = new FrameLayout.LayoutParams(dp(MENU_WIDTH_DP), -1, Gravity.END);
-        layer.addView(menu, mlp);
+        menuPane = new ScrollView(c);
+        menuPane.setFillViewport(true);
+        menuPane.setVerticalScrollBarEnabled(false);
+        menuPane.addView(menu, new FrameLayout.LayoutParams(-1, -2));
+        menuPane.setVisibility(View.GONE);
+        menu.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (menuOpen && b - t != ob - ot) menuPane.post(this::revealFocus);
+        });
+        layer.addView(menuPane, mlp);
         View edge = new View(c);
         edge.setBackgroundColor(c.getColor(R.color.pyro_edge_soft));
         FrameLayout.LayoutParams elp = new FrameLayout.LayoutParams(dp(1), -1, Gravity.END);
@@ -306,47 +325,17 @@ public class StreamOverlay implements LinkManager.Listener {
         slp.bottomMargin = dp(10);
         menu.addView(statusLine, slp);
 
-        ScrollView scroll = new ScrollView(c);
-        scroll.setClipChildren(false);
-        scroll.setClipToPadding(false);
-        scroll.setVerticalScrollBarEnabled(false);
-        LinearLayout lists = new LinearLayout(c);
-        lists.setOrientation(LinearLayout.VERTICAL);
-        lists.setClipChildren(false);
-        lists.setPadding(dp(4), dp(4), dp(4), dp(4));
-        scroll.addView(lists, new FrameLayout.LayoutParams(-1, -2));
-        FrameLayout scrollClip = new FrameLayout(c);
-        scrollClip.setClipChildren(true);
-        scrollClip.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
-        menu.addView(scrollClip, new LinearLayout.LayoutParams(-1, 0, 1f));
-
-        appsHeader = header(c, R.string.pyro_apps);
-        lists.addView(appsHeader);
-        appsList = new LinearLayout(c);
-        appsList.setOrientation(LinearLayout.VERTICAL);
-        appsList.setClipChildren(false);
-        appsList.setPadding(0, 0, 0, dp(10));
-        lists.addView(appsList);
-        displaysHeader = header(c, R.string.pyro_displays);
-        lists.addView(displaysHeader);
-        displaysList = new LinearLayout(c);
-        displaysList.setOrientation(LinearLayout.VERTICAL);
-        displaysList.setClipChildren(false);
-        lists.addView(displaysList);
-        renameHint = text(c, 9.5f, R.color.pyro_text_faint, 400);
-        renameHint.setText(TouchUi.renameHint(touch));
-        renameHint.setPadding(dp(11), dp(2), 0, dp(10));
-        lists.addView(renameHint);
-        programsHeader = header(c, R.string.pyro_programs);
-        lists.addView(programsHeader);
-        programsList = new LinearLayout(c);
-        programsList.setOrientation(LinearLayout.VERTICAL);
-        programsList.setClipChildren(false);
-        lists.addView(programsList);
+        sourcePickers = new LinearLayout(c);
+        sourcePickers.setOrientation(LinearLayout.HORIZONTAL);
+        menu.addView(sourcePickers, new LinearLayout.LayoutParams(-1, -2));
+        sourceButton = picker(c, sourcePickers, R.string.pyro_menu_source, false);
+        sourceButton.setSingleLine(true);
+        sourceButton.setEllipsize(TextUtils.TruncateAt.END);
+        sourceButton.setOnClickListener(v -> pickSource(null));
         noLinkNote = text(c, 12, R.color.pyro_text_muted, 400);
         noLinkNote.setText(R.string.pyro_menu_no_link);
         noLinkNote.setVisibility(View.GONE);
-        lists.addView(noLinkNote);
+        menu.addView(noLinkNote, new LinearLayout.LayoutParams(-1, -2));
 
         LinearLayout pickers = new LinearLayout(c);
         pickers.setOrientation(LinearLayout.HORIZONTAL);
@@ -355,6 +344,8 @@ public class StreamOverlay implements LinkManager.Listener {
         menu.addView(pickers, plp);
         resButton = picker(c, pickers, R.string.pyro_menu_resolution, false);
         rateButton = picker(c, pickers, R.string.pyro_menu_bitrate, true);
+        resButton.setId(View.generateViewId());
+        sourceButton.setNextFocusDownId(resButton.getId());
         LinearLayout pickers2 = new LinearLayout(c);
         pickers2.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams p2lp = new LinearLayout.LayoutParams(-1, -2);
@@ -445,6 +436,8 @@ public class StreamOverlay implements LinkManager.Listener {
         sglp.topMargin = dp(12);
         menu.addView(suggestButton, sglp);
 
+        menu.addView(new View(c), new LinearLayout.LayoutParams(-1, 0, 1f));
+
         quitButton = text(c, 15, R.color.pyro_charcoal, 600);
         quitButton.setText(R.string.pyro_menu_quit);
         quitButton.setGravity(Gravity.CENTER);
@@ -462,6 +455,8 @@ public class StreamOverlay implements LinkManager.Listener {
         LinearLayout.LayoutParams qhlp = new LinearLayout.LayoutParams(-1, -2);
         qhlp.topMargin = dp(7);
         menu.addView(quitHelp, qhlp);
+        menuRows = new View[]{sourceButton, resButton, rateButton, pacingButton, statsButton, padKeysButton,
+                guideButton, softKeyboardButton, keyboardButton, windowButton, suggestButton, quitButton};
 
         root.addView(layer, new FrameLayout.LayoutParams(-1, -1));
         cards = new StreamCards(activity, root, touch);
@@ -537,92 +532,188 @@ public class StreamOverlay implements LinkManager.Listener {
         return value;
     }
 
-    static String shorten(String s, int max) {
-        return s.length() <= max ? s : s.substring(0, max - 1).trim() + "…";
+    private void showRow(View row, View holder, boolean visible) {
+        if (!visible && row.isFocused()) {
+            boolean[] shown = new boolean[menuRows.length];
+            int at = 0;
+            for (int i = 0; i < menuRows.length; i++) {
+                if (menuRows[i] == row) at = i;
+                shown[i] = menuRows[i] != null && menuRows[i].isShown();
+            }
+            int next = SourcePick.neighbour(shown, at);
+            if (next >= 0) menuRows[next].requestFocusFromTouch();
+        }
+        holder.setVisibility(visible ? View.VISIBLE : View.GONE);
     }
 
-    private void addSourceRow(LinearLayout list, SourceRef ref, String name, String kind, boolean isDisplay) {
-        TextView r = row(activity);
-        r.setTag(ref);
-        r.setText(name);
-        boolean on = ref.equals(current);
-        r.setActivated(on);
-        GradientDrawable dot = new GradientDrawable();
-        dot.setShape(GradientDrawable.OVAL);
-        dot.setColor(activity.getColor(on ? R.color.pyro_green : R.color.pyro_edge));
-        dot.setSize(dp(7), dp(7));
-        r.setCompoundDrawablesRelativeWithIntrinsicBounds(dot, null, null, null);
-
-        r.setOnClickListener(v -> select(ref, name));
-        if (isDisplay) {
-            r.setOnLongClickListener(v -> {
-                rename(ref.id, name);
-                return true;
-            });
+    private void revealFocus() {
+        View focused = activity.getCurrentFocus();
+        if (!menuOpen || focused == null || !isInMenu(focused)) return;
+        if (focused == quitButton) {
+            menuPane.smoothScrollTo(0, menu.getHeight());
+        } else if (focused == sourceButton) {
+            menuPane.smoothScrollTo(0, 0);
+        } else {
+            focused.requestRectangleOnScreen(new Rect(0, 0, focused.getWidth(), focused.getHeight()));
         }
-        FrameLayout wrap = new FrameLayout(activity);
-        wrap.addView(r, new FrameLayout.LayoutParams(-1, -2));
-        TextView k = text(activity, 10.5f, R.color.pyro_text_muted, 400);
-        k.setText(kind);
-        FrameLayout.LayoutParams klp = new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.CENTER_VERTICAL);
-        klp.rightMargin = dp(11);
-        wrap.addView(k, klp);
-        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(-1, -2);
-        wlp.bottomMargin = dp(2);
-        list.addView(wrap, wlp);
+    }
+
+    private Sources sources() {
+        return linked ? link.lastSources() : Sources.empty();
     }
 
     private void renderSources() {
-        Sources s = link.lastSources();
-        View focused = activity.getCurrentFocus();
-        Object focusTag = focused != null ? focused.getTag() : null;
+        Sources s = sources();
+        List<SourcePick.Row> rows = SourcePick.rows(s);
+        int at = SourcePick.shown(rows, s, current);
+        String name = at >= 0 ? rows.get(at).name : nameOf(s, current);
+        sourceButton.setText(name != null ? name : activity.getString(R.string.pyro_menu_source_none));
+        showRow(sourceButton, sourcePickers, !rows.isEmpty());
+        noLinkNote.setVisibility(rows.isEmpty() && !online() ? View.VISIBLE : View.GONE);
+        if (picker != null && pickingSource) updateSourceOptions(rows);
+    }
 
-        displaysList.removeAllViews();
-        programsList.removeAllViews();
-        appsList.removeAllViews();
-        if (!linked) s = Sources.empty();
-        for (App a : s.apps) {
-            String word = activity.getString(a.isRunning() ? R.string.pyro_app_running
-                    : a.isStarting() ? R.string.pyro_app_starting : R.string.pyro_app_stopped);
-            addSourceRow(appsList, a.ref(), a.name, word, false);
+    private boolean online() {
+        return linked && link.isPaired() && link.state() == LinkManager.State.ONLINE;
+    }
+
+    private void pickSource(SourceRef focus) {
+        Sources s = sources();
+        List<SourcePick.Row> rows = SourcePick.rows(s);
+        if (rows.isEmpty()) return;
+        View content = newPicker(R.string.pyro_menu_source);
+        pickingSource = true;
+        sourceList = new SourcePick.Open(rows);
+        if (!s.displays.isEmpty()) {
+            TextView help = content.findViewById(R.id.pickerHelp);
+            help.setText(TouchUi.renameHint(touch));
+            help.setVisibility(View.VISIBLE);
         }
-        String res = streamHeight + "p";
-        for (SourceRef ref : PcScreen.displayRows(s)) {
-            for (Display d : s.displays) {
-                if (d.id.equals(ref.id)) addSourceRow(displaysList, d.ref(), d.name, d.connector, true);
+        fillSourceOptions(rows);
+        int at = focus != null ? SourcePick.indexOf(rows, focus) : SourcePick.shown(rows, s, current);
+        showPicker(pickerOptions.findViewWithTag(rows.get(Math.max(at, 0)).ref));
+    }
+
+    private void updateSourceOptions(List<SourcePick.Row> rows) {
+        if (rows.isEmpty()) {
+            closePicker();
+            return;
+        }
+        View focused = pickerOptions.getFocusedChild();
+        SourceRef on = focused != null ? (SourceRef) focused.getTag() : null;
+        List<SourcePick.Row> before = sourceList.rows();
+        sourceList.update(rows, on, SystemClock.uptimeMillis());
+        if (SourcePick.sameOrder(before, rows)) {
+            for (SourcePick.Row r : rows) bindSourceOption(pickerOptions.findViewWithTag(r.ref), r);
+            return;
+        }
+        fillSourceOptions(rows);
+        int at = SourcePick.focusAfter(before, on, rows);
+        if (at >= 0) pickerOptions.findViewWithTag(rows.get(at).ref).requestFocus();
+    }
+
+    private void fillSourceOptions(List<SourcePick.Row> rows) {
+        pickerOptions.removeAllViews();
+        String kind = null;
+        for (SourcePick.Row r : rows) {
+            if (!r.ref.kind.equals(kind)) {
+                kind = r.ref.kind;
+                pickerOptions.addView(header(activity, r.ref.isApp() ? R.string.pyro_apps
+                        : r.ref.isDisplay() ? R.string.pyro_displays : R.string.pyro_programs));
             }
+            View opt = addOption();
+            opt.setTag(r.ref);
+            bindSourceOption(opt, r);
         }
-        for (Program p : s.programs) {
-            boolean titled = p.title != null && !p.title.isEmpty() && !p.title.equalsIgnoreCase(p.name);
-            addSourceRow(programsList, p.ref(), p.name, titled ? shorten(p.title, 22) : res, false);
-        }
-        boolean online = linked && link.isPaired() && link.state() == LinkManager.State.ONLINE;
-        boolean anyD = displaysList.getChildCount() > 0, anyP = !s.programs.isEmpty(), anyA = !s.apps.isEmpty();
-        appsHeader.setVisibility(anyA ? View.VISIBLE : View.GONE);
-        appsList.setVisibility(anyA ? View.VISIBLE : View.GONE);
-        displaysHeader.setVisibility(anyD ? View.VISIBLE : View.GONE);
-        renameHint.setVisibility(!s.displays.isEmpty() ? View.VISIBLE : View.GONE);
-        programsHeader.setVisibility(anyP ? View.VISIBLE : View.GONE);
-        noLinkNote.setVisibility(!online && !anyD && !anyP && !anyA ? View.VISIBLE : View.GONE);
+    }
 
-        if (menuOpen && focusTag instanceof SourceRef) {
-            View again = findRow((SourceRef) focusTag);
-            if (again != null) again.requestFocusFromTouch();
+    private void bindSourceOption(View opt, SourcePick.Row r) {
+        Sources s = sources();
+        int at = SourcePick.shown(sourceList.rows(), s, current);
+        bindOption(opt, r.name, r.state != 0 ? activity.getString(r.state) : r.detail,
+                at >= 0 && sourceList.rows().get(at).ref.equals(r.ref));
+        opt.setOnClickListener(v -> {
+            SourcePick.Row picked = sourceList.pick(r.ref, SystemClock.uptimeMillis());
+            if (picked == null) return;
+            closePicker();
+            select(picked.ref, picked.name);
+        });
+        if (r.ref.isDisplay()) {
+            opt.setOnLongClickListener(v -> {
+                closePicker();
+                rename(r.ref, r.name);
+                return true;
+            });
         }
+    }
+
+    private View newPicker(int title) {
+        closePicker();
+        Dialog d = new Dialog(activity, R.style.PyroDialog);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        ViewGroup content = (ViewGroup) d.getLayoutInflater().inflate(R.layout.pyro_picker, null);
+        content.setClipChildren(true);
+        ((TextView) content.findViewById(R.id.pickerTitle)).setText(title);
+        content.findViewById(R.id.pickerHelp).setVisibility(View.GONE);
+        d.setContentView(content);
+        d.setOnDismissListener(x -> {
+            if (picker == d) picker = null;
+        });
+        picker = d;
+        pickingSource = false;
+        pickerOptions = content.findViewById(R.id.pickerOptions);
+        return content;
+    }
+
+    private View addOption() {
+        View opt = picker.getLayoutInflater().inflate(R.layout.pyro_picker_option, pickerOptions, false);
+        pickerOptions.addView(opt);
+        return opt;
+    }
+
+    private static void bindOption(View opt, String label, String note, boolean chosen) {
+        ((TextView) opt.findViewById(R.id.optLabel)).setText(label);
+        TextView n = opt.findViewById(R.id.optNote);
+        n.setText(note);
+        n.setSingleLine(true);
+        n.setEllipsize(TextUtils.TruncateAt.END);
+        n.setVisibility(note != null && !note.isEmpty() ? View.VISIBLE : View.GONE);
+        opt.findViewById(R.id.optCheck).setVisibility(chosen ? View.VISIBLE : View.INVISIBLE);
+        opt.setSelected(chosen);
+    }
+
+    private void showPicker(View focus) {
+        inMenu(picker).show();
+        if (focus == null) return;
+        focus.post(() -> {
+            if (!focus.requestFocus()) {
+                focus.requestRectangleOnScreen(new Rect(0, 0, focus.getWidth(), focus.getHeight()), true);
+            }
+        });
+    }
+
+    private void closePicker() {
+        Dialog d = picker;
+        picker = null;
+        if (d != null) d.dismiss();
+    }
+
+    private void pickOne(int title, String[] names, int checked, IntConsumer onPick) {
+        newPicker(title);
+        for (int i = 0; i < names.length; i++) {
+            final int which = i;
+            View opt = addOption();
+            bindOption(opt, names[i], null, i == checked);
+            opt.setOnClickListener(v -> {
+                closePicker();
+                onPick.accept(which);
+            });
+        }
+        showPicker(pickerOptions.getChildAt(Math.max(checked, 0)));
     }
 
     private String nameOf(Sources s, SourceRef ref) {
         return s.nameOf(ref);
-    }
-
-    private View findRow(SourceRef ref) {
-        for (LinearLayout list : new LinearLayout[]{appsList, displaysList, programsList}) {
-            for (int i = 0; i < list.getChildCount(); i++) {
-                View row = ((ViewGroup) list.getChildAt(i)).getChildAt(0);
-                if (ref.equals(row.getTag())) return row;
-            }
-        }
-        return null;
     }
 
     private String streamSize() {
@@ -634,25 +725,48 @@ public class StreamOverlay implements LinkManager.Listener {
         int color;
         String text;
         LaunchTracker launch = link.launches();
-        if (!linked || !link.isPaired() || link.state() != LinkManager.State.ONLINE) {
-            color = R.color.pyro_text_muted;
-            text = activity.getString(R.string.pyro_status_streaming, streamSize());
-        } else if (launch.phase() != LaunchTracker.Phase.IDLE && launch.phase() != LaunchTracker.Phase.READY) {
-            color = launch.phase() == LaunchTracker.Phase.FAILED ? R.color.pyro_red : R.color.pyro_amber;
-            text = launchText(launch);
-        } else if (switching != null) {
-            String n = nameOf(s, switching);
-            color = switchFailed ? R.color.pyro_red : R.color.pyro_amber;
-            text = activity.getString(switchFailed ? R.string.pyro_status_failed : R.string.pyro_status_switching,
-                    n != null ? n : "…");
-        } else {
-            String n = nameOf(s, current);
-            color = R.color.pyro_green;
-            text = n != null ? activity.getString(R.string.pyro_status_live, n)
-                    : activity.getString(R.string.pyro_status_streaming, streamSize());
+        LaunchTracker.Phase phase = launch.phase();
+        switch (SourcePick.line(miss, online(), asked != null, linked && launch.busy(),
+                linked && phase == LaunchTracker.Phase.FAILED,
+                switching != null, switchFailed)) {
+            case MISSED:
+                color = R.color.pyro_red;
+                text = activity.getString(miss.text);
+                break;
+            case LAUNCH:
+                color = phase == LaunchTracker.Phase.FAILED ? R.color.pyro_red : R.color.pyro_amber;
+                text = launchText(launch);
+                break;
+            case FAILED:
+                color = R.color.pyro_red;
+                text = activity.getString(R.string.pyro_status_failed, orDots(nameOf(s, switching)));
+                break;
+            case SWITCHING:
+                color = R.color.pyro_amber;
+                text = activity.getString(R.string.pyro_status_switching, orDots(nameOf(s, switching)));
+                break;
+            case LIVE: {
+                String n = nameOf(s, current);
+                color = R.color.pyro_green;
+                text = n != null ? activity.getString(R.string.pyro_status_live, n)
+                        : activity.getString(R.string.pyro_status_streaming, streamSize());
+                break;
+            }
+            default:
+                color = R.color.pyro_text_muted;
+                text = activity.getString(R.string.pyro_status_streaming, streamSize());
         }
         statusLine.setTextColor(activity.getColor(color));
         statusLine.setText(text);
+    }
+
+    private static String orDots(String name) {
+        return name != null ? name : "…";
+    }
+
+    private void missed(Exception e) {
+        miss = SourcePick.miss(e, online());
+        renderStatusLine();
     }
 
     private double hostMs() {
@@ -777,7 +891,7 @@ public class StreamOverlay implements LinkManager.Listener {
         backDown = false;
         main.removeCallbacks(backLongPress);
         scrim.setVisibility(View.VISIBLE);
-        menu.setVisibility(View.VISIBLE);
+        menuPane.setVisibility(View.VISIBLE);
         layer.findViewWithTag("edge").setVisibility(View.VISIBLE);
         if (touch) layer.bringToFront();
         cards.setMenuOpen(true);
@@ -789,25 +903,18 @@ public class StreamOverlay implements LinkManager.Listener {
         focusNote.setVisibility(View.GONE);
         renderFocusRows();
         if (linked) link.refresh();
-        View target = current != null ? findRow(current) : null;
-        if (target == null && appsList.getChildCount() > 0) {
-            target = ((ViewGroup) appsList.getChildAt(0)).getChildAt(0);
-        }
-        if (target == null && displaysList.getChildCount() > 0) {
-            target = ((ViewGroup) displaysList.getChildAt(0)).getChildAt(0);
-        }
-        if (target == null && programsList.getChildCount() > 0) {
-            target = ((ViewGroup) programsList.getChildAt(0)).getChildAt(0);
-        }
-        if (target == null) target = quitButton;
+        menuPane.scrollTo(0, 0);
+        View target = sourceButton.isShown() ? sourceButton : quitButton;
         target.requestFocusFromTouch();
+        menuPane.post(this::revealFocus);
     }
 
     public void closeMenu() {
         if (!menuOpen) return;
         menuOpen = false;
+        closePicker();
         scrim.setVisibility(View.GONE);
-        menu.setVisibility(View.GONE);
+        menuPane.setVisibility(View.GONE);
         layer.findViewWithTag("edge").setVisibility(View.GONE);
         renderBadge();
         renderMenuButton();
@@ -885,6 +992,7 @@ public class StreamOverlay implements LinkManager.Listener {
                         View next = before.focusSearch(dir);
                         if (next != null && isInMenu(next)) next.requestFocus(dir);
                     }
+                    if (down && activity.getCurrentFocus() != before) menuPane.post(this::revealFocus);
                     return true;
                 }
                 case KeyEvent.KEYCODE_DPAD_CENTER:
@@ -958,12 +1066,13 @@ public class StreamOverlay implements LinkManager.Listener {
         if (!linked || !link.isPaired()) return;
         switching = PcScreen.switchingAfterPick(switching, pending, ref.isApp());
         if (switching == null) switchFailed = false;
+        miss = SourcePick.Miss.NONE;
         pending = null;
         main.removeCallbacks(retryPending);
         asked = ref.equals(current) ? null : ref;
         main.removeCallbacks(askExpired);
         ca.pyrovision.tv.link.LinkModels.Status st = link.lastStatus();
-        if (!ref.equals(current) && connected && !leaving
+        if (!ref.equals(current) && connected && !leaving && online()
                 && PcScreen.pickReconnects(st != null && st.engineMakesScreen, host.launchedOnMonitor(), ref)) {
             leaving = true;
             asked = null;
@@ -989,6 +1098,7 @@ public class StreamOverlay implements LinkManager.Listener {
                 @Override
                 public void onError(Exception e) {
                     if (ref.equals(asked)) asked = null;
+                    missed(e);
                 }
             });
             return;
@@ -1008,17 +1118,17 @@ public class StreamOverlay implements LinkManager.Listener {
                 if (ref.equals(asked)) asked = null;
                 if (ref.equals(switching)) {
                     switchFailed = true;
-                    renderStatusLine();
+                    missed(e);
                 }
             }
         });
     }
 
     private void renderFocusRows() {
-        int v = linked && link.isPaired() && link.windowFocusSupported() ? View.VISIBLE : View.GONE;
-        keyboardButton.setVisibility(v);
-        windowButton.setVisibility(v);
-        if (v == View.GONE) focusNote.setVisibility(View.GONE);
+        boolean show = linked && link.isPaired() && link.windowFocusSupported();
+        showRow(keyboardButton, keyboardButton, show);
+        showRow(windowButton, windowButton, show);
+        if (!show) focusNote.setVisibility(View.GONE);
     }
 
     private void focusWindow(boolean next) {
@@ -1086,7 +1196,7 @@ public class StreamOverlay implements LinkManager.Listener {
                 live != null && live.support() == LiveBitrate.Support.YES && !live.usable());
     }
 
-    private void rename(String displayId, String currentName) {
+    private void rename(SourceRef display, String currentName) {
         final EditText input = new EditText(activity);
         input.setText(currentName);
         input.setSelectAllOnFocus(true);
@@ -1094,11 +1204,11 @@ public class StreamOverlay implements LinkManager.Listener {
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
         input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(40)});
         input.setHint(R.string.pyro_rename_hint);
-        inMenu(PyroDialogs.show(new AlertDialog.Builder(activity, R.style.PyroDialog)
+        AlertDialog d = inMenu(PyroDialogs.show(new AlertDialog.Builder(activity, R.style.PyroDialog)
                 .setTitle(R.string.pyro_rename_title)
                 .setView(input)
-                .setPositiveButton(R.string.pyro_rename_save, (d, w) ->
-                        link.rename(displayId, input.getText().toString().trim(), new LinkManager.Callback<Display>() {
+                .setPositiveButton(R.string.pyro_rename_save, (x, w) ->
+                        link.rename(display.id, input.getText().toString().trim(), new LinkManager.Callback<Display>() {
                             @Override
                             public void onResult(Display result) {
                                 renderSources();
@@ -1111,9 +1221,12 @@ public class StreamOverlay implements LinkManager.Listener {
                             }
                         }))
                 .setNegativeButton(R.string.pyro_pair_cancel, null)));
+        d.setOnDismissListener(x -> {
+            if (menuOpen && !leaving && !stopped) pickSource(display);
+        });
     }
 
-    private AlertDialog inMenu(AlertDialog d) {
+    private <D extends Dialog> D inMenu(D d) {
         return PyroDialogs.inStreamMenu(d, MENU_WIDTH_DP, MENU_PICKER_INSET_DP);
     }
 
@@ -1122,14 +1235,11 @@ public class StreamOverlay implements LinkManager.Listener {
         for (int i = 0; i < RESOLUTIONS.length; i++) {
             if (RESOLUTIONS[i][0] == streamWidth && RESOLUTIONS[i][1] == streamHeight) checked = i;
         }
-        inMenu(PyroDialogs.show(new AlertDialog.Builder(activity, R.style.PyroDialog)
-                .setTitle(R.string.pyro_menu_resolution)
-                .setSingleChoiceItems(RESOLUTION_NAMES, checked, (d, which) -> {
-                    d.dismiss();
-                    int w = RESOLUTIONS[which][0], h = RESOLUTIONS[which][1];
-                    if (w == streamWidth && h == streamHeight) return;
-                    reconnect(0, w, h, RESOLUTION_NAMES[which], false);
-                })));
+        pickOne(R.string.pyro_menu_resolution, RESOLUTION_NAMES, checked, which -> {
+            int w = RESOLUTIONS[which][0], h = RESOLUTIONS[which][1];
+            if (w == streamWidth && h == streamHeight) return;
+            reconnect(0, w, h, RESOLUTION_NAMES[which], false);
+        });
     }
 
     private void pickBitrate() {
@@ -1141,20 +1251,17 @@ public class StreamOverlay implements LinkManager.Listener {
                     : bitrateName(BITRATES[i]);
             if (BITRATES[i] == store.bitrateMode()) checked = i;
         }
-        inMenu(PyroDialogs.show(new AlertDialog.Builder(activity, R.style.PyroDialog)
-                .setTitle(R.string.pyro_menu_bitrate)
-                .setSingleChoiceItems(names, checked, (d, which) -> {
-                    d.dismiss();
-                    int mode = BITRATES[which];
-                    if (mode == store.bitrateMode()) return;
-                    store.setBitrateMode(mode);
-                    int kbps = mode == LinkStore.BITRATE_AUTO ? 0 : mode;
-                    if (kbps == streamBitrate) {
-                        updatePickers();
-                        return;
-                    }
-                    reconnect(kbps, 0, 0, names[which], false);
-                })));
+        pickOne(R.string.pyro_menu_bitrate, names, checked, which -> {
+            int mode = BITRATES[which];
+            if (mode == store.bitrateMode()) return;
+            store.setBitrateMode(mode);
+            int kbps = mode == LinkStore.BITRATE_AUTO ? 0 : mode;
+            if (kbps == streamBitrate) {
+                updatePickers();
+                return;
+            }
+            reconnect(kbps, 0, 0, names[which], false);
+        });
     }
 
     private void pickPacing() {
@@ -1163,14 +1270,11 @@ public class StreamOverlay implements LinkManager.Listener {
                 activity.getString(Pacing.labelRes(values[1]))};
         String current = Pacing.current(activity);
         int checked = values[0].equals(current) ? 0 : values[1].equals(current) ? 1 : -1;
-        inMenu(PyroDialogs.show(new AlertDialog.Builder(activity, R.style.PyroDialog)
-                .setTitle(R.string.pyro_menu_pacing)
-                .setSingleChoiceItems(names, checked, (d, which) -> {
-                    d.dismiss();
-                    if (which == checked) return;
-                    Pacing.set(activity, values[which]);
-                    reconnect(session.tuner != null ? streamBitrate : 0, 0, 0, names[which], false);
-                })));
+        pickOne(R.string.pyro_menu_pacing, names, checked, which -> {
+            if (which == checked) return;
+            Pacing.set(activity, values[which]);
+            reconnect(session.tuner != null ? streamBitrate : 0, 0, 0, names[which], false);
+        });
     }
 
     private void endingLine(CharSequence text, boolean longer) {
@@ -1365,7 +1469,16 @@ public class StreamOverlay implements LinkManager.Listener {
         if (ref.isApp()) {
             pending = null;
             silence.quiet(SystemClock.uptimeMillis());
-            link.selectApp(ref.id, pendingName, null);
+            link.selectApp(ref.id, pendingName, new LinkManager.Callback<ca.pyrovision.tv.link.LinkModels.SelectResult>() {
+                @Override
+                public void onResult(ca.pyrovision.tv.link.LinkModels.SelectResult result) {
+                }
+
+                @Override
+                public void onError(Exception e) {
+                    if (!stopped) missed(e);
+                }
+            });
             return;
         }
         switching = ref;
@@ -1387,9 +1500,11 @@ public class StreamOverlay implements LinkManager.Listener {
                     if (stopped) return;
                     switchFailed = true;
                     pending = null;
-                    renderStatusLine();
-                    cards.notice(activity.getString(R.string.pyro_status_failed,
-                            pendingName != null ? pendingName : ref.id));
+                    missed(e);
+                    String why = miss != SourcePick.Miss.NONE ? activity.getString(miss.text)
+                            : activity.getString(R.string.pyro_status_failed,
+                            pendingName != null ? pendingName : ref.id);
+                    cards.notice(why);
                 }
             }
         });
@@ -1536,7 +1651,7 @@ public class StreamOverlay implements LinkManager.Listener {
     private void dismissModeSuggestion() {
         suggested = null;
         cards.close(CARD_MODE);
-        suggestButton.setVisibility(View.GONE);
+        showRow(suggestButton, suggestButton, false);
     }
 
     private String actuatorName() {
@@ -1798,6 +1913,7 @@ public class StreamOverlay implements LinkManager.Listener {
 
     public void onStop() {
         stopped = true;
+        closePicker();
         main.removeCallbacksAndMessages(null);
         cards.end();
         bg.shutdownNow();
@@ -1824,8 +1940,7 @@ public class StreamOverlay implements LinkManager.Listener {
         }
         padKeysButton.setActivated(mode == PadKeys.Mode.ON);
         boolean show = linked && game != null;
-        if (!show && padKeysButton.isFocused()) statsButton.requestFocusFromTouch();
-        padKeysButton.setVisibility(show ? View.VISIBLE : View.GONE);
+        showRow(padKeysButton, padKeysButton, show);
     }
 
     public boolean padKeysEndHere() {
@@ -1846,6 +1961,7 @@ public class StreamOverlay implements LinkManager.Listener {
     @Override
     public void onLinkState(LinkManager.State state) {
         if (state != LinkManager.State.ONLINE) asked = null;
+        else miss = SourcePick.Miss.NONE;
         renderSources();
         renderStatusLine();
     }
@@ -1853,6 +1969,7 @@ public class StreamOverlay implements LinkManager.Listener {
     @Override
     public void onStatus(Status status) {
         lastStatus = status;
+        miss = SourcePick.Miss.NONE;
         if (status.source != null && current != null && !status.source.equals(current)) {
             reportQuiet(SystemClock.uptimeMillis(), false, true);
         }
@@ -1895,6 +2012,7 @@ public class StreamOverlay implements LinkManager.Listener {
     private String launchText(LaunchTracker t) {
         String name = t.name() != null ? t.name() : "…";
         if (t.phase() == LaunchTracker.Phase.FAILED) {
+            if (t.miss() != SourcePick.Miss.NONE) return activity.getString(t.miss().text);
             if (t.message() != null && !t.message().isEmpty()) return t.message();
             return activity.getString(R.string.pyro_launch_failed_short, name);
         }

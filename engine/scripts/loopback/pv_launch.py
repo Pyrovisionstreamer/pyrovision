@@ -15,6 +15,11 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)  # python3 -I leaves the script's folder out
+import pv_urls  # noqa: E402
+
 state, app_name = sys.argv[1], sys.argv[2]
 
 ctx = ssl.create_default_context()
@@ -30,9 +35,8 @@ else:
     ctx.verify_mode = ssl.CERT_NONE
 ctx.load_cert_chain(f'{state}/identity/cert.pem', f'{state}/identity/key.pem')
 UID = '0123456789ABCDEF'  # Moonlight's fixed unique id
-# PYRO_TEST_PORT: the instance's base port (default 48989); HTTPS is 5 below
-PORT = int(os.environ.get('PYRO_TEST_PORT', '48989'))
-HTTP, HTTPS = f'http://127.0.0.1:{PORT}', f'https://127.0.0.1:{PORT - 5}'
+# PYRO_TEST_HOST and PYRO_TEST_PORT pick the instance
+HTTP, HTTPS = pv_urls.base_urls(os.environ)
 
 
 def get(url):

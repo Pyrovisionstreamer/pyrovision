@@ -2,6 +2,7 @@ package ca.pyrovision.tv.link;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -195,5 +196,163 @@ public class LinkStoreTest {
         assertEquals("last_latency_total@abc", LinkStore.perPc("last_latency_total", "abc"));
         assertEquals("last_latency_total", LinkStore.perPc("last_latency_total", null));
         assertEquals("last_latency_total", LinkStore.perPc("last_latency_total", ""));
+    }
+
+    private static final String PIN = "878a4c3e4d822575821e0e5427eef5a55ee5b117041219dec4d071b4afedcd65";
+
+    @Test
+    public void savePairingWithoutAPinNeverClearsOne() {
+        LinkStore s = new LinkStore(new MemPrefs());
+        s.savePairing("host-1", "desktop", "192.0.2.9", 47970, "t1", java.util.Collections.singleton(PIN));
+        for (Set<String> none : java.util.Arrays.asList(null, java.util.Collections.<String>emptySet())) {
+            try {
+                s.savePairing("host-2", "rogue", "192.0.2.66", 47970, "t2", none);
+                org.junit.Assert.fail("a pairing without a key must not replace a pinned one");
+            } catch (IllegalStateException expected) {
+            }
+            assertTrue(s.isPinned());
+            assertEquals(java.util.Collections.singleton(PIN), s.hostSpki());
+            assertEquals("t1", s.token());
+            assertEquals("192.0.2.9", s.hostAddress());
+        }
+        s.forget();
+        s.savePairing("host-2", "laptop", "192.0.2.10", 47970, "t3", null);
+        assertFalse(s.isPinned());
+        assertEquals("t3", s.token());
+    }
+
+    @Test
+    public void pairAgainKeepsAPinnedPairing() {
+        LinkStore plain = new LinkStore(new MemPrefs());
+        plain.savePairing("host-1", "desktop", "192.0.2.9", 47970, "t1");
+        assertTrue(plain.pairAgainForgetsFirst());
+        LinkStore pinned = new LinkStore(new MemPrefs());
+        pinned.savePairing("host-1", "desktop", "192.0.2.9", 47970, "t1", java.util.Collections.singleton(PIN));
+        assertFalse(pinned.pairAgainForgetsFirst());
+    }
+
+    private static final String NEW_TOKEN = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+    @Test
+    public void pinWithTokenKeepsTheStreamEntry() {
+        LinkStore s = new LinkStore(new MemPrefs());
+        s.savePairing("host-1", "desktop", "192.0.2.9", 47970, "t1");
+        s.savePendingEngine("engine-uuid", "{\"unique_id\": \"engine-uuid\"}");
+        s.setLastLatency(42f, 3f, 30f, 9f, "1080p", "wifi");
+        assertTrue(s.pinWithToken("t1", NEW_TOKEN, java.util.Collections.singleton(PIN)));
+        assertEquals(NEW_TOKEN, s.token());
+        assertTrue(s.isPinned());
+        assertEquals(java.util.Collections.singleton(PIN), s.hostSpki());
+        assertEquals("the Moonlight entry stays linked", "engine-uuid", s.moonlightUuid());
+        assertNotNull(s.pendingEngine());
+        assertEquals("192.0.2.9", s.hostAddress());
+        assertEquals("host-1", s.hostId());
+        assertEquals(42f, s.lastTotal(), 0f);
+        assertEquals("https://192.0.2.9:47970", s.baseUrl());
+    }
+
+    @Test
+    public void pinWithTokenRefusesAChangedPairing() {
+        LinkStore s = new LinkStore(new MemPrefs());
+        s.savePairing("host-1", "desktop", "192.0.2.9", 47970, "t2");
+        assertFalse("re-paired while the move ran", s.pinWithToken("t1", NEW_TOKEN, java.util.Collections.singleton(PIN)));
+        assertFalse(s.isPinned());
+        assertEquals("t2", s.token());
+        for (Set<String> bad : java.util.Arrays.asList(null, java.util.Collections.<String>emptySet(),
+                java.util.Collections.singleton("NOT-HEX"))) {
+            try {
+                s.pinWithToken("t2", NEW_TOKEN, bad);
+                org.junit.Assert.fail("no pin from " + bad);
+            } catch (IllegalArgumentException expected) {
+            }
+            assertFalse(s.isPinned());
+        }
+        assertTrue(s.pinWithToken("t2", NEW_TOKEN, java.util.Collections.singleton(PIN)));
+        assertFalse("already pinned", s.pinWithToken(NEW_TOKEN, "other", java.util.Collections.singleton(PIN)));
+        assertEquals(NEW_TOKEN, s.token());
+        s.forget();
+        assertFalse("not paired", s.pinWithToken(null, NEW_TOKEN, java.util.Collections.singleton(PIN)));
+        assertFalse(s.isPinned());
+    }
+
+    @Test
+    public void aPairingAfterAnIdlessPcDropsItsBareValues() {
+        // Without a host id the values are stored bare; a new pairing (pinned Pair again skips forget) must not read them.
+        LinkStore s = new LinkStore(new MemPrefs());
+        s.savePairing(null, "old-pc", "192.0.2.9", 47970, "t1");
+        s.setLastLatency(42f, 3f, 30f, 9f, "1080p", "wifi");
+        s.setLastSource(new SourceRef("display", "edid:LG"), "LG UltraGear");
+        s.setPadKeysGames("app:steam:1");
+        s.savePairing(null, "new-pc", "192.0.2.10", 47970, "t2");
+        assertTrue(Float.isNaN(s.lastTotal()));
+        assertNull(s.lastSource());
+        assertNull(s.padKeysGames());
+        // Values keyed by an id stay with that PC (lastStreamIsPerPc).
+        pair(s, "host-a", "a");
+        s.setLastLatency(10f, 1f, 2f, 3f, "1080p", "wifi");
+        pair(s, "host-b", "b");
+        pair(s, "host-a", "a");
+        assertEquals(10f, s.lastTotal(), 0f);
+    }
+
+    static Set<String> keys(int n) {
+        Set<String> out = new java.util.LinkedHashSet<>();
+        for (int i = 1; i <= n; i++) out.add(String.format("%064x", i));
+        return out;
+    }
+
+    @Test
+    public void aPinHoldsAsManyKeysAsTheEngineMayPost() {
+        // Engine patch 0261 takes up to 8 link keys from the Host.
+        LinkStore s = new LinkStore(new MemPrefs());
+        s.savePairing("host-1", "desktop", "192.0.2.9", 47970, "t1");
+        assertTrue(s.pinWithToken("t1", NEW_TOKEN, keys(8)));
+        assertEquals(keys(8), s.hostSpki());
+        s.forget();
+        s.savePairing("host-1", "desktop", "192.0.2.9", 47970, "t1");
+        try {
+            s.pinWithToken("t1", NEW_TOKEN, keys(9));
+            org.junit.Assert.fail("9 keys");
+        } catch (IllegalArgumentException expected) {
+        }
+        assertFalse(s.isPinned());
+    }
+
+    @Test
+    public void theMoveKeepsTheOldTokenUntilTheNewOneIsUsed() {
+        // Design §6: an unused new token lapses (or dies with a Host restart) and the old one stays valid.
+        LinkStore s = new LinkStore(new MemPrefs());
+        s.savePairing("host-1", "desktop", "192.0.2.9", 47970, "t1");
+        assertNull(s.previousToken());
+        assertTrue(s.pinWithToken("t1", NEW_TOKEN, java.util.Collections.singleton(PIN)));
+        assertEquals(NEW_TOKEN, s.token());
+        assertEquals("t1", s.previousToken());
+
+        assertFalse("only the token in use is replaced", s.replaceToken("t1", "t3"));
+        assertTrue(s.replaceToken(NEW_TOKEN, "t3"));
+        assertEquals("t3", s.token());
+        assertEquals("the old token stays until the new one works", "t1", s.previousToken());
+        assertTrue(s.isPinned());
+
+        s.dropPreviousToken(NEW_TOKEN);
+        assertEquals("a stale call doesn't drop it", "t1", s.previousToken());
+        s.dropPreviousToken("t3");
+        assertNull(s.previousToken());
+        assertFalse("nothing to fall back on", s.replaceToken("t3", "t4"));
+    }
+
+    @Test
+    public void aNewPairingOrForgetDropsTheOldToken() {
+        LinkStore s = new LinkStore(new MemPrefs());
+        s.savePairing("host-1", "desktop", "192.0.2.9", 47970, "t1");
+        assertTrue(s.pinWithToken("t1", NEW_TOKEN, java.util.Collections.singleton(PIN)));
+        s.savePairing("host-1", "desktop", "192.0.2.9", 47970, "t2", java.util.Collections.singleton(PIN));
+        assertNull("a v2 Pair again", s.previousToken());
+        s.forget();
+        s.savePairing("host-1", "desktop", "192.0.2.9", 47970, "t1");
+        assertTrue(s.pinWithToken("t1", NEW_TOKEN, java.util.Collections.singleton(PIN)));
+        s.forget();
+        assertNull(s.previousToken());
+        assertFalse(s.replaceToken(NEW_TOKEN, "t3"));
     }
 }

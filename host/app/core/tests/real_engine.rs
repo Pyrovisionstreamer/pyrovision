@@ -86,6 +86,8 @@ async fn pin_relay() {
     println!("pending pairings: {pending:?}");
     let pairing = pending.last().expect("no pending pairing within 30 s");
     assert_eq!(pairing.id.len(), 32);
+    // Patch 0260: the Host matches the relayed PIN on this (the PIN gate)
+    assert_eq!(pairing.client_cert_sha256.len(), 64);
     let paired = engine
         .submit_pin(&pairing.id, &pin, "PC loopback test")
         .await

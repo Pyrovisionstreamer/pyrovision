@@ -5,6 +5,7 @@
 mod common;
 
 use common::*;
+use pyrovision_host_core::store::PairedDevice;
 use serde_json::Value;
 
 fn engine_client_uuid(h: &Harness, device_id: &str) -> Option<String> {
@@ -248,4 +249,54 @@ async fn a_request_denied_while_the_engine_answers_is_not_approved() {
     assert!(h.host.approve_pairing(&id).await.is_err());
     // Nothing was registered for a request that could not be approved any more
     assert!(h.engine.state.lock().unwrap().clients.is_empty());
+}
+
+/// The device as the store keeps it: `DeviceView` shows no fingerprint.
+fn device(h: &Harness, id: &str) -> PairedDevice {
+    h.host
+        .store()
+        .get()
+        .devices
+        .into_iter()
+        .find(|d| d.device_id == id)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn approval_keeps_the_tvs_certificate_fingerprint() {
+    let h = Harness::new().await;
+    h.pair_with("tv-1", Some(TV_CERT)).await;
+    assert_eq!(
+        device(&h, "tv-1").client_cert_sha256.as_deref(),
+        Some(TV_CERT_SHA256)
+    );
+}
+
+/// A failed registration is when the TV relays its PIN, so the fingerprint is kept then too.
+#[tokio::test]
+async fn a_failed_registration_still_keeps_the_fingerprint() {
+    let h = Harness::new().await;
+    h.engine.state.lock().unwrap().register_fails = true;
+    h.pair_with("tv-1", Some(TV_CERT)).await;
+    assert_eq!(
+        device(&h, "tv-1").client_cert_sha256.as_deref(),
+        Some(TV_CERT_SHA256)
+    );
+}
+
+#[tokio::test]
+async fn a_re_pair_without_a_cert_keeps_the_fingerprint() {
+    let h = Harness::new().await;
+    h.pair_with("tv-1", Some(TV_CERT)).await;
+    h.pair_with("tv-1", None).await;
+    assert_eq!(
+        device(&h, "tv-1").client_cert_sha256.as_deref(),
+        Some(TV_CERT_SHA256)
+    );
+    // The person approved a new code: the new certificate replaces the old one
+    h.pair_with("tv-1", Some(OTHER_CERT)).await;
+    assert_eq!(
+        device(&h, "tv-1").client_cert_sha256.as_deref(),
+        Some(OTHER_CERT_SHA256)
+    );
 }

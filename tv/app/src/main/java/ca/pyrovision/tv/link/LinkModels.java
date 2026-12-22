@@ -19,12 +19,27 @@ public final class LinkModels {
         public final String id;
         public final String name;
         public final String version;
+        /** The host's link minor (v1.N); 0 from a v1.14 or older host, which does not send it. */
+        public final int minor;
+        /** 1 when the Host offers TLS and pairing v2; an unauthenticated hint that a pinned TV ignores. */
+        public final int tls;
 
-        public Hello(int api, String id, String name, String version) {
+        public Hello(int api, String id, String name, String version, int minor) {
+            this(api, id, name, version, minor, 0);
+        }
+
+        public Hello(int api, String id, String name, String version, int minor, int tls) {
             this.api = api;
             this.id = id;
             this.name = name;
             this.version = version;
+            this.minor = minor;
+            this.tls = tls;
+        }
+
+        /** link-api v1.16: any tls >= 1 means TLS on this port; pairing and the move-over read it the same way. */
+        public boolean offersTls() {
+            return tls >= 1;
         }
     }
 
@@ -32,11 +47,29 @@ public final class LinkModels {
         public final String requestId;
         public final String code;
         public final int expiresInSec;
+        /** 2 for pairing v2, which sends commit instead of code; 1 otherwise. */
+        public final int pair;
+        public final String commit;
 
         public PairTicket(String requestId, String code, int expiresInSec) {
+            this(requestId, code, expiresInSec, 1, null);
+        }
+
+        public PairTicket(String requestId, String code, int expiresInSec, int pair, String commit) {
             this.requestId = requestId;
             this.code = code;
             this.expiresInSec = expiresInSec;
+            this.pair = pair;
+            this.commit = commit;
+        }
+    }
+
+    /** The Host's nonce, revealed after the TV sent its own (pairing v2). */
+    public static final class PairNonce {
+        public final String nh;
+
+        public PairNonce(String nh) {
+            this.nh = nh;
         }
     }
 

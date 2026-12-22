@@ -5,7 +5,8 @@
 //!   `PYROVISION_SCREEN` (`1920x1080` or `1920x1080@60`) the screen's size for the TV's tile
 //!   (optional).
 //! - `pair list`, `pair approve <code>`, `pair approve --id <request_id>`, `pair deny <code>`,
-//!   `pair deny --id <request_id>` and `status` ask the running `serve` over its socket.
+//!   `pair deny --id <request_id>`, `link-identity reset` and `status` ask the running `serve`
+//!   over its socket.
 //!
 //! Exit codes: 0 done, 1 refused or failed, 2 usage.
 
@@ -15,6 +16,7 @@ fn main() {
     let code = match args.first().map(String::as_str) {
         Some("serve") => serve(&args[1..]),
         Some("pair") => pyrovision_headless::pair_cli(&args[1..]),
+        Some("link-identity") => pyrovision_headless::link_identity_cli(&args[1..]),
         Some("status") => pyrovision_headless::status_cli(&args[1..]),
         Some("--version") => {
             println!(
@@ -29,6 +31,7 @@ fn main() {
                 "usage: pyrovision-headless serve [--bind ADDR] [--link-port PORT] [--no-mdns]\n\
                  \x20      pyrovision-headless pair list | approve <code> | approve --id <id> \
                  | deny <code> | deny --id <id>\n\
+                 \x20      pyrovision-headless link-identity reset\n\
                  \x20      pyrovision-headless status"
             );
             2

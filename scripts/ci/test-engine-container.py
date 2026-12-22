@@ -213,6 +213,9 @@ def test_containerfile():
     check("COPY --from=pvclient /out/pvclient /opt/pv-loopback/work/loopback/build-pyro/pvclient" in st[1][1]
           and any(l.startswith("COPY --chmod=755 pyrovision-test-stream ") for l in st[1][1]),
           "test-x carries pvclient where test-loopback.sh finds it, and pyrovision-test-stream")
+    check(all(f"COPY --from=loopback loopback/{n} /opt/pv-loopback/scripts/loopback/{n}" in st[1][1]
+              for n in ("pv_launch.py", "pv_urls.py")),
+          "test-x carries pv_launch.py and the pv_urls.py it imports")
     check(not any("pvclient" in l or "loopback" in l for l in st[0][1]), "the engine stage has no pvclient")
     with open(CONTAINERFILE) as f:
         cf = f.read()
@@ -752,7 +755,7 @@ def test_privacy():
     left_out = [p for p in export.EXCLUDE if p.startswith(kit_rel + "/")]
     check(len(left_out) == 1, "the public export leaves out the owner's sitting script", ", ".join(left_out))
     sitting = left_out[0] if left_out else None
-    with open(os.path.join(REPO, "scripts", "ci", "engine-source.sh")) as f:
+    with open(os.path.join(REPO, "scripts", "ci", "public-tree.sh")) as f:
         bundle = f.read()
     rule = re.search(r"':\(exclude,glob\)(engine/packaging/container/sitting-\*\.sh)'", bundle)
     check(bool(sitting) and len(SITTINGS) == 1 and rule is not None and fnmatch.fnmatchcase(sitting, rule.group(1)),
@@ -957,7 +960,8 @@ def test_sitting_ci(tmp):
     text = re.sub(r"(?m)^CDI_SPECS=.*$", lambda _: f"CDI_SPECS=({cdi})", text)
     write(script, re.sub(r"(?m)^STAGING=.*$", lambda _: f"STAGING={staging}", text), 0o755)
     for rel in ("engine/scripts/test-loopback.sh", "engine/scripts/loopback/pvclient.c",
-                "engine/scripts/loopback/pv_launch.py", "tv/app/src/main/jni/moonlight-core/moonlight-common-c/CMakeLists.txt"):
+                "engine/scripts/loopback/pv_launch.py", "engine/scripts/loopback/pv_urls.py",
+                "tv/app/src/main/jni/moonlight-core/moonlight-common-c/CMakeLists.txt"):
         os.makedirs(os.path.dirname(os.path.join(base, "repo", rel)), exist_ok=True)
         write(os.path.join(base, "repo", rel), "")
     write(os.path.join(bindir, "docker"), FAKE_DOCKER, 0o755)

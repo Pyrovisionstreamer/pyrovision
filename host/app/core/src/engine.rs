@@ -149,6 +149,9 @@ pub struct EngineClientCert {
     pub name: String,
     #[serde(default)]
     pub uuid: String,
+    /// SHA-256 of the client's certificate DER, lowercase hex (engine patch 0261).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_sha256: Option<String>,
 }
 
 /// A Moonlight client waiting for its PIN (`GET /api/pin`), oldest first.
@@ -159,6 +162,10 @@ pub struct EnginePairing {
     pub name: String,
     #[serde(default)]
     pub address: String,
+    /// SHA-256 of the client's DER certificate, 64 lower-case hex (patch 0260). Empty from
+    /// an engine without it.
+    #[serde(default)]
+    pub client_cert_sha256: String,
 }
 
 /// The engine's GameStream identity (`GET /api/pyrovision/identity`, engine patch 0013):
@@ -785,6 +792,19 @@ impl EngineClient {
             .map_err(|e| unreadable_reply(format_args!("register device: {e}")))
     }
 
+    /// Give the engine the SPKI hashes of the Host's link keys (patch 0261: at most 8, no
+    /// repeats), for its paired TVs to read over its HTTPS. The engine keeps them in memory
+    /// only. It answers a bad list with 400; an engine without the route answers 404
+    /// ([`is_no_route`]).
+    pub async fn post_link_identity(&self, spki_hex: &[String]) -> Result<()> {
+        self.post_json(
+            "/api/pyrovision/link-identity",
+            &serde_json::json!({ "spki": spki_hex }),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Remove a paired client by uuid (`POST /api/clients/unpair`). Returns whether the
     /// engine had it.
     pub async fn unpair_client(&self, uuid: &str) -> Result<bool> {
@@ -1091,6 +1111,17 @@ pub fn is_not_ours(e: &Error) -> bool {
 /// (a start that couldn't write the file leaves an old one).
 pub fn is_key_refused(e: &Error) -> bool {
     e.code == crate::error::Code::EngineUnavailable && e.message == KEY_REFUSED
+}
+
+/// Whether the engine answered 404 to a call: its version lacks that route.
+pub fn is_no_route(e: &Error) -> bool {
+    e.code == crate::error::Code::EngineUnavailable && e.message.contains("(code 404)")
+}
+
+/// Whether the engine turned the request down (a 4xx, [`status_sentence`]): the same request
+/// gets the same answer until it restarts. A 401 isn't one: the key file may be behind.
+pub fn is_refused(e: &Error) -> bool {
+    e.code == crate::error::Code::EngineUnavailable && e.message.contains("(code 4")
 }
 
 /// Whether the engine answered 503: busy (another close runs, the pairing state isn't loaded).

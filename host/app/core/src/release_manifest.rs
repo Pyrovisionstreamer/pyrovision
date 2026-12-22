@@ -9,6 +9,8 @@
 //!
 //! Pure: no network, no clock, no files (except [`verify_file_at`]). Wired into nothing yet.
 
+#[cfg(feature = "staging")]
+use crate::release_sig::staging_pin;
 use crate::release_sig::{self, AllowedKey};
 use crate::update_check::{checked_url, spoofs_text, PAGE_HOSTS};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -35,10 +37,35 @@ pub const FILES_MAX: usize = 64;
 /// `seq` is below 2^53.
 pub const SEQ_LIMIT: u64 = 1 << 53;
 /// The release file host (Cloudflare R2 behind the custom domain).
+#[cfg(not(feature = "staging"))]
 pub const PKG_HOST: &str = "pkg.pyrovision.app";
-/// The GitHub owner and the one public repo whose release assets a manifest may name.
+/// The release file host (Cloudflare R2 behind the custom domain).
+#[cfg(feature = "staging")]
+pub const PKG_HOST: &str = staging_pin(
+    option_env!("PYROVISION_STAGING_PKG_HOST"),
+    "pkg.pyrovision.app",
+);
+/// The GitHub owner whose pages and release assets a manifest may name.
+#[cfg(not(feature = "staging"))]
 pub const GITHUB_OWNER: &str = "Pyrovisionstreamer";
-pub const GITHUB_PUBLIC_REPO: &str = "pyrovision";
+/// The GitHub owner whose pages and release assets a manifest may name.
+#[cfg(feature = "staging")]
+pub const GITHUB_OWNER: &str = staging_pin(
+    option_env!("PYROVISION_STAGING_GITHUB_OWNER"),
+    "Pyrovisionstreamer",
+);
+/// The one repo whose release assets a manifest may name.
+#[cfg(not(feature = "staging"))]
+pub const GITHUB_PUBLIC_REPO: &str = "pyrovision-releases";
+/// The one repo whose release assets a manifest may name.
+#[cfg(feature = "staging")]
+pub const GITHUB_PUBLIC_REPO: &str = staging_pin(
+    option_env!("PYROVISION_STAGING_GITHUB_REPO"),
+    "pyrovision-releases",
+);
+
+/// The repos `targets.github_repo` may name: drops and public releases share one.
+pub const TARGET_REPOS: &[&str] = &[GITHUB_PUBLIC_REPO];
 
 /// The file kinds Host M knows. Others are listed, never installed.
 pub const KNOWN_FILE_KINDS: &[&str] = &[
@@ -51,6 +78,8 @@ pub const KNOWN_FILE_KINDS: &[&str] = &[
     "deb",
     "rpm",
     "source-bundle",
+    "engine-source",
+    "tv-source",
     "host-licence",
     "keyring-pkg",
 ];
@@ -518,7 +547,7 @@ fn validate(raw: RawManifest, path_channel: Channel) -> Result<Manifest, String>
     }
     let t = &raw.targets;
     let one_of = |v: &Option<String>, ok: &[&str]| v.as_deref().is_none_or(|v| ok.contains(&v));
-    if !["pyrovision-testers", "pyrovision"].contains(&t.github_repo.as_str())
+    if !TARGET_REPOS.contains(&t.github_repo.as_str())
         || !one_of(&t.play_track.0, &["internal"])
         || !one_of(&t.linux_repo.0, &["testing", "stable"])
     {
@@ -638,9 +667,9 @@ fn check_file(f: &RawFile, version: &str, channel: Channel) -> Result<(), String
 }
 
 /// A file URL on the pins (section 1.2 `urls`): `https://pkg.pyrovision.app/releases/<version>/<name>`
-/// or `…/source/<name>`, or (public channel only) the public repo's release asset
-/// `https://github.com/Pyrovisionstreamer/pyrovision/releases/download/<tag>/<name>`. Already
-/// in its normal form (the URL parser changes nothing), no query, no fragment.
+/// or `…/source/<name>`, or (public channel only) the releases repo's asset
+/// `https://github.com/Pyrovisionstreamer/pyrovision-releases/releases/download/<tag>/<name>`.
+/// Already in its normal form (the URL parser changes nothing), no query, no fragment.
 pub fn pinned_url(u: &str, name: &str, version: &str, channel: Channel) -> Result<(), String> {
     let hosts: &[&str] = match channel {
         // Drop manifests list only R2 urls (section 1.2, M11).
@@ -893,12 +922,15 @@ pub(crate) mod tests {
             file0(&mut v).insert("urls".into(), serde_json::json!([good, u]));
             assert!(parse(&v).is_err(), "{u}");
         }
-        // The public repo's asset is fine on the public channel, not on a drop.
+        // The releases repo's asset is fine on the public channel, not on a drop.
         let gh = format!(
-            "https://github.com/Pyrovisionstreamer/pyrovision/releases/download/v0.2.5/{name}"
+            "https://github.com/Pyrovisionstreamer/pyrovision-releases/releases/download/v0.2.5/{name}"
         );
         assert!(pinned_url(&gh, name, "0.2.5", Channel::Public).is_ok());
         assert!(pinned_url(&gh, name, "0.2.5-e01", Channel::Testers).is_err());
+        // The source repo has no release assets.
+        let source = gh.replace("/pyrovision-releases/", "/pyrovision/");
+        assert!(pinned_url(&source, name, "0.2.5", Channel::Public).is_err());
         let src = "https://pkg.pyrovision.app/source/x.tar.gz";
         assert!(pinned_url(src, "x.tar.gz", "0.2.5", Channel::Testers).is_ok());
     }
@@ -957,6 +989,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_release_without_windows_files_parses() {
+        let m = parse_manifest(fixture("drop-linux-tv.json").as_bytes(), Channel::Testers).unwrap();
+        assert!(m.files.iter().all(ReleaseFile::kind_is_known));
+        assert!(m.files.iter().all(|f| f.platform != "windows-x64"));
+        for kind in ["arch-pkg", "engine-source", "apk", "tv-source"] {
+            assert_eq!(
+                m.files.iter().filter(|f| f.kind == kind).count(),
+                1,
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
     fn v51_both_examples_parse() {
         let d = parse_manifest(fixture("drop.json").as_bytes(), Channel::Testers).unwrap();
         assert_eq!(
@@ -989,6 +1035,21 @@ pub(crate) mod tests {
             assert!(parse(&v).is_err(), "{bad}");
         }
         assert!(valid_file_name("pyrovision-0.2.5e01-1-x86_64.pkg.tar.zst"));
+    }
+
+    /// The names `make-release-json.py` of the releases repo writes, for both channels.
+    #[test]
+    fn github_repo_is_the_releases_repo() {
+        assert_eq!(
+            (GITHUB_OWNER, TARGET_REPOS),
+            ("Pyrovisionstreamer", &["pyrovision-releases"][..])
+        );
+        for old in ["pyrovision", "pyrovision-testers", "pyrovision-updates"] {
+            let mut v = drop_json();
+            assert!(parse(&v).is_ok());
+            v["targets"]["github_repo"] = old.into();
+            assert!(parse(&v).is_err(), "{old}");
+        }
     }
 
     #[test]

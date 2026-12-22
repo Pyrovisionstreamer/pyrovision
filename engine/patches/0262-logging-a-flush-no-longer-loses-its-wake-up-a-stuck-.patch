@@ -1,0 +1,413 @@
+From 3378a207e6f459970961eec714733e8003486783 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:38:34 +0000
+Subject: [PATCH] logging: a flush no longer loses its wake-up; a stuck log
+ cannot hold a forced exit
+
+logging::log_flush_for() (0246) and deinit() call flush() on the
+asynchronous sink. Boost's default queue sets its interruption flag and
+then reads its event with no store-load barrier between them, so the log
+thread can clear the event, miss the flag and sleep. flush() then never
+returns and each later log call blocks. A stop or a session's end could
+hang this way, and both watchdogs hung with it: they log before they force
+the exit.
+
+The sink now uses Boost's bounded_fifo_queue with no practical limit: the
+records and the flag are under one mutex, so the log thread sees either
+before it sleeps. The log thread never holds that mutex during file I/O.
+A flush still waits for its output: a stalled disk, or a console nobody
+reads, holds flush() and later log calls as before.
+
+logging::log_fatal_for() logs and flushes on its own thread and waits for
+a limit. The shutdown and session-join watchdogs use it, so they force the
+exit 1 s later at most.
+
+Tests: test_component_log_sessions (100,000 flushes against two logging
+threads, skipped if a slow machine does fewer than 20,000 in 60 s; the
+old queue hung in 4 runs of 4 here),
+test_component_shutdown_deadline_wake (the exit with a stuck log),
+regression_log_flush_wiring, test_component_wgc_capture_stop.
+Windows and macOS: not run.
+---
+ src/logging.cpp                               |  22 ++-
+ src/logging.h                                 |  19 ++-
+ src/main.cpp                                  |   5 +-
+ src/stream.cpp                                |   4 +-
+ .../platform/windows/test_wgc_capture_stop.py |   2 +
+ tests/unit/test_log_sessions.cpp              | 157 ++++++++++++++++++
+ .../unit/test_pyrovision_log_flush_wiring.py  |  11 +-
+ tests/unit/test_shutdown_deadline_wake.py     |   9 +-
+ 8 files changed, 217 insertions(+), 12 deletions(-)
+
+diff --git a/src/logging.cpp b/src/logging.cpp
+index 27c4975..5e99e28 100644
+--- a/src/logging.cpp
++++ b/src/logging.cpp
+@@ -385,7 +385,7 @@ namespace {
+   }
+ }  // namespace
+ 
+-boost::shared_ptr<boost::log::sinks::asynchronous_sink<boost::log::sinks::text_ostream_backend>> sink;
++boost::shared_ptr<text_sink> sink;
+ 
+ bl::sources::severity_logger<int> verbose(0);  // Dominating output
+ bl::sources::severity_logger<int> debug(1);  // Follow what is happening
+@@ -769,6 +769,26 @@ namespace logging {
+     return flushed.wait_for(limit) == std::future_status::ready;
+   }
+ 
++  bool log_fatal_for(std::string message, std::chrono::milliseconds limit) {
++    auto done = std::make_shared<std::promise<void>>();
++    auto written = done->get_future();
++    try {
++      std::thread([current = sink, done, message = std::move(message)]() {
++        try {
++          BOOST_LOG(fatal) << message;
++          if (current) {
++            current->flush();
++          }
++        } catch (...) {
++        }
++        done->set_value();
++      }).detach();
++    } catch (const std::system_error &) {
++      return false;
++    }
++    return written.wait_for(limit) == std::future_status::ready;
++  }
++
+   std::filesystem::path current_log_file() {
+     return detail::current_log_file;
+   }
+diff --git a/src/logging.h b/src/logging.h
+index 9ec2b1c..a1fb991 100644
+--- a/src/logging.h
++++ b/src/logging.h
+@@ -9,13 +9,20 @@
+ #include <boost/log/expressions.hpp>
+ #include <boost/log/sinks.hpp>
+ #include <chrono>
++#include <cstdint>
+ #include <filesystem>
+ #include <optional>
++#include <string>
+ #include <vector>
+ // Expose the severity attribute keyword to all translation units
+ BOOST_LOG_ATTRIBUTE_KEYWORD(severity, "Severity", int)
+ 
+-using text_sink = boost::log::sinks::asynchronous_sink<boost::log::sinks::text_ostream_backend>;
++// Pyrovision (0262): Boost's default queue can lose the wake-up of flush(), which then never
++// returns and blocks every later log call. This one keeps its records and its interruption flag
++// under one mutex. SIZE_MAX: it never overflows, so it drops nothing.
++using text_sink = boost::log::sinks::asynchronous_sink<
++  boost::log::sinks::text_ostream_backend,
++  boost::log::sinks::bounded_fifo_queue<SIZE_MAX, boost::log::sinks::drop_on_overflow>>;
+ 
+ extern boost::log::sources::severity_logger<int> verbose;
+ extern boost::log::sources::severity_logger<int> debug;
+@@ -128,6 +135,16 @@ namespace logging {
+    */
+   bool log_flush_for(std::chrono::milliseconds limit);
+ 
++  /**
++   * @brief Log a fatal line and flush, waiting for the limit at most (Pyrovision 0262).
++   * @details For a watchdog about to force the exit: a stuck log blocks even the log call, so
++   *          both run on a thread of their own.
++   * @param message The line.
++   * @param limit The longest the caller waits.
++   * @return True if the line was written within the limit.
++   */
++  bool log_fatal_for(std::string message, std::chrono::milliseconds limit);
++
+   /**
+    * @brief Print help to stdout.
+    * @param name The name of the program.
+diff --git a/src/main.cpp b/src/main.cpp
+index 199c01a..a701bee 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -225,9 +225,8 @@ namespace {
+         logging::log_flush_for(1s);
+         std::_Exit(lifetime::desired_exit_code);
+       }
+-      BOOST_LOG(fatal) << deadline.count() << " seconds passed, yet Pyrovision Engine is still running: forcing shutdown"sv;
+-      // Pyrovision (0246): the forced stop skips deinit's flush
+-      logging::log_flush_for(1s);
++      // Pyrovision (0262): a stuck log may be what holds the shutdown, so this waits 1 s at most
++      logging::log_fatal_for(std::to_string(deadline.count()) + " seconds passed, yet Pyrovision Engine is still running: forcing shutdown", 1s);
+       lifetime::debug_trap();
+     }
+ 
+diff --git a/src/stream.cpp b/src/stream.cpp
+index dc72cc4..f27abd2 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -250,8 +250,8 @@ namespace stream {
+         // successful join cannot leave a stale watchdog that traps later.
+         state_ = state_e::firing;
+         lock.unlock();
+-        BOOST_LOG(fatal) << "Hang detected! Session failed to terminate in 10 seconds. Stuck waiting for: "sv
+-                         << hung_stage_->load();
++        // Pyrovision (0262): a stuck log may be what holds the session, so this waits 1 s at most
++        logging::log_fatal_for("Hang detected! Session failed to terminate in 10 seconds. Stuck waiting for: "s + hung_stage_->load(), 1s);
+         lifetime::debug_trap();
+       }
+ 
+diff --git a/tests/unit/platform/windows/test_wgc_capture_stop.py b/tests/unit/platform/windows/test_wgc_capture_stop.py
+index 93541a6..1d0de5b 100644
+--- a/tests/unit/platform/windows/test_wgc_capture_stop.py
++++ b/tests/unit/platform/windows/test_wgc_capture_stop.py
+@@ -74,6 +74,8 @@ code=r'''
+ using namespace std::literals;
+ #define BOOST_LOG(level) std::ostringstream{}
+ std::atomic_int traps{0};namespace lifetime {void debug_trap(){++traps;}}
++// Pyrovision (0262)
++namespace logging {bool log_fatal_for(const std::string&,std::chrono::milliseconds){return true;}}
+ using HANDLE=void*;using DWORD=unsigned;constexpr DWORD WAIT_OBJECT_0=0,WAIT_TIMEOUT=258;
+ struct Helper {bool live=true;HANDLE get_process_handle(){return this;}void terminate(){}};
+ DWORD WaitForSingleObject(HANDLE h,int){return static_cast<Helper*>(h)->live?WAIT_TIMEOUT:WAIT_OBJECT_0;}
+diff --git a/tests/unit/test_log_sessions.cpp b/tests/unit/test_log_sessions.cpp
+index 3880659..b9336c7 100644
+--- a/tests/unit/test_log_sessions.cpp
++++ b/tests/unit/test_log_sessions.cpp
+@@ -4,13 +4,21 @@
+  */
+ #include "../tests_common.h"
+ 
++#include <atomic>
+ #include <chrono>
+ #include <condition_variable>
++#include <cstdint>
++#include <cstdlib>
+ #include <fstream>
++#include <iostream>
+ #include <iterator>
++#include <map>
+ #include <mutex>
++#include <random>
+ #include <streambuf>
++#include <string>
+ #include <thread>
++#include <vector>
+ #include <src/log_export.h>
+ #include <src/logging.h>
+ 
+@@ -155,6 +163,155 @@ TEST_F(LogSessionsTest, BoundedFlushWaitsForTheQueueAndTheLimitAtMost) {
+   sink->locked_backend()->remove_stream(gate_stream);
+ }
+ 
++// Pyrovision (0262): a watchdog's last line waits for the limit at most when the log is stuck
++TEST_F(LogSessionsTest, AFatalLineWaitsForTheLimitAtMost) {
++  auto guard = logging::init(2, root / "vibeshine.log");
++  EXPECT_TRUE(logging::log_fatal_for("written at once", std::chrono::seconds(5)));
++  EXPECT_NE(read_all(logging::current_log_file()).find("Fatal: written at once"), std::string::npos);
++
++  gate_buffer gate;
++  auto gate_stream = boost::make_shared<std::ostream>(&gate);
++  sink->locked_backend()->add_stream(gate_stream);
++  // A flush the gate holds blocks every log call
++  BOOST_LOG(info) << "held in the gate";
++  EXPECT_FALSE(logging::log_flush_for(std::chrono::milliseconds(50)));
++  const auto started = std::chrono::steady_clock::now();
++  EXPECT_FALSE(logging::log_fatal_for("the watchdog's line", std::chrono::milliseconds(100)));
++  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(5));
++
++  gate.open();
++  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
++  while (gate.received().find("the watchdog's line") == std::string::npos && std::chrono::steady_clock::now() < until) {
++    std::this_thread::sleep_for(std::chrono::milliseconds(10));
++  }
++  EXPECT_NE(gate.received().find("the watchdog's line"), std::string::npos);
++  // log_flush_for starts no flush, and returns false, until the 50 ms flush's thread has ended
++  bool flushed = false;
++  while (!(flushed = logging::log_flush_for(std::chrono::seconds(5))) && std::chrono::steady_clock::now() < until) {
++    std::this_thread::sleep_for(std::chrono::milliseconds(10));
++  }
++  EXPECT_TRUE(flushed);
++  sink->locked_backend()->remove_stream(gate_stream);
++}
++
++TEST_F(LogSessionsTest, EachThreadsLinesStayInOrderAndAFlushWritesThemAll) {
++  auto guard = logging::init(2, root / "vibeshine.log");
++  constexpr int k_lines = 5000;
++  std::vector<std::thread> writers;
++  for (const char *name : {"a", "b"}) {
++    writers.emplace_back([name] {
++      for (int i = 0; i < k_lines; ++i) {
++        BOOST_LOG(info) << "writer " << name << ' ' << i;
++      }
++    });
++  }
++  for (auto &writer : writers) {
++    writer.join();
++  }
++  logging::log_flush();
++  std::map<std::string, int> next;
++  std::ifstream log(logging::current_log_file());
++  for (std::string line; std::getline(log, line);) {
++    if (const auto at = line.find("writer "); at != std::string::npos) {
++      EXPECT_EQ(std::stoi(line.substr(at + 9)), next[line.substr(at + 7, 1)]++);
++    }
++  }
++  EXPECT_EQ(next["a"], k_lines);
++  EXPECT_EQ(next["b"], k_lines);
++}
++
++// Pyrovision (0262): with Boost's default queue about one flush in 5,000 here never returned (the
++// log thread slept through its wake-up). A hang fails the test; a second flush frees the first one.
++TEST_F(LogSessionsTest, AFlushReturnsWhileOtherThreadsLog) {
++  using clock = std::chrono::steady_clock;
++  auto guard = logging::init(2, root / "vibeshine.log");
++  constexpr int k_writers = 2;
++  constexpr std::uint64_t k_flushes = 100000;
++  // Enough to meet the lost wake-up. A slow machine gets 60 s to reach it, then the test is skipped.
++  constexpr std::uint64_t k_enough = 20000;
++  std::atomic<std::uint64_t> round {0};
++  std::atomic<std::uint64_t> flushes {0};
++  std::atomic<int> finished {0};
++  std::atomic<bool> quit {false};
++  std::atomic<bool> flusher_done {false};
++  auto spin = [](std::uint64_t ns) {
++    const auto until = clock::now() + std::chrono::nanoseconds(ns);
++    while (clock::now() < until) {
++    }
++  };
++
++  std::vector<std::thread> threads;
++  for (int id = 0; id < k_writers; ++id) {
++    threads.emplace_back([&, id] {
++      std::minstd_rand random(id + 1);
++      for (std::uint64_t seen = 0; !quit;) {
++        const auto current = round.load();
++        if (current == seen) {
++          std::this_thread::yield();
++          continue;
++        }
++        seen = current;
++        for (auto n = 1 + random() % 3; n > 0; --n) {
++          BOOST_LOG(info) << "writer " << id << " round " << seen;
++          spin(random() % 3000);
++        }
++        ++finished;
++      }
++    });
++  }
++  threads.emplace_back([&] {
++    std::minstd_rand random(9);
++    while (!quit && flushes < k_flushes) {
++      finished = 0;
++      ++round;
++      spin(random() % 20000);
++      logging::log_flush();
++      ++flushes;
++      while (finished < k_writers && !quit) {
++        std::this_thread::yield();
++      }
++    }
++    quit = true;
++    flusher_done = true;
++  });
++
++  const auto started = clock::now();
++  auto progress = flushes.load();
++  auto progress_at = clock::now();
++  // Not until quit: the flush under way when the time ends can hang too
++  while (!flusher_done) {
++    std::this_thread::sleep_for(std::chrono::milliseconds(20));
++    const auto now = clock::now();
++    if (const auto count = flushes.load(); count != progress) {
++      progress = count;
++      progress_at = now;
++    } else if (now - progress_at > std::chrono::seconds(5)) {
++      ADD_FAILURE() << "flush " << progress + 1 << " has not returned after 5 s";
++      quit = true;
++      const bool flushed = logging::log_flush_for(std::chrono::seconds(3));
++      for (const auto until = clock::now() + std::chrono::seconds(3); flushed && !flusher_done && clock::now() < until;) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(20));
++      }
++      if (!flusher_done) {
++        // The threads can't be joined, so end here instead of holding the test job
++        std::cerr << "the log stayed stuck after a second flush" << std::endl;
++        std::_Exit(1);
++      }
++      break;
++    }
++    if (now - started > std::chrono::seconds(flushes < k_enough ? 60 : 10)) {
++      quit = true;
++    }
++  }
++  for (auto &thread : threads) {
++    thread.join();
++  }
++  std::cout << flushes << " flushes" << std::endl;
++  if (!HasFailure() && flushes < k_enough) {
++    GTEST_SKIP() << "only " << flushes << " flushes in 60 s, too few to show a lost wake-up";
++  }
++}
++
+ TEST(LogExportTest, ZipPreservesMultipleFilesAndSanitizesConsistently) {
+   log_export::export_log_sanitizer_t sanitizer;
+   std::vector<log_export::ZipDataEntry> entries;
+diff --git a/tests/unit/test_pyrovision_log_flush_wiring.py b/tests/unit/test_pyrovision_log_flush_wiring.py
+index 38fabb6..a9ceb7a 100755
+--- a/tests/unit/test_pyrovision_log_flush_wiring.py
++++ b/tests/unit/test_pyrovision_log_flush_wiring.py
+@@ -8,6 +8,7 @@ checks (the end of a stream needs a client; test_log_sessions.cpp runs log_flush
+ - stream.cpp's session join flushes after "Session ended" and the session history's end.
+ - main flushes once the stop is requested, and the shutdown deadline flushes before it forces
+   the exit (std::_Exit, debug_trap).
++- The two watchdogs that end in debug_trap wait for the log for a limited time (0262).
+ """
+ 
+ import pathlib
+@@ -48,9 +49,13 @@ check(view >= 0 and 0 <= main.find("logging::log_flush_for(", view) < main.find(
+ exit_at = main.find("std::_Exit(lifetime::desired_exit_code);")
+ check(0 <= main.rfind("logging::log_flush_for(", 0, exit_at) and exit_at - main.rfind("logging::log_flush_for(", 0, exit_at) < 120,
+       "main.cpp: the shutdown deadline flushes before std::_Exit")
+-trap = main.find("lifetime::debug_trap();")
+-check(0 <= main.rfind("logging::log_flush_for(", 0, trap) and trap - main.rfind("logging::log_flush_for(", 0, trap) < 120,
+-      "main.cpp: the shutdown deadline flushes before debug_trap")
++# 0262: a stuck log blocks a plain BOOST_LOG too, and the forced exit with it
++for name, source, start in (("main.cpp", main, "class shutdown_deadline_t {"), ("stream.cpp", stream, "class join_deadline_t {")):
++    firing = source.find("state_ = state_e::firing;\n", source.find(start))
++    trap = source.find("lifetime::debug_trap();", firing)
++    fired = source[firing:trap]
++    check(0 <= firing < trap and "logging::log_fatal_for(" in fired and "BOOST_LOG" not in fired,
++          f"{name}: the deadline logs through log_fatal_for only before debug_trap")
+ 
+ for failure in failures:
+     print("FAIL:", failure)
+diff --git a/tests/unit/test_shutdown_deadline_wake.py b/tests/unit/test_shutdown_deadline_wake.py
+index 4f779b3..108dd38 100644
+--- a/tests/unit/test_shutdown_deadline_wake.py
++++ b/tests/unit/test_shutdown_deadline_wake.py
+@@ -79,12 +79,14 @@ program = r'''
+ #include <condition_variable>
+ #include <cstdlib>
+ #include <mutex>
++#include <string>
+ #include <string_view>
+ #include <system_error>
+ #include <thread>
+ using namespace std::literals;
+-struct NullLog { template<class T> NullLog &operator<<(const T &) { return *this; } };
+-#define BOOST_LOG(level) NullLog {}
++// Pyrovision (0262): a stuck log never returns from a log call; the deadline must fire all the same
++struct StuckLog { template<class T> StuckLog &operator<<(const T &) { while (true) std::this_thread::sleep_for(1h); } };
++#define BOOST_LOG(level) StuckLog {}
+ namespace lifetime {
+   std::atomic<int> fired {0};
+   int desired_exit_code = 0;
+@@ -97,6 +99,9 @@ namespace logging {
+     std::this_thread::sleep_for(limit);
+     return false;
+   }
++  bool log_fatal_for(std::string, std::chrono::milliseconds limit) {
++    return log_flush_for(limit);
++  }
+ }
+ namespace {
+ PRODUCTION_DEADLINE
+-- 
+2.56.1
+

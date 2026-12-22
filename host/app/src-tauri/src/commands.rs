@@ -329,6 +329,12 @@ pub fn rename_device(host: State<'_, Host>, device_id: String, name: String) -> 
     host.rename_device(&device_id, &name).map_err(msg)
 }
 
+/// Settings › Advanced › "Encryption key".
+#[tauri::command]
+pub async fn reset_link_identity(host: State<'_, Host>) -> R<()> {
+    host.reset_link_identity().map_err(msg)
+}
+
 #[tauri::command]
 pub async fn unpair_device(host: State<'_, Host>, device_id: String) -> R<()> {
     host.unpair(&device_id).await.map_err(msg)

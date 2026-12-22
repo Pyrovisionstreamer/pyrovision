@@ -2391,8 +2391,8 @@ pub(crate) fn make_private_dir(d: &Path) -> std::io::Result<()> {
 pub const PERSONAL_KINDS: &str = "user names, the computer's name, device names, IP and MAC \
 addresses, Wi-Fi names, serial numbers and email addresses";
 
-pub const NEVER_INCLUDED: &str = "Never in it: the engine's key, link or \
-pairing tokens (or their hashes), private keys, an app's arguments, working folder and \
+pub const NEVER_INCLUDED: &str = "Never in it: the engine's key, the encryption key, \
+link or pairing tokens (or their hashes), private keys, an app's arguments, working folder and \
 environment values (host-config.json shows each app's program, argument count and variable \
 names), window titles, the machine id, and hardware serials other than monitors' (removed \
 with the personal details). Values Pyrovision Host knows are secret are removed by value \

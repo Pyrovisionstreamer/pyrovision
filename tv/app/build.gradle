@@ -9,6 +9,19 @@ if (!(pyroStore in ['', 'play'])) {
     throw new GradleException("pyro.store: unknown value '${pyroStore}' (unset or 'play')")
 }
 
+// A release build's number, from its tag (docs/design/release-json.md section 6)
+def pyroVersionCode = (project.findProperty('pyro.versionCode') ?: '').toString()
+if (!(pyroVersionCode ==~ /|[1-9][0-9]{0,8}/)) {
+    throw new GradleException("pyro.versionCode: '${pyroVersionCode}' is not a versionCode")
+}
+
+// The public source has no AC-3 encoder library (tv/app/src/main/jni/ac3enc/prebuilt/README.md).
+// Some of the eight files missing still fails the native build.
+def pyroAc3Libraries = !fileTree('src/main/jni/ac3enc/prebuilt').matching { include '*/*.so' }.isEmpty()
+if (!pyroAc3Libraries) {
+    logger.lifecycle("AC-3 encoder left out of every build type: this source has no src/main/jni/ac3enc/prebuilt/*/*.so")
+}
+
 android {
     ndkVersion "30.0.16248370"
 
@@ -23,14 +36,22 @@ android {
         minSdk 30
         targetSdk 36
 
-        versionName "0.2.4"
-        versionCode = 16
+        versionName "0.2.5"
+        versionCode = 17
+        if (pyroVersionCode) {
+            versionCode = pyroVersionCode.toInteger()
+        }
+
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField "boolean", "ROOT_BUILD", "false"
         buildConfigField "boolean", "UPDATE_NOTICES", pyroStore == "play" ? "false" : "true"
         externalNativeBuild {
             ndkBuild {
                 arguments "PRODUCT_FLAVOR=nonRoot"
+                if (!pyroAc3Libraries) {
+                    arguments "PYRO_NO_AC3=1"
+                }
             }
         }
 
@@ -129,7 +150,7 @@ android {
         debug {
             applicationIdSuffix ".debug"
             resValue "string", "app_label", "Pyrovision (Debug)"
-            buildConfigField "boolean", "AC3_OUTPUT", "true"
+            buildConfigField "boolean", "AC3_OUTPUT", "${pyroAc3Libraries}"
         }
         release {
             resValue "string", "app_label", "Pyrovision"
@@ -162,6 +183,19 @@ android {
                 inputs.dir('src/main/res/layout')
                 inputs.dir('src/main/res/xml')
                 systemProperty 'pyro.store', pyroStore
+                systemProperty 'pyro.ac3Libraries', pyroAc3Libraries
+                def linkSchema = rootProject.file('../link-schema')
+                systemProperty 'pyro.linkSchema', linkSchema.absolutePath
+                // Absent in the `git archive tv LICENSE` source bundle; only LinkContractTest reads it.
+                if (linkSchema.isDirectory()) {
+                    inputs.dir(linkSchema).withPropertyName('pyroLinkSchema').withPathSensitivity(PathSensitivity.RELATIVE)
+                }
+                def linkVectors = rootProject.file('../testdata/link-encryption-vectors.json')
+                systemProperty 'pyro.linkVectors', linkVectors.absolutePath
+                // Absent from the source bundle too; only LinkTlsTest reads it.
+                if (linkVectors.isFile()) {
+                    inputs.files(linkVectors).withPropertyName('pyroLinkVectors').withPathSensitivity(PathSensitivity.RELATIVE)
+                }
             }
         }
     }
@@ -269,4 +303,7 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'com.squareup.okhttp3:mockwebserver:5.5.0'
     testImplementation 'org.json:json:20250517'
+
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
 }

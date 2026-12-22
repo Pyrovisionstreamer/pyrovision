@@ -22,6 +22,7 @@ import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
@@ -51,6 +52,28 @@ final class TestTls {
         return new Identity(kp, cert);
     }
 
+    /** Server side with any client certificate accepted, for MockWebServer.useHttps. */
+    static SSLSocketFactory serverSocketFactory(Identity id) throws Exception {
+        return serverContext(id).getSocketFactory();
+    }
+
+    private static SSLContext serverContext(Identity id) throws Exception {
+        char[] pw = "pw".toCharArray();
+        KeyStore ks = KeyStore.getInstance("PKCS12");
+        ks.load(null, null);
+        ks.setKeyEntry("engine", id.keys.getPrivate(), pw, new Certificate[]{id.cert});
+        KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(ks, pw);
+        X509TrustManager anyClient = new X509TrustManager() {
+            @Override public void checkClientTrusted(X509Certificate[] chain, String authType) {}
+            @Override public void checkServerTrusted(X509Certificate[] chain, String authType) {}
+            @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+        };
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(kmf.getKeyManagers(), new TrustManager[]{anyClient}, null);
+        return ctx;
+    }
+
     static final class Server implements Closeable {
         final SSLServerSocket socket;
         final AtomicInteger handshakes = new AtomicInteger();
@@ -67,20 +90,8 @@ final class TestTls {
         }
 
         Server(Identity id, String reply, boolean readFirst) throws Exception {
-            char[] pw = "pw".toCharArray();
-            KeyStore ks = KeyStore.getInstance("PKCS12");
-            ks.load(null, null);
-            ks.setKeyEntry("engine", id.keys.getPrivate(), pw, new Certificate[]{id.cert});
-            KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-            kmf.init(ks, pw);
-            X509TrustManager anyClient = new X509TrustManager() {
-                @Override public void checkClientTrusted(X509Certificate[] chain, String authType) {}
-                @Override public void checkServerTrusted(X509Certificate[] chain, String authType) {}
-                @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
-            };
-            SSLContext ctx = SSLContext.getInstance("TLS");
-            ctx.init(kmf.getKeyManagers(), new TrustManager[]{anyClient}, null);
-            socket = (SSLServerSocket) ctx.getServerSocketFactory().createServerSocket(0, 8, InetAddress.getLoopbackAddress());
+            socket = (SSLServerSocket) serverContext(id).getServerSocketFactory()
+                    .createServerSocket(0, 8, InetAddress.getLoopbackAddress());
             socket.setWantClientAuth(true);
             thread = new Thread(() -> {
                 while (!socket.isClosed()) {

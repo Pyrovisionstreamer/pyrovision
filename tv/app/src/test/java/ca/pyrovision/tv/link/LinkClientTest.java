@@ -475,4 +475,40 @@ public class LinkClientTest {
         } catch (LinkException e) {
         }
     }
+
+    @Test
+    public void aRetiredPlainClientSendsNoToken() throws Exception {
+        // After the move the old token must not go out over plain http again (design §6).
+        server.enqueue(json(200, "{\"api\": 1, \"id\": \"abc\", \"name\": \"gaming-pc\", \"version\": \"0.1.0\"}"));
+        client.retire();
+        try {
+            client.status();
+            fail("status after retire");
+        } catch (LinkException e) {
+            assertEquals(LinkTls.TLS_REQUIRED_LOCAL, e.code);
+            assertTrue(LinkTls.isLinkTlsFailure(e));
+        }
+        assertEquals("the tokenless hello still works", "gaming-pc", client.hello().name);
+        assertNull(server.takeRequest(5, TimeUnit.SECONDS).getHeader("Authorization"));
+        assertEquals(1, server.getRequestCount());
+        assertTrue(client.eventsRequest().header("Authorization") != null);
+        okhttp3.Call events = LinkClient.defaultHttpClient().newBuilder().addInterceptor(client.retiredGate()).build()
+                .newCall(client.eventsRequest());
+        try {
+            events.execute();
+            fail("events after retire");
+        } catch (LinkException e) {
+            assertEquals(LinkTls.TLS_REQUIRED_LOCAL, e.code);
+        }
+        assertEquals(1, server.getRequestCount());
+    }
+
+    @Test
+    public void tlsRequiredIsTheHostsRefusal() {
+        LinkException e = LinkJson.error(403, "{\"error\": \"tls_required\", \"message\": \"use the encrypted link\"}");
+        assertTrue(e.isTlsRequired());
+        assertTrue(!e.isUnauthorized());
+        assertTrue(!LinkJson.error(403, "{\"error\": \"wrong_client\"}").isTlsRequired());
+        assertTrue("the TV's own refusal is not the Host's", !LinkTls.plainRefused().isTlsRequired());
+    }
 }

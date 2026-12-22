@@ -56,6 +56,11 @@ public final class LinkManager {
     private final Context context;
     private final LinkStore store;
     private final OkHttpClient http = LinkClient.defaultHttpClient();
+    // Loaded at the first pinned handshake, off the UI thread.
+    private final javax.net.ssl.X509KeyManager clientKey = LinkTls.lazyKey(() -> {
+        javax.net.ssl.KeyManager[] k = clientKeys();
+        return k == null ? null : (javax.net.ssl.X509KeyManager) k[0];
+    });
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(
             r -> new Thread(r, "pyro-link"));
     private final ExecutorService thumbs = Executors.newFixedThreadPool(2, r -> new Thread(r, "pyro-thumbs"));
@@ -83,6 +88,9 @@ public final class LinkManager {
     private LinkManager(Context context) {
         this.context = context;
         this.store = new LinkStore(context);
+        this.move = new LinkMove(store, moveHost(), clientKey, migrator, main::post,
+                android.os.SystemClock::elapsedRealtime);
+        LinkTls.useTexts(context::getString);
         rebuildClient();
     }
 
@@ -97,7 +105,7 @@ public final class LinkManager {
     public LinkClient client() { return client; }
 
     private void rebuildClient() {
-        client = store.isPaired() ? new LinkClient(http, store.baseUrl(), store.token()) : null;
+        client = LinkTls.clientFor(http, store, clientKey);
         statsUnsupported = false;
         networkTestUnsupported = false;
         clientDisplayUnsupported = false;
@@ -138,10 +146,12 @@ public final class LinkManager {
                 main.post(() -> {
                     if (c != client) return;
                     failedConnects = 0;
+                    move.used(c);
                     setState(State.ONLINE);
                     refresh();
                     sendLastNetworkTest();
                     sendClientApp(c);
+                    migrate();
                 });
             }
 
@@ -192,6 +202,7 @@ public final class LinkManager {
             }
         }, worker);
         refresh();
+        migrate();
     }
 
     private void disconnect() {
@@ -301,11 +312,22 @@ public final class LinkManager {
                 Status s = c.status();
                 main.post(() -> {
                     if (c != client) return;
+                    move.used(c);
                     setState(State.ONLINE);
                     deliverStatus(s);
                 });
             } catch (LinkException e) {
-                if (e.isUnauthorized()) main.post(() -> onUnauthorized(c, "/v1/status"));
+                if (e.isUnauthorized()) {
+                    main.post(() -> onUnauthorized(c, "/v1/status"));
+                } else if (e.isTlsRequired()) {
+                    main.post(() -> onTlsRequired(c));
+                } else if (LinkTls.isLinkTlsFailure(e)) {
+                    // The code only: the cause chain can carry certificate details.
+                    LimeLog.warning("Pyrovision: status failed on the pinned link: " + e.code);
+                    main.post(() -> {
+                        if (c == client && state == State.CONNECTING) setState(State.OFFLINE);
+                    });
+                }
             } catch (Exception e) {
                 LimeLog.info("Pyrovision: status failed: " + e.getMessage());
                 main.post(() -> {
@@ -346,6 +368,8 @@ public final class LinkManager {
             } catch (Exception e) {
                 if (e instanceof LinkException && ((LinkException) e).isUnauthorized()) {
                     main.post(() -> onUnauthorized(c, "/v1 (an action)"));
+                } else if (e instanceof LinkException && ((LinkException) e).isTlsRequired()) {
+                    main.post(() -> onTlsRequired(c));
                 }
                 if (cb != null) main.post(() -> cb.onError(e));
             }
@@ -361,6 +385,11 @@ public final class LinkManager {
     }
 
     public void select(SourceRef ref, ca.pyrovision.tv.stream.StreamMode stream, Callback<SelectResult> cb) {
+        select(ref, stream, () -> true, cb);
+    }
+
+    public void select(SourceRef ref, ca.pyrovision.tv.stream.StreamMode stream,
+                       java.util.function.BooleanSupplier wanted, Callback<SelectResult> cb) {
         run(new Callback<SelectResult>() {
             @Override
             public void onResult(SelectResult r) {
@@ -371,7 +400,10 @@ public final class LinkManager {
             public void onError(Exception e) {
                 if (cb != null) cb.onError(e);
             }
-        }, c -> c.select(ref, stream));
+        }, c -> {
+            if (!wanted.getAsBoolean()) throw new java.util.concurrent.CancellationException();
+            return c.select(ref, stream);
+        });
     }
 
     public void selectApp(String appId, String name, Callback<SelectResult> cb) {
@@ -392,9 +424,7 @@ public final class LinkManager {
 
             @Override
             public void onError(Exception e) {
-                String why = e instanceof LinkException && ((LinkException) e).isNotFound()
-                        ? null : e.getMessage();
-                if (launches.onSelectFailed(appId, why)) notifyLaunch();
+                if (launches.onSelectFailed(appId, e, state == State.ONLINE)) notifyLaunch();
                 if (cb != null) cb.onError(e);
             }
         });
@@ -573,13 +603,40 @@ public final class LinkManager {
         return worker;
     }
 
-    public void completePairing(LinkDiscovery.Found host, String token) {
+    public void completePairing(LinkDiscovery.Found host, String token) throws LinkException {
         completePairing(host, token, null);
     }
 
-    public void completePairing(LinkDiscovery.Found host, String token, LinkModels.EngineIdentity engine) {
+    /** Saves a v1 pairing; throws plain_pairing_refused, with the live link and the pin untouched, on a pinned TV. */
+    public void completePairing(LinkDiscovery.Found host, String token, LinkModels.EngineIdentity engine)
+            throws LinkException {
+        try {
+            store.requirePlainPairingAllowed();
+        } catch (LinkException e) {
+            LimeLog.warning("Pyrovision: refused a plain pairing with " + host.name + ": this TV holds a link pin");
+            throw e;
+        }
+        save(host, token, engine, null);
+    }
+
+    /** Saves a v2 pairing with the Host key it saw; replaces any earlier pairing and pin. */
+    public void completePairing(LinkDiscovery.Found host, String token, LinkModels.EngineIdentity engine,
+                                String hostSpki) {
+        if (hostSpki == null) throw new IllegalArgumentException("a v2 pairing has a Host key");
+        save(host, token, engine, java.util.Collections.singleton(hostSpki));
+    }
+
+    /** The TLS side of a pairing v2 attempt at this address. */
+    public PairingSession.FirstContact firstContact(String address, int port) {
+        return PairingSession.firstContact(http, clientKey, address, port);
+    }
+
+    private void save(LinkDiscovery.Found host, String token, LinkModels.EngineIdentity engine,
+                      java.util.Set<String> spki) {
         disconnect();
-        boolean saved = store.savePairing(host.id, host.name, host.address, host.port, token);
+        boolean saved = store.savePairing(host.id, host.name, host.address, host.port, token, spki);
+        // The tracker may hold a launch on the PC paired before; a pinned Pair again skips forget().
+        clearLaunch();
         if (engine != null) {
             saved &= store.savePendingEngine(engine.uniqueId, LinkJson.engineIdentityJson(engine));
         }
@@ -627,6 +684,13 @@ public final class LinkManager {
 
     private void onUnauthorized(LinkClient c, String path) {
         if (c != client || checkingRejection) return;
+        // A moved TV whose new token lapsed unused: the old one still works (design §6).
+        if (move.recover(c, () -> checkRejection(c, path), () -> waitForHost(c))) return;
+        checkRejection(c, path);
+    }
+
+    private void checkRejection(LinkClient c, String path) {
+        if (c != client || checkingRejection) return;
         checkingRejection = true;
         worker.execute(() -> {
             String id = null;
@@ -649,6 +713,25 @@ public final class LinkManager {
                 judgeRejection(c, path, helloId, retryAfterSec, noAnswer);
             });
         });
+    }
+
+    /** The Host couldn't answer the upgrade with the old token: keep both tokens and look again later. */
+    private void waitForHost(LinkClient c) {
+        if (c != client) return;
+        closeEvents();
+        setState(State.OFFLINE);
+        main.postDelayed(() -> {
+            if (c != client) return;
+            refresh();
+            if (events == null && !listeners.isEmpty()) connect();
+        }, LinkRejection.CONFIRM_MS);
+    }
+
+    /** Design §7: the Host already holds this TV on the encrypted link, so move now; never forget. */
+    private void onTlsRequired(LinkClient c) {
+        if (c != client) return;
+        LimeLog.info("Pyrovision: the Host wants the encrypted link (403 tls_required)");
+        move.migrate(true);
     }
 
     private void judgeRejection(LinkClient c, String path, String helloId, int retryAfterSec, String noAnswer) {
@@ -797,7 +880,7 @@ public final class LinkManager {
         rediscovery = new LinkDiscovery(context, http, found -> {
             if (!wantedId.equals(found.id)) return;
             String oldUrl = store.baseUrl();
-            if (LinkClient.baseUrlFor(found.address, found.port).equals(oldUrl)) {
+            if (LinkClient.baseUrlFor(found.address, found.port, store.isPinned()).equals(oldUrl)) {
                 otherHost.pairedHostFound(android.os.SystemClock.elapsedRealtime());
                 stopRediscovery();
                 return;
@@ -818,9 +901,14 @@ public final class LinkManager {
         if (c == null || search == null) return;
         final String uuid = store.moonlightUuid();
         final String oldAddress = store.hostAddress();
+        final int oldPort = store.hostPort();
+        final java.util.Set<String> pins = store.isPinned() ? store.hostSpki() : null;
         try {
             proofs.execute(() -> {
-                HostMove.Proof p = HostMove.prove(found.address, oldAddress, readPin(uuid, oldAddress),
+                HostMove.Proof p = pins != null
+                        ? HostMove.provePinned(found.address, found.port, oldAddress, oldPort,
+                                LinkTls.addressProbe(LinkTls.pinnedOrRefusing(http, pins, clientKey)))
+                        : HostMove.prove(found.address, oldAddress, readPin(uuid, oldAddress),
                         (address, port, cert) -> PinnedEngine.check(address, port, cert, clientKeys(), PinnedEngine.TIMEOUT_MS));
                 main.post(() -> onMoveProof(c, search, found, p, tries));
             });
@@ -835,7 +923,8 @@ public final class LinkManager {
         if (hostMove.onProof(p, now)) {
             otherHost.pairedHostFound(now);
             ca.pyrovision.tv.Diagnostics.note(context, "link: Pyrovision Host " + found.id + " moved to " + where
-                    + "; its streaming engine answered there as paired");
+                    + (store.isPinned() ? "; it showed the pinned link key there"
+                    : "; its streaming engine answered there as paired"));
             store.updateAddress(found.address, found.port);
             store.updateHostName(found.name);
             disconnect();
@@ -847,6 +936,7 @@ public final class LinkManager {
             ca.pyrovision.tv.Diagnostics.note(context, "link: " + where + " answers with the Host's id " + found.id
                     + " but " + (p == HostMove.Proof.NO_PIN ? "this TV has no paired stream entry to check it with"
                     : p == HostMove.Proof.OTHER_CERTIFICATE ? "its streaming engine isn't the paired one"
+                    : p == HostMove.Proof.NOT_PINNED_KEY ? "it doesn't answer over TLS with the pinned link key"
                     : p == HostMove.Proof.STILL_AT_OLD_ADDRESS ? "the paired streaming engine still answers at the"
                             + " old address " + store.hostAddress() + ", so the PC hasn't moved"
                     : "its streaming engine doesn't answer (yet)") + "; not moving there");
@@ -871,6 +961,12 @@ public final class LinkManager {
     }
 
     private HostMove.Pin readPin(String uuid, String linkAddress) {
+        ca.pyrovision.tv.core.nvstream.http.ComputerDetails d = pairedEngine(uuid, linkAddress);
+        return d != null ? new HostMove.Pin(d.serverCert, d.httpsPort) : null;
+    }
+
+    /** The stream entry paired with this PC's engine: by the linked uuid, else by the link's address. */
+    private ca.pyrovision.tv.core.nvstream.http.ComputerDetails pairedEngine(String uuid, String linkAddress) {
         try {
             ca.pyrovision.tv.core.computers.ComputerDatabaseManager db =
                     new ca.pyrovision.tv.core.computers.ComputerDatabaseManager(context);
@@ -878,13 +974,13 @@ public final class LinkManager {
                 ca.pyrovision.tv.core.nvstream.http.ComputerDetails byAddress = null;
                 for (ca.pyrovision.tv.core.nvstream.http.ComputerDetails d : db.getAllComputers()) {
                     if (d.serverCert == null) continue;
-                    if (uuid != null && uuid.equals(d.uuid)) return new HostMove.Pin(d.serverCert, d.httpsPort);
+                    if (uuid != null && uuid.equals(d.uuid)) return d;
                     if (byAddress == null && linkAddress != null
                             && ca.pyrovision.tv.PyroStream.addressesOf(d).contains(linkAddress)) {
                         byAddress = d;
                     }
                 }
-                return byAddress != null ? new HostMove.Pin(byAddress.serverCert, byAddress.httpsPort) : null;
+                return byAddress;
             } finally {
                 db.close();
             }
@@ -892,6 +988,62 @@ public final class LinkManager {
             LimeLog.warning("Pyrovision: couldn't read the PC entries: " + e);
             return null;
         }
+    }
+
+    private final ExecutorService migrator = Executors.newSingleThreadExecutor(r -> new Thread(r, "pyro-link-migrate"));
+    private final LinkMove move;
+
+    /** Design §6: a TV paired over plain http moves to the pinned link without pairing again. */
+    private void migrate() {
+        move.migrate(false);
+    }
+
+    private LinkMove.Host moveHost() {
+        return new LinkMove.Host() {
+            @Override
+            public LinkClient client() {
+                return client;
+            }
+
+            @Override
+            public LinkMigration newMigration() {
+                return new LinkMigration(http, store.deviceId(),
+                        LinkClient.baseUrlFor(store.hostAddress(), store.hostPort(), true));
+            }
+
+            @Override
+            public LinkMigration.EngineChannel engineChannel() {
+                final String uuid = store.moonlightUuid();
+                final String address = store.hostAddress();
+                return () -> engineLinkIdentity(uuid, address);
+            }
+
+            @Override
+            public void moved() {
+                ca.pyrovision.tv.Diagnostics.note(context, "link: on the encrypted link with " + store.hostName());
+                disconnect();
+                rebuildClient();
+                if (!listeners.isEmpty()) connect();
+            }
+
+            @Override
+            public void unauthorized(LinkClient c) {
+                onUnauthorized(c, "/v1/status after the move");
+            }
+        };
+    }
+
+    /** Only from the paired stream entry: its pinned HTTPS is what vouches for the keys. */
+    private java.util.List<String> engineLinkIdentity(String uuid, String address) throws java.io.IOException {
+        ca.pyrovision.tv.core.nvstream.http.ComputerDetails d = pairedEngine(uuid, address);
+        if (d == null || address == null) return Collections.emptyList();
+        // A stored entry has no active address; the engine runs at the link's address, as for readPin.
+        HostMove.Pin pin = new HostMove.Pin(d.serverCert, d.httpsPort);
+        return new ca.pyrovision.tv.core.nvstream.http.NvHTTP(
+                new ca.pyrovision.tv.core.nvstream.http.ComputerDetails.AddressTuple(address,
+                        ca.pyrovision.tv.core.nvstream.http.NvHTTP.DEFAULT_HTTP_PORT), pin.httpsPort,
+                null, d.serverCert, ca.pyrovision.tv.core.binding.PlatformBinding.getCryptoProvider(context))
+                .getLinkIdentity();
     }
 
     private javax.net.ssl.KeyManager[] clientKeys() {

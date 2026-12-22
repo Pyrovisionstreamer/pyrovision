@@ -8,7 +8,8 @@ public final class HostMove {
         OTHER_CERTIFICATE,
         NO_ANSWER,
         NO_PIN,
-        STILL_AT_OLD_ADDRESS
+        STILL_AT_OLD_ADDRESS,
+        NOT_PINNED_KEY
     }
 
     static final int SOON_TRIES = 12;
@@ -27,6 +28,20 @@ public final class HostMove {
 
     public interface Prover {
         PinnedEngine.Result check(String address, int port, X509Certificate pinned);
+    }
+
+    /** For a TV that pins the Host's link key; the test fakes the network through it. */
+    public interface AddressProbe {
+        boolean pinnedHandshakeOk(String address, int port);
+    }
+
+    /** A pinned TV moves only to an address that shows a pinned key; this replaces the engine check. */
+    public static Proof provePinned(String address, int port, String oldAddress, int oldPort, AddressProbe probe) {
+        if (!probe.pinnedHandshakeOk(address, port)) return Proof.NOT_PINNED_KEY;
+        if (oldAddress == null || oldAddress.isEmpty() || PcChoices.sameAddress(oldAddress, address)) {
+            return Proof.PROVEN;
+        }
+        return probe.pinnedHandshakeOk(oldAddress, oldPort) ? Proof.STILL_AT_OLD_ADDRESS : Proof.PROVEN;
     }
 
     public static Proof prove(String address, String oldAddress, Pin pin, Prover prover) {
@@ -62,7 +77,8 @@ public final class HostMove {
     }
 
     public static long retryMs(Proof p, int tries) {
-        return p == Proof.NO_ANSWER && tries <= SOON_TRIES ? SOON_MS : LATER_MS;
+        boolean noAnswer = p == Proof.NO_ANSWER || p == Proof.NOT_PINNED_KEY;
+        return noAnswer && tries <= SOON_TRIES ? SOON_MS : LATER_MS;
     }
 
     public boolean suggestPairAgain(long now) {

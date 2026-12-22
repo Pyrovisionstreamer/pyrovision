@@ -3,7 +3,9 @@
 # (engine/packaging/container/engine.conf: x11 capture, nvenc_legacy, PyroWave), stops it once up,
 # and checks it came up: X11 capture of the screen at WIDTHxHEIGHT, the start-up probe's NVENC
 # encoder, the PyroWave probe passed, the control file written, and the API answering with that
-# file's key and listing the Desktop app. engine.yml's x11-smoke job runs it on the GPU runner
+# file's key and listing the Desktop app, and GET /api/pin listing a waiting client's certificate
+# fingerprint (pin-cert-check.py), and the link-identity routes and client digests of patch 0261
+# (link-identity-check.py). engine.yml's x11-smoke job runs it on the GPU runner
 # under scripts/ci/with-xvfb.sh with XVFB_SCREEN=1920x1080x24.
 #   engine-x11-smoke.sh <engine binary> <out dir> [WIDTHxHEIGHT]
 # Run as the build user: the engine's capability check refuses root in a container. All state
@@ -180,6 +182,25 @@ sys.exit(0 if status == 200 and "Desktop" in names else 1)
 PY
 fi
 
+# A Moonlight pairing with the shared test certificate must be listed by GET /api/pin with that
+# certificate's fingerprint (patch 0260; the Host's PIN gate matches on it). The check cancels its
+# request, so the stream step below can still register
+pincert=1
+if ((alive && api == 0)); then
+  pincert=0
+  python3 "$here/pin-cert-check.py" --control "$control" --http-port "$port" \
+    --cert "$here/fixtures/pin-gate-client-cert.pem" || pincert=$?
+fi
+
+# The link-identity routes (patch 0261): the API's key and body rules, cert_sha256 in the client
+# list, and the HTTPS route for a registered client only. The check unpairs what it registers
+linkid=1
+if ((alive && api == 0)); then
+  linkid=0
+  python3 "$here/link-identity-check.py" --control "$control" \
+    --cert "$here/fixtures/pin-gate-client-cert.pem" || linkid=$?
+fi
+
 # X11_SMOKE_STREAM_SECS=<s> (engine.yml's x11-stream step, patch 0199): once the API answered,
 # streams PyroWave 1920x1080@60 of the Xvfb screen for s seconds to pvclient on loopback
 # (engine/scripts/test-loopback.sh with the TV's moonlight-common-c, like the container's
@@ -236,6 +257,14 @@ fi
 if ((api == 0 && alive)) && [[ -s $control ]]; then result ok api; else
   result fail api
   fail "the API didn't answer GET /api/apps with Desktop"
+fi
+if ((pincert == 0)); then result ok pin-cert; else
+  result fail pin-cert
+  fail "GET /api/pin didn't list the test client's certificate fingerprint"
+fi
+if ((linkid == 0)); then result ok link-identity; else
+  result fail link-identity
+  fail "the link-identity routes or the client list's cert_sha256 failed their check"
 fi
 # What x11grab said about the X screen's RandR outputs, found or not
 echo "engine.log's display lines:"

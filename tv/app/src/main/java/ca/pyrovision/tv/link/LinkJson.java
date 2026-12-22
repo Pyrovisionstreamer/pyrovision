@@ -14,6 +14,7 @@ import ca.pyrovision.tv.link.LinkModels.EngineIdentity;
 import ca.pyrovision.tv.link.LinkModels.Event;
 import ca.pyrovision.tv.link.LinkModels.Hello;
 import ca.pyrovision.tv.link.LinkModels.Launch;
+import ca.pyrovision.tv.link.LinkModels.PairNonce;
 import ca.pyrovision.tv.link.LinkModels.PairPoll;
 import ca.pyrovision.tv.link.LinkModels.PairTicket;
 import ca.pyrovision.tv.link.LinkModels.Program;
@@ -56,7 +57,7 @@ public final class LinkJson {
     public static Hello hello(String body) throws LinkException {
         JSONObject o = obj(body);
         return new Hello(o.optInt("api", 0), reqString(o, "id"),
-                o.optString("name", "PC"), o.optString("version", ""));
+                o.optString("name", "PC"), o.optString("version", ""), o.optInt("minor", 0), o.optInt("tls", 0));
     }
 
     public static long[] time(String body, long t0, long t3) throws LinkException {
@@ -73,6 +74,62 @@ public final class LinkJson {
         JSONObject o = obj(body);
         return new PairTicket(reqString(o, "request_id"), reqString(o, "code"),
                 o.optInt("expires_in", 300));
+    }
+
+    /** A v2 ticket: no code, a commit instead. A v1 answer here would let a relay pass its own code. */
+    public static PairTicket pairTicketV2(String body) throws LinkException {
+        JSONObject o = obj(body);
+        // Exact types: optInt would read "2" or 2.9 as 2.
+        if (!Integer.valueOf(2).equals(o.opt("pair"))) throw LinkException.badResponse("not a pairing v2 answer");
+        String commit = reqString(o, "commit");
+        if (!isHex64(commit)) throw LinkException.badResponse("bad commit");
+        // The id becomes a URL path segment; ".." or "/" would change the path.
+        Object id = o.opt("request_id");
+        if (!(id instanceof String) || !((String) id).matches("[A-Za-z0-9_-]{1,64}")) {
+            throw LinkException.badResponse("bad request_id");
+        }
+        Object expires = o.has("expires_in") ? o.opt("expires_in") : Integer.valueOf(300);
+        if (!(expires instanceof Integer)) throw LinkException.badResponse("bad expires_in");
+        return new PairTicket((String) id, null, (Integer) expires, 2, commit);
+    }
+
+    public static PairNonce pairNonce(String body) throws LinkException {
+        String nh = reqString(obj(body), "nh");
+        if (!isHex64(nh)) throw LinkException.badResponse("bad nh");
+        return new PairNonce(nh);
+    }
+
+    public static String pairNonceBody(String ntHex) {
+        try {
+            return new JSONObject().put("nt", ntHex).toString();
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    public static String proveBody(String deviceId, String nonceHex) {
+        try {
+            return new JSONObject().put("device_id", deviceId).put("nonce", nonceHex).toString();
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    public static String proof(String body) throws LinkException {
+        String proof = reqString(obj(body), "proof");
+        if (!isHex64(proof)) throw LinkException.badResponse("bad proof");
+        return proof;
+    }
+
+    /** link-api.md "Encrypted link": the new token is 64 lowercase hex. */
+    public static String upgradeToken(String body) throws LinkException {
+        String token = reqString(obj(body), "token");
+        if (!isHex64(token)) throw LinkException.badResponse("bad token");
+        return token;
+    }
+
+    static boolean isHex64(String s) {
+        return s != null && s.matches("[0-9a-f]{64}");
     }
 
     public static PairPoll pairPoll(String body) throws LinkException {

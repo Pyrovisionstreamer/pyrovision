@@ -89,7 +89,7 @@
 //! (<https://learn.microsoft.com/en-us/windows/win32/msi/arpnorepair>), so Windows offers no
 //! repair that cannot work.
 
-use crate::release_client::{Client, Clock, Fetcher};
+use crate::release_client::{Client, Clock, Fetcher, Offer};
 use crate::release_manifest::{FileCheck, ReleaseFile};
 use crate::release_root::PIN_PLACEHOLDER_PREFIX;
 use std::fmt;
@@ -123,26 +123,31 @@ pub struct SignerPolicy {
     /// The signer certificate subject's organization (`O=`), exactly.
     pub organization: &'static str,
     /// Also require code signing and the Artifact Signing Public Trust EKU, and a profile EKU
-    /// under the Artifact Signing prefix. Off only for the staging build's test certificate.
+    /// under the Artifact Signing prefix. Off only for a test certificate.
     pub artifact_signing: bool,
 }
 
-/// The production signer. TODO(R0.17, R2.22): both values are to be read from the project's
-/// code-signing certificate profile and a file signed with it; until then every MSI is refused.
+/// The production signer, as in the certificate of an MSI the project's profile signed.
 #[cfg(not(feature = "staging"))]
 pub const SIGNER: SignerPolicy = SignerPolicy {
-    profile_eku: "TODO-R0.17-profile-eku",
-    organization: "TODO-R0.17-subject-organization",
+    profile_eku: "1.3.6.1.4.1.311.97.521502538.634812374.330071205.283191661",
+    organization: "Pyrovision Inc.",
     artifact_signing: true,
 };
 
-/// The staging signer: the self-signed test Authenticode certificate of `pv-stage` (R2.14).
-/// TODO(R2.14): its EKU and organization; until then every MSI is refused.
+/// The staging signer: the certificate profile that signs the rehearsal's installers, set at
+/// build time; unset, every MSI is refused.
 #[cfg(feature = "staging")]
 pub const SIGNER: SignerPolicy = SignerPolicy {
-    profile_eku: "TODO-R2.14-test-eku",
-    organization: "TODO-R2.14-test-organization",
-    artifact_signing: false,
+    profile_eku: crate::release_sig::staging_pin(
+        option_env!("PYROVISION_STAGING_PROFILE_EKU"),
+        "TODO-staging-profile-eku",
+    ),
+    organization: crate::release_sig::staging_pin(
+        option_env!("PYROVISION_STAGING_ORGANIZATION"),
+        "TODO-staging-organization",
+    ),
+    artifact_signing: true,
 };
 
 /// What the Windows side read from a signature that `WinVerifyTrust` accepted: the signer
@@ -296,10 +301,15 @@ pub fn pick_msi(files: &[ReleaseFile]) -> Result<&ReleaseFile, String> {
     }
 }
 
-/// The MSI of the client's offer, as [`Client::installable`] accepts it (a listed file of an
+/// The release this PC is offered: the newest one with exactly one Windows installer.
+pub fn windows_offer<F: Fetcher, C: Clock>(client: &Client<F, C>) -> Option<Offer> {
+    client.offer_with(|files| pick_msi(files).is_ok())
+}
+
+/// The MSI of [`windows_offer`], as [`Client::installable`] accepts it (a listed file of an
 /// accepted, newer, not withdrawn manifest).
 pub fn msi_to_install<F: Fetcher, C: Clock>(client: &Client<F, C>) -> Result<ReleaseFile, String> {
-    let offer = client.offer().ok_or("no update is offered")?;
+    let offer = windows_offer(client).ok_or("no update is offered")?;
     let f = pick_msi(&offer.files)?;
     client
         .installable(&f.name, &f.sha256)
@@ -646,11 +656,11 @@ mod tests {
     fn placeholder_or_bad_pins_refuse_before_any_step() {
         let bad = [
             SignerPolicy {
-                profile_eku: "TODO-R0.17-profile-eku",
+                profile_eku: "TODO-staging-profile-eku",
                 ..policy()
             },
             SignerPolicy {
-                organization: "TODO-R0.17-subject-organization",
+                organization: "TODO-staging-organization",
                 ..policy()
             },
             SignerPolicy {
@@ -697,6 +707,27 @@ mod tests {
         assert_eq!(check_signer(&staging, &info), Ok(()));
     }
 
+    #[cfg(not(feature = "staging"))]
+    #[test]
+    fn production_signer() {
+        let company = SignerInfo {
+            ekus: vec![
+                oid::ARTIFACT_SIGNING_PUBLIC_TRUST.into(),
+                oid::CODE_SIGNING.into(),
+                "1.3.6.1.4.1.311.97.521502538.634812374.330071205.283191661".into(),
+            ],
+            organization: Some("Pyrovision Inc.".into()),
+        };
+        assert_eq!(check_signer(&SIGNER, &company), Ok(()));
+        let mut other = company.clone();
+        other.organization = Some("PYROVISION INC.".into());
+        assert!(check_signer(&SIGNER, &other).is_err());
+        // Another profile, right organization.
+        let mut other = company;
+        other.ekus[2] = EKU.into();
+        assert!(check_signer(&SIGNER, &other).is_err());
+    }
+
     #[test]
     fn this_build_pins_are_placeholders_or_valid() {
         let ph = |s: &str| s.starts_with(PIN_PLACEHOLDER_PREFIX);
@@ -705,7 +736,7 @@ mod tests {
         } else {
             assert_eq!(check_policy(&SIGNER), Ok(()));
         }
-        assert_eq!(SIGNER.artifact_signing, !cfg!(feature = "staging"));
+        const { assert!(SIGNER.artifact_signing) };
     }
 
     #[test]

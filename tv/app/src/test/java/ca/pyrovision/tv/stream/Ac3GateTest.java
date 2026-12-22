@@ -16,9 +16,10 @@ import ca.pyrovision.tv.settings.SettingsCatalog;
 
 public class Ac3GateTest {
     @Test
-    public void onlyDebugBuildsHaveAc3Output() {
-        assertEquals("AC-3 output in a " + BuildConfig.BUILD_TYPE + " build",
-                "debug".equals(BuildConfig.BUILD_TYPE), BuildConfig.AC3_OUTPUT);
+    public void onlyDebugBuildsWithTheLibrariesHaveAc3Output() {
+        boolean libraries = Boolean.parseBoolean(System.getProperty("pyro.ac3Libraries", "true"));
+        assertEquals("AC-3 output in a " + BuildConfig.BUILD_TYPE + " build, encoder libraries in the source: " + libraries,
+                libraries && "debug".equals(BuildConfig.BUILD_TYPE), BuildConfig.AC3_OUTPUT);
     }
 
     @Test

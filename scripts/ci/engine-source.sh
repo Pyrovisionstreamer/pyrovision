@@ -12,7 +12,7 @@
 #       nv-codec-headers and the Vulkan headers and loader, Windows from FFmpeg, nv-codec-headers
 #       and AMF's public headers. build-deps' x264, x265_git and SVT-AV1 are neither fetched
 #       nor bundled.
-#   engine-source.sh bundle <engine dir> <out dir>
+#   engine-source.sh bundle <engine dir> <out dir> [--public-tree]
 #       After the build: write <out dir>/pyrovision-engine-<version>-source.tar.zst and a copy
 #       of its SOURCES.txt next to it. The bundle stands on its own (nothing to attach):
 #         SOURCES.txt          every upstream commit and patch, and how to build
@@ -41,15 +41,27 @@
 #                              build_bootstrapper.ps1 -ReleaseTag) and records the tree it built,
 #                              which the release requires to be manifest "patched"
 #       Not in it: host/ (the PC app; published in the public snapshot, not part of the engine's
-#       source), docs/ (but for the Windows build steps).
+#       source), docs/.
 #       The Pyrovision files come from the repo this script is in; their engine/UPSTREAM and
 #       patches must equal the engine dir's.
+#       --public-tree: this repo is a public source snapshot (scripts/ci/public-tree.sh; refused
+#       in the private one). No scrub: the export did it. The bundled files must be HEAD's, and
+#       the bundled patches must make exactly the tree built.
 set -euo pipefail
 
+public_tree=0
+args=()
+for a in "$@"; do
+  case $a in
+    --public-tree) public_tree=1 ;;
+    *) args+=("$a") ;;
+  esac
+done
+set -- "${args[@]}"
 mode=${1:-}
 engine_dir=${2:-}
 if [[ -z $mode || -z $engine_dir || ! -f $engine_dir/UPSTREAM ]]; then
-  sed -n '3,40p' "$0" >&2
+  sed -n '3,51p' "$0" >&2
   exit 2
 fi
 engine_dir=$(cd "$engine_dir" && pwd)
@@ -64,6 +76,16 @@ die() {
   echo "error: $*" >&2
   exit 1
 }
+
+# shellcheck source=scripts/ci/public-tree.sh
+source "$here/scripts/ci/public-tree.sh"
+if ((public_tree)); then
+  [[ $mode == bundle ]] || die "--public-tree goes only with bundle"
+  why=$(not_public_tree "$here")
+  [[ -z $why ]] || die "--public-tree: $why"
+elif [[ $mode == bundle ]]; then
+  [[ -f $here/scripts/public-export.py ]] || die "scripts/public-export.py isn't here, so nothing can scrub the bundle (in a public source snapshot: --public-tree)"
+fi
 
 # build-deps' FFmpeg sources the two builds compile (engine/scripts/build-ffmpeg.sh): Linux the
 # first four, Windows FFmpeg, nv-codec-headers and AMF. Not x264, x265_git or SVT-AV1
@@ -129,16 +151,17 @@ case $mode in
     top=$stage/$name
     mkdir -p "$top/manifest/commits"
 
-    # 1. This repo's engine/, the build and packaging scripts, the Windows build steps:
-    # tracked files only (no work trees, no makepkg leftovers), then the public scrub. Not the
-    # owner's home test script (it names home machines; public-export.py's EXCLUDE has it too).
-    git -C "$here" ls-files -z --cached -- engine LICENSE VERSION scripts/ci \
-        .gitea/workflows/engine.yml .gitea/workflows/release.yml docs/testing/windows-engine-build-prompt.md \
-        ':(exclude,glob)engine/packaging/container/sitting-*.sh' \
-      | while IFS= read -r -d '' f; do [[ -e $here/$f ]] && printf '%s\0' "$f"; done \
+    # 1. This repo's engine/, the build and packaging scripts: tracked files only
+    # (no work trees, no makepkg leftovers), then the public scrub
+    # tar fails on a tracked file that is missing here
+    engine_bundle_files "$here" \
       | tar -C "$here" --null --no-recursion -T - -cf - | tar -C "$top" -xf -
     [[ ! -e $top/host ]] || die "host/ got into the bundle (the engine's source only)"
-    python3 "$here/scripts/public-export.py" scrub "$top"
+    if ((public_tree)); then
+      skipped_scrub "the bundle's Pyrovision files"
+    else
+      python3 "$here/scripts/public-export.py" scrub "$top"
+    fi
 
     # 2. Upstream, unpatched, as git stores it: a scratch repo borrows each repo's objects,
     # checks out the pinned commit with no attribute conversion (eol, filters), and notes
@@ -199,6 +222,7 @@ case $mode in
     done
     patched=$(git write-tree)
     if [[ $patched != "$built" ]]; then
+      ((!public_tree)) || die "the snapshot's patches make tree $patched, not the built $built"
       git diff -U0 --no-color --no-renames --no-ext-diff "$built" "$patched" \
         | { grep -Ev '^(diff --git |index |--- |\+\+\+ |@@ )' || true; } > "$stage/.lines"
       ! grep -qv '^[-+]' "$stage/.lines" || die "the scrubbed queue's tree differs from the built one beyond changed lines"
@@ -267,6 +291,7 @@ case $mode in
       echo "record of the tree it built and of every input (the app, the drivers) with its sha256."
       echo "The published installer's windows-build.txt must name this bundle's patched tree"
       echo "(check-source-bundle.sh <this archive> --windows-build windows-build.txt)."
+      ((!public_tree)) || echo "Run the check from a checkout of the Pyrovision commit above, with --public-tree."
     } > "$top/SOURCES.txt"
     cp "$top/SOURCES.txt" "$out/SOURCES.txt"
     # The bundle's marker, at its top beside SOURCES.txt: the engine's tests that check files outside

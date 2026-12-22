@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 struct Serving {
     engine: MockEngine,
+    host: Host,
     link: String,
     socket: PathBuf,
     http: reqwest::Client,
@@ -119,6 +120,7 @@ async fn start_serving(tweak: impl FnOnce(&mut HostOptions), mdns: bool) -> Serv
     };
     Serving {
         engine,
+        host,
         link: format!("http://127.0.0.1:{port}"),
         socket,
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
@@ -375,6 +377,17 @@ async fn the_link_has_no_approve_or_deny_route() {
     s.stop().await;
 }
 
+/// `link-identity reset` over the socket: a new key.
+#[tokio::test]
+async fn the_socket_resets_the_link_identity() {
+    let s = start().await;
+    let before = s.host.link_identity().spki_sha256;
+    let r = ask(&s.socket, Request::LinkIdentityReset).await;
+    assert!(r.ok && r.data.is_none(), "{r:?}");
+    assert_ne!(s.host.link_identity().spki_sha256, before);
+    s.stop().await;
+}
+
 /// The desktop Host's socket (`vdisplay::serve`) refuses the pairing ops.
 #[tokio::test]
 async fn the_desktop_socket_refuses_pairing() {
@@ -391,6 +404,7 @@ async fn the_desktop_socket_refuses_pairing() {
     for req in [
         Request::PairList,
         Request::Status,
+        Request::LinkIdentityReset,
         Request::PairApprove(PairTarget {
             code: Some("1234".into()),
             request_id: None,

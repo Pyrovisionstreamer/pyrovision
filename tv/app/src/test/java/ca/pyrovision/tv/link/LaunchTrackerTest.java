@@ -7,6 +7,11 @@ import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
+
+import ca.pyrovision.tv.stream.SourcePick.Miss;
+
 import ca.pyrovision.tv.link.LaunchTracker.Phase;
 import ca.pyrovision.tv.link.LinkModels.Launch;
 import ca.pyrovision.tv.link.LinkModels.SelectResult;
@@ -101,10 +106,11 @@ public class LaunchTrackerTest {
     public void selectErrorFails() {
         LaunchTracker t = new LaunchTracker();
         t.begin("app:1", "Steam");
-        assertTrue(t.onSelectFailed("app:1", "Unknown app"));
+        assertTrue(t.onSelectFailed("app:1", new LinkException(409, "conflict", "HDMI-A-1 is asleep"), true));
         assertEquals(Phase.FAILED, t.phase());
-        assertEquals("Unknown app", t.message());
-        assertFalse(t.onSelectFailed("app:1", "again"));
+        assertEquals("HDMI-A-1 is asleep", t.message());
+        assertEquals(Miss.NONE, t.miss());
+        assertFalse(t.onSelectFailed("app:1", new ConnectException(), true));
     }
 
     @Test
@@ -115,5 +121,23 @@ public class LaunchTrackerTest {
         t.onLaunch(launch("app:1", Launch.FAILED, "no window", 60));
         assertFalse(t.onLaunch(launch("app:1", Launch.READY, null, 61)));
         assertEquals(Phase.FAILED, t.phase());
+    }
+
+    @Test
+    public void anUnreachableHostIsToldApartUntilTheNextPick() {
+        LaunchTracker t = new LaunchTracker();
+        t.begin("a1", "Balatro");
+        assertTrue(t.onSelectFailed("a1", new ConnectException("Failed to connect to /192.0.2.1:47970"), true));
+        assertEquals(Miss.NO_HOST, t.miss());
+        assertNull(t.message());
+        t.begin("a1", "Balatro");
+        assertEquals(Miss.NONE, t.miss());
+        t.onSelectFailed("a1", new SocketTimeoutException("timeout"), true);
+        assertEquals(Miss.LATE, t.miss());
+        assertNull(t.message());
+        t.begin("a1", "Balatro");
+        t.onSelectFailed("a1", new LinkException(404, "not_found", "Unknown app"), true);
+        assertEquals(Miss.NONE, t.miss());
+        assertNull("the TV has its own words for a closed app", t.message());
     }
 }

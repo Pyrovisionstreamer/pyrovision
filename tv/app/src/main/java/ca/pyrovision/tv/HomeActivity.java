@@ -50,6 +50,8 @@ import ca.pyrovision.tv.netcheck.NetTest;
 import ca.pyrovision.tv.netcheck.NetTestRunner;
 import ca.pyrovision.tv.netcheck.NetTestSchedule;
 import ca.pyrovision.tv.netcheck.NetTestStore;
+import ca.pyrovision.tv.stream.HomePick;
+import ca.pyrovision.tv.stream.SourcePick;
 import ca.pyrovision.tv.stream.LatencyGrade;
 import ca.pyrovision.tv.stream.NetworkKey;
 import ca.pyrovision.tv.stream.NetworkState;
@@ -119,6 +121,8 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
     private AlertDialog launchDialog;
     private LaunchTracker.Phase launchDialogPhase;
     private boolean streamWhenReady;
+    private HomePick homePick;
+    private Toast homePickToast;
 
     private final ServiceConnection serviceConnection = new ServiceConnection() {
         @Override
@@ -273,6 +277,7 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
     protected void onPause() {
         super.onPause();
         resumed = false;
+        endHomePick();
         if (reportNotice != null) reportNotice.onPause();
         dismissLaunchDialog();
         abandonTestBeforeStream();
@@ -559,6 +564,10 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
             maybeApplyEngineIdentity();
             maybeReplaceStaleHost();
         }
+        HomePick pick = homePick;
+        if (pick != null) {
+            onPicked(pick, pick.link(state == LinkManager.State.ONLINE), null);
+        }
         if (hostName == null) return;
         hostName.setText(store.isPaired() ? store.hostName() : getString(R.string.pyro_pair_pc));
         int dot;
@@ -686,7 +695,8 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
                 .setMessage(getString(link.pairAgainMoved() ? R.string.pyro_pair_again_moved_msg
                         : R.string.pyro_pair_again_msg, store.hostName()))
                 .setPositiveButton(R.string.pyro_pair_again, (d, w) -> {
-                    link.forgetByUser("user Pair again");
+                    // A pinned pairing stays until a v2 pairing replaces it, so this prompt can't downgrade it.
+                    if (store.pairAgainForgetsFirst()) link.forgetByUser("user Pair again");
                     openPairing();
                     finish();
                 })
@@ -748,7 +758,7 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
         ca.pyrovision.tv.stream.StreamMode m = continueMode(s);
         String res = m.resolutionLabel();
         String rate = m.bitrateLabel();
-        if (s != null && s.streaming) {
+        if (joins()) {
             String name = sources.nameOf(s.source);
             continueLabel.setText(R.string.pyro_resume);
             continueTitle.setText(name != null ? name : getString(R.string.pyro_desktop));
@@ -869,27 +879,37 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
         return PyroStream.findComputer(computers.values(), store);
     }
 
-    private void onContinue() {
+    private boolean streaming() {
         Status s = link.lastStatus();
-        if (s != null && s.streaming) {
-            startStream(null, null, s.source != null ? s.source.kind : null);
-            return;
-        }
-        SourceRef from = continueSource();
-        SourceRef last = store.lastSource();
-        if (from != null && !from.equals(last) && from.isDisplay()) {
-            startStream(from, link.lastSources().nameOf(from), from.kind);
-        } else if (from != null) {
-            choose(from, link.lastSources().nameOf(from));
-        } else {
-            startStream(null, null, ca.pyrovision.tv.link.LinkModels.KIND_DISPLAY);
-        }
+        return s != null && s.streaming && link.state() == LinkManager.State.ONLINE;
     }
 
-    private SourceRef continueSource() {
-        SourceRef last = store.lastSource();
-        return ca.pyrovision.tv.stream.PcScreen.continueSource(last,
-                last != null && link.lastSources().nameOf(last) != null, link.lastSources());
+    private boolean joins() {
+        Status s = link.lastStatus();
+        ComputerDetails pc = streamComputer();
+        return HomePick.joins(s != null && s.streaming, link.state(),
+                pc != null && pc.state == ComputerDetails.State.ONLINE && pc.runningGameId != 0);
+    }
+
+    private void onContinue() {
+        Status s = link.lastStatus();
+        SourceRef from = HomePick.continueSource(store.lastSource(), link.state() == LinkManager.State.ONLINE,
+                link.lastSources());
+        switch (HomePick.onContinue(joins(), store.lastSource(), from)) {
+            case JOIN:
+                startStream(null, null, s.source != null ? s.source.kind : null);
+                break;
+            case PICK:
+                String name = link.lastSources().nameOf(from);
+                choose(from, name != null ? name : store.lastSourceName());
+                break;
+            case SHOW:
+                startStream(from, link.lastSources().nameOf(from), from.kind);
+                break;
+            default:
+                startStream(null, null, ca.pyrovision.tv.link.LinkModels.KIND_DISPLAY);
+                break;
+        }
     }
 
     private Toast startingToast;
@@ -905,10 +925,13 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
             chooseApp(ref.id, name);
             return;
         }
+        if (HomePick.waits(ref)) {
+            streamOncePicked(ref, name);
+            return;
+        }
         store.setLastSource(ref, name);
         Status s = link.lastStatus();
-        boolean streaming = s != null && s.streaming;
-        if (!ca.pyrovision.tv.stream.PcScreen.selectOnceStreaming(ref, streaming)) {
+        if (!ca.pyrovision.tv.stream.PcScreen.selectOnceStreaming(ref, streaming())) {
             link.select(ref, store.selectHint(s), new LinkManager.Callback<SelectResult>() {
                 @Override
                 public void onResult(SelectResult result) {
@@ -926,7 +949,76 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
         }
     }
 
+    private void streamOncePicked(SourceRef ref, String name) {
+        if (homePick != null && homePick.ref.equals(ref)) return;
+        endHomePick();
+        HomePick pick = new HomePick(ref, name, link.state() == LinkManager.State.ONLINE);
+        homePick = pick;
+        homePickToast = Toast.makeText(this, getString(R.string.pyro_status_switching, name), Toast.LENGTH_SHORT);
+        homePickToast.show();
+        main.postDelayed(() -> onPicked(pick, pick.late(), null), HomePick.WAIT_MS);
+        link.select(ref, store.selectHint(link.lastStatus()), pick::wanted, new LinkManager.Callback<SelectResult>() {
+            @Override
+            public void onResult(SelectResult result) {
+                onPicked(pick, pick.accepted(), null);
+            }
+
+            @Override
+            public void onError(Exception e) {
+                Status s = link.lastStatus();
+                onPicked(pick, pick.failed(e, s != null && s.engineMakesScreen), e.getMessage());
+            }
+        });
+    }
+
+    private void endHomePick() {
+        if (homePick != null) homePick.drop();
+        homePick = null;
+        if (homePickToast != null) homePickToast.cancel();
+        homePickToast = null;
+    }
+
+    private void onPicked(HomePick pick, HomePick.Answer answer, String why) {
+        if (answer == null || homePick != pick) return;
+        endHomePick();
+        if (!resumed) return;
+        pick.deliver(answer, why, new HomePick.Home() {
+            @Override
+            public void start(SourceRef pending, String pendingName) {
+                store.setLastSource(pick.ref, pick.name);
+                startStream(pending, pendingName, pick.ref.kind);
+            }
+
+            @Override
+            public void tell(HomePick.Answer answer, String why) {
+                tellPickFailed(pick, answer, why);
+            }
+        });
+    }
+
+    private void tellPickFailed(HomePick pick, HomePick.Answer answer, String why) {
+        String msg = answer == HomePick.Answer.NO_HOST ? noHostText()
+                : answer == HomePick.Answer.LATE || why == null || why.isEmpty()
+                ? getString(R.string.pyro_link_error_late) : why;
+        dismissLaunchDialog();
+        launchDialogPhase = LaunchTracker.Phase.FAILED;
+        launchDialog = PyroDialogs.cantOpen(this, getString(R.string.pyro_status_failed, pick.name), msg,
+                () -> choose(pick.ref, pick.name), this::showMonitor);
+    }
+
+    private void showMonitor() {
+        SourceRef monitor = HomePick.monitor(link.state() == LinkManager.State.ONLINE, link.lastSources());
+        startStream(monitor, monitor != null ? link.lastSources().nameOf(monitor) : null,
+                ca.pyrovision.tv.link.LinkModels.KIND_DISPLAY);
+    }
+
+    private String noHostText() {
+        ComputerDetails pc = streamComputer();
+        return getString(HomePick.noHostText(pc != null && pc.state == ComputerDetails.State.ONLINE));
+    }
+
     private void startStream(SourceRef pending, String pendingName, String kind) {
+        endHomePick();
         if (starting) return;
         NetTestRunner.cancelRunning();
         if (engineIdentityPending()) {
@@ -1087,11 +1179,9 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
             return;
         }
         store.setLastSource(new SourceRef(ca.pyrovision.tv.link.LinkModels.KIND_APP, id), name);
-        Status s = link.lastStatus();
-        boolean streaming = s != null && s.streaming;
-        streamWhenReady = !streaming;
-        link.selectApp(id, name, store.selectHint(s), null);
-        if (streaming) startStream(null, null, ca.pyrovision.tv.link.LinkModels.KIND_APP);
+        endHomePick();
+        streamWhenReady = true;
+        link.selectApp(id, name, store.selectHint(link.lastStatus()), null);
     }
 
     private void renderLaunch(LaunchTracker t) {
@@ -1129,17 +1219,16 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
                 dismissLaunchDialog();
                 final String id = t.appId();
                 final String name = t.name();
-                String msg = t.message() != null && !t.message().isEmpty() ? t.message()
+                String msg = t.miss() == SourcePick.Miss.NO_HOST ? noHostText()
+                        : t.miss() == SourcePick.Miss.LATE ? getString(R.string.pyro_link_error_late)
+                        : t.message() != null && !t.message().isEmpty() ? t.message()
                         : link.lastSources().app(id) == null ? getString(R.string.pyro_launch_gone)
                         : getString(R.string.pyro_launch_failed_default);
                 streamWhenReady = false;
                 link.clearLaunch();
                 launchDialogPhase = LaunchTracker.Phase.FAILED;
-                launchDialog = PyroDialogs.show(new AlertDialog.Builder(this)
-                        .setTitle(getString(R.string.pyro_launch_failed_title, name))
-                        .setMessage(msg)
-                        .setPositiveButton(R.string.pyro_retry, (d, w) -> chooseApp(id, name))
-                        .setNegativeButton(R.string.pyro_close, null));
+                launchDialog = PyroDialogs.cantOpen(this, getString(R.string.pyro_launch_failed_title, name), msg,
+                        () -> chooseApp(id, name), this::showMonitor);
                 break;
             }
             default:

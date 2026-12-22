@@ -116,7 +116,7 @@ PyroWave-capable clients get PyroWave, from the same service.
 | 0083 | (release 39) The setup EXE's and the uninstaller's screens from the approved boards (`docs/design/Installer.dc.html`, `Uninstall.dc.html`) on 0078's tokens; install logic unchanged | Compiles with Roslyn; VM release 27 (0020, ctest 152/152) |
 | 0084 | (release 39) The engine's state moves in one rename (`Engine\config` to `config`, same drive, never a copy), as the Linux move does since its review: a failure (a file in use, another drive) fails the install and the upgrade rolls back; the rollback renames it back, keyed by its own transaction's record; a new config with a certificate wins; `engine.conf` written beside `sunshine.conf`; the protected list applied again after the rename. Gone: the copy and compare, `config-moved-old` and its 14-day removal. Way back to r24: rename the folder back | Policy test; the VM (0020 A3, E2) |
 | 0085 | (release 39) Review: the move comes first after InstallFiles, before the irreversible driver steps; a read-only pre-check before InstallInitialize (rename, copy or refuse: a held file, a link, no space) fails a doomed upgrade before r24 is removed; the rollback is decided from the disk, stops our programs, retries, fails loudly, and keeps both identities if both exist; a cross-drive copy (protected `config.incoming`, no links, SHA-256, renamed in, source removed at commit); the order test is an allowlist; `credentials\` holds only SYSTEM and Administrators; `/` paths rewritten; a setup build without the app's LICENSE fails | Policy test (17 mutations caught); the VM (0020 E2.8-11) |
-| 0086 | (release 39) Owner decisions: the uninstall lists every leftover with a "Remove …" toggle (settings kept by default, everything else ours removed; MSI properties REMOVEVIRTUALDISPLAYDRIVER, REMOVEVIRTUALGAMEPADDRIVER, FACTORYRESET, REMOVELOGS, REMOVESTARTATLOGIN, REMOVEAPPDATA; quiet uninstall the same); the done screen says what stayed and why; leftovers no step removed before are covered; "Get source" opens the GPL source bundle for that release (one constant) | Policy test; compiles; the VM (0020 F) |
+| 0086 | (release 39; link-identity.key in the settings group release 91) Owner decisions: the uninstall lists every leftover with a "Remove …" toggle (settings kept by default, everything else ours removed; MSI properties REMOVEVIRTUALDISPLAYDRIVER, REMOVEVIRTUALGAMEPADDRIVER, FACTORYRESET, REMOVELOGS, REMOVESTARTATLOGIN, REMOVEAPPDATA; quiet uninstall the same); the done screen says what stayed and why; leftovers no step removed before are covered; "Get source" opens the GPL source bundle for that release (one constant) | Policy test; compiles; the VM (0020 F) |
 | 0087 | (release 39) The uninstall's app-data toggle says stream history (glossary) | Wording; VM release 27 (0020, ctest 152/152) |
 | 0088 | (release 39) The gamepad driver's cleanup (`RemoveVirtualGamepadRoot` and its setter) runs only with `REMOVEVIRTUALGAMEPADDRIVER=1`; with the toggle off nothing of the gamepad driver is touched | Policy test; VM release 27 (0020, ctest 152/152) |
 | 0089 | (release 39) The install-order test counts every VBScript action as a runner and checks `QtExecCmdLine` | Test only |
@@ -244,13 +244,19 @@ PyroWave-capable clients get PyroWave, from the same service.
 | 0250 | (release 84) A config boolean reads the same in any case: `Enabled`, `True` or `On` read as false, because upstream's `to_bool` ran `std::for_each` with a lambda that returned the lowered character and dropped it. `config::config_bool_value` (`config_key.h`) lowers a copy and compares it with the same words as before (true, yes, enable, enabled, on, or any value holding a `1`); `to_bool` calls it. A config that wrote a capitalised word now gets what it asked for | `ConfigParse.BooleanValuesIgnoreCase` (`test_component_config_parse`) |
 | 0251 | (release 84) The bitrate fields `GET /bitrate` changes are read atomically. `set_bitrate_for_sessions` writes a session's `config.monitor.bitrate` and `client_requested_bitrate` under the sessions' lock only, while the video send thread (0042's link-pacing warning, 0147's FEC room, PyroWave's pacing line), the sessions API and the session's history record read them without it: a data race. `load_bitrate_field` / `store_bitrate_field` go through `std::atomic_ref<int>` (relaxed) for the setter's writes and every read outside the lock; the video thread copies `config.monitor` for the encoder under the sessions' lock; the values read are the same fields as before, and N6's `pyro_bitrate_kbps` is untouched. The wiring tests that pin release-36 function text put 0251's chunks back first (`REPLACED_0251` in `pyrovision_n6_lines.py`, as 0175 and 0176 do) | `regression_stream_timings_wiring` (those three readers use only `load_bitrate_field`; the video thread's copy is under the lock), the link-rate, adaptive-FEC and Wi-Fi pacing wiring tests, `video_pacing_integration` |
 | 0252 | (release 84) The Linux PyroWave encoder refuses a frame whose block index would wrap. PyroWave's rate control keeps a 32x32 block's index in 16 bits (`RDOperation`'s `block_offset`), so a frame with more than 65536 blocks corrupts it: 8K at 4:4:4 has 98085 (8K at 4:2:0 49125, 4K at 4:4:4 24669). `pyrowave::policy::total_block_count` (header only) counts the blocks as `WaveletBuffers::init_block_meta` does, and the Linux core's `init` fails with a line that names the size and the count before any Vulkan work. The Windows core (`pyrowave_d3d11_core.cpp`) is not changed | `PyroWavePolicy.TotalBlockCountMatchesTheWaveletLayout`; the count is checked against a reading of `init_block_meta`, not against a live encoder |
-| 0253 | (release 84) A stop early in start-up ends the configuration server at once. A SIGTERM early in start-up waited the shutdown watchdog's full 10 s and ended with its forced shutdown (SIGTRAP; audit 2026-11-13, backlog "start-up ignores a stop"): main's early return joins the configuration server's thread, which had started after the shutdown event and called `server.stop()` before Simple-Web-Server's `start()` had opened its acceptor, so the stop did nothing and `start()` served until the watchdog. `confighttp::start` now records when that thread has ended and, after the shutdown event, stops the server again every 50 ms until it has. `nvhttp::start` has the same shape but main checks the event just before starting it: not changed | `regression_confighttp_stop_wiring` (source checks). Test instance (pv-instance, encoder probing, SIGTERM 0.2 s and 0.5 s after start): before, 10.2 s with the watchdog's line in 2 of 2; after, 1.4 to 1.7 s in 5 of 5 without it (the rest is the encoder probe, which does not look at the event) |
+| 0253 | (release 84) A stop early in start-up ends the configuration server at once. A SIGTERM early in start-up waited the shutdown watchdog's full 10 s and ended with its forced shutdown (SIGTRAP; audit 2026-11-13, backlog "start-up ignores a stop"): main's early return joins the configuration server's thread, which had started after the shutdown event and called `server.stop()` before Simple-Web-Server's `start()` had opened its acceptor, so the stop did nothing and `start()` served until the watchdog. `confighttp::start` now records when that thread has ended and, after the shutdown event, stops the server again every 50 ms until it has. `nvhttp::start` has the same shape but main checks the event just before starting it: not changed (0270 does) | `regression_confighttp_stop_wiring` (source checks). Test instance (pv-instance, encoder probing, SIGTERM 0.2 s and 0.5 s after start): before, 10.2 s with the watchdog's line in 2 of 2; after, 1.4 to 1.7 s in 5 of 5 without it (the rest is the encoder probe, which does not look at the event) |
 | 0254 | (release 85) Windows: `ProgramData\Pyrovision`, when missing, is made with SYSTEM and Administrators only (the descriptor of `ProgramData\Pyrovision\Engine`, `pyrovision_data_dir`) and must be a real folder they own, never the inherited ProgramData list (nvprefs' `CreateDirectoryW` and the NVIDIA Control Panel overrides' `create_directories` before). The NVIDIA settings undo file is opened without following a link and used only when it is a plain file SYSTEM or Administrators own; the NVIDIA Control Panel and RTSS overrides files are made through `pyrovision_data_dir` and read and deleted only in a folder it checked, through a handle that found a plain file with one name they own (no reopen or delete by path), and a stream's end deletes only the file it wrote. Another file is left as it is. The undo file's contents stayed writable by Users (upstream's `relax_permissions`) until 0257 removed that. `pyrovision-app.ps1` moves no crash-recovery file out of `ProgramData\Sunshine` any more (Sunshine, Apollo or Vibepollo beside us keep theirs there under the same names); it names them and leaves them | `regression_recovery_folder_wiring` (source checks); not built or run on Windows yet |
 | 0255 | (release 85) A decoder nudge's data packet goes out at its own length, not zero-padded to a full packet (`stream::video_shard_wire_bytes`); its two parity packets stay full size (a debug moonlight-common-c checks every packet but a frame's last data packet against the full size) and the parity count is unchanged (a lost nudge without parity would leave a frame-number gap and a recovery). Per nudge 4,224 -> 2,880 wire bytes (about 2.0 -> 1.4 Mbit/s at 60 nudges a second), and the client's decoder gets the nudge's 24 bytes, not 1,368. The timing trace's `kind=rtp` lines carry `wire_bytes=`, which `scripts/loopback/nudge_report.py` uses | `VideoShardWireBytes.OnlyANudgesLastDataPacketIsShort`; test instance (VA-API HEVC, `test-loopback.sh nudge 30`, one run per arm): no decode errors, no frame numbers lost |
 | 0256 | (release 86) Windows: `pyrowave_d3d11_core.cpp`'s `core_t::create` refuses a frame whose `pyrowave::policy::total_block_count` is above `max_block_count` (8K at 4:4:4: 98085 blocks), with the Linux core's message, before any Direct3D 11 or Vulkan work (0252 did it on Linux only) | `regression_pyrowave_block_count_guard` (source checks of both cores); not built or run on Windows yet |
 | 0257 | (release 86) Windows: `pyrovision_data_dir` leaves the list of `ProgramData\Pyrovision` only when it is protected (`SE_DACL_PROTECTED`) and no allow entry gives anyone but SYSTEM and Administrators a right that changes the folder (`dacl_writable_only_by_admins`). Otherwise (an older engine made it with the inherited ProgramData list and the setup EXE hasn't run since) every entry must be a plain file with one name or a plain folder SYSTEM or Administrators own (`entries_are_ours`), or the folder is left as it is and not used (the writers log why, without names); then the protected SYSTEM and Administrators list is set through the folder's one handle, opened with `MAXIMUM_ALLOWED` (every check uses it too), so `SetSecurityInfo` passes nothing on to the entries, and read back. The NVIDIA settings undo file no longer gets upstream's Users read, write and delete entry (`relax_permissions`); one whose list lets others change it (an older engine's, after a crash) is not applied but deleted through its checked handle, and one with more than one name (a hard link) is not used | `regression_recovery_folder_wiring` (source checks), `test_component_nvprefs_cleanup`; not built or run on Windows yet (VM test owed, backlog) |
 | 0258 | (release 87) Windows: the engine links again. 0238 made `platf::capture_abandoned` an `inline thread_local std::function`; MinGW's GCC emits its TLS init function in every object that includes `platform/common.h` and the link failed with 57 multiple definitions of the TLS init function for `platf::capture_abandoned`. It is now a constant-initialised `inline thread_local const std::function<bool()> *` (nullptr by default, so no TLS init function): `captureThread` keeps the check in its own frame and points the thread-local at it, and the `fail_guard` declared after it clears the pointer before the check goes; `portalgrab.cpp` calls through the pointer and still copies the check on the waiting thread. Behaviour unchanged on every platform | `regression_capture_abandoned` (source checks, updated for the pointer); Linux: syntax-only compile of `portalgrab.cpp` and `video.cpp`; the Windows link not rerun on this tree yet |
 | 0259 | (release 88) Windows: the setup's licence page (0083) is "Free software": the app (GPL-3.0-only since 2026-12-11) and the streaming service get the same "Open source · GPL 3.0" card, each with Read licence and Get source (both open `SourceOfferLink()`, the release of the build's tag; one source URL as before); no "Closed source" tag, no "don't copy, share or resell", no tick (GPL section 9), Install on from the start. An update, reinstall or downgrade goes straight to the install: no new prompt for anyone who accepted the closed text, and `AcceptedAppLicence` in `HKCU\Software\Pyrovision\Setup` is neither read nor written (left for an older setup). The MSI installs the licence texts of libvirtualdisplay v1.6.4 (MIT, its release archive's LICENSE), nefconc 1.14.0 (MIT, nefcon's LICENSE at v1.14.0) and SudoVDA (its README's licence sentence, quoted with repository and commit, and its Driver.cpp's "Copyright (c) Microsoft Corporation"), with the Microsoft Public License (the LICENSE of Microsoft's Windows-driver-samples at d43983a9, the commit that added the Indirect Display Driver sample, unchanged), in `licenses\drivers` with the app, plus a README.txt naming each | `regression_windows_installer_policy` (the page's source, both Get source buttons on the one tagged URL, no fingerprint, the texts against the pin's hash, nefcon's and the MS-PL file's, the Microsoft copyright line); never built and never run on Windows |
+| 0260 | (release 89) GET /api/pin lists each waiting client's certificate fingerprint (SHA-256 of the DER, lower-case hex) for the Host's PIN gate | test_component_pyrovision_pairing; CI x11-smoke check pin-cert |
+| 0261 | (release 90) Link identity for track T: loopback POST /api/pyrovision/link-identity `{"spki": [hex]}` (API key, allowlisted, memory only), HTTPS GET /pyrovision/link-identity answering it to paired clients, and `cert_sha256` (SHA-256 of the DER, lower-case hex) on each GET /api/clients/list entry | test_component_pyrovision_pairing; test_component_pyrovision_control_key; test_component_pyrovision_client_record; regression_link_identity_wiring |
+| 0262 | (release 92) A log flush no longer loses its wake-up, and a stuck log can't hold a forced exit. Boost.Log's default queue can lose the wake-up of `flush()` (no store-load barrier between its interruption flag and its event); `flush()` then never returns and every later log call blocks, which could hang a stop or a session's end (0246 flushes at both). The sink now uses Boost's `bounded_fifo_queue` with no practical limit, which keeps the records and the flag under one mutex. A stalled output (a stalled disk, a console nobody reads) still holds a flush and later log calls, as before. The shutdown and session-join watchdogs log through `logging::log_fatal_for(message, limit)`, on its own thread, and force the exit after 1 s at most | `test_component_log_sessions` (100,000 flushes while two threads log, 20,000 at least on a slow machine; the line order; the bounded fatal line), `test_component_shutdown_deadline_wake` (the exit with a stuck log), `regression_log_flush_wiring`; not run on Windows or macOS |
+| 0266 | (reserved; Q6 dropped by the owner 2026-12-20) | none |
+| 0270 | (release 92) A stop that comes before a listener has started ends it too. `rtsp_stream::start` runs beside `nvhttp::start`: a taken RTSP port raised the shutdown event at once, `nvhttp::start` stopped its two servers once, and Simple-Web-Server's `stop()` does nothing before `start()` has opened the acceptor. A listener thread that came later then served until the 10 s watchdog, and the engine ended with status 133 instead of 69 (CI run 7485). A SIGTERM or a taken HTTP port in that window did the same. 0253's repeated stop moves from `confighttp::start` to `src/pyrovision_server_stop.h`, and `nvhttp::start` uses it for both servers | `test_component_pyrovision_server_stop` (a real server that starts after the first stop, alone and beside one whose port is taken), `regression_confighttp_stop_wiring` (source checks, now also nvhttp.cpp); not run on Windows or macOS |
+| 0276 | (release 95) Two memory fixes in moonlight-common-c's RTSP message parser. Valid messages parse as before. The file is in a submodule, which `apply.sh` can't patch, so the engine builds `src/pyrovision_rtsp_parser.c`, the pinned file with both changes. Drop the copy when the submodule moves to a parser that has them | `test_component_pyrovision_rtsp_parser`; not built on Windows or macOS |
 
 0003 to 0006 keep the shapes the Pyrovision Host was written against on Sunshine
 (`host/app/core/src/engine.rs`), so the Host needs nothing but the two tolerances
@@ -907,29 +913,103 @@ reach only a config seeded by this package (release 15 on); the Host can add the
 
 ## Working on a patch
 
+Edit the queue as a git branch, never the patch files by hand. `scripts/fork-branch` turns the
+files into one commit each on the pinned commit and back; every subcommand takes `--help`. The
+`../tools/dev/` and `docs/` paths named below exist in the private tree only; without them
+`numbers next` counts no reservations and `regen` has no exceptions list. From `engine/`:
+
 ```
+scripts/fetch.sh --commit-only        # work/vibepollo holding the pinned commit
+scripts/fork-branch export            # branch pyrovision/queue-<first 12 of the pin>
+git -C work/fork-branch switch pyrovision/queue-<pin12>
+git -C work/fork-branch rebase -i <commit from UPSTREAM>   # edit, reword, drop
+scripts/fork-branch regen             # the patch files back into patches/
 scripts/apply.sh                      # clean tree at the pinned commit + current patches
-cd work/vibepollo && <edit> && git commit -a
-rm ../../patches/*.patch && git format-patch --binary -o ../../patches <commit from UPSTREAM>..HEAD
-../../scripts/clean-patch.py ../../patches/*.patch
 ```
 
-`--binary` is spelled out because the last patch carries binary icons. `clean-patch.py` gives
-each file the project's form: the author line `Pyrovision <pyrovision@users.noreply.github.com>`,
-the date in UTC, and no co-author or session-link trailer lines; it never changes a diff, and
-`clean-patch.py --check` changes nothing and names a file that isn't clean. Name the test
-machines by kind in a patch, not by model (`an RX 9000-series GPU`, `the Windows test VM`). Several patches
-touch code that Vibepollo's own tests compile out of the source (`test_video_capture_demand`
-scrapes `video.cpp`), so run the unit tests after changing one.
+`export` leaves `work/fork-branch` detached at the tip, so switch to the branch before
+committing; `regen` reads the branch, not the work tree. Each exported commit ends with a
+`Pyrovision-Patch:` trailer holding the file name and the header fields; keep it when you reword.
+Keep the order too: `regen` refuses commits whose names no longer sort in order.
+`export --force` replaces the branch and drops commits not yet regenerated.
 
-To move to a newer Vibepollo: set `commit` (full SHA) and `version` (its `git describe`) in
-`UPSTREAM`, and raise `release` as for any change (never back to 1: it is the Windows MSI's
-version, patch 0109), run `scripts/apply.sh`, fix what conflicts (`apply.sh` applies strictly,
-as the Windows build checks it, and stops at the patch; `git am --3way` by hand can help there,
-but the patch must then be regenerated until `apply.sh` takes it; the API patches live mostly in the new `confighttp_pyrovision.cpp`, which
-limits it), rebuild and run the tests. Upstream moves daily and changes `video.cpp`,
-`stream.cpp`, `nvhttp.cpp` and `confighttp.cpp` all the time, which are the files the
-patches touch; expect a conflict every few weeks.
+A commit without the trailer is a new patch. Between two patches it takes the next letter
+suffix of the file before it (0176 gives 0176a). At the end it needs a number:
+
+```
+scripts/fork-branch regen --first-new $(scripts/fork-branch numbers next)
+```
+
+For a branch with a row in `../tools/dev/fork-branch/reservations.tsv`, use `scripts/fork-branch
+numbers next --owner <branch>`. New files get `git format-patch` output (with `--binary`: 0010
+and 0078 carry binary files) run through `clean-patch.py`; `regen` checks the others with
+`clean-patch.py --check` and stops on an unclean one. It refuses to write over uncommitted
+changes in `patches/` unless given `--force`. It also rewrites the files listed in
+`../tools/dev/fork-branch/roundtrip-exceptions.txt` in git's own form (the same change in other
+bytes). Commit its output as it is: CI accepts a listed file in git's form.
+
+`clean-patch.py` gives each file the project's form: the author line
+`Pyrovision <pyrovision@users.noreply.github.com>`, the date in UTC, and no co-author or
+session-link trailer lines; it never changes a diff, and `clean-patch.py --check` changes nothing
+and names a file that isn't clean. Name the test machines by kind in a patch, not by model
+(`an RX 9000-series GPU`, `the Windows test VM`). Several patches touch code that Vibepollo's
+own tests compile out of the source (`test_video_capture_demand` scrapes `video.cpp`), so run
+the unit tests after changing one.
+
+To move to a newer Vibepollo, try the queue on it first:
+
+```
+scripts/fork-branch rebase-try --onto <new commit>   # report in work/pin-try
+git -C work/fork-branch switch pyrovision/queue-<old pin12>
+git -C work/fork-branch -c rerere.enabled=true rebase --onto <new commit> <old pin>
+scripts/fork-branch rerere-save       # resolutions into ../tools/dev/fork-branch/rr-cache
+scripts/fork-branch regen --branch pyrovision/queue-<old pin12>   # after the UPSTREAM edit
+```
+
+`rebase-try` rebases a copy of the branch with a 3-way merge and the saved resolutions, and
+reports each patch as `clean`, `rerere` (a saved resolution applied), `conflict` or `empty`
+(already upstream). It fetches the target at depth 1 from `UPSTREAM`'s repo and never moves the
+branch. `--onto` takes a full commit, or `tag:latest`, `master` or `canary` with `--mirror`
+pointing at a bare upstream mirror. It also copies the saved resolutions into
+`work/vibepollo`, so the real rebase reuses them. At each stop resolve the rest, `git add` every
+file, the ones rerere resolved too, and `git rebase --continue`; then `rerere-save` keeps the new
+resolutions for the next move (commit them). Then set `commit` (full SHA) and `version` (its
+`git describe`) in `UPSTREAM`. `work/vibepollo` holds the target at depth 1 without tags, so
+`git describe` fails there: take the version from a try run with `--mirror` (its report names
+it) or from a full clone. Raise `release` as for any change (never back to 1: it is the Windows
+MSI's version, patch 0109). `regen` then needs `--branch`, since its default name follows the
+new pin. Run `scripts/apply.sh`, rebuild and run the tests. `apply.sh` applies strictly, as the
+Windows build checks it, and stops at the patch; a patch it refuses goes back through the branch
+and `regen` until it applies (the branch rebase replaces a `git am --3way` by hand). The API
+patches live mostly in the new
+`confighttp_pyrovision.cpp`, which limits conflicts. Upstream moves daily and changes `video.cpp`,
+`stream.cpp`, `nvhttp.cpp` and `confighttp.cpp` all the time, which are the files the patches
+touch; expect a conflict every few weeks. CI tries the newest tag and canary every week
+(`docs/ci.md`, "The pin try").
+
+The output has to be what plain git writes, so `export` and `regen` run git sealed from your
+settings and refuse a clone whose own config sets `diff.*`, `format.*`, `apply.*`, `am.*`,
+`mailinfo.*`, `i18n.*`, `notes.*`, `mailmap.*`, an include, or `core` keys such as `abbrev`,
+`autocrlf` and `quotepath`. They also refuse a `.git/info/attributes` with any line but a plain
+pattern and `-text` (no quoted pattern, no `[attr]` macro); the `-text` rule `fetch.sh` writes
+passes. They need git 2.42 or newer (`rebase-try` 2.26). CI checks the queue with git 2.56.1;
+older git can shape a hunk another way (2.43 and 2.47.3 do in 0134), so a local round trip on
+it can fail on that file alone.
+
+CI holds every patch file to that output: `fork-branch roundtrip` exports the queue, regenerates
+it and compares byte for byte (`docs/ci.md`, `engine-queue.yml`), so a file edited by hand fails.
+Binary hunks are compared by the blobs they make, not by the deflated data, which differs
+between zlib versions. Files listed in `roundtrip-exceptions.txt` may differ in bytes, but only
+while each is byte-identical to its copy at the merge-base with main, and a branch cannot add a
+name to the list. To run it as CI does, give it those merge-base copies (without them a listed
+file is excused whatever it holds):
+
+```
+base=$(git merge-base HEAD origin/main); d=<scratch folder>
+git show $base:tools/dev/fork-branch/roundtrip-exceptions.txt > $d/exceptions.txt
+git -C .. archive $base engine/patches | tar -x -C $d
+scripts/fork-branch roundtrip --base-exceptions $d/exceptions.txt --base-patches $d/engine/patches
+```
 
 ## Build dependencies (Arch)
 

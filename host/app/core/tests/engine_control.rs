@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use pyrovision_host_core::engine::{is_not_ours, is_not_reachable, EngineClient, Rechecks};
 use pyrovision_host_core::health::HealthCheck;
+use pyrovision_host_core::model::Event;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -549,4 +550,250 @@ async fn an_unanswered_write_is_sent_once() {
     let seen = seen.lock().unwrap().clone();
     let posts = seen.iter().filter(|(_, l)| l.starts_with("POST ")).count();
     assert_eq!(posts, 1, "{seen:?}");
+}
+
+const LINK_IDENTITY: &str = "/api/pyrovision/link-identity";
+
+/// The SPKI hash of the Host's link key now, as the engine is told it.
+fn link_spki(h: &Harness) -> String {
+    pyrovision_host_core::link_identity::spki_hex(&h.host.link_identity())
+}
+
+fn engine_holds(h: &Harness) -> Option<Vec<String>> {
+    h.engine.state.lock().unwrap().link_identity.clone()
+}
+
+/// Wait until `done`, 5 s at most.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(std::time::Instant::now() < end, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn link_identity_posted_at_start() {
+    let h = Harness::new().await;
+    h.engine.state.lock().unwrap().link_identity_route = true;
+    h.host.poll_status().await;
+    assert_eq!(engine_holds(&h), Some(vec![link_spki(&h)]));
+    // Once per engine start, not every tick
+    h.host.poll_status().await;
+    h.host.poll_status().await;
+    assert_eq!(calls_to(&h.engine, LINK_IDENTITY), 1);
+}
+
+#[tokio::test]
+async fn link_identity_reposted_after_engine_restart() {
+    let h = Harness::new().await;
+    h.engine.state.lock().unwrap().link_identity_route = true;
+    h.host.poll_status().await;
+    // A restart faster than a poll never reads as down: the new key tells it
+    h.engine.restart().await;
+    assert_eq!(engine_holds(&h), None);
+    h.host.poll_status().await;
+    assert_eq!(engine_holds(&h), Some(vec![link_spki(&h)]));
+    assert_eq!(calls_to(&h.engine, LINK_IDENTITY), 2);
+}
+
+#[tokio::test]
+async fn link_identity_reposted_after_reset() {
+    let h = Harness::new().await;
+    h.engine.state.lock().unwrap().link_identity_route = true;
+    h.host.poll_status().await;
+    let before = link_spki(&h);
+    h.host.reset_link_identity().unwrap();
+    assert_ne!(link_spki(&h), before);
+    h.host.poll_status().await;
+    assert_eq!(engine_holds(&h), Some(vec![link_spki(&h)]));
+}
+
+/// A problem on the engine's side passes: the next tick posts again.
+#[tokio::test]
+async fn link_identity_retried_after_a_server_error() {
+    let h = Harness::new().await;
+    {
+        let mut s = h.engine.state.lock().unwrap();
+        s.link_identity_route = true;
+        s.link_identity_status = 500;
+    }
+    h.host.poll_status().await;
+    h.host.poll_status().await;
+    assert_eq!(calls_to(&h.engine, LINK_IDENTITY), 2);
+    h.engine.state.lock().unwrap().link_identity_status = 0;
+    h.host.poll_status().await;
+    h.host.poll_status().await;
+    assert_eq!(calls_to(&h.engine, LINK_IDENTITY), 3);
+}
+
+/// A request the engine turned down stays turned down until it restarts.
+#[tokio::test]
+async fn link_identity_refused_is_final_for_the_start() {
+    let h = Harness::new().await;
+    {
+        let mut s = h.engine.state.lock().unwrap();
+        s.link_identity_route = true;
+        s.link_identity_status = 400;
+    }
+    h.host.poll_status().await;
+    h.host.poll_status().await;
+    assert_eq!(calls_to(&h.engine, LINK_IDENTITY), 1);
+    h.engine.restart().await;
+    h.host.poll_status().await;
+    assert_eq!(calls_to(&h.engine, LINK_IDENTITY), 2);
+}
+
+/// The post of a new key fails after the engine took it, then the old key is restored: the
+/// engine is told the old key again.
+#[tokio::test]
+async fn link_identity_reposted_when_a_failed_post_landed() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "pv-link-restore-{}",
+        pyrovision_host_core::store::random_uuid()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let json = dir.join("host.json");
+    let key = dir.join(pyrovision_host_core::link_identity::KEY_FILE);
+    let store = pyrovision_host_core::store::Store::open(&json)
+        .unwrap()
+        .without_fsync();
+    let h = Harness::with_store(store, |_| {}).await;
+    h.engine.state.lock().unwrap().link_identity_route = true;
+    h.host.poll_status().await;
+    let old = link_spki(&h);
+    let old_key = std::fs::read(&key).unwrap();
+    let mut old_json: Value = serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+    h.host.reset_link_identity().unwrap();
+    h.engine.state.lock().unwrap().link_identity_status = 500;
+    h.host.poll_status().await;
+    assert_eq!(engine_holds(&h), Some(vec![link_spki(&h)]));
+    h.engine.state.lock().unwrap().link_identity_status = 0;
+    // The restore: other settings (another id) with the old key
+    old_json["host_id"] = "11111111-2222-4333-8444-555555555555".into();
+    std::fs::write(&key, old_key).unwrap();
+    std::fs::write(&json, serde_json::to_vec(&old_json).unwrap()).unwrap();
+    assert!(h.host.store().adopt_restored());
+    assert_eq!(link_spki(&h), old);
+    h.host.poll_status().await;
+    assert_eq!(engine_holds(&h), Some(vec![old]));
+}
+
+/// The route takes the post and doesn't answer: the status event and the next ticks don't wait
+/// for it, and one post runs at a time.
+#[tokio::test]
+async fn a_hung_link_identity_post_holds_no_status() {
+    let h = Harness::new().await;
+    {
+        let mut s = h.engine.state.lock().unwrap();
+        s.link_identity_route = true;
+        s.link_identity_delay = Duration::from_secs(4);
+    }
+    let mut events = h.host.subscribe();
+    let began = std::time::Instant::now();
+    let run = tokio::spawn(h.host.clone().run());
+    until("the post is sent", || {
+        calls_to(&h.engine, LINK_IDENTITY) == 1
+    })
+    .await;
+    let event = async { while !matches!(events.recv().await.unwrap(), Event::Status(_)) {} };
+    tokio::time::timeout(Duration::from_secs(2), event)
+        .await
+        .expect("the status event");
+    let ticks = calls_to(&h.engine, "/api/session");
+    until("more ticks", || {
+        calls_to(&h.engine, "/api/session") > ticks + 1
+    })
+    .await;
+    h.host.poll_status().await;
+    assert!(began.elapsed() < Duration::from_secs(4));
+    assert_eq!(calls_to(&h.engine, LINK_IDENTITY), 1);
+    run.abort();
+}
+
+/// A reset reaches the engine at once, not at the next idle tick, also when it comes while an
+/// earlier post is under way.
+#[tokio::test]
+async fn a_reset_wakes_the_poll() {
+    for delay in [Duration::ZERO, Duration::from_millis(500)] {
+        let slow = Duration::from_secs(600);
+        let h = Harness::with(|o| {
+            o.status_interval = slow;
+            o.sources_interval = slow;
+            o.idle_status_interval = slow;
+            o.idle_sources_interval = slow;
+        })
+        .await;
+        {
+            let mut s = h.engine.state.lock().unwrap();
+            s.link_identity_route = true;
+            s.link_identity_delay = delay;
+        }
+        let run = tokio::spawn(h.host.clone().run());
+        let first = link_spki(&h);
+        until("the first key", || {
+            engine_holds(&h) == Some(vec![first.clone()])
+        })
+        .await;
+        h.host.reset_link_identity().unwrap();
+        let now = link_spki(&h);
+        until("the new key", || {
+            engine_holds(&h) == Some(vec![now.clone()])
+        })
+        .await;
+        run.abort();
+    }
+}
+
+/// This binary's host.log: the first install wins, so every test that reads it shares one.
+fn host_log() -> std::path::PathBuf {
+    static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let log = LOG
+        .get_or_init(|| {
+            let d = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+                "pv-engine-control-{}",
+                pyrovision_host_core::store::random_uuid()
+            ));
+            std::fs::create_dir_all(&d).unwrap();
+            d.join("host.log")
+        })
+        .clone();
+    pyrovision_host_core::hostlog::install_file(log.clone());
+    log
+}
+
+#[tokio::test]
+async fn engine_without_route_logs_once() {
+    let log = host_log();
+    let h = Harness::new().await;
+    for _ in 0..3 {
+        h.host.poll_status().await;
+    }
+    assert_eq!(calls_to(&h.engine, LINK_IDENTITY), 1);
+    h.engine.restart().await;
+    for _ in 0..3 {
+        h.host.poll_status().await;
+    }
+    assert_eq!(calls_to(&h.engine, LINK_IDENTITY), 2);
+    let ours = format!("127.0.0.1:{} has no link-identity route", h.engine.port());
+    let text = pyrovision_host_core::hostlog::read_existing(&log).unwrap_or_default();
+    assert_eq!(
+        text.lines().filter(|l| l.contains(&ours)).count(),
+        2,
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn post_link_identity_replaces_the_list() {
+    let h = Harness::new().await;
+    h.engine.state.lock().unwrap().link_identity_route = true;
+    let e = h.engine.client();
+    let a = "a".repeat(64);
+    e.post_link_identity(std::slice::from_ref(&a))
+        .await
+        .unwrap();
+    assert_eq!(engine_holds(&h), Some(vec![a]));
+    e.post_link_identity(&[]).await.unwrap();
+    assert_eq!(engine_holds(&h), Some(vec![]));
 }

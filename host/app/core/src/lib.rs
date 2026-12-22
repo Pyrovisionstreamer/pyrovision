@@ -26,6 +26,8 @@ pub mod hostlog;
 pub mod launch;
 pub mod leftovers;
 pub mod link;
+pub mod link_identity;
+pub mod link_tls;
 pub mod mdns;
 pub mod model;
 pub mod names;

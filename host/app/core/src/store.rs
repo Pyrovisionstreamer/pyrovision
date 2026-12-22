@@ -32,6 +32,11 @@ pub struct PairedDevice {
     /// (one pairing). Forgetting the TV removes that client from the engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_client_uuid: Option<String>,
+    /// SHA-256 of the DER of the Moonlight certificate the TV sent with the pairing the person
+    /// approved (`pairing::cert_sha256`). `None`: paired before v1.4 or without a certificate.
+    /// Engine patch 0260 lists the same value for a client waiting for its PIN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert_sha256: Option<String>,
     /// The device's last "Test my network" result (link v1.8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_test: Option<NetworkTest>,
@@ -54,6 +59,12 @@ pub struct PairedDevice {
     /// (`link::LinkLimits::paired_reserve`), also across a Host restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_address: Option<std::net::IpAddr>,
+    /// It pinned the Host's link key (design link-encryption.md §5-6) and talks TLS.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link_tls: bool,
+    /// Encrypted, but the Host's link key changed since it pinned one: it must pair again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pair_again: bool,
 }
 
 /// Settings › Updates, the automatic check (owner decision 2026-11-01: on by default).
@@ -326,6 +337,11 @@ pub struct HostConfig {
     /// restart within the window keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_since: Option<u64>,
+    /// The SPKI hash (lowercase hex) of the link key in use (`link_identity`). The key file
+    /// is used only while it matches, so a host.json from another generation can't pair
+    /// with a key it never knew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_spki: Option<String>,
 }
 
 impl Default for HostConfig {
@@ -351,6 +367,7 @@ impl Default for HostConfig {
             update_folder: String::new(),
             update_check: UpdateCheckSettings::default(),
             fresh_since: None,
+            link_spki: None,
         }
     }
 }
@@ -982,7 +999,7 @@ pub fn backup_path(path: &Path) -> PathBuf {
 /// Write `body` to `path`, a new file each time, made 0600 before anything is in it, and
 /// (with `fsync`) on the disk before this returns; a leftover there (or a link someone put
 /// there) is removed, never followed.
-fn write_new(path: &Path, body: &[u8], fsync: bool) -> std::io::Result<()> {
+pub(crate) fn write_new(path: &Path, body: &[u8], fsync: bool) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -1005,7 +1022,7 @@ fn write_new(path: &Path, body: &[u8], fsync: bool) -> std::io::Result<()> {
 
 /// After a rename into `path`'s folder: the folder's entry on the disk too (Unix; best
 /// effort, a failure only loses the durability of the rename).
-fn sync_dir(path: &Path) {
+pub(crate) fn sync_dir(path: &Path) {
     #[cfg(unix)]
     if let Some(dir) = path.parent() {
         if let Ok(d) = std::fs::File::open(dir) {
@@ -1360,12 +1377,15 @@ mod tests {
                     paired_at: 1,
                     last_seen: 2,
                     engine_client_uuid: None,
+                    client_cert_sha256: None,
                     network_test: None,
                     screen: None,
                     knows_screen: false,
                     display: None,
                     app: None,
                     last_address: None,
+                    link_tls: false,
+                    pair_again: false,
                 });
                 c.screen.width = 2560;
             })
@@ -1534,6 +1554,7 @@ mod tests {
                     paired_at: 1,
                     last_seen: 2,
                     engine_client_uuid: None,
+                    client_cert_sha256: None,
                     network_test: None,
                     screen: Some(DeviceScreen {
                         policy: ScreenPolicy::Fixed,
@@ -1546,6 +1567,8 @@ mod tests {
                     display: None,
                     app: None,
                     last_address: None,
+                    link_tls: false,
+                    pair_again: false,
                 })
             })
             .unwrap();

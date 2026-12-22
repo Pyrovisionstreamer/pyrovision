@@ -26,9 +26,18 @@ pub enum Code {
     NoPendingPairing,
     /// The engine took the PIN but Moonlight pairing didn't complete.
     PairingFailed,
+    /// A relayed PIN whose pending pairing isn't the device's own Moonlight certificate: the
+    /// person types the code on the PC.
+    ConfirmOnPc,
     /// Windows would put its approval prompt (UAC) on the streaming device, where nobody at
     /// the PC can answer it: the stream has to end first.
     ApprovalOnStream,
+    /// A device whose link is encrypted, over plain HTTP (403). Never a 401: the TV keeps
+    /// its pairing.
+    TlsRequired,
+    /// An encrypted device's token over TLS with another client certificate than its own, or
+    /// an upgrade from a certificate the Host doesn't know as the device's (403).
+    WrongClient,
     Internal,
 }
 
@@ -46,7 +55,10 @@ impl Code {
             Code::NoSession => "no_session",
             Code::NoPendingPairing => "no_pending_pairing",
             Code::PairingFailed => "pairing_failed",
+            Code::ConfirmOnPc => "confirm_on_pc",
             Code::ApprovalOnStream => "approval_on_stream",
+            Code::TlsRequired => "tls_required",
+            Code::WrongClient => "wrong_client",
             Code::Internal => "internal",
         }
     }
@@ -55,12 +67,13 @@ impl Code {
         match self {
             Code::BadRequest => 400,
             Code::MissingToken | Code::UnknownToken => 401,
-            Code::Forbidden => 403,
+            Code::Forbidden | Code::TlsRequired | Code::WrongClient => 403,
             Code::NotFound => 404,
             Code::Conflict
             | Code::NoSession
             | Code::NoPendingPairing
             | Code::PairingFailed
+            | Code::ConfirmOnPc
             | Code::ApprovalOnStream => 409,
             Code::EngineUnavailable | Code::NotReady => 503,
             Code::Internal => 500,

@@ -1640,7 +1640,7 @@ impl Autostart for XdgAutostart {
             .or_else(|| std::env::current_exe().ok())
             .ok_or_else(|| Error::internal("Can't find the app's executable"))?;
         let body = format!(
-            "[Desktop Entry]\nType=Application\nName=Pyrovision\nComment=Stream your PC to the TV\nExec=\"{}\" --minimized\nIcon=pyrovision\nX-GNOME-Autostart-enabled=true\nTerminal=false\n",
+            "[Desktop Entry]\nType=Application\nName=Pyrovision\nComment=Your PC's screen on your TV\nExec=\"{}\" --minimized\nIcon=pyrovision\nX-GNOME-Autostart-enabled=true\nTerminal=false\n",
             exe.display()
         );
         if let Some(d) = path.parent() {

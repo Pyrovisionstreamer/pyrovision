@@ -145,6 +145,15 @@ pub struct EngineState {
     pub missing_routes: Vec<String>,
     /// Questions to `/api/pyrovision/identity` this engine answered.
     pub identity_asks: u32,
+    /// Engine patch 0261: `POST /api/pyrovision/link-identity` exists. Off, it answers 404
+    /// like an engine before it.
+    pub link_identity_route: bool,
+    /// The Host link keys' SPKI hashes the engine holds (memory only: a restart clears them).
+    pub link_identity: Option<Vec<String>>,
+    /// The route stores the list, then answers this status (0: it answers as usual).
+    pub link_identity_status: u16,
+    /// The route takes the request and answers only after this.
+    pub link_identity_delay: std::time::Duration,
 }
 
 /// One client's stream in a multi-client mock.
@@ -207,6 +216,12 @@ pub const ENGINE_UNIQUEID: &str = "A1B2C3D4-0000-4000-8000-00000000E001";
 pub const ENGINE_CERT: &str = "-----BEGIN CERTIFICATE-----\nU0VSVkVS\n-----END CERTIFICATE-----\n";
 /// A Moonlight client certificate, as the TV sends it (the mock only checks the PEM frame).
 pub const TV_CERT: &str = "-----BEGIN CERTIFICATE-----\nVFYgQ0VSVA==\n-----END CERTIFICATE-----\n";
+/// SHA-256 of `TV CERT`, the body of [`TV_CERT`]: what the engine lists for the TV (patch 0260).
+pub const TV_CERT_SHA256: &str = "a7ca7df30206a2a1c650ff65ca2a16de99709956be2c2b389d87d6931a88452f";
+/// Another Moonlight client's certificate (body `OTHER`).
+pub const OTHER_CERT: &str = "-----BEGIN CERTIFICATE-----\nT1RIRVI=\n-----END CERTIFICATE-----\n";
+pub const OTHER_CERT_SHA256: &str =
+    "1c55d9b826e8dfa994370e306ae8dc2e849f3e003381dc848a0b95f782c0c0e3";
 /// `PERM::_default`, what every new client gets however it pairs: list, view, launch, all input.
 pub const PERM_DEFAULT: u32 = 0x0700_1F00;
 
@@ -215,6 +230,8 @@ pub struct MockPairing {
     pub id: String,
     pub name: String,
     pub address: String,
+    /// Empty: listed without the field, as an engine without patch 0260.
+    pub client_cert_sha256: String,
 }
 
 #[derive(Clone)]
@@ -548,6 +565,54 @@ async fn logs(State(st): S, h: HeaderMap) -> Response {
     st.lock().unwrap().log.clone().into_response()
 }
 
+/// Patch 0261's checks: at most 8 distinct 64-character lower-case hex digests, else 400.
+async fn link_identity(State(st): S, h: HeaderMap, body: Bytes) -> Response {
+    if !st.lock().unwrap().link_identity_route {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    if let Some(r) = deny(&st, &h) {
+        return r;
+    }
+    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let spki: Option<Vec<String>> = v["spki"].as_array().and_then(|a| {
+        a.iter()
+            .map(|e| e.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+    });
+    let valid = spki.as_ref().is_some_and(|l| {
+        let distinct: std::collections::HashSet<_> = l.iter().collect();
+        l.len() <= 8
+            && distinct.len() == l.len()
+            && l.iter().all(|e| {
+                e.len() == 64
+                    && e.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+    });
+    if !valid {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"status": false, "error": "bad spki list"})),
+        )
+            .into_response();
+    }
+    let (status, delay) = {
+        let mut s = st.lock().unwrap();
+        s.link_identity = spki;
+        (s.link_identity_status, s.link_identity_delay)
+    };
+    tokio::time::sleep(delay).await;
+    if status != 0 {
+        let code = StatusCode::from_u16(status).unwrap();
+        return (
+            code,
+            Json(json!({"status": false, "error": "told to fail"})),
+        )
+            .into_response();
+    }
+    Json(json!({"status": true})).into_response()
+}
+
 async fn restart(State(st): S, h: HeaderMap) -> Response {
     if let Some(r) = deny(&st, &h) {
         return r;
@@ -568,7 +633,13 @@ async fn get_pin(State(st): S, h: HeaderMap) -> Response {
     let list: Vec<Value> = s
         .pairings
         .iter()
-        .map(|p| json!({"id": p.id, "name": p.name, "address": p.address}))
+        .map(|p| {
+            let mut e = json!({"id": p.id, "name": p.name, "address": p.address});
+            if !p.client_cert_sha256.is_empty() {
+                e["client_cert_sha256"] = json!(p.client_cert_sha256);
+            }
+            e
+        })
         .collect();
     Json(json!({"pairings": list})).into_response()
 }
@@ -810,6 +881,7 @@ impl MockEngine {
             .route("/api/pin", get(get_pin).post(post_pin).delete(delete_pin))
             .route("/api/pyrovision/identity", get(pyrovision_identity))
             .route("/api/pyrovision/clients", post(pyrovision_clients))
+            .route("/api/pyrovision/link-identity", post(link_identity))
             .route("/api/display/terminate_virtual", post(display_restore))
             .route("/api/clients/unpair", post(clients_unpair))
             .route("/api/clients/disconnect", post(clients_disconnect))
@@ -882,7 +954,11 @@ impl MockEngine {
     pub async fn restart(&self) -> String {
         self.stop().await;
         let key = format!("{KEY}-{}", pyrovision_host_core::store::random_uuid());
-        self.state.lock().unwrap().key = key.clone();
+        {
+            let mut s = self.state.lock().unwrap();
+            s.key = key.clone();
+            s.link_identity = None;
+        }
         self.write_control(&key, self.port());
         let listener = TcpListener::bind(("127.0.0.1", self.port())).await.unwrap();
         self.serve(listener);
@@ -904,6 +980,12 @@ impl MockEngine {
     /// moonlight_pin.rs also checks in its older form). This doesn't apply its limit of
     /// one waiting client; [`Self::request_pairing`] does.
     pub fn add_pairing(&self, id: &str, name: &str, address: &str) {
+        self.add_pairing_with_cert(id, name, address, "");
+    }
+
+    /// [`Self::add_pairing`] from an engine with patch 0260: it lists the client's
+    /// certificate fingerprint.
+    pub fn add_pairing_with_cert(&self, id: &str, name: &str, address: &str, sha256: &str) {
         self.state.lock().unwrap().pairings.push(MockPairing {
             id: id.into(),
             name: if name == "roth" {
@@ -912,12 +994,24 @@ impl MockEngine {
                 name.into()
             },
             address: address.into(),
+            client_cert_sha256: sha256.into(),
         });
     }
 
     /// [`Self::add_pairing`] as the engine admits it (`max_pending_sessions` is 1): the same
     /// client (here, its address) replaces its request, another gets 429. False when refused.
     pub fn request_pairing(&self, id: &str, name: &str, address: &str) -> bool {
+        self.request_pairing_with_cert(id, name, address, "")
+    }
+
+    /// [`Self::request_pairing`] from an engine with patch 0260.
+    pub fn request_pairing_with_cert(
+        &self,
+        id: &str,
+        name: &str,
+        address: &str,
+        sha256: &str,
+    ) -> bool {
         {
             let mut s = self.state.lock().unwrap();
             s.pairings.retain(|p| p.address != address);
@@ -925,7 +1019,7 @@ impl MockEngine {
                 return false;
             }
         }
-        self.add_pairing(id, name, address);
+        self.add_pairing_with_cert(id, name, address, sha256);
         true
     }
 
@@ -1044,6 +1138,10 @@ impl Harness {
             update_retry_after: Duration::from_secs(3600),
             removal_drain_wait: Duration::from_secs(5),
             pair_op_budget: pyrovision_host_core::vdisplay::PAIR_BUDGET,
+            reveal_window: pyrovision_host_core::pairing::REVEAL_WINDOW,
+            nonce_deadline: pyrovision_host_core::pairing::NONCE_DEADLINE,
+            upgrade_token_ttl: pyrovision_host_core::host::UPGRADE_TOKEN_TTL,
+            upgrade_window: pyrovision_host_core::host::UPGRADE_WINDOW,
             update_clock: None,
             allow_unlisted_packages: false,
             // Never the real Windows button (UAC, the network): tests give a fake
@@ -1077,6 +1175,16 @@ impl Harness {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    /// Pair a TV with [`TV_CERT`] as a real TV that relays its PIN does: the engine refuses
+    /// the registration, so the device has no engine client until the PIN pairing notes one.
+    /// Returns the token.
+    pub async fn pair_tv(&self, device_id: &str) -> String {
+        self.engine.state.lock().unwrap().register_fails = true;
+        let p = self.pair_with(device_id, Some(TV_CERT)).await;
+        self.engine.state.lock().unwrap().register_fails = false;
+        p["token"].as_str().unwrap().to_string()
     }
 
     /// Pair a TV (v1.4 when `moonlight_cert` is set) and return the approved poll answer.
@@ -1126,3 +1234,33 @@ impl Harness {
 
 pub const LG_ID: &str = "edid:LG Electronics:LG ULTRAGEAR:521MXQPR8846";
 pub const GIGA_ID: &str = "edid:GIGA-BYTE TECHNOLOGY CO., LTD.:G32QC:20380B006315";
+
+/// A request body as a 0.2.3 TV (`LinkJson` at 1ab0b4f2) sends it, by the name of the v1.12
+/// golden that holds the same body (link_contract.rs checks the two match).
+pub fn old_tv_body(file: &str) -> Value {
+    match file {
+        "pair-request.request.json" => {
+            json!({"device_id": "tv-022", "device_name": "Living room Fire TV"})
+        }
+        "moonlight-pin.request.json" => json!({"pin": "1234"}),
+        "sources-select.request.display.json" => json!({"kind": "display", "id": LG_ID}),
+        "client-stats.request.json" => json!({
+            "network_ms": 1.0, "network_var_ms": 0.5, "decode_ms": 2.7,
+            "frames_dropped_pct": 0.0, "bitrate_kbps": 40000, "received_fps": 59.9,
+            "rendered_fps": 59.8, "decoder": "OMX.amlogic.hevc.decoder.awesome2",
+            "idr_count": 3, "wifi_rssi_dbm": -52, "pacing": "latency",
+            "display_hz": 60.0, "bitrate_control": null
+        }),
+        "session-quit.request.json" => json!({"all": true}),
+        other => panic!("no 0.2.3 body for {other}"),
+    }
+}
+
+/// The files [`old_tv_body`] knows.
+pub const OLD_TV_BODIES: [&str; 5] = [
+    "pair-request.request.json",
+    "moonlight-pin.request.json",
+    "sources-select.request.display.json",
+    "client-stats.request.json",
+    "session-quit.request.json",
+];

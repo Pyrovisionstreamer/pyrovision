@@ -401,20 +401,21 @@ const PAIR_A: &str = "0123456789abcdef0123456789abcdef";
 const PAIR_B: &str = "fedcba9876543210fedcba9876543210";
 
 /// A 0.2.x TV through the real link server with its default limits, the bodies as
-/// `LinkJson` at 0.2.3 (1ab0b4f2) builds them: pairing without a certificate (the PIN
+/// `LinkJson` at 0.2.3 (1ab0b4f2) builds them ([`old_tv_body`]): pairing without a certificate (the PIN
 /// relay then pairs the stream, with no `name`), the event socket, a display select,
 /// stats, and the home screen's quit.
 #[tokio::test]
 async fn an_old_tv_over_the_real_server() {
     use futures_util::{SinkExt, StreamExt};
     let h = Harness::new().await;
+    let body = old_tv_body;
     let okhttp = |b: reqwest::RequestBuilder| {
         b.header("user-agent", "okhttp/4.12.0")
             .header("accept-encoding", "gzip")
             .header("accept", "application/json")
     };
     let r: Value = okhttp(h.http.post(format!("{}/v1/pair/request", h.link)))
-        .json(&json!({"device_id": "tv-022", "device_name": "Living room Fire TV"}))
+        .json(&body("pair-request.request.json"))
         .send()
         .await
         .unwrap()
@@ -445,23 +446,27 @@ async fn an_old_tv_over_the_real_server() {
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     let first = ws.next().await.unwrap().unwrap();
     assert!(first.is_text());
-    // The PIN relay with no name: the device's own name reaches the engine
+    // The PIN relay: the 0.2.x TV paired without a certificate, so the code is typed on
+    // the PC (the TV shows Moonlight's dialog)
     h.engine.add_pairing(PAIR_A, "roth", "::ffff:127.0.0.1");
-    let r = okhttp(h.post(&token, "/v1/moonlight/pin", json!({"pin": "1234"})))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200);
-    assert_eq!(
-        h.engine.state.lock().unwrap().pins[0].2,
-        "Living room Fire TV"
-    );
+    let r = okhttp(h.post(
+        &token,
+        "/v1/moonlight/pin",
+        body("moonlight-pin.request.json"),
+    ))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(r.json::<Value>().await.unwrap()["error"], "confirm_on_pc");
+    assert!(h.engine.state.lock().unwrap().pins.is_empty());
+    h.engine.state.lock().unwrap().pairings.clear();
     // Streaming: select a display, report stats, then the home screen's quit
     h.engine.set_streaming(true);
     let r = okhttp(h.post(
         &token,
         "/v1/sources/select",
-        json!({"kind": "display", "id": LG_ID}),
+        body("sources-select.request.display.json"),
     ))
     .send()
     .await
@@ -470,19 +475,20 @@ async fn an_old_tv_over_the_real_server() {
     let r = okhttp(h.post(
         &token,
         "/v1/client/stats",
-        json!({"network_ms": 1.0, "network_var_ms": 0.5, "decode_ms": 2.7,
-               "frames_dropped_pct": 0.0, "bitrate_kbps": 40000, "received_fps": 59.9,
-               "rendered_fps": 59.8, "decoder": "OMX.amlogic.hevc.decoder.awesome2",
-               "idr_count": 3, "wifi_rssi_dbm": -52, "pacing": "latency"}),
+        body("client-stats.request.json"),
     ))
     .send()
     .await
     .unwrap();
     assert_eq!(r.status(), 200);
-    let r = okhttp(h.post(&token, "/v1/session/quit", json!({"all": true})))
-        .send()
-        .await
-        .unwrap();
+    let r = okhttp(h.post(
+        &token,
+        "/v1/session/quit",
+        body("session-quit.request.json"),
+    ))
+    .send()
+    .await
+    .unwrap();
     assert_eq!(r.status(), 200);
     // The socket is still up after all of it
     ws.send(tokio_tungstenite::tungstenite::Message::Ping(
@@ -544,8 +550,9 @@ async fn a_display_name_with_control_or_bidi_characters_is_refused() {
 #[tokio::test]
 async fn the_name_with_a_pin_loses_control_and_bidi_characters_and_still_pairs() {
     let h = Harness::new().await;
-    let token = h.pair("tv-pin").await;
-    h.engine.add_pairing(PAIR_A, "roth", "::ffff:127.0.0.1");
+    let token = h.pair_tv("tv-pin").await;
+    h.engine
+        .add_pairing_with_cert(PAIR_A, "roth", "::ffff:127.0.0.1", TV_CERT_SHA256);
     let r = h
         .post(
             &token,
@@ -557,7 +564,8 @@ async fn the_name_with_a_pin_loses_control_and_bidi_characters_and_still_pairs()
         .unwrap();
     assert_eq!(r.status(), 200);
     // Only control characters: the device's own name, as with no name (the 0.2.x TV)
-    h.engine.add_pairing(PAIR_B, "roth", "::ffff:127.0.0.1");
+    h.engine
+        .add_pairing_with_cert(PAIR_B, "roth", "::ffff:127.0.0.1", TV_CERT_SHA256);
     let r = h
         .post(
             &token,

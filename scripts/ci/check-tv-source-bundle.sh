@@ -2,8 +2,8 @@
 # Check the TV PyroWave library's Corresponding Source bundle (tv/tools/build-pyrowave.sh
 # --source-bundle) for a release:
 #
-#   check-tv-source-bundle.sh <pyrovision-tv-pyrowave-…-source.tar.zst>
-#   check-tv-source-bundle.sh --scrub-only <unpacked bundle folder>
+#   check-tv-source-bundle.sh [--public-tree] <pyrovision-tv-pyrowave-…-source.tar.zst>
+#   check-tv-source-bundle.sh [--public-tree] --scrub-only <unpacked bundle folder>
 #
 # 1. Upstream as pinned, in strict mode (tv/tools/build-pyrowave.sh --check-source-bundle
 #    --strict-bytes, from the bundle alone): its content is exactly the canonical tar of the build
@@ -23,7 +23,9 @@
 #    no-reply addresses, an IPv6-looking hex run in vk.xml). What remains, SOURCES.txt and
 #    manifest/trees.txt, is ours and is checked (and any other top-level entry, dotfiles too,
 #    fails). Without the denylist it fails with its own message. --scrub-only runs only this
-#    step, on a folder.
+#    step, on a folder. --public-tree (run from a public source snapshot, scripts/ci/
+#    public-tree.sh; refused in the private repository) leaves out the scrub itself: the
+#    top-level entries are still checked, and step 1 proves both our files' bytes.
 #
 # Unpacks into $CHECK_DIR (default: <bundle dir>/.tv-check), removed after a pass. Run from
 # this repo. It only ever empties a folder it made: a CHECK_DIR that is a symlink, can't be
@@ -36,9 +38,20 @@ fail() {
   exit 1
 }
 usage() {
-  sed -n '2,24p' "$0" >&2
+  sed -n '2,29p' "$0" >&2
   exit 2
 }
+# shellcheck source=scripts/ci/public-tree.sh
+source "$here/scripts/ci/public-tree.sh"
+public_tree=0
+if [[ ${1:-} == --public-tree ]]; then
+  public_tree=1
+  shift
+  why=$(not_public_tree "$here")
+  [[ -z $why ]] || fail "--public-tree: $why"
+else
+  [[ -f $here/scripts/public-export.py ]] || fail "scripts/public-export.py isn't here, so nothing can scrub the bundle (in a public source snapshot: --public-tree)"
+fi
 
 # Scrub an unpacked bundle, skipping manifest/commits and exactly the trees manifest/trees.txt names
 scrub() {
@@ -57,6 +70,10 @@ scrub() {
     case " ${skips[*]} " in *" $f "*) continue ;; esac
     [[ $f == SOURCES.txt || $f == manifest ]] || fail "$f is in the bundle but is neither ours nor a pinned tree"
   done <<< "$entries"
+  if ((public_tree)); then
+    skipped_scrub "SOURCES.txt and manifest/trees.txt"
+    return
+  fi
   # The scrub fails closed without its denylist: say so, not "personal details". Resolved like
   # public-export.py's denylist_lines: the variable if set (even empty), else the owner's file
   local rc=0
