@@ -395,6 +395,28 @@ pub struct ClientApp {
     /// Android's `versionName`, for the device's row.
     #[serde(rename = "versionName", default)]
     pub version_name: Option<String>,
+    /// Link v1.19. `None` for an older app and for a value this Host doesn't know: a kind never
+    /// costs the version report.
+    #[serde(
+        default,
+        deserialize_with = "known_kind",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kind: Option<DeviceKind>,
+}
+
+/// What the device is: its row names the native resolution by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceKind {
+    Tv,
+    Phone,
+    Tablet,
+}
+
+fn known_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<DeviceKind>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
 }
 
 impl ClientApp {

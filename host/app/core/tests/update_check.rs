@@ -19,6 +19,7 @@ use axum::Router;
 use common::*;
 use pyrovision_host_core::health::CheckState;
 use pyrovision_host_core::host::HostOptions;
+use pyrovision_host_core::model::Event;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -875,6 +876,68 @@ async fn client_app_bad_bodies_and_auth() {
         .await
         .unwrap();
     assert_eq!(r.status(), 401);
+}
+
+/// v1.19: the kind is kept and shown, an unknown one counts as absent without costing the version,
+/// and a report without one clears it.
+#[tokio::test]
+async fn client_app_kind() {
+    let server = ManifestServer::good().await;
+    let h = harness(&server, TEST_KEY, |_| {}).await;
+    let token = h.pair("tv-kind").await;
+    let mut events = h.host.subscribe();
+    let mut told = move || {
+        let mut n = 0;
+        while let Ok(e) = events.try_recv() {
+            n += usize::from(matches!(e, Event::Pairing));
+        }
+        n
+    };
+    let v = json!({"versionCode": 7, "versionName": "0.3.0"});
+    let with = |kind: Value| {
+        let mut b = v.clone();
+        b["kind"] = kind;
+        b
+    };
+    told();
+    for (body, kept, news) in [
+        (v.clone(), v.clone(), 1),
+        // The same version, now with a kind: written
+        (with(json!("tv")), with(json!("tv")), 1),
+        (with(json!("tv")), with(json!("tv")), 0),
+        (with(json!("phone")), with(json!("phone")), 1),
+        (with(json!("tablet")), with(json!("tablet")), 1),
+        (with(json!("watch")), v.clone(), 1),
+        (with(json!("TV")), v.clone(), 0),
+        (with(json!(null)), v.clone(), 0),
+        (with(json!(3)), v.clone(), 0),
+        (with(json!({"a": [1]})), v.clone(), 0),
+        (with(json!("tv")), with(json!("tv")), 1),
+        // An older app again
+        (v.clone(), v.clone(), 1),
+        (with(json!("phone")), with(json!("phone")), 1),
+    ] {
+        let r = h
+            .post(&token, "/v1/client/app", body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{body}");
+        let ui = serde_json::to_value(h.host.ui_state().await.unwrap()).unwrap();
+        assert_eq!(ui["devices"][0]["app"], kept, "{body}");
+        assert_eq!(told(), news, "{body}");
+    }
+    // As host.json has it, and read back at the next start
+    let saved = h
+        .host
+        .store()
+        .read(|c| serde_json::to_value(&c.devices[0]).unwrap());
+    assert_eq!(saved["app"], with(json!("phone")));
+    let again: pyrovision_host_core::store::PairedDevice = serde_json::from_value(saved).unwrap();
+    assert_eq!(
+        serde_json::to_value(again.app).unwrap(),
+        with(json!("phone"))
+    );
 }
 
 #[tokio::test]

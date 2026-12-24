@@ -34,7 +34,7 @@ bare, card number order, the log line).
 
 ---
  src/platform/common.h                         |  20 ++
- src/platform/linux/misc.cpp                   |  68 +++-
+ src/platform/linux/misc.cpp                   |  66 +++-
  src/platform/linux/pipewire.cpp               |  19 +-
  src/platform/linux/pyrowave_encode.cpp        |  11 +
  src/platform/linux/render_device.h            | 299 ++++++++++++++++++
@@ -45,7 +45,7 @@ bare, card number order, the log line).
  src/video.cpp                                 |   5 +
  .../platform/linux/test_render_device.cpp     | 180 ++++++++++-
  .../linux/test_wayland_observation.cpp        |  10 +
- 12 files changed, 663 insertions(+), 15 deletions(-)
+ 12 files changed, 662 insertions(+), 14 deletions(-)
 
 diff --git a/src/platform/common.h b/src/platform/common.h
 index 6d04abf..447db81 100644
@@ -94,9 +94,6 @@ index a79a75e..209751d 100644
  #endif
    }
  
--  std::string resolve_render_device() {
--    if (!config::video.adapter_name.empty()) {
--      return config::video.adapter_name;
 +  namespace {
 +    // Pyrovision 0200: the render device is chosen once and kept (a capture that starts or the
 +    // encoder probe chooses again), so its buffers and the encoder can't land on two GPUs when a
@@ -109,9 +106,7 @@ index a79a75e..209751d 100644
 +    render_device_state_t &render_device_state() {
 +      static render_device_state_t state;
 +      return state;
-     }
--    auto detected = find_render_node_with_display();
--    return detected.empty() ? "/dev/dri/renderD128" : detected;
++    }
 +
 +    std::string keep_render_device(std::optional<std::uint64_t> main_device) {
 +      drm_topology::request_t request;
@@ -152,14 +147,18 @@ index a79a75e..209751d 100644
 +    return keep_render_device(main_device);
 +  }
 +
-+  std::string resolve_render_device() {
+   std::string resolve_render_device() {
+-    if (!config::video.adapter_name.empty()) {
+-      return config::video.adapter_name;
 +    {
 +      auto &state = render_device_state();
 +      std::lock_guard lock(state.mutex);
 +      if (auto kept = state.kept.kept(config::video.adapter_name)) {
 +        return *kept;
 +      }
-+    }
+     }
+-    auto detected = find_render_node_with_display();
+-    return detected.empty() ? "/dev/dri/renderD128" : detected;
 +    // The first lookup, or adapter_name changed since (the config was applied)
 +    return refresh_render_device();
    }
@@ -748,7 +747,7 @@ index 03a21ca..3aa8c3c 100644
      const auto &required_adapter = probe_target.required_adapter;
      const auto cache_key = build_probe_cache_key(&probe_target);
 diff --git a/tests/unit/platform/linux/test_render_device.cpp b/tests/unit/platform/linux/test_render_device.cpp
-index 807dad5..467911e 100644
+index 807dad5..29444fe 100644
 --- a/tests/unit/platform/linux/test_render_device.cpp
 +++ b/tests/unit/platform/linux/test_render_device.cpp
 @@ -24,9 +24,9 @@ namespace {

@@ -1,0 +1,304 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CPackWiXPatch>
+  <CPackWiXFragment Id="#PRODUCT">
+    <Property Id="ALLUSERS" Value="1"/>
+    <Property Id="ARPSYSTEMCOMPONENT" Value="1"/>
+    <!-- Pyrovision (owner decision 2026-11-08): nothing stays on the PC without the user seeing
+         and choosing it. One public property per thing an uninstall could leave, "1" = remove;
+         the uninstaller's screen has a "Remove ..." toggle for each (UninstallChoices in the
+         setup EXE), and these defaults are what a plain msiexec /x, /qn or the uninstaller's
+         /quiet does: pairings and settings kept, everything else of ours removed.
+         - REMOVEVIRTUALDISPLAYDRIVER, REMOVEVIRTUALGAMEPADDRIVER: the drivers (and their
+           certificates) this product installed, and only while no other streaming host is
+           installed (PvOwns*, PvOtherHostFound and PvHostCheckRan below).
+         - FACTORYRESET: the engine's settings, credentials and pairings, the app's settings and
+           pairings (host.json) and the setup's remembered choices. Kept by default: a
+           reinstall connects without pairing again.
+         - REMOVELOGS: the engine's, the service's, the helpers' and the app's logs, crash
+           reports, and the setup's MSI caches.
+         - REMOVESTARTATLOGIN: the logon task and the Run values that start the app.
+         - REMOVEAPPDATA: the engine's runtime and crash-recovery files, the display restore
+           task when it starts our program, the app's other data (sessions, display snapshots,
+           the WebView's folders).
+         The firewall rules always go. Every /x that replaces our earlier install passes all six
+         as 0 (the setup EXE's ReplacementUninstallProperties). -->
+    <Property Id="REMOVEVIRTUALDISPLAYDRIVER" Value="1" Secure="yes"/>
+    <Property Id="REMOVEVIRTUALGAMEPADDRIVER" Value="1" Secure="yes"/>
+    <Property Id="FACTORYRESET" Value="0" Secure="yes"/>
+    <Property Id="REMOVELOGS" Value="1" Secure="yes"/>
+    <Property Id="REMOVESTARTATLOGIN" Value="1" Secure="yes"/>
+    <Property Id="REMOVEAPPDATA" Value="1" Secure="yes"/>
+    <!-- Pyrovision: driver packages this product put on the PC (scripts\driver-ownership.ps1); a
+         certificate is removed with its driver only when this product added it (PvOwns*Cert).
+         These and the claim inputs below are private (no command line sets them), so AppSearch
+         can't fill them (WiX: a search property must be public): FindOtherStreamHost reads the
+         records itself (ReadOwnershipRecords, remove_conflicting_products.vbs), and any read error
+         leaves them 0 and the host check unfinished, so nothing is removed or claimed. -->
+    <Property Id="PvOwnsSunshineVdd" Value="0"/>
+    <Property Id="PvOwnsSudoVda" Value="0"/>
+    <Property Id="PvOwnsVhfGamepad" Value="0"/>
+    <!-- Certificates this product added to Root/TrustedPublisher (kept when they were there). -->
+    <Property Id="PvOwnsSunshineVddCert" Value="0"/>
+    <Property Id="PvOwnsSudoVdaCert" Value="0"/>
+    <!-- For DecideDriverClaim: records ever written, and the setup EXE's note that it removed our
+         earlier install (from before the records) right before this one. Both registry values read
+         by ReadOwnershipRecords; PvClaimPresent is always set by DecideDriverClaim. -->
+    <Property Id="PvRecorded" Value="0"/>
+    <Property Id="PvExeClaim" Value="0"/>
+    <Property Id="INSTALL_DISPLAY_DRIVERS" Secure="yes"/>
+    <Property Id="SAVED_DISPLAY_DRIVER_SELECTION">
+      <RegistrySearch Id="SavedDisplayDriverSelection" Root="HKLM" Key="SOFTWARE\Pyrovision\Engine\Installer\DriverSelections" Name="DisplayEnabled" Type="raw" Win64="yes"/>
+    </Property>
+    <!-- Pyrovision: SudoVDA is a fallback driver (and a second self-signed root), installed only
+         when asked for (INSTALL_SUDOVDA=1) or chosen instead of the Sunshine driver
+         (INSTALL_VIRTUAL_DISPLAY_DRIVER=0). -->
+    <Property Id="INSTALL_SUDOVDA" Value="0" Secure="yes"/>
+    <Property Id="INSTALL_VIRTUAL_DISPLAY_DRIVER" Secure="yes"/>
+    <Property Id="INSTALL_VIRTUAL_GAMEPAD_DRIVER" Secure="yes"/>
+    <!-- Private, build-time capability: independent of saved/caller selection. -->
+    <Property Id="VhfGamepadDriverBundled" Value="$(var.VhfGamepadDriverBundled)"/>
+    <Property Id="SAVED_GAMEPAD_DRIVER_SELECTION">
+      <RegistrySearch Id="SavedGamepadDriverSelection" Root="HKLM" Key="SOFTWARE\Pyrovision\Engine\Installer\DriverSelections" Name="GamepadDriverChosen" Type="raw" Win64="yes"/>
+    </Property>
+    <Property Id="ALLOW_LOCAL_VIRTUAL_GAMEPAD_TEST_PACKAGE" Value="$(var.VhfGamepadAllowLocalTest)" Secure="yes"/>
+    <Property Id="USBIP_TRANSPORT_BUNDLED" Value="$(var.UsbIpTransportBundled)"/>
+    <!-- Pyrovision (0271): always "0"; see PvNoSetupDrivers (custom_actions.wxs) -->
+    <Property Id="PvSetupInstallsDrivers" Value="0"/>
+    <Property Id="INSTALL_USBIP_TRANSPORT" Value="0" Secure="yes"/>
+    <Property Id="SKIP_REMOVE_CONFLICTING_PRODUCTS" Value="0" Secure="yes"/>
+    <Condition Message="Administrator privileges are required.">Privileged</Condition>
+    <!-- Pyrovision: the friendly refusal. FindOtherStreamHost (remove_conflicting_products.vbs)
+         sets PvOtherHostFound (and the name in PvOtherStreamHost) before the launch
+         conditions; RemoveConflictingProducts still blocks if this check couldn't run. The text
+         is the setup EXE's BuildOtherStreamHostMessage, and stays well under the Description
+         column's 255 characters with the name filled in: a longer one is cut off in the
+         message box. Nothing bypasses it (not even
+         SKIP_REMOVE_CONFLICTING_PRODUCTS, nor a REMOVE= on a first install), and our own products (our UpgradeCode, the
+         WIX_UPGRADE_DETECTED being upgraded) never count. At the uninstall the same check keeps
+         the drivers when another host is installed. -->
+    <!-- Pyrovision: all decision properties are private (mixed case): no command line can set
+         them. PvHostCheckRan: FindOtherStreamHost completed; without it (no VBScript) the
+         uninstall keeps every driver, as if another host were there. -->
+    <!-- PvOtherStreamHost (the host's name, for the message) is set only by FindOtherStreamHost. -->
+    <Property Id="PvOtherHostFound" Value="0"/>
+    <Property Id="PvHostCheckRan" Value="0"/>
+    <Property Id="PvClaimPresent" Value="0"/>
+    <!-- An earlier install of ours that already tracks driver ownership (r20+): never a claim
+         (DriverSelections\OwnershipTracking, read by ReadOwnershipRecords). -->
+    <Property Id="PvEarlierTracksOwnership" Value="0"/>
+    <Condition Message="[PvOtherStreamHost] is installed. Pyrovision can't run beside it: they use the same ports and drivers. Uninstall it in Settings &gt; Apps &gt; Installed apps, then run this installer again.">Installed OR PvOtherHostFound = "0"</Condition>
+    <Condition Message="Pyrovision couldn't check for another screen-sharing host. Nothing was changed. In Settings &gt; System &gt; Optional features, add VBScript, then run this installer again.">Installed OR PvHostCheckRan = "1"</Condition>
+    <!-- Pyrovision (0.2.0): the engine's folder of an earlier install (r18-r24: Program Files\
+         Pyrovision\Engine, or a custom one), read while that install is still registered, for
+         move-engine-state.ps1. Public (AppSearch fills only those); the script checks it. -->
+    <Property Id="PVOLDENGINEROOT" Secure="yes">
+      <RegistrySearch Id="SearchPvOldEngineRoot" Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PyrovisionEngine" Name="InstallLocation" Type="raw" Win64="yes"/>
+    </Property>
+    <!-- Set only by PvCheckEngineStateMove (private: no command line sets them). -->
+    <Property Id="PvMoveMode" Value="none"/>
+    <Property Id="VIGEMBUS_PRESENT">
+      <RegistrySearch Id="Search_ViGEmBus_Service64" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\ViGEmBus" Name="DisplayName" Type="raw" Win64="yes"/>
+      <RegistrySearch Id="Search_ViGEmBus_Service32" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\ViGEmBus" Name="DisplayName" Type="raw"/>
+    </Property>
+    <Feature Id="VibepolloExtras" Title="Pyrovision Components" Level="1" Absent="disallow">
+      <ComponentRef Id="ApolloSvc"/>
+      <ComponentRef Id="PvStartEntry"/>
+      <ComponentRef Id="SudoVdaRegistryDefaults"/>
+      <ComponentRef Id="ArpCustomUninstallEntry"/>
+    </Feature>
+    <Feature Id="InstallerDriverSelections" Title="Saved driver choices" Display="hidden" Level="1" Absent="disallow">
+      <ComponentRef Id="InstallerDriverSelectionPreferences"/>
+    </Feature>
+    <InstallExecuteSequence>
+      <!-- Pyrovision (0271): a saved 1 (every PC an earlier install gave the display driver) is not
+           restored; the default, 0, is saved in its place -->
+      <Custom Action="RestoreSavedDisplayDriverSelection" After="AppSearch">INSTALL_DISPLAY_DRIVERS="" AND SAVED_DISPLAY_DRIVER_SELECTION="0"</Custom>
+      <Custom Action="DefaultDisplayDriverSelection" After="RestoreSavedDisplayDriverSelection">INSTALL_DISPLAY_DRIVERS=""</Custom>
+      <Custom Action="RestoreSavedGamepadDriverSelection" After="DefaultDisplayDriverSelection">INSTALL_VIRTUAL_GAMEPAD_DRIVER="" AND (SAVED_GAMEPAD_DRIVER_SELECTION="0" OR SAVED_GAMEPAD_DRIVER_SELECTION="1")</Custom>
+      <Custom Action="DefaultGamepadDriverSelection" After="RestoreSavedGamepadDriverSelection">INSTALL_VIRTUAL_GAMEPAD_DRIVER=""</Custom>
+      <!-- Same-product /i maintenance must rewrite only the saved-choice feature.
+           Existing full or targeted repair options retain their caller semantics. -->
+      <Custom Action="EnsureDriverSelectionsRepair" After="DefaultGamepadDriverSelection">Installed AND NOT REMOVE AND REINSTALL=""</Custom>
+      <Custom Action="ExtendDriverSelectionsRepair" After="EnsureDriverSelectionsRepair">Installed AND NOT REMOVE AND REINSTALL&lt;&gt;"" AND REINSTALL&lt;&gt;"ALL" AND NOT (REINSTALL &gt;&lt; "InstallerDriverSelections")</Custom>
+      <Custom Action="DefaultDriverSelectionsRepairMode" After="ExtendDriverSelectionsRepair">Installed AND NOT REMOVE AND REINSTALLMODE=""</Custom>
+      <Custom Action="ReplaceEveryFileOnUpgrade" After="DefaultDriverSelectionsRepairMode">(WIX_UPGRADE_DETECTED OR WIX_DOWNGRADE_DETECTED OR PVNEWERINSTALLED) AND NOT Installed AND NOT REMOVE</Custom>
+      <!-- Pyrovision: name another installed host for the launch condition (quiet installs too),
+           and at the uninstall for the driver conditions; then log which drivers stay and why. -->
+      <Custom Action="FindOtherStreamHost" Before="LaunchConditions">NOT Installed OR (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
+      <Custom Action="LogDriverOwnership" After="FindOtherStreamHost">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <!-- Pyrovision: whether this install may claim the drivers already present (our earlier
+           install from before the ownership records is being upgraded). Before InstallInitialize,
+           while that install is still registered. -->
+      <Custom Action="DecideDriverClaim" After="LogDriverOwnership">NOT REMOVE</Custom>
+      <!-- Pyrovision (0.2.0): the state move's check, read-only, after the quiet stop above and
+           before InstallInitialize (so before RemoveExistingProducts): an upgrade whose move
+           can't succeed is refused while nothing is changed. Execute sequence only: it also runs
+           for /qn (the setup EXE's way), and in the UI sequence the service still runs. -->
+      <Custom Action="PvCheckEngineStateMove" Before="InstallInitialize">NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="PvMoveRefused" After="PvCheckEngineStateMove">NOT Installed AND NOT REMOVE AND PvMoveRefusal</Custom>
+      <!-- Remove conflicting products before installation starts. -->
+      <Custom Action="RemoveConflictingProducts" Before="InstallValidate">NOT Installed AND NOT REMOVE AND SKIP_REMOVE_CONFLICTING_PRODUCTS &lt;&gt; "1"</Custom>
+
+      <!-- Pre-validate stop/kill when UI can't prompt.  Major upgrades are
+           not "Installed" from the incoming package's perspective, but they
+           still need the same early quiesce before MSI StopServices waits.
+           Pyrovision: the service first, then the processes. Killed first, the engine was
+           relaunched by the still-running service wrapper during the uninstall. -->
+      <Custom Action="SetStopSvcQuietImmediate" Before="InstallValidate">((Installed OR WIX_UPGRADE_DETECTED) AND NOT REMOVE AND UILevel &lt; 5) OR (REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
+      <Custom Action="StopSvcQuietImmediate" After="SetStopSvcQuietImmediate">((Installed OR WIX_UPGRADE_DETECTED) AND NOT REMOVE AND UILevel &lt; 5) OR (REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
+      <Custom Action="SetKillProcsQuietImmediate" After="StopSvcQuietImmediate">((Installed OR WIX_UPGRADE_DETECTED) AND NOT REMOVE AND UILevel &lt; 5) OR (REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
+      <Custom Action="KillProcsQuietImmediate" After="SetKillProcsQuietImmediate">((Installed OR WIX_UPGRADE_DETECTED) AND NOT REMOVE AND UILevel &lt; 5) OR (REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
+
+      <!-- Stop service proactively on repair or uninstall -->
+      <Custom Action="SetStopSvcQuiet" After="InstallInitialize">((Installed OR WIX_UPGRADE_DETECTED) AND NOT REMOVE AND UILevel &lt; 5) OR (REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
+      <Custom Action="StopSvcQuiet" After="SetStopSvcQuiet">((Installed OR WIX_UPGRADE_DETECTED) AND NOT REMOVE AND UILevel &lt; 5) OR (REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
+
+      <!-- Start quietly on repair with basic/silent UI -->
+      <Custom Action="SetStartSvcQuiet" Before="StartSvcQuiet">Installed AND NOT REMOVE AND UILevel &lt; 5</Custom>
+      <Custom Action="StartSvcQuiet" Before="InstallFinalize">Installed AND NOT REMOVE AND UILevel &lt; 5</Custom>
+
+      <!-- Manual uninstall: process/legacy service cleanup -->
+      <Custom Action="SetKillProcsQuiet" After="StopSvcQuiet">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="KillProcsQuiet" After="SetKillProcsQuiet">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="SetRemoveServiceQuiet" After="KillProcsQuiet">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="RemoveServiceQuiet" After="SetRemoveServiceQuiet">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+
+      <!-- Post-install chores -->
+      <Custom Action="SetResetAcls" After="CreateFolders">NOT REMOVE</Custom>
+      <Custom Action="ResetAcls" After="SetResetAcls">NOT REMOVE</Custom>
+      <Custom Action="SetPvSetOwner" After="ResetAcls">NOT REMOVE</Custom>
+      <Custom Action="PvSetOwner" After="SetPvSetOwner">NOT REMOVE</Custom>
+      <!-- Pyrovision: only under Program Files, whatever INSTALL_ROOT a command line gave (the
+           folders are resolved by CostFinalize; nothing is changed before this) -->
+      <Custom Action="PvSetInstallRoot" Before="CostInitialize">1</Custom>
+      <Custom Action="PvSetExpectedRoot" After="PvSetInstallRoot">1</Custom>
+      <!-- Track W5: the public properties of SYSTEM's command lines made plain (custom_actions.wxs),
+           after AppSearch and before costing, so before every Set* action that formats one -->
+      <Custom Action="PvPlainDailyUnsignedPolicy" After="PvSetExpectedRoot">DAILY_UNSIGNED_DRIVER_POLICY &lt;&gt; "1"</Custom>
+      <Custom Action="PvPlainAllowLocalGamepadPackage" After="PvPlainDailyUnsignedPolicy">ALLOW_LOCAL_VIRTUAL_GAMEPAD_TEST_PACKAGE &lt;&gt; "1"</Custom>
+      <Custom Action="PvPlainAllowLocalGamepadTrust" After="PvPlainAllowLocalGamepadPackage">ALLOW_LOCAL_GAMEPAD_CERTIFICATE_TRUST &lt;&gt; "1"</Custom>
+      <Custom Action="PvPlainRemoveGamepadDriver" After="PvPlainAllowLocalGamepadTrust">REMOVEVIRTUALGAMEPADDRIVER &lt;&gt; "1"</Custom>
+      <Custom Action="PvPlainFactoryReset" After="PvPlainRemoveGamepadDriver">FACTORYRESET &lt;&gt; "1"</Custom>
+      <Custom Action="PvPlainRemoveLogs" After="PvPlainFactoryReset">REMOVELOGS &lt;&gt; "1"</Custom>
+      <Custom Action="PvPlainRemoveAppData" After="PvPlainRemoveLogs">REMOVEAPPDATA &lt;&gt; "1"</Custom>
+      <Custom Action="PvPlainGamepadThumbprint" After="PvPlainRemoveAppData">LOCAL_GAMEPAD_CERTIFICATE_THUMBPRINT &gt;&lt; PvDoubleQuote</Custom>
+      <Custom Action="PvPlainOldEngineRoot" After="PvPlainGamepadThumbprint">PVOLDENGINEROOT &gt;&lt; PvDoubleQuote</Custom>
+      <Custom Action="PvPlainInstallDisplayDriver" After="PvPlainOldEngineRoot">INSTALL_VIRTUAL_DISPLAY_DRIVER &gt;&lt; PvDoubleQuote</Custom>
+      <!-- 0271: no driver install row runs at setup (custom_actions.wxs) -->
+      <Custom Action="PvNoSetupDrivers" After="PvPlainInstallDisplayDriver">1</Custom>
+      <Custom Action="PvRootOutsideProgramFiles" After="CostFinalize">NOT REMOVE AND NOT (INSTALL_ROOT ~= PvExpectedRoot)</Custom>
+      <!-- Pyrovision (0.2.0): the state move first after InstallFiles, before any driver step
+           (those can't be undone by a rollback) and before the migrations (they edit
+           engine.conf) and the service; its rollback first, as Windows Installer needs, and its
+           commit. -->
+      <Custom Action="SetPvMoveTxn" After="InstallFiles">NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="SetPvMoveEngineStateRollback" After="SetPvMoveTxn">NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="PvMoveEngineStateRollback" After="SetPvMoveEngineStateRollback">NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="SetPvMoveEngineState" After="PvMoveEngineStateRollback">NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="PvMoveEngineState" After="SetPvMoveEngineState">NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="SetPvMoveEngineStateCommit" After="PvMoveEngineState">NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="PvMoveEngineStateCommit" After="SetPvMoveEngineStateCommit">NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="SetSnapshotDriverOwnership" After="PvMoveEngineStateCommit">NOT REMOVE</Custom>
+      <Custom Action="SnapshotDriverOwnership" After="SetSnapshotDriverOwnership">NOT REMOVE</Custom>
+      <Custom Action="SetInstallSudovda" After="SnapshotDriverOwnership">NOT REMOVE AND INSTALL_DISPLAY_DRIVERS = "1" AND (INSTALL_SUDOVDA = "1" OR INSTALL_VIRTUAL_DISPLAY_DRIVER = "0") AND PvSetupInstallsDrivers = "1"</Custom>
+      <Custom Action="InstallSudovda" After="SetInstallSudovda">NOT REMOVE AND INSTALL_DISPLAY_DRIVERS = "1" AND (INSTALL_SUDOVDA = "1" OR INSTALL_VIRTUAL_DISPLAY_DRIVER = "0") AND PvSetupInstallsDrivers = "1"</Custom>
+      <Custom Action="SetInstallVirtualDisplayDriver" After="InstallSudovda">NOT REMOVE AND INSTALL_VIRTUAL_DISPLAY_DRIVER &lt;&gt; "0" AND INSTALL_DISPLAY_DRIVERS = "1" AND PvSetupInstallsDrivers = "1"</Custom>
+      <Custom Action="InstallVirtualDisplayDriver" After="SetInstallVirtualDisplayDriver">NOT REMOVE AND INSTALL_VIRTUAL_DISPLAY_DRIVER &lt;&gt; "0" AND INSTALL_DISPLAY_DRIVERS = "1" AND PvSetupInstallsDrivers = "1"</Custom>
+      <Custom Action="SetInstallVirtualGamepadDriver" After="InstallVirtualDisplayDriver">NOT REMOVE AND INSTALL_VIRTUAL_GAMEPAD_DRIVER &lt;&gt; "0" AND PvSetupInstallsDrivers = "1"</Custom>
+      <Custom Action="InstallVirtualGamepadDriver" After="SetInstallVirtualGamepadDriver">NOT REMOVE AND INSTALL_VIRTUAL_GAMEPAD_DRIVER &lt;&gt; "0" AND PvSetupInstallsDrivers = "1"</Custom>
+      <!-- Explicit opt-in only; existing shared transports are left unchanged.
+           There is intentionally no matching USB/IP uninstall action. -->
+      <Custom Action="SetInstallUsbIpTransport" After="InstallVirtualGamepadDriver">NOT REMOVE AND USBIP_TRANSPORT_BUNDLED = "1" AND INSTALL_USBIP_TRANSPORT = "1" AND PvSetupInstallsDrivers = "1"</Custom>
+      <Custom Action="InstallUsbIpTransport" After="SetInstallUsbIpTransport">NOT REMOVE AND USBIP_TRANSPORT_BUNDLED = "1" AND INSTALL_USBIP_TRANSPORT = "1" AND PvSetupInstallsDrivers = "1"</Custom>
+      <Custom Action="SetRecordDriverOwnership" After="InstallUsbIpTransport">NOT REMOVE</Custom>
+      <Custom Action="RecordDriverOwnership" After="SetRecordDriverOwnership">NOT REMOVE</Custom>
+      <!-- Pyrovision: no Vulkan HDR layer registration at install. It loads into every Vulkan
+           program; the engine (the service, as SYSTEM) registers or removes it at each start
+           from its vulkan_hdr_layer setting, off by default, which also removes a registration
+           an older build made. The uninstall still unregisters it. -->
+      <!-- Tightened to NOT Installed so repair/upgrade does not rerun install-time migration work. -->
+      <Custom Action="SetMigrateConfig" After="RecordDriverOwnership">NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="MigrateConfig" After="SetMigrateConfig">NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="SetRunInstallerMigrations" After="MigrateConfig">NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="RunInstallerMigrations" After="SetRunInstallerMigrations">NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="SetPvAppInstall" After="RunInstallerMigrations">NOT REMOVE</Custom>
+      <Custom Action="PvAppInstall" After="SetPvAppInstall">NOT REMOVE</Custom>
+      <Custom Action="SetPvFirewall" After="StartServices">NOT REMOVE</Custom>
+      <Custom Action="PvFirewall" After="SetPvFirewall">NOT REMOVE</Custom>
+      <!-- Pyrovision: no system PATH entry (nothing needs it). An install or upgrade removes the
+           entry an older build added for this folder; the uninstall removes it too. -->
+      <Custom Action="SetUpdatePathCleanup" After="RunInstallerMigrations">NOT REMOVE</Custom>
+      <Custom Action="UpdatePathCleanup" After="SetUpdatePathCleanup">NOT REMOVE</Custom>
+
+      <!-- Uninstall before file removal -->
+      <Custom Action="SetRestoreNvPrefsUndo" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="RestoreNvPrefsUndo" After="SetRestoreNvPrefsUndo">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="SetUpdatePathRemove" After="RestoreNvPrefsUndo">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="UpdatePathRemove" After="SetUpdatePathRemove">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+
+      <!-- Pyrovision: remove a virtual display driver only when REMOVEVIRTUALDISPLAYDRIVER=1 (the
+           default), this product installed it (PvOwns*) and no other streaming host is
+           installed (PvOtherHostFound = "0" and the check ran, PvHostCheckRan); else it stays, and LogDriverOwnership says why. -->
+      <Custom Action="SetUnregisterVulkanHdrLayer" After="UpdatePathRemove">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="UnregisterVulkanHdrLayer" After="SetUnregisterVulkanHdrLayer">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="SetUninstallSudovda" After="UnregisterVulkanHdrLayer">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVEVIRTUALDISPLAYDRIVER = "1" AND PvOwnsSudoVda = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1"</Custom>
+      <Custom Action="UninstallSudovda" After="SetUninstallSudovda">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVEVIRTUALDISPLAYDRIVER = "1" AND PvOwnsSudoVda = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1"</Custom>
+      <Custom Action="SetUninstallVirtualDisplayDriver" After="UninstallSudovda">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVEVIRTUALDISPLAYDRIVER = "1" AND PvOwnsSunshineVdd = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1"</Custom>
+      <Custom Action="UninstallVirtualDisplayDriver" After="SetUninstallVirtualDisplayDriver">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVEVIRTUALDISPLAYDRIVER = "1" AND PvOwnsSunshineVdd = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1"</Custom>
+      <!-- The root cleanup is available even when this MSI no longer bundles the VHF
+           package (Pyrovision: when this product installed it and no other host is
+           installed). Pyrovision: the whole cleanup, the source devices and the exact-INF
+           Driver Store package, runs only when REMOVEVIRTUALGAMEPADDRIVER=1: "Remove the
+           gamepad driver" off keeps every part of it (cleanup.ps1 is byte-pinned by the
+           driver release's release-lock.json, so the gate is here). -->
+      <Custom Action="SetRemoveVirtualGamepadRoot" After="UninstallVirtualDisplayDriver">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND PvOwnsVhfGamepad = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1" AND REMOVEVIRTUALGAMEPADDRIVER = "1"</Custom>
+      <Custom Action="RemoveVirtualGamepadRoot" After="SetRemoveVirtualGamepadRoot">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND PvOwnsVhfGamepad = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1" AND REMOVEVIRTUALGAMEPADDRIVER = "1"</Custom>
+      <!-- Pyrovision: forget only the records of what was removed above (same conditions, and
+           the script looks first: what is still there, a failed removal, keeps its record); a
+           kept driver keeps its record, so a later uninstall can still remove ours. -->
+      <Custom Action="SetReleaseSunshineVddOwnership" After="RemoveVirtualGamepadRoot">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVEVIRTUALDISPLAYDRIVER = "1" AND PvOwnsSunshineVdd = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1"</Custom>
+      <Custom Action="ReleaseSunshineVddOwnership" After="SetReleaseSunshineVddOwnership">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVEVIRTUALDISPLAYDRIVER = "1" AND PvOwnsSunshineVdd = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1"</Custom>
+      <Custom Action="SetReleaseSudoVdaOwnership" After="ReleaseSunshineVddOwnership">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVEVIRTUALDISPLAYDRIVER = "1" AND PvOwnsSudoVda = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1"</Custom>
+      <Custom Action="ReleaseSudoVdaOwnership" After="SetReleaseSudoVdaOwnership">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVEVIRTUALDISPLAYDRIVER = "1" AND PvOwnsSudoVda = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1"</Custom>
+      <Custom Action="SetReleaseGamepadOwnership" After="ReleaseSudoVdaOwnership">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND PvOwnsVhfGamepad = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1" AND REMOVEVIRTUALGAMEPADDRIVER = "1"</Custom>
+      <Custom Action="ReleaseGamepadOwnership" After="SetReleaseGamepadOwnership">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND PvOwnsVhfGamepad = "1" AND PvOtherHostFound = "0" AND PvHostCheckRan = "1" AND REMOVEVIRTUALGAMEPADDRIVER = "1"</Custom>
+      <!-- Pyrovision: then the records key when no record is left, and every empty key of ours
+           up to SOFTWARE\Pyrovision (a kept driver keeps its record). -->
+      <Custom Action="SetPvTidyRegistry" After="ReleaseGamepadOwnership">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="PvTidyRegistry" After="SetPvTidyRegistry">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+
+      <!-- The engine's side of the choices (factory-reset-appdata.ps1, as SYSTEM): only known
+           names, by kind. MSI-owned files are removed by MSI itself. Pyrovision: no hidden
+           DELETEINSTALLDIR alias. -->
+      <!-- At every full uninstall (never an upgrade): with every choice "0" the script removes
+           nothing but the empty ProgramData\Pyrovision folders, by handle (track W, backlog: an
+           uninstall that kept everything left them) -->
+      <Custom Action="SetFactoryResetAppData" After="PvTidyRegistry">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="FactoryResetAppData" After="SetFactoryResetAppData">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+
+      <!-- Pyrovision (0.2.0): a full uninstall removes the rules (always), Start at login
+           (REMOVESTARTATLOGIN) and the app's side of the other choices (as the user). While the
+           app's program is still there. -->
+      <Custom Action="SetPvFirewallRemove" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="PvFirewallRemove" After="SetPvFirewallRemove">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="SetPvAppUninstall" After="PvFirewallRemove">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVESTARTATLOGIN = "1"</Custom>
+      <Custom Action="PvAppUninstall" After="SetPvAppUninstall">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVESTARTATLOGIN = "1"</Custom>
+      <Custom Action="SetPvAppRemoveUserData" After="PvAppUninstall">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND (FACTORYRESET = "1" OR REMOVELOGS = "1" OR REMOVEAPPDATA = "1")</Custom>
+      <Custom Action="PvAppRemoveUserData" After="SetPvAppRemoveUserData">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND (FACTORYRESET = "1" OR REMOVELOGS = "1" OR REMOVEAPPDATA = "1")</Custom>
+      <!-- After MSI has removed its tracked files, remove the install root only if it is empty. -->
+      <Custom Action="SetCleanupEmptyInstallRoot" After="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="CleanupEmptyInstallRoot" After="SetCleanupEmptyInstallRoot">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+
+    <InstallUISequence>
+      <!-- Pyrovision: no legacy Sunshine uninstall flow. Pyrovision Engine never offers to
+           uninstall a user's Sunshine; the launch condition refuses, naming the host. -->
+      <Custom Action="FindOtherStreamHost" Before="LaunchConditions">NOT Installed</Custom>
+      <Custom Action="PvSetInstallRoot" Before="CostInitialize">1</Custom>
+      <Custom Action="PvSetExpectedRoot" After="PvSetInstallRoot">1</Custom>
+      <Custom Action="PvRootOutsideProgramFiles" After="CostFinalize">NOT REMOVE AND NOT (INSTALL_ROOT ~= PvExpectedRoot)</Custom>
+
+      <Custom Action="RepairCompletePrompt" After="ExecuteAction">REINSTALL AND NOT REMOVE AND NOT UPGRADINGPRODUCTCODE AND UILevel &gt; 2</Custom>
+    </InstallUISequence>
+  </CPackWiXFragment>
+</CPackWiXPatch>

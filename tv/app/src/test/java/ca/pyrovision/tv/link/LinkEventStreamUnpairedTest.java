@@ -8,6 +8,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.Collections;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -91,6 +92,66 @@ public class LinkEventStreamUnpairedTest {
         assertEquals("event:sources", l.next());
         assertEquals("unpaired-event", frames.poll(10, TimeUnit.SECONDS));
         assertNull(l.log.poll(1000, TimeUnit.MILLISECONDS));
+    }
+
+    private static CheckingListener drops() {
+        return new CheckingListener() {
+            @Override public void onDisconnected(boolean willRetry, boolean answered, boolean otherKey) {
+                log.add("answered:" + answered + (otherKey ? ", other key" : ""));
+            }
+        };
+    }
+
+    @Test
+    public void aRefusalIsNotAPcThatIsOff() throws Exception {
+        server.enqueue(new MockResponse().setResponseCode(403).setBody("{\"error\": \"tls_required\"}"));
+        CheckingListener l = drops();
+        LinkEventStream s = client.openEvents(l, scheduler);
+        assertEquals("answered:true", l.next());
+        s.close();
+    }
+
+    @Test
+    public void aPcThatIsOffDoesNotAnswer() throws Exception {
+        server.shutdown();
+        CheckingListener l = drops();
+        LinkEventStream s = client.openEvents(l, scheduler);
+        assertEquals("answered:false", l.next());
+        s.close();
+    }
+
+    @Test
+    public void aCleanCloseIsNoRefusalAndNoOtherKey() throws Exception {
+        server.enqueue(new MockResponse().withWebSocketUpgrade(new WebSocketListener() {
+            @Override
+            public void onOpen(WebSocket webSocket, Response response) {
+                webSocket.close(1000, null);
+            }
+        }));
+        CheckingListener l = drops();
+        LinkEventStream s = client.openEvents(l, scheduler);
+        assertEquals("connected", l.next());
+        assertEquals("answered:false", l.next());
+        s.close();
+    }
+
+    @Test
+    public void aStrangersKeyIsAnAnswer() throws Exception {
+        MockWebServer other = new MockWebServer();
+        other.useHttps(TestTls.serverSocketFactory(TestTls.identity("stranger")), false);
+        other.start();
+        // An address, as the app has: a name's refused ::1 would hide the TLS failure
+        String url = "https://127.0.0.1:" + other.getPort() + "/";
+        try {
+            LinkClient pinned = new LinkClient(LinkTls.pinnedClient(LinkClient.defaultHttpClient(),
+                    Collections.singleton(LinkJsonTest.hex64()), null), url, LinkJsonTest.hex64(), true);
+            CheckingListener l = drops();
+            LinkEventStream s = pinned.openEvents(l, scheduler);
+            assertEquals("answered:true, other key", l.next());
+            s.close();
+        } finally {
+            other.shutdown();
+        }
     }
 
     @Test

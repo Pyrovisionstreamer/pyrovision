@@ -354,4 +354,13 @@ public class LinkStore {
     public void setBitrateMode(int kbpsOrAuto) {
         prefs.edit().putInt(BITRATE_MODE, kbpsOrAuto).apply();
     }
+
+    /**
+     * Saves a pick made while {@code running} runs; true when it needs a reconnect. A rate only
+     * PyroWave takes stays saved while HEVC runs Auto, so picking what runs can still change it.
+     */
+    public boolean pickBitrate(int kbpsOrAuto, int running) {
+        if (kbpsOrAuto != bitrateMode()) setBitrateMode(kbpsOrAuto);
+        return kbpsOrAuto != running;
+    }
 }

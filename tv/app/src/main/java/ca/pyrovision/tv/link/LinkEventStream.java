@@ -4,6 +4,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
+import javax.net.ssl.SSLException;
+
 import ca.pyrovision.tv.link.LinkModels.Event;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -15,7 +17,18 @@ public class LinkEventStream {
     public interface Listener {
         void onConnected();
         void onEvent(Event event);
-        void onDisconnected(boolean willRetry);
+        default void onDisconnected(boolean willRetry) {}
+
+        /** answered: the PC was reached, but it refused the link. */
+        default void onDisconnected(boolean willRetry, boolean answered) {
+            onDisconnected(willRetry);
+        }
+
+        /** otherKey: the PC's key isn't the pinned one. */
+        default void onDisconnected(boolean willRetry, boolean answered, boolean otherKey) {
+            onDisconnected(willRetry, answered);
+        }
+
         void onUnpaired();
 
         default void onRejected() {
@@ -137,7 +150,7 @@ public class LinkEventStream {
 
                 @Override
                 public void onClosed(WebSocket webSocket, int code, String reason) {
-                    dropped(gen, false, opened.get());
+                    dropped(gen, false, opened.get(), false, false);
                 }
 
                 @Override
@@ -146,7 +159,9 @@ public class LinkEventStream {
                         stop(Stop.REJECTED);
                         return;
                     }
-                    dropped(gen, tooLong.get() || t instanceof EventSocketCap.OversizedMessage, opened.get());
+                    boolean answered = !opened.get() && (response != null || t instanceof SSLException);
+                    dropped(gen, tooLong.get() || t instanceof EventSocketCap.OversizedMessage, opened.get(), answered,
+                            LinkTls.isOtherKey(t));
                 }
             });
         }
@@ -191,7 +206,8 @@ public class LinkEventStream {
         return false;
     }
 
-    private void dropped(long gen, boolean oversized, boolean opened) {
+    private void dropped(long gen, boolean oversized, boolean opened, boolean answered,
+                         boolean otherKey) {
         long delay;
         int times;
         synchronized (lock) {
@@ -205,6 +221,6 @@ public class LinkEventStream {
             pendingReconnect = scheduler.schedule(this::connect, delay, TimeUnit.MILLISECONDS);
         }
         if (times > 0) listener.onOversizedMessage(times);
-        listener.onDisconnected(true);
+        listener.onDisconnected(true, answered, otherKey);
     }
 }

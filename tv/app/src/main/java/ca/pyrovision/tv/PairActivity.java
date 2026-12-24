@@ -31,6 +31,7 @@ import ca.pyrovision.tv.link.LinkDiscovery;
 import ca.pyrovision.tv.link.LinkManager;
 import ca.pyrovision.tv.link.PairingSession;
 import ca.pyrovision.tv.ui.Focus;
+import ca.pyrovision.tv.ui.TouchUi;
 
 public class PairActivity extends Activity {
 
@@ -61,6 +62,7 @@ public class PairActivity extends Activity {
     private final ca.pyrovision.tv.link.PcChoices found = new ca.pyrovision.tv.link.PcChoices();
 
     private LinearLayout findPanel, codePanel, hostList;
+    private android.view.View codeScroll;
     private TextView findStatus, codeHost, codeDigits, codeHelp, codeExpiry, codeButton, retryChip;
     private LinkDiscovery.Found pairingWith;
     private boolean resumed;
@@ -93,13 +95,21 @@ public class PairActivity extends Activity {
     };
 
     @Override
+    protected void attachBaseContext(android.content.Context base) {
+        ca.pyrovision.tv.core.utils.UiHelper.applyTvScale(this, base);
+        super.attachBaseContext(base);
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.pyro_activity_pair);
+        TouchUi.backButton(this);
         link = LinkManager.get(this);
 
         findPanel = findViewById(R.id.findPanel);
         codePanel = findViewById(R.id.codePanel);
+        codeScroll = findViewById(R.id.codeScroll);
         hostList = findViewById(R.id.hostList);
         findStatus = findViewById(R.id.findStatus);
         codeHost = findViewById(R.id.codeHost);
@@ -111,6 +121,10 @@ public class PairActivity extends Activity {
         retryChip = findViewById(R.id.retryChip);
         TextView manual = findViewById(R.id.manualChip);
         for (TextView chip : new TextView[]{retryChip, manual, codeButton}) Focus.lift(chip, 1.05f, null);
+        boolean touch = TouchUi.touchOnly(this);
+        TouchUi.fingerSize(retryChip, touch);
+        TouchUi.fingerSize(manual, touch);
+        TouchUi.fingerSize(codeButton, touch);
         retryChip.setOnClickListener(v -> {
             findStatus.setText(R.string.pyro_pair_looking);
             retried = true;
@@ -294,6 +308,8 @@ public class PairActivity extends Activity {
         codeButton.setText(R.string.pyro_pair_cancel);
         codeButton.setOnClickListener(v -> cancelPairing());
         codeButton.requestFocus();
+        // After layout, which scrolls to the focused button and can hide the code
+        codeScroll.post(() -> codeScroll.scrollTo(0, 0));
 
         if (pairExecutor == null) {
             pairExecutor = Executors.newSingleThreadScheduledExecutor();

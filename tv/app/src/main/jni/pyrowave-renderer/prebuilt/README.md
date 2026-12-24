@@ -8,7 +8,7 @@ is distributed under GPL-3.0 with the app (GPL-3.0), the MIT notices kept; licen
 
 ## Provenance
 
-`tv/tools/build-pyrowave.sh` built them (2026-11-13) from pinned sources. `PROVENANCE` next to
+`tv/tools/build-pyrowave.sh` built them (2026-12-22) from pinned sources. `PROVENANCE` next to
 this file is that script's record: source commits, patch and header sha256, the embedded SPIR-V
 bank, NDK, compile line, and per ABI the sha256, needed libraries, exported-symbol hash and
 alignment.
@@ -37,8 +37,8 @@ libc, libm, libdl and liblog (libc++ static).
 
 | ABI | Size | SHA-256 |
 |---|---|---|
-| arm64-v8a | 1,135,280 | `efc214616f0fdff2f2c8540fbcc36a4a38331c0a567a7505f84375fc52c9b084` |
-| x86_64 | 1,194,680 | `b130a9e804b189e47b70a8229aa33166a15a560556d4cc93e62feedc1eb392e6` |
+| arm64-v8a | 1,306,296 | `d28c2bce747378e775173cb14272478fd56a08f17b856c471c64ccb8c9c8a575` |
+| x86_64 | 1,369,120 | `15811c110c9b9e8510aae5d86c3a6c09ba15031ac8d8bdb50fb044f01e121d7e` |
 
 The build is reproducible: two builds on the PC that built them gave these bytes. CI's `tv-app /
 pyrowave` job rebuilds them on every TV change and fails when the bytes differ or when
@@ -50,6 +50,9 @@ was green, and nothing in `release.yml` enforces it.
 
 ## Patches (`tv/tools/pyrowave/patches`)
 
+The build applies the patches that the folder's `series` file lists, in that order. A patch in
+the folder that `series` doesn't list isn't built; the build names it in a warning.
+
 1. `0001-decoder-reject-short-block.patch`: the decoder refuses a block shorter than its header
    (a zero-length duplicate block made it loop forever on network input). Taken from the
    engine's Vibepollo patch 0003 (GPL-3.0; it credits Punktfunk's patch 0008): the same check
@@ -58,6 +61,30 @@ was green, and nothing in `release.yml` enforces it.
    iDWT edge handling (upstream issue 29).
 3. `0003-dequant-narrow-subgroups-a32b05e.patch`: upstream a32b05e (2026-11-11, PR 35),
    dequantisation offsets on GPUs whose compute subgroups are narrower than 16.
+
+The patches from 0015 are ours (MIT) and the Windows client uses the same files:
+
+4. `0015-pyrovision-decode-speed.patch`: faster decode paths. F0, the fragment path's edge fix,
+   is on by default; F2 and F3 are off unless `PYROWAVE_PV_OPT` asks for them.
+5. `0016-pyrovision-decode-fixes-c-api.patch`: the C API says which of those a decoder uses.
+6. `0017-pyrovision-selftest-and-pipeline-cache-c-api.patch`: the C API gives F2 and F3's
+   self-test result, and saves and loads the device's pipeline cache.
+7. `0018-pyrovision-granite-bounded-waits.patch`: a GPU wait gives up after 5 s and marks the
+   device lost. Two waits keep no bound: a driver that blocks in the query read-back of each
+   frame (lavapipe does), and `vkDeviceWaitIdle` on a device without timeline semaphores (Vulkan
+   1.1). `tv/tools/pyrowave/granite_wait_audit.py` fails CI when the waits with no timeout are not
+   the ones it lists, or when one of this patch's main guards is gone; its docstring names what it
+   can't see.
+8. `0019-pyrovision-lost-device-c-api.patch`: `pyrowave_device_is_lost()` and
+   `PYROWAVE_ERROR_DEVICE_LOST`.
+9. `0022-pyrovision-payload-tail.patch`: pads the payload with 2560 zero bytes, the longest
+   block's size rounded up.
+10. `0023-pyrovision-granite-lost-device-instance.patch`: a lost device's `VkInstance` is leaked
+    with it if the library made it. The app lends its own device and instance.
+
+`0020-pyrovision-granite-test-fault-hook.patch` isn't in `series`: it lets an environment
+variable fake a lost or stalled GPU. Only `build-pyrowave.sh --host`, the test library, adds it,
+and `check-prebuilt.py` fails if a shipped library has it.
 
 Patches 2 and 3 change shader sources only. The compiled modules are upstream's own: the build
 splices a0d2e71's `idwt_fs[0..2]` and a32b05e's `wavelet_dequant[0..2]` into 186f0393's
@@ -73,14 +100,14 @@ source. They were unmodified upstream 186f0393 and lacked both shader fixes abov
 a0d2e71, the fragment path's 8 px strips along the top and left edges decode at 32.5 dB in luma
 and chroma is wrong at all four edges, against 57.4 dB inside the picture (host decode test,
 RADV). With it every strip is 57.0 to 58.1 dB. On a GPU with 4- or 8-wide compute subgroups the
-old library decoded garbage. The new libraries keep the same 42 exported functions, needed
-libraries and C API.
+old library decoded garbage. The new libraries keep its 42 exported functions, needed libraries
+and C API version, and add the 5 functions of patches 0016, 0017 and 0019.
 
 Only 64-bit ABIs: the app's renderer accepts Vulkan 1.1 GPUs (the Shield TV runs 64-bit apps;
 tested on a PC with RADV forced to 1.1, not on a Shield). The 32-bit devices it ships to (the Fire
 TV 4K Max gen 2 runs 32-bit userspace) fail its other checks (no `shaderInt16`). The library loads
-Vulkan itself. `include/pyrowave/pyrowave.h` is 186f0393's header byte for byte, and the renderer
-refuses any other API minor at runtime.
+Vulkan itself. `include/pyrowave/pyrowave.h` is 186f0393's header with those patches' additions, and
+the renderer refuses any other API minor at runtime.
 
 ## The self-test's reference frame
 

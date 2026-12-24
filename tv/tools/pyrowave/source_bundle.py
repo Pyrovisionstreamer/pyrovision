@@ -7,6 +7,7 @@ prebuilt library is built from, exactly as pinned, plus SOURCES.txt and manifest
     source_bundle.py verify --bundle FILE --entries FILE --pins FILE --version V --work DIR
                             [--cache DIR]
     source_bundle.py prebuilt --prebuilt DIR --patches DIR --entries FILE --pins FILE
+    source_bundle.py series PATCHES_DIR
 
 entries: one line per tree, "<folder> <repo> <commit> <url>". <commit> is a full id, or ^<folder>
 for the first parent of that folder's commit (the shader splice reads each fix commit's parent).
@@ -41,10 +42,12 @@ cache (<cache>/<repo>.git, shallow at the bundled commits), so build-pyrowave.sh
 build from the bundle alone. Needs no network and no git objects but the bundle's own.
 
 prebuilt: ties the bundle's pins to the libraries the app ships: the checked-in PROVENANCE names
-exactly these upstream commits and URLs, the patch series as it is in the patches folder (names
-and sha256, in order) and the pinned spliced slangmosh.hpp, and each <abi>/libpyrowave-shared.so
+exactly these upstream commits and URLs, the patches that the patches folder's series file lists
+(names and sha256, in order) and the pinned spliced slangmosh.hpp, and each <abi>/libpyrowave-shared.so
 has the sha256 PROVENANCE records. (That the PROVENANCE is what these sources build is
 tv-app's pyrowave job: it rebuilds them and compares byte for byte.)
+
+series: prints the patches the series file lists, one name per line, in the order they apply.
 """
 import argparse
 import hashlib
@@ -266,9 +269,10 @@ def sources_text(version, top, resolved, links, pins):
            "",
            "The upstream sources tv/tools/build-pyrowave.sh builds the prebuilt library from, exactly",
            "as pinned: unpatched, without .git. Pyrovision's own part (the build script, the patches",
-           "in tv/tools/pyrowave/patches, the shader splice tv/tools/pyrowave/pyrowave_bank.py, the",
-           "prebuilt libraries and their PROVENANCE) is in the release tag v" + version + " of the",
-           "Pyrovision repository (pyrovision-" + version + "-source.tar.gz); it is not repeated here.",
+           "that tv/tools/pyrowave/patches/series lists, the shader splice",
+           "tv/tools/pyrowave/pyrowave_bank.py, the prebuilt libraries and their PROVENANCE) is in",
+           "the release tag v" + version + " of the Pyrovision repository",
+           "(pyrovision-" + version + "-source.tar.gz); it is not repeated here.",
            "",
            "Trees: folder, upstream, commit, git tree, licence files, and the sha256 of the listing",
            "of every file's sha256 sorted by path (sha256sum's format; a symlink as symlink:<target>).",
@@ -860,12 +864,45 @@ PROVENANCE_SOURCES = (("pyrowave", "PYROWAVE_COMMIT"), ("pyrowave-shaders-idwt_f
                       ("vulkan-headers", "VULKAN_HEADERS_COMMIT"))
 
 
+# PYROWAVE_EXTRA_CFLAGS would stand between the script's last flag and CMake's Release flags
+PLAIN_FLAGS_RE = re.compile(r" -ffile-prefix-map=\S+ +-O3 ")
+
+
 def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def read_series(patches_dir):
+    """The patch names in <patches_dir>/series, in order. One name per line; blank lines and
+    lines starting with # don't count."""
+    with open(os.path.join(patches_dir, "series")) as f:
+        lines = [line.strip() for line in f]
+    names = []
+    for name in lines:
+        if not name or name.startswith("#"):
+            continue
+        if "/" in name or not os.path.isfile(os.path.join(patches_dir, name)):
+            raise ValueError(f"series: {name} is not a file in the patches folder")
+        if name in names:
+            raise ValueError(f"series: {name} is listed twice")
+        if not os.path.getsize(os.path.join(patches_dir, name)):
+            raise ValueError(f"series: {name} is empty")  # patch(1) accepts it and changes nothing
+        names.append(name)
+    if not names:
+        raise ValueError("series: no patch is listed")
+    unlisted = sorted(n for n in os.listdir(patches_dir) if n.endswith(".patch") and n not in names)
+    if unlisted:
+        # Not an error: a patch can be here for the Windows client before the TV applies it
+        print("source_bundle: warning: not in series, so not applied: " + ", ".join(unlisted), file=sys.stderr)
+    return names
+
+
+def cmd_series(a):
+    print("\n".join(read_series(a.patches)))
 
 
 def cmd_prebuilt(a):
@@ -885,6 +922,11 @@ def cmd_prebuilt(a):
         elif section is not None:
             if line.startswith("sha256="):
                 abis[section] = line[len("sha256="):]
+            elif w[0] == "compile" and not PLAIN_FLAGS_RE.search(line):
+                problems.append(f"{section}'s compile line has other flags than the build script's between "
+                                "-ffile-prefix-map and -O3")
+        elif w[0] == "extra_cflags":
+            problems.append(f"built with extra compiler flags: {' '.join(w[1:])}")
         elif w[0] == "patch":
             patches.append((w[1], w[2]))
         elif w[0] == "slangmosh.hpp":
@@ -899,7 +941,7 @@ def cmd_prebuilt(a):
             problems.append(f"PROVENANCE {name}: {sources.get(name)}, the bundle's pin is {want}")
     if sources.get("slangmosh.hpp") != pins["SPLICED_SLANGMOSH_SHA256"]:
         problems.append(f"PROVENANCE slangmosh.hpp {sources.get('slangmosh.hpp')}, the pin is {pins['SPLICED_SLANGMOSH_SHA256']}")
-    have = [(n, sha256_file(os.path.join(a.patches, n))) for n in sorted(os.listdir(a.patches)) if n.endswith(".patch")]
+    have = [(n, sha256_file(os.path.join(a.patches, n))) for n in read_series(a.patches)]
     if patches != have:
         problems.append(f"PROVENANCE's patches {patches} are not {a.patches}'s {have}")
     libs = sorted(d for d in os.listdir(a.prebuilt) if os.path.isfile(os.path.join(a.prebuilt, d, "libpyrowave-shared.so")))
@@ -923,6 +965,7 @@ def main(argv):
     pb = sub.add_parser("prebuilt")
     pb.add_argument("--prebuilt", required=True)
     pb.add_argument("--patches", required=True)
+    sub.add_parser("series").add_argument("patches")
     for s in (m, v, pb):
         s.add_argument("--entries", required=True)
         s.add_argument("--pins", required=True)
@@ -936,7 +979,7 @@ def main(argv):
     v.add_argument("--strict", action="store_true", help="also require the file's bytes to be what make writes")
     a = p.parse_args(argv)
     try:
-        {"make": cmd_make, "verify": cmd_verify, "prebuilt": cmd_prebuilt}[a.cmd](a)
+        {"make": cmd_make, "verify": cmd_verify, "prebuilt": cmd_prebuilt, "series": cmd_series}[a.cmd](a)
     except BundleError as e:
         print(f"source_bundle: FAIL: {q(str(e), MESSAGE_MAX, backslash=False)}", file=sys.stderr)
         return 1

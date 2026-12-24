@@ -3,11 +3,12 @@
 use pyrovision_host_core::diagnostics::RedactGroup;
 use pyrovision_host_core::health::HealthCheck;
 use pyrovision_host_core::host::{
-    AppTest, CodeDevice, EngineInfo, MoonlightRequests, SettingsInput, UiState, UpdateCheckView,
-    UpdateScan,
+    AppTest, CodeDevice, DriverView, EngineInfo, MoonlightRequests, SettingsInput, UiState,
+    UpdateCheckView, UpdateScan,
 };
 use pyrovision_host_core::model::{AppDetail, AppEntry, SourceKind, SourceRef};
 use pyrovision_host_core::picker::{self, PickerApp, SteamLibrary};
+use pyrovision_host_core::platform::admin::Driver;
 use pyrovision_host_core::report::{Preview, Reports, Saved};
 use pyrovision_host_core::store::{DeviceScreen, ScreenSettings, StreamScreen};
 use pyrovision_host_core::util::{base64, base64_decode};
@@ -212,6 +213,12 @@ pub async fn check_updates_now(host: State<'_, Host>) -> R<UpdateCheckView> {
 #[tauri::command]
 pub async fn install_update(host: State<'_, Host>, version_code: u64) -> R<UpdateCheckView> {
     host.install_update(version_code).await.map_err(msg)
+}
+
+/// A driver row's "Turn on" or "Turn off" (Windows).
+#[tauri::command]
+pub async fn switch_driver(host: State<'_, Host>, driver: Driver, on: bool) -> R<DriverView> {
+    host.switch_driver(driver, on).await.map_err(msg)
 }
 
 /// Settings › Updates "Check for updates automatically".

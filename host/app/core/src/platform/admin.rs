@@ -18,6 +18,10 @@
 //! passes `&SIGNER` (`release_update.rs`, `release_install.rs`). There is still no verb that
 //! installs a given file.
 //!
+//! The driver verbs (`display-driver-on`, `gamepad-driver-off`, …) take no argument either: the
+//! driver's files are those in the installed program's own folder, checked first
+//! (`win_driver.rs`). Each starts `driver-guard`, which reads from its pipe how far the verb is.
+//!
 //! Also the installer's way to the same code: the MSI's custom actions run
 //! `pyrovision.exe --admin firewall …` and `--admin firewall-remove` (already elevated, as
 //! SYSTEM), so install and Health's repair can't drift apart.
@@ -35,6 +39,44 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
 /// The command was refused: nothing ran.
 pub const EXIT_REFUSED: i32 = 2;
+
+/// Exit codes of the driver verbs only, beside the three above. [`EXIT_FAILED`] from an "on"
+/// verb means what it added was taken off again, as far as Windows let it.
+///
+/// A stream runs, or the engine runs and didn't say: nothing was changed.
+pub const EXIT_STREAMING: i32 = 3;
+/// The driver's files in the program folder are missing or aren't plain files: nothing was
+/// changed.
+pub const EXIT_DRIVER_FILES: i32 = 4;
+/// "Off" for a driver Pyrovision didn't put on this PC: nothing was changed.
+pub const EXIT_NOT_OURS: i32 = 6;
+/// Another driver verb or a Windows installation (Pyrovision's or any other) runs: nothing was
+/// changed.
+pub const EXIT_BUSY: i32 = 7;
+/// The driver is on, and it was on this PC before Pyrovision: "off" and the uninstall leave it.
+pub const EXIT_ON_NOT_OURS: i32 = 8;
+/// The driver is on, but someone started the streaming service meanwhile and a stream may run:
+/// the engine finds the driver at its next start.
+pub const EXIT_ON_AT_NEXT_START: i32 = 9;
+/// This PC has another driver for the same job, as new or newer: it stays, and nothing was added.
+pub const EXIT_DRIVER_KEPT: i32 = 10;
+/// "Off" while another streaming program is installed, which may use the driver: nothing was
+/// changed.
+pub const EXIT_OTHER_HOST: i32 = 12;
+/// Windows' question about the driver was answered with no, or not in time. The drivers' scripts
+/// end with it too.
+pub const EXIT_NOT_CONFIRMED: i32 = 13;
+/// Nothing was installed, and Windows has to restart before the next try: only then what the change
+/// had added is gone, or the driver that was there runs again.
+pub const EXIT_FAILED_RESTART: i32 = 14;
+/// The driver is there and its device is disabled: Windows didn't enable it.
+pub const EXIT_DRIVER_DISABLED: i32 = 15;
+/// Added to the code of how a change ended when the streaming service didn't come back after it.
+/// Never to [`EXIT_RESTART_WINDOWS`] or [`EXIT_FAILED_RESTART`]: that restart brings the service
+/// back.
+pub const ENGINE_DOWN: i32 = 200;
+/// Done, and Windows has to restart to finish (Windows' own ERROR_SUCCESS_REBOOT_REQUIRED).
+pub const EXIT_RESTART_WINDOWS: i32 = 3010;
 
 /// The link port's default (`store.rs`' `link_port`), what the installer opens.
 pub const DEFAULT_LINK_PORT: u16 = 47970;
@@ -59,6 +101,25 @@ impl ServiceAction {
     }
 }
 
+/// The drivers the user can turn on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Driver {
+    /// The private screen each device gets.
+    Display,
+    /// The controller games see.
+    Gamepad,
+}
+
+impl Driver {
+    fn word(self) -> &'static str {
+        match self {
+            Driver::Display => "display",
+            Driver::Gamepad => "gamepad",
+        }
+    }
+}
+
 /// What an elevated run does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verb {
@@ -75,6 +136,11 @@ pub enum Verb {
     UpdateInstall { version_code: u64 },
     /// The waiter copy: install the offered release if it is `version_code`.
     UpdateWait { version_code: u64 },
+    /// Install (`on`) or remove one of our drivers.
+    Driver { driver: Driver, on: bool },
+    /// A driver verb's guard, which that verb starts itself: brings the streaming service back
+    /// when the verb is ended halfway (`win_driver::watch`).
+    DriverGuard,
 }
 
 /// Why a command was refused.
@@ -125,6 +191,10 @@ fn version_code_arg(verb: &str, rest: &[String]) -> Result<u64, Refused> {
     }
 }
 
+fn driver_verb(driver: Driver, on: bool) -> Verb {
+    Verb::Driver { driver, on }
+}
+
 /// The verb in `args`, the arguments after the program and [`FLAG`]. Exact: every argument
 /// must be one this verb takes, each at most once.
 pub fn parse(args: &[String]) -> Result<Verb, Refused> {
@@ -143,6 +213,11 @@ pub fn parse(args: &[String]) -> Result<Verb, Refused> {
         "service-stop" => none(Verb::Service(ServiceAction::Stop)),
         "service-restart" => none(Verb::Service(ServiceAction::Restart)),
         "firewall-remove" => none(Verb::FirewallRemove),
+        "display-driver-on" => none(driver_verb(Driver::Display, true)),
+        "display-driver-off" => none(driver_verb(Driver::Display, false)),
+        "gamepad-driver-on" => none(driver_verb(Driver::Gamepad, true)),
+        "gamepad-driver-off" => none(driver_verb(Driver::Gamepad, false)),
+        "driver-guard" => none(Verb::DriverGuard),
         "update-install" => Ok(Verb::UpdateInstall {
             version_code: version_code_arg(verb, rest)?,
         }),
@@ -187,6 +262,12 @@ pub fn to_args(verb: &Verb) -> Vec<String> {
     match verb {
         Verb::Service(a) => v.push(format!("service-{}", a.word())),
         Verb::FirewallRemove => v.push("firewall-remove".into()),
+        Verb::DriverGuard => v.push("driver-guard".into()),
+        Verb::Driver { driver, on } => v.push(format!(
+            "{}-driver-{}",
+            driver.word(),
+            if *on { "on" } else { "off" }
+        )),
         Verb::UpdateInstall { version_code } => v.extend([
             "update-install".into(),
             "--version-code".into(),
@@ -249,16 +330,31 @@ pub fn parameters(verb: &Verb) -> String {
         .join(" ")
 }
 
+/// Whether `code` says that `verb` did what it was asked. A driver verb has more to say about some
+/// changes it made (`host_drivers.rs`).
+pub fn done(verb: &Verb, code: i32) -> bool {
+    match verb {
+        Verb::Driver { .. } => crate::host::SwitchEnd::from_exit(code).made(),
+        _ => code == EXIT_OK,
+    }
+}
+
 /// What the unelevated Host says when the elevated run ended with `code` (a declined prompt
 /// has its own message, see `windows.rs`).
 pub fn failure(verb: &Verb, code: i32) -> String {
     let what = match verb {
-        Verb::Service(ServiceAction::Start) => "Starting the streaming service",
-        Verb::Service(ServiceAction::Stop) => "Stopping the streaming service",
-        Verb::Service(ServiceAction::Restart) => "Restarting the streaming service",
+        Verb::Service(ServiceAction::Start) => "Starting the Pyrovision service",
+        Verb::Service(ServiceAction::Stop) => "Stopping the Pyrovision service",
+        Verb::Service(ServiceAction::Restart) => "Restarting the Pyrovision service",
         Verb::Firewall { .. } => "The firewall fix",
         Verb::FirewallRemove => "Removing the firewall rules",
         Verb::UpdateInstall { .. } | Verb::UpdateWait { .. } => "The update",
+        Verb::DriverGuard => "Bringing the Pyrovision service back",
+        Verb::Driver { on, .. } => {
+            return crate::host::SwitchEnd::from_exit(code)
+                .message(*on)
+                .unwrap_or_else(|| "Restart Windows to finish.".into())
+        }
     };
     match code {
         EXIT_REFUSED => format!("{what} was refused (exit code {code})."),
@@ -281,6 +377,11 @@ mod tests {
             Verb::Service(ServiceAction::Stop),
             Verb::Service(ServiceAction::Restart),
             Verb::FirewallRemove,
+            driver_verb(Driver::Display, true),
+            driver_verb(Driver::Display, false),
+            driver_verb(Driver::Gamepad, true),
+            driver_verb(Driver::Gamepad, false),
+            Verb::DriverGuard,
             Verb::Firewall {
                 link_port: 47971,
                 engine_port: 48989,
@@ -330,6 +431,16 @@ mod tests {
             &["firewall", "--program", "C:\\x.exe"][..],
             &["firewall-remove", "now"][..],
             &["run", "powershell"][..],
+            &["display-driver"][..],
+            &["display-driver-on", "on"][..],
+            &["display-driver-on", r"C:\x.inf"][..],
+            &["display-driver-on", "--dir", r"C:\x"][..],
+            &["display-driver-on", ""][..],
+            &["Display-Driver-On"][..],
+            &["display-driver-on "][..],
+            &["gamepad-driver-off", "gamepad-driver-on"][..],
+            &["sudovda-driver-on"][..],
+            &["driver-guard", "1234"][..],
             &["update-install"][..],
             &["update-install", "--version-code"][..],
             &["update-install", "--version-code", "0"][..],
@@ -358,6 +469,55 @@ mod tests {
             }),
             "--admin update-wait --version-code 20501"
         );
+    }
+
+    #[test]
+    fn a_driver_verbs_own_codes_have_their_own_words() {
+        let on = driver_verb(Driver::Display, true);
+        let mut seen = std::collections::HashSet::new();
+        for code in [
+            EXIT_STREAMING,
+            EXIT_DRIVER_FILES,
+            ENGINE_DOWN + EXIT_OK,
+            EXIT_NOT_OURS,
+            EXIT_BUSY,
+            EXIT_ON_NOT_OURS,
+            EXIT_ON_AT_NEXT_START,
+            EXIT_DRIVER_KEPT,
+            EXIT_OTHER_HOST,
+            EXIT_NOT_CONFIRMED,
+            ENGINE_DOWN + EXIT_FAILED,
+            EXIT_RESTART_WINDOWS,
+        ] {
+            let text = failure(&on, code);
+            assert!(!text.contains("exit code"), "{code}: {text}");
+            assert!(seen.insert(text), "{code}");
+            // msiexec's codes and others stay as they were
+            let update = failure(&Verb::UpdateInstall { version_code: 1 }, code);
+            assert!(update.contains("didn't work"), "{update}");
+        }
+        assert!(failure(&on, EXIT_FAILED).contains("didn't install"));
+        // On, with more to say about it: not an error
+        for code in [
+            EXIT_OK,
+            EXIT_ON_NOT_OURS,
+            EXIT_ON_AT_NEXT_START,
+            EXIT_RESTART_WINDOWS,
+        ] {
+            assert!(done(&on, code), "{code}");
+            assert_eq!(done(&Verb::FirewallRemove, code), code == EXIT_OK);
+        }
+        for code in [
+            EXIT_FAILED,
+            EXIT_DRIVER_KEPT,
+            EXIT_OTHER_HOST,
+            EXIT_NOT_CONFIRMED,
+            ENGINE_DOWN + EXIT_FAILED,
+            ENGINE_DOWN + EXIT_OK,
+            101,
+        ] {
+            assert!(!done(&on, code), "{code}");
+        }
     }
 
     #[test]

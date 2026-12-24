@@ -107,7 +107,7 @@ the frame half of a proof (60 frames over 2 s); the test variable's parser.
  src/platform/linux/graphics.cpp               |  10 +
  .../linux/pyrovision_dmabuf_history.cpp       | 126 +++++
  .../linux/pyrovision_dmabuf_modifiers.h       | 464 ++++++++++++++++++
- src/platform/linux/pyrowave_core.cpp          |  51 +-
+ src/platform/linux/pyrowave_core.cpp          |  53 +-
  src/platform/linux/pyrowave_core.h            |   6 +
  src/platform/linux/pyrowave_egl_blit.cpp      |  17 +-
  src/platform/linux/pyrowave_egl_blit.h        |   2 +
@@ -117,7 +117,7 @@ the frame half of a proof (60 frames over 2 s); the test variable's parser.
  src/platform/linux/wlgrab.cpp                 |   4 +-
  tests/CMakeLists.txt                          |   1 +
  .../unit/test_pyrovision_dmabuf_modifiers.cpp | 413 ++++++++++++++++
- 14 files changed, 1473 insertions(+), 18 deletions(-)
+ 14 files changed, 1474 insertions(+), 19 deletions(-)
  create mode 100644 src/platform/linux/pyrovision_dmabuf_history.cpp
  create mode 100644 src/platform/linux/pyrovision_dmabuf_modifiers.h
  create mode 100644 tests/unit/test_pyrovision_dmabuf_modifiers.cpp
@@ -836,17 +836,18 @@ index bf5e6da..7a673c2 100644
        auto format = format_for(s.fourcc);
 -      if (format == VK_FORMAT_UNDEFINED || s.modifier == DRM_FORMAT_MOD_INVALID) {
 -        return true;  // import() reports the precise failure.
+-      }
+-      auto list = modifiers_for(format);
+-      return std::any_of(list.begin(), list.end(), [&](auto &m) {
+-        return m.drmFormatModifier == s.modifier;
+-      });
 +      bool listed = false;
 +      if (format != VK_FORMAT_UNDEFINED && s.modifier != DRM_FORMAT_MOD_INVALID) {
 +        auto list = modifiers_for(format);
 +        listed = std::any_of(list.begin(), list.end(), [&](auto &m) {
 +          return m.drmFormatModifier == s.modifier;
 +        });
-       }
--      auto list = modifiers_for(format);
--      return std::any_of(list.begin(), list.end(), [&](auto &m) {
--        return m.drmFormatModifier == s.modifier;
--      });
++      }
 +      return route::pyrowave_route(format != VK_FORMAT_UNDEFINED, s.fds[0] >= 0, s.modifier, listed) == route::pyrowave_route_e::import_direct;
      }
  
@@ -1057,9 +1058,8 @@ index 13b3fed..6756ab0 100644
 +    feedback_listener.tranche_target_device = &CLASS_CALL(interface_t, feedback_tranche_target_device);
 +    feedback_listener.tranche_formats = &CLASS_CALL(interface_t, feedback_tranche_formats);
 +    feedback_listener.tranche_flags = &CLASS_CALL(interface_t, feedback_tranche_flags);
-   }
- 
--  void interface_t::listen(wl_registry *registry) {
++  }
++
 +  interface_t::~interface_t() {
 +    if (dmabuf_feedback) {
 +      zwp_linux_dmabuf_feedback_v1_destroy(dmabuf_feedback);
@@ -1137,8 +1137,9 @@ index 13b3fed..6756ab0 100644
 +      return;
 +    }
 +    feedback_pending.add_tranche(format_table, format_table_bytes / sizeof(pyrovision_dmabuf_modifiers::format_table_entry_t), static_cast<const std::uint16_t *>(indices->data), indices->size / sizeof(std::uint16_t));
-+  }
-+
+   }
+ 
+-  void interface_t::listen(wl_registry *registry) {
 +  void interface_t::feedback_done(zwp_linux_dmabuf_feedback_v1 *) {
 +    // Each done ends a complete set of tranches (the first one and every later change)
 +    if (have_main_device) {
@@ -1607,7 +1608,7 @@ index f149d56..b3fd969 100644
      sunshine_register_component(NAME test_component_pyrovision_session_hook TEST_SOURCE unit/test_pyrovision_session_hook.cpp
 diff --git a/tests/unit/test_pyrovision_dmabuf_modifiers.cpp b/tests/unit/test_pyrovision_dmabuf_modifiers.cpp
 new file mode 100644
-index 0000000..8600315
+index 0000000..63a26cc
 --- /dev/null
 +++ b/tests/unit/test_pyrovision_dmabuf_modifiers.cpp
 @@ -0,0 +1,413 @@

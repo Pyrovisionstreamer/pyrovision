@@ -6,7 +6,8 @@ public final class CardPlacement {
     public static final int MAX_WIDTH_DP = 320;
     public static final int MIN_WIDTH_DP = 180;
     public static final int BADGE_GAP_DP = 16;
-    public static final int MENU_WIDTH_DP = 360;
+    public static final int MENU_WIDTH_DP = 400;
+    public static final int MENU_WIDTH_TOUCH_DP = 360;
     public static final int MENU_INSET_DP = 16;
     public static final int CARD_STEP_DP = 64;
     public static final int MAX_CARDS = 3;
@@ -23,9 +24,14 @@ public final class CardPlacement {
         this.maxCards = maxCards;
     }
 
-    public static CardPlacement place(float screenWdp, float screenHdp, boolean inMenu, float badgeRightDp) {
+    public static int menuWidthDp(boolean touch) {
+        return touch ? MENU_WIDTH_TOUCH_DP : MENU_WIDTH_DP;
+    }
+
+    /** {@code menuWdp}: the open menu's width, 0 while it is closed. */
+    public static CardPlacement place(float screenWdp, float screenHdp, int menuWdp, float badgeRightDp) {
         int width = MAX_WIDTH_DP;
-        if (inMenu) width = Math.min(width, MENU_WIDTH_DP - SAFE_H_DP - MENU_INSET_DP);
+        if (menuWdp > 0) width = Math.min(width, menuWdp - SAFE_H_DP - MENU_INSET_DP);
         float leftLimit = Math.max(screenWdp / 2f, badgeRightDp > 0 ? badgeRightDp + BADGE_GAP_DP : 0);
         float room = screenWdp - SAFE_H_DP - leftLimit;
         width = (int) Math.max(MIN_WIDTH_DP, Math.min(width, Math.floor(room)));

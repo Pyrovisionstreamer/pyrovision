@@ -264,6 +264,13 @@ class PcDomain(PvlatTest):
             with self.assertRaisesRegex(pvlat.PvlatError, "no machine id in .*none"):
                 pvlat.pc_domain()
 
+    def test_pc_boot(self):
+        with mock.patch.object(pvlat, "BOOT_ID_FILE", self.file("b007-1d\n", "boot_id")):
+            self.assertEqual(pvlat.pc_boot(), hashlib.sha256(b"b007-1d").hexdigest()[:8])
+        for path in (self.path("none"), self.file("\n", "empty")):
+            with mock.patch.object(pvlat, "BOOT_ID_FILE", path), self.assertRaisesRegex(pvlat.PvlatError, "no boot id"):
+                pvlat.pc_boot()
+
 
 class Cli(PvlatTest):
     def check(self, *paths):

@@ -1,0 +1,144 @@
+From fee6ee073f85f2e9d4eadeb9c3fb5349535aa415 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 18:03:05 +0000
+Subject: [PATCH] windows: the engine never installs the SudoVDA driver
+
+Upstream's SudoVDA backend ran drivers\sudovda\install.ps1, hidden, from
+the engine's service when the SudoVDA device node was missing. The script
+installs the driver and adds its self-signed certificate to the machine's
+Root and TrustedPublisher stores. Since 0271 the setup never installs
+SudoVDA, so a config that picks that backend would reach this on any new
+PC.
+
+try_reinstall_sudovda_driver now logs one warning per process and returns
+false. The recovery goes on as after a failed reinstall: the stream keeps
+the active display. Restarting an installed SudoVDA device is unchanged.
+
+Test: PyrovisionQuietHost.TheEngineNeverReinstallsTheSudoVdaDriver reads
+the Windows-only source.
+---
+ .../windows/virtual_display_sudovda.cpp       | 61 +++----------------
+ tests/CMakeLists.txt                          |  4 +-
+ tests/unit/test_pyrovision_quiet_host.cpp     | 18 ++++++
+ 3 files changed, 28 insertions(+), 55 deletions(-)
+
+diff --git a/src/platform/windows/virtual_display_sudovda.cpp b/src/platform/windows/virtual_display_sudovda.cpp
+index 93411e1..4ff93d0 100644
+--- a/src/platform/windows/virtual_display_sudovda.cpp
++++ b/src/platform/windows/virtual_display_sudovda.cpp
+@@ -689,64 +689,17 @@ namespace VDISPLAY_SUDOVDA {
+     }
+ 
+     /**
+-     * @brief Attempt to reinstall the SudoVDA driver by running the installer script.
++     * @brief Pyrovision (0272): the engine never installs the SudoVDA driver.
+      *
+-     * This is a last-resort recovery for when the device node is completely missing
+-     * (e.g., removed during an upgrade and not recreated due to installer guard conditions).
+-     * Only attempted once per process lifetime.
++     * Upstream ran drivers\sudovda\install.ps1 here, hidden, when the device node was missing.
++     * That script adds SudoVDA's self-signed certificate to LocalMachine Root and
++     * TrustedPublisher. Logs once per process and returns false, as after a failed reinstall.
+      */
+     bool try_reinstall_sudovda_driver() {
+-      if (g_reinstall_attempted.exchange(true, std::memory_order_acq_rel)) {
+-        return false;
+-      }
+-
+-      wchar_t module_path[MAX_PATH] = {};
+-      if (!GetModuleFileNameW(nullptr, module_path, _countof(module_path))) {
+-        BOOST_LOG(warning) << "SudoVDA reinstall: cannot resolve module path.";
+-        return false;
++      if (!g_reinstall_attempted.exchange(true, std::memory_order_acq_rel)) {
++        BOOST_LOG(warning) << "SudoVDA device node is missing; the engine installs no driver by itself.";
+       }
+-
+-      fs::path exe_dir(module_path);
+-      exe_dir = exe_dir.parent_path();
+-      fs::path install_script = exe_dir / L"drivers" / L"sudovda" / L"install.ps1";
+-
+-      if (!fs::exists(install_script)) {
+-        BOOST_LOG(warning) << "SudoVDA reinstall: installer script not found at " << platf::to_utf8(install_script.wstring());
+-        return false;
+-      }
+-
+-      BOOST_LOG(info) << "SudoVDA device node missing; attempting driver reinstall via " << platf::to_utf8(install_script.wstring());
+-
+-      std::wstring cmd = L"powershell.exe -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
+-                         install_script.wstring() + L"\"";
+-
+-      STARTUPINFOW si {};
+-      si.cb = sizeof(si);
+-      si.dwFlags = STARTF_USESHOWWINDOW;
+-      si.wShowWindow = SW_HIDE;
+-      PROCESS_INFORMATION pi {};
+-
+-      if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, exe_dir.wstring().c_str(), &si, &pi)) {
+-        BOOST_LOG(warning) << "SudoVDA reinstall: failed to launch installer (error=" << GetLastError() << ").";
+-        return false;
+-      }
+-
+-      DWORD wait_result = WaitForSingleObject(pi.hProcess, 30000);
+-      DWORD exit_code = 1;
+-      if (wait_result == WAIT_OBJECT_0) {
+-        GetExitCodeProcess(pi.hProcess, &exit_code);
+-      }
+-      CloseHandle(pi.hThread);
+-      CloseHandle(pi.hProcess);
+-
+-      if (wait_result != WAIT_OBJECT_0 || exit_code != 0) {
+-        BOOST_LOG(warning) << "SudoVDA reinstall: installer exited with code " << exit_code;
+-        return false;
+-      }
+-
+-      BOOST_LOG(info) << "SudoVDA reinstall: installer completed successfully; waiting for device enumeration.";
+-      std::this_thread::sleep_for(std::chrono::seconds(2));
+-      return find_sudovda_device_instance_id().has_value();
++      return false;
+     }
+ 
+     bool apply_device_state_change(HDEVINFO info_set, SP_DEVINFO_DATA &data, DWORD state_change) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 8688d8c..48d707f 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -960,7 +960,9 @@ sunshine_register_component(NAME test_component_pyrovision_quiet_host TEST_SOURC
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/config_lutris.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json
+     # config.cpp's video_t initializer is read from the source (no test target links config.cpp)
+-    DEFINITIONS "PYROVISION_CONFIG_CPP=\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src/config.cpp\"")
++    DEFINITIONS "PYROVISION_CONFIG_CPP=\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src/config.cpp\""
++    # 0272: the SudoVDA backend's source, read for its reinstall path (Windows-only, not compiled here)
++    "PYROVISION_SUDOVDA_CPP=\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/windows/virtual_display_sudovda.cpp\"")
+ sunshine_register_component(NAME test_component_pyrovision_nvenc_wait TEST_SOURCE unit/test_pyrovision_nvenc_wait.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_control_timeout TEST_SOURCE unit/test_pyrovision_control_timeout.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_reconnect_guard TEST_SOURCE unit/test_pyrovision_reconnect_guard.cpp)
+diff --git a/tests/unit/test_pyrovision_quiet_host.cpp b/tests/unit/test_pyrovision_quiet_host.cpp
+index 4c4a7bb..379aa96 100644
+--- a/tests/unit/test_pyrovision_quiet_host.cpp
++++ b/tests/unit/test_pyrovision_quiet_host.cpp
+@@ -282,3 +282,21 @@ TEST(PyrovisionQuietHost, TheEngineNeverInstallsTheSteamSpeakersDriver) {
+   EXPECT_EQ(source.find("bool_f(vars, \"install_steam_audio_drivers\", audio.install_steam_drivers)"), std::string::npos);
+   EXPECT_NE(source.find("audio.install_steam_drivers = pyrovision_quiet_host::install_steam_audio_drivers("), std::string::npos);
+ }
++
++TEST(PyrovisionQuietHost, TheEngineNeverReinstallsTheSudoVdaDriver) {
++  // Patch 0272: upstream ran SudoVDA's install script, which trusts its self-signed certificate, from
++  // the engine when the device node was missing. Read from the source: no Linux build compiles it.
++  std::ifstream file(PYROVISION_SUDOVDA_CPP);
++  ASSERT_TRUE(file.good()) << PYROVISION_SUDOVDA_CPP;
++  const std::string source {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
++  EXPECT_EQ(source.find("L\"install.ps1\""), std::string::npos);
++  EXPECT_EQ(source.find("powershell.exe"), std::string::npos);
++  const auto start = source.find("bool try_reinstall_sudovda_driver() {");
++  ASSERT_NE(start, std::string::npos);
++  const auto end = source.find("\n    }\n", start);
++  ASSERT_NE(end, std::string::npos);
++  const auto body = source.substr(start, end - start);
++  EXPECT_EQ(body.find("CreateProcess"), std::string::npos) << body;
++  EXPECT_EQ(body.find("return true"), std::string::npos) << body;
++  EXPECT_NE(body.find("return false;"), std::string::npos) << body;
++}
+-- 
+2.56.1
+

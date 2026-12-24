@@ -103,6 +103,12 @@ public final class FrameTrace {
         recorded++;
     }
 
+    /** The input buffer of a submitted frame is queued. */
+    public synchronized void onQueued(long pts, long nowNs) {
+        int i = find(pts);
+        if (i >= 0) queuedNs[i] = nowNs;
+    }
+
     public synchronized void onNudge(long pts) {
         int i = find(pts);
         if (i >= 0) status[i] = ST_NUDGE;
@@ -113,12 +119,14 @@ public final class FrameTrace {
         if (i >= 0 && outputNs[i] == 0) outputNs[i] = nowNs;
     }
 
-    public synchronized void onRelease(long pts, long nowNs, long target, boolean render) {
+    /** The frame number, or -1 when the pts is unknown or already released. */
+    public synchronized int onRelease(long pts, long nowNs, long target, boolean render) {
         int i = find(pts);
-        if (i < 0 || releaseNs[i] != 0) return;
+        if (i < 0 || releaseNs[i] != 0) return -1;
         releaseNs[i] = nowNs;
         targetNs[i] = target;
         if (status[i] != ST_NUDGE) status[i] = render ? ST_SHOWN : ST_DROPPED;
+        return frame[i];
     }
 
     public synchronized void onRendered(long pts, long renderTimeNs) {

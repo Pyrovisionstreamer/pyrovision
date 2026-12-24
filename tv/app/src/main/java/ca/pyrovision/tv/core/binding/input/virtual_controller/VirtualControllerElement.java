@@ -130,7 +130,11 @@ public abstract class VirtualControllerElement extends View {
 
     protected int getDefaultStrokeWidth() {
         DisplayMetrics screen = getResources().getDisplayMetrics();
-        return (int)(screen.heightPixels*0.004f);
+        return strokeWidth(screen.heightPixels);
+    }
+
+    static int strokeWidth(int screenHeight) {
+        return (int)(screenHeight*0.004f);
     }
 
     @Override

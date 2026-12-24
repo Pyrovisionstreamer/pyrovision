@@ -144,7 +144,7 @@ def binary_problems(repo: Path, files: list[Path]) -> list[str]:
 
 
 # The git the queue's round trip was proven on (the dev desktop and CI's runner image). 2.43.0 and 2.47.3
-# write one hunk of 0134 another way (myers, same tree), so a fail there names the version
+# wrote one hunk of 0134, now in 0265, another way (myers, same tree), so a fail names the version
 CHECKED_GIT = (2, 56, 1)
 
 

@@ -60,7 +60,6 @@ RamazanKara; GPL-3.0-only). Modified by Pyrovision, November 2026.
  src/stream.cpp                                | 135 ++-
  src/video.cpp                                 |  35 +-
  src/video.h                                   |   8 +-
- .../assets/web/public/assets/locale/en.json   |   2 +-
  tests/CMakeLists.txt                          |   4 +
  tests/unit/pyrovision_n6_lines.py             | 306 ++++++-
  tests/unit/test_pyrovision_burst_latch.cpp    |   5 +-
@@ -71,14 +70,14 @@ RamazanKara; GPL-3.0-only). Modified by Pyrovision, November 2026.
  .../test_pyrovision_link_rate_signals.cpp     |  29 +-
  ...est_pyrovision_link_rate_signals_wiring.py | 200 ++++-
  tests/unit/test_pyrovision_link_rate_sim.cpp  | 193 +++--
- 22 files changed, 1972 insertions(+), 134 deletions(-)
+ 21 files changed, 1971 insertions(+), 133 deletions(-)
  create mode 100644 tests/unit/test_pyrovision_latch_pace.cpp
 
 diff --git a/docs/configuration.md b/docs/configuration.md
-index eb13017..6456f50 100644
+index 9fccd42..f7fe0e3 100644
 --- a/docs/configuration.md
 +++ b/docs/configuration.md
-@@ -2803,9 +2803,13 @@ back to a physical output, the virtual-only promotion is not applied.
+@@ -2767,9 +2767,13 @@ back to a physical output, the virtual-only promotion is not applied.
              times the video's rate with its current FEC (see `fec_mode`), even where that is faster than the
              radio or the announced link, unless `pacing_max_bitrate_kbps` is lower. `fixed`: from the first frame
              at twice the video's rate with FEC, at most the pace for a link the client announces (never under
@@ -95,10 +94,10 @@ index eb13017..6456f50 100644
      </tr>
      <tr>
 diff --git a/src/pyrovision_avcodec_rate.cpp b/src/pyrovision_avcodec_rate.cpp
-index 4466747..a4828fb 100644
+index 4d52547..47c2fe0 100644
 --- a/src/pyrovision_avcodec_rate.cpp
 +++ b/src/pyrovision_avcodec_rate.cpp
-@@ -69,6 +69,17 @@ namespace pyrovision_avcodec_rate {
+@@ -77,6 +77,17 @@ namespace pyrovision_avcodec_rate {
          buffer = capped;
        }
      }
@@ -877,24 +876,11 @@ index d50780a..01e3fd2 100644
    };
  
    // encoders
-diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
-index 33301c1..2bc5c63 100644
---- a/src_assets/common/assets/web/public/assets/locale/en.json
-+++ b/src_assets/common/assets/web/public/assets/locale/en.json
-@@ -833,7 +833,7 @@
-     "vram_check_margin": "Graphics Memory Check Margin",
-     "vram_check_margin_desc": "MiB added to the free-memory level below which the graphics memory check refuses a stream (negative values refuse later). 0 uses the calibrated level.",
-     "wifi_pacing": "Wi-Fi Pacing",
--    "wifi_pacing_desc": "Adaptive (default): a client on Wi-Fi gets each H.264, HEVC or AV1 frame spread at a pace that starts at its own estimate of its link (or twice the video's rate), slows down at once on loss and speeds up slowly while the link stays clean; keyframes go no faster than that start. The radio's rate and a link the client announces bound it, but it never goes under 1.25 times the video's rate. Fixed: twice the video's rate from the first frame, at most the pace for a link the client announces (never under 1.25 times the video), for comparisons. Off: as before, each frame leaves in one burst unless the client announces a link. Wired clients and PyroWave are not affected.",
-+    "wifi_pacing_desc": "Adaptive (default): a client on Wi-Fi gets each H.264, HEVC or AV1 frame spread at a pace that starts at its own estimate of its link (or twice the video's rate), slows down at once on loss and speeds up slowly while the link stays clean; keyframes go no faster than that start. The radio's rate and a link the client announces bound it, but it never goes under 1.25 times the video's rate. Fixed: twice the video's rate from the first frame, at most the pace for a link the client announces (never under 1.25 times the video), for comparisons. A client that announces nothing and loses a keyframe or several frames in a burst is paced the same way: every frame until ten seconds stay clean, then keyframes and other large frames for the rest of the stream; if it loses video again after that, every frame for the rest of the stream. Off: as before, each frame leaves in one burst unless the client announces a link. A client that announces a wired link keeps its fixed pace, and PyroWave is not affected. Off also turns this off.",
-     "link_rate": "Link Rate",
-     "link_rate_desc": "Not active in this release yet: the host reads the choice and records which streams it would apply to, but it doesn't change any bitrate. Once active: Adaptive (default): for a client that doesn't set its own bitrate, H.264, HEVC and AV1 video would be lowered while the network loses frames that error correction can't repair, then raised step by step back to the client's bitrate while the link stays clean; never above it. Only encoders that change rate without a keyframe would be adjusted; if one ever couldn't, the host would stop adjusting that stream and put the client's bitrate back once, with a keyframe. A client that sets its own bitrate keeps it. Observe: the first decision of each episode would be logged and shown in the stats, the bitrate unchanged. Off: the host never changes the bitrate. Pyrovision TV (a stream that announces a Pyrovision attribute: version 0.2.2 always, older versions sometimes) and PyroWave are not affected.",
-     "wlr_capture_mode": "wlr Capture Mode",
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 06ca44e..ac5df23 100644
+index b258fa4..96586c1 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -975,6 +975,10 @@ sunshine_register_component(NAME test_component_pyrovision_link_rate_session TES
+@@ -977,6 +977,10 @@ sunshine_register_component(NAME test_component_pyrovision_link_rate_session TES
      PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_avcodec_rate.cpp")
  # Pyrovision (N6, 0174): what a session feeds the link-rate controller and the latch, the observe record
  sunshine_register_component(NAME test_component_pyrovision_link_rate_signals TEST_SOURCE unit/test_pyrovision_link_rate_signals.cpp)
@@ -2168,7 +2154,7 @@ index 54e6bb7..ec9574a 100644
 +  EXPECT_TRUE(ta::latch_failed(rig.c)) << "no keyframe through since the latch: it hasn't helped yet";
 +}
 diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
-index 571f24c..fe0fdb2 100644
+index 7fc8615..71fe2e1 100644
 --- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
 +++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
 @@ -63,6 +63,9 @@ def load_n6_lines():

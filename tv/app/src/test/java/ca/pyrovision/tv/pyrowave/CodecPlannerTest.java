@@ -2,6 +2,7 @@ package ca.pyrovision.tv.pyrowave;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -33,6 +34,135 @@ public class CodecPlannerTest {
                 assertEquals(0, p.paceMbps);
             }
         }
+    }
+
+    private static CodecPlanner.Plan picked(String pref, int w, int h, int fps, long p1440Us, long p2160Us) {
+        return CodecPlanner.plan(pickedInputs(pref, w, h, fps, p1440Us, p2160Us));
+    }
+
+    private static CodecPlanner.Inputs pickedInputs(String pref, int w, int h, int fps, long p1440Us, long p2160Us) {
+        CodecPlanner.Inputs i = in(pref, true, true);
+        i.width = w;
+        i.height = h;
+        i.fps = fps;
+        i.displayWidth = 3840;
+        i.displayHeight = 2160;
+        i.decode = PyroModesTest.decode(p1440Us, p2160Us);
+        i.sizePick = CodecPlanner.SizePick.NEW;
+        return i;
+    }
+
+    @Test
+    public void aPickedSizePyroWaveCantCarryStreamsInTheNormalFormat() {
+        for (CodecPlanner.Plan p : new CodecPlanner.Plan[]{
+                picked("auto", 2560, 1440, 120, 8000, 16000),
+                picked("auto", 2560, 1440, 120, -1, -1),
+                picked("auto", 3840, 2160, 120, 2000, 2000)}) {
+            assertEquals(p.toString(), CodecPlanner.Codec.HEVC, p.codec);
+            assertTrue(p.offForSize);
+        }
+    }
+
+    @Test
+    public void pyroWaveChosenInSettingsIsNeverLeftForASizeOrFrameRate() {
+        for (CodecPlanner.SizePick pick : CodecPlanner.SizePick.values()) {
+            for (int fps : new int[]{30, 60, 90, 120}) {
+                for (boolean free : new boolean[]{false, true}) {
+                    CodecPlanner.Inputs i = pickedInputs("pyrowave", 3840, 2160, fps, 8000, 16000);
+                    i.sizePick = pick;
+                    i.fpsFree = free;
+                    i.blockedHere = i.blockedOnPc = true;
+                    i.tierBlocks = t -> true;
+                    CodecPlanner.Plan p = CodecPlanner.plan(i);
+                    assertTrue(pick + " " + fps + ": " + p, p.pyrowave());
+                    assertFalse(p.offForSize);
+                    if (!free) assertEquals("a fixed rate is never lowered", fps, p.fps);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void anAutomaticFrameRateDropsForAPickedSize() {
+        CodecPlanner.Inputs i = pickedInputs("pyrowave", 2560, 1440, 120, 8000, 16000);
+        i.fpsFree = true;
+        CodecPlanner.Plan p = CodecPlanner.plan(i);
+        assertEquals(p.toString(), 2560, p.width);
+        assertEquals(60, p.fps);
+        assertNull(p.stepDown);
+        i = pickedInputs("pyrowave", 3840, 2160, 120, 8000, 16000);
+        i.fpsFree = true;
+        assertEquals(30, CodecPlanner.plan(i).fps);
+        i.sizePick = CodecPlanner.SizePick.NONE;
+        p = CodecPlanner.plan(i);
+        assertEquals("a size from Settings steps down", 1920, p.width);
+        assertEquals(120, p.fps);
+        i = pickedInputs("auto", 2560, 1440, 120, 8000, 16000);
+        i.fpsFree = true;
+        assertEquals("Automatic takes HEVC", CodecPlanner.Codec.HEVC, CodecPlanner.plan(i).codec);
+    }
+
+    @Test
+    public void aFormatThePcOrDeviceLacksStillFallsBack() {
+        CodecPlanner.Inputs i = pickedInputs("pyrowave", 1920, 1080, 60, 8000, 16000);
+        i.hostLacksPyroWave = true;
+        assertEquals(CodecPlanner.Codec.HEVC, CodecPlanner.plan(i).codec);
+        i.hostLacksPyroWave = false;
+        i.capable = false;
+        assertEquals(CodecPlanner.Codec.HEVC, CodecPlanner.plan(i).codec);
+    }
+
+    @Test
+    public void aPickedSizePyroWaveCanCarryStaysPyroWave() {
+        CodecPlanner.Plan p = picked("pyrowave", 2560, 1440, 120, 4000, 16000);
+        assertTrue(p.pyrowave());
+        assertEquals(2560, p.width);
+        assertFalse(p.offForSize);
+        assertTrue(picked("pyrowave", 1920, 1080, 120, 8000, 16000).pyrowave());
+        assertTrue(picked("pyrowave", 1280, 720, 120, -1, -1).pyrowave());
+    }
+
+    @Test
+    public void aSizeFromSettingsStillStepsDownInPyroWave() {
+        CodecPlanner.Inputs i = in("pyrowave", true, true);
+        i.width = 2560;
+        i.height = 1440;
+        i.fps = 120;
+        CodecPlanner.Plan p = CodecPlanner.plan(i);
+        assertTrue(p.pyrowave());
+        assertEquals(1920, p.width);
+    }
+
+    @Test
+    public void aLoweredPickDoesntReturnToPyroWave() {
+        CodecPlanner.Inputs i = in("auto", true, true);
+        i.sizePick = CodecPlanner.SizePick.LOWERED;
+        CodecPlanner.Plan p = CodecPlanner.plan(i);
+        assertEquals(CodecPlanner.Codec.HEVC, p.codec);
+        assertTrue(p.offForSize);
+    }
+
+    @Test
+    public void aPickLastsThroughReconnects() {
+        assertEquals(CodecPlanner.SizePick.KEPT, CodecPlanner.SizePick.NEW.afterRestart());
+        assertEquals(CodecPlanner.SizePick.KEPT, CodecPlanner.SizePick.KEPT.afterRestart());
+        assertEquals(CodecPlanner.SizePick.LOWERED, CodecPlanner.SizePick.LOWERED.afterRestart());
+        for (CodecPlanner.SizePick p : CodecPlanner.SizePick.values()) {
+            assertEquals(p, CodecPlanner.SizePick.of(p.name()));
+        }
+        assertEquals(CodecPlanner.SizePick.NONE, CodecPlanner.SizePick.NONE.afterRestart());
+        assertEquals(CodecPlanner.SizePick.NONE, CodecPlanner.SizePick.of(null));
+    }
+
+    @Test
+    public void graphicsMemoryComesBeforeAPickedSize() {
+        CodecPlanner.Inputs i = in("auto", true, true);
+        i.width = 2560;
+        i.height = 1440;
+        i.desktopSource = true;
+        i.desktopPyroWave = true;
+        i.sizePick = CodecPlanner.SizePick.KEPT;
+        assertTrue(CodecPlanner.plan(i).pyrowave());
     }
 
     @Test

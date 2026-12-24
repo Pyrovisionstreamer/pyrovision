@@ -72,7 +72,7 @@ public class GpuMemoryTest {
         String xml = read("res/values/pyro_strings.xml");
         assertTrue(xml.contains("<string name=\"pyro_gpu_memory_title\">Not enough graphics memory</string>"));
         assertTrue(xml.contains("<string name=\"pyro_gpu_memory_msg\">The PC\\'s graphics memory is full."
-                + " Lower the game\\'s textures or close programs, then try again.</string>"));
+                + " Close programs or lower a game\\'s textures, then try again.</string>"));
     }
 
     private static String read(String path) throws Exception {

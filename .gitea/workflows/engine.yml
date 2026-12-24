@@ -23,6 +23,7 @@
 # set; it reports its own status, and done doesn't wait for it. pv-ci and the sweep bot show
 # it as advisory and don't wait for it either (ADVISORY_CHECKS in both). x11-smoke (after build)
 # runs the engine on Xvfb with the container's config on the same runner, under the same rules.
+# linktest (after build) is off until PV_LINKTEST=1.
 #
 # Runner label: archlinux; build and package take PV_FAST_LABEL when it is set, gpu runs on
 # PV_GPU_LABEL (see docs/ci.md). The build needs no GPU: CUDA compiles without one.
@@ -206,6 +207,11 @@ jobs:
       # Samples this job's anonymous memory until its last step (scripts/ci/job-memory.sh)
       - name: Memory sampler
         run: bash "$GITHUB_WORKSPACE/scripts/ci/job-memory.sh" start || true
+
+      # Here because the light jobs' image isn't known to have cmake and ninja (tv-app.yml installs
+      # them where they are missing). Seconds; a missing tool fails the tests
+      - name: The same-build tool's tests
+        run: timeout 300 python3 scripts/ci/test-engine-same-build.py < /dev/null
 
       # makepkg refuses to run as root
       - name: Prepare the build user
@@ -812,6 +818,24 @@ jobs:
             echo "smoke exit $rc; clocks (pstate, MHz graphics/memory) seen: $(cut -d, -f2-4 "x11-stream-$arm/clocks.csv" | sort | uniq -c | sort -rn | head -n 4 | tr -s ' \n' ' ')"
           done
 
+      # Advisory: the kept arm's stage times (capture to header, queue, send, arrival) against a
+      # recorded baseline. Only reports until the baseline exists and has a tolerance
+      # (docs/design/latency-measurement.md 4.1). A failed join leaves no join.json, and
+      # baseline.py then writes "COULD NOT CHECK" to baseline.txt. Tested by
+      # scripts/ci/test-latency-step.py, without a GPU
+      - name: "Advisory: stage times against the baseline"
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          gpu=$(timeout 20 nvidia-smi --query-gpu=name,driver_version --format=csv,noheader) || gpu=
+          IFS=, read -r card driver <<< "$gpu"
+          python3 tools/latency/join_traces.py --engine x11-stream-kept/engine-timing.trace \
+            --pvclient x11-stream-kept/pvclient.trace --json x11-stream-kept/join.json \
+            2> x11-stream-kept/join.err || tail -n 1 x11-stream-kept/join.err
+          python3 tools/latency/baseline.py check --summary x11-stream-kept/join.json \
+            --baseline tools/latency/baselines/x11-pyrowave-1080p60.json --log x11-stream-kept/baseline.txt \
+            --card "$card" --driver "$driver" --resolution 1920x1080 --codec pyrowave --scenario x11-pyrowave-1080p60
+
       - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
         if: always()
         with:
@@ -825,6 +849,9 @@ jobs:
             x11-stream-*/stream.txt
             x11-stream-*/stream-timings.txt
             x11-stream-*/engine-timing.trace
+            x11-stream-*/pvclient.trace
+            x11-stream-*/join.json
+            x11-stream-*/baseline.txt
             x11-stream-*/clocks.csv
             x11-stream-*/engine.log
           if-no-files-found: warn
@@ -1069,6 +1096,72 @@ jobs:
         if: always()
         run: bash "$GITHUB_WORKSPACE/scripts/ci/job-memory.sh" report || true
 
+  # The link emulator's smoke set (tools/linktest/ci/run-ci.sh) with the build tree's engine on
+  # the GPU runner. Off until the owner allows namespaces in that runner's jobs and sets
+  # PV_LINKTEST=1 (step O1 in docs/design/review/2026-12-20-expert-plan/N-link-emulator.md);
+  # linktest.yml's done job says so in its summary. Advisory like x11-smoke: not in done's needs
+  linktest:
+    needs: [build, changes]
+    if: vars.PV_GPU_LABEL != '' && vars.PV_LINKTEST == '1' && needs.changes.outputs.x11 == 'true'
+    runs-on: ${{ vars.PV_GPU_LABEL || 'ubuntu-latest' }}
+    container:
+      image: localhost/pyrovision-engine-ci:2026.11.12
+    timeout-minutes: 20
+    env:
+      # As in the gpu job
+      VK_DRIVER_FILES: /etc/vulkan/icd.d/nvidia_icd.json
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: GPU probe
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          gpus=$(nvidia-smi -L 2>&1) \
+            || fail "nvidia-smi failed: $gpus. After a driver update the host needs a reboot; while it is down, clear PV_GPU_LABEL"
+          echo "$gpus"
+          [[ $gpus == *'GPU 0:'* ]] || fail "nvidia-smi lists no GPU"
+          nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+          [[ -s $VK_DRIVER_FILES ]] || fail "no NVIDIA Vulkan ICD at $VK_DRIVER_FILES"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # As in the gpu job: the build tree at the path the build job had
+      - name: The build user
+        run: |
+          useradd -m builder
+          install -d -o builder "$ENGINE_SRC/work" engine/work linktest-out
+
+      - uses: actions/download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59 # v3.1.0
+        with:
+          name: engine-build-tree
+          path: ci-in
+
+      - name: Unpack the build tree
+        run: |
+          start=$SECONDS
+          zstd -dc ci-in/engine-build.tar.zst | runuser -u builder -- tar -C "$ENGINE_SRC/work" -xf -
+          echo "Unpacked in $((SECONDS - start)) s"
+
+      # From the image's own mirrorlist, a dated Arch archive, so no -Sy
+      - name: Link tools
+        run: pacman -S --noconfirm --needed ffmpeg iproute2 iputils
+
+      - name: Link smoke set
+        run: |
+          runuser -u builder -- env VK_DRIVER_FILES="$VK_DRIVER_FILES" \
+            tools/linktest/ci/run-ci.sh "$ENGINE_SRC/work/build/vibepollo" linktest-out
+
+      - uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
+        if: always()
+        with:
+          name: linktest-results
+          path: linktest-out/**
+          if-no-files-found: warn
+          retention-days: 7
+
   # The Windows engine and installer on a native Windows runner (label `windows`; its stack
   # files are ci/windows/). Off until that runner exists and engine/scripts/build-windows.sh
   # has run there by hand: then uncomment, and add windows to done's needs and RESULTS
@@ -1097,7 +1190,7 @@ jobs:
   #         retention-days: 30
 
   # The check to require (branch protection, pv-ci, the coordinator): red unless every job
-  # above but gpu and x11-smoke passed, also when one was skipped or cancelled. The one
+  # above but gpu, x11-smoke and linktest passed, also when one was skipped or cancelled. The one
   # exception: package skipped while changes passed and said package=false (left out on
   # purpose). A package skipped for any other reason (changes failed, host failed, changes
   # said true) stays red

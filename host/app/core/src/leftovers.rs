@@ -60,8 +60,8 @@ const USER_ITEMS: [UserDef; 5] = [
         base: Base::Config,
         rel: "systemd/user/graphical-session.target.wants/pyrovision-engine.service",
         kind: Kind::Link,
-        label: "Streaming service at login",
-        help: "The link that starts the streaming service when you log in.",
+        label: "Pyrovision service at login",
+        help: "The link that starts the Pyrovision service when you log in.",
         keep_by_default: false,
     },
     UserDef {

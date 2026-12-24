@@ -20,6 +20,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import ca.pyrovision.tv.link.LinkJson;
+import ca.pyrovision.tv.ui.Res;
 
 public class PrivateDataTest {
     @Rule
@@ -115,6 +116,43 @@ public class PrivateDataTest {
                 assertEquals(path + " in backup_rules_s.xml", 2, count(s, rule));
             }
         }
+    }
+
+    // source-text: backup rules are read by the platform, not by app code
+    @Test
+    public void androidTwelveCloudBackupNeedsEncryption() {
+        org.w3c.dom.NodeList cloud = Res.xml("res/xml/backup_rules_s.xml").getElementsByTagName("cloud-backup");
+        assertEquals(1, cloud.getLength());
+        assertEquals("true", ((org.w3c.dom.Element) cloud.item(0)).getAttribute("disableIfNoEncryptionCapabilities"));
+    }
+
+    // source-text: backup rules are read by the platform, not by app code
+    @Test
+    public void androidElevenBackupNeedsEncryptionOrATransfer() {
+        org.w3c.dom.Element rules = Res.xml("res/xml/backup_rules.xml").getDocumentElement();
+        org.w3c.dom.NodeList includes = rules.getElementsByTagName("include");
+        List<String> found = new java.util.ArrayList<>();
+        for (int i = 0; i < includes.getLength(); i++) {
+            org.w3c.dom.Element e = (org.w3c.dom.Element) includes.item(i);
+            found.add(e.getAttribute("domain") + " " + e.getAttribute("path") + " " + e.getAttribute("requireFlags"));
+        }
+        List<String> expected = new java.util.ArrayList<>();
+        for (String domain : new String[] {"database", "external", "file"}) {
+            for (String flag : new String[] {"clientSideEncryption", "deviceToDeviceTransfer"}) {
+                expected.add(domain + " . " + flag);
+            }
+        }
+        assertEquals(expected, found);
+
+        org.w3c.dom.NodeList excludes = rules.getElementsByTagName("exclude");
+        java.util.Set<String> left = new java.util.TreeSet<>();
+        for (int i = 0; i < excludes.getLength(); i++) {
+            org.w3c.dom.Element e = (org.w3c.dom.Element) excludes.item(i);
+            left.add(e.getAttribute("domain") + " " + e.getAttribute("path"));
+        }
+        assertEquals(new java.util.TreeSet<>(Arrays.asList("sharedpref .", "file client.crt", "file client.key",
+                "file uniqueid", "file client.crt.tmp", "file client.key.tmp", "file uniqueid.tmp")), left);
+        assertEquals(7, excludes.getLength());
     }
 
     private static int count(String text, String what) {

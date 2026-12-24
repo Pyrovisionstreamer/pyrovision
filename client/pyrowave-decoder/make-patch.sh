@@ -13,7 +13,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 base=$(cd "$1" && pwd)
 edited=$(cd "$2" && pwd)
-out=$here/0015-pyrovision-decode-speed.patch
+out=$here/../../tv/tools/pyrowave/patches/0015-pyrovision-decode-speed.patch
 files=(pyrowave_decoder.cpp pyrowave_decoder.hpp shaders/pv_idwt.frag shaders/pv_dequant_batched.comp
        shaders/pv_shaders.hpp shaders/pv_selftest.hpp shaders/pv_selftest_frames.hpp pv_pipeline_cache.hpp)
 

@@ -21,13 +21,13 @@ chained only where the driver has it.
 ---
  src/platform/linux/misc.cpp                   |  22 ++++
  src/platform/linux/misc.h                     |   4 +
- src/platform/linux/pyrowave_core.cpp          |  90 +++++++++++---
+ src/platform/linux/pyrowave_core.cpp          |  92 +++++++++++---
  src/platform/linux/pyrowave_core.h            |   4 +
  src/platform/linux/pyrowave_device_select.h   | 112 ++++++++++++++++++
  src/platform/linux/pyrowave_encode.cpp        |  10 +-
  tests/CMakeLists.txt                          |   1 +
  .../linux/test_pyrowave_device_select.cpp     | 111 +++++++++++++++++
- 8 files changed, 338 insertions(+), 16 deletions(-)
+ 8 files changed, 339 insertions(+), 17 deletions(-)
  create mode 100644 src/platform/linux/pyrowave_device_select.h
  create mode 100644 tests/unit/platform/linux/test_pyrowave_device_select.cpp
 
@@ -105,6 +105,9 @@ index 7a673c2..64a8727 100644
        if (exact && (stat(c.render_device.c_str(), &node) || !S_ISCHR(node.st_mode))) {
 -        error = "capture render device is not a DRM node: " + c.render_device;
 -        return false;
+-      }
+-      bool found = false;
+-      for (auto gpu : gpus) {
 +        if (c.render_device_required) {
 +          error = "capture render device is not a DRM node: " + c.render_device;
 +          return false;
@@ -112,9 +115,7 @@ index 7a673c2..64a8727 100644
 +        // Pyrovision: a capture in RAM needs no node (a container without /dev/dri)
 +        notice = c.render_device + " is not a DRM node; any Vulkan GPU, the capture is in RAM";
 +        exact = false;
-       }
--      bool found = false;
--      for (auto gpu : gpus) {
++      }
 +      // Pyrovision: the capture's node decides only for a DMA-BUF capture; a capture in RAM
 +      // takes any GPU when no device reports that node (pyrowave_device_select.h)
 +      namespace dsel = device_select;
@@ -371,7 +372,7 @@ index 654c61a..e2ad1cb 100644
      std::vector<linux_gpu::packet_t> packets;
      linux_gpu::source_t source;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 4861126..221061a 100644
+index 69301dd..ac5048a 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -674,6 +674,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

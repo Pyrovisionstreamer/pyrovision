@@ -1,0 +1,737 @@
+From 2ab7f522ae363e183154f7ec1e9f9098fc80b11d Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:27:37 +0000
+Subject: [PATCH] stream: the control stream's frame checks are in their own
+ file
+
+controlBroadcastThread checked and split a client's loss report, input message
+and encrypted packet inside its handlers, so neither a unit test nor a fuzzer
+could call that code. The checks are in src/stream_control_frame.cpp now. The
+handlers keep their log lines, stops and decryption. What is accepted, refused
+and logged doesn't change.
+
+The rules are now tested: an encrypted packet's length must be the packet's and
+leave room for the tag and a type and length inside, a loss report needs 16
+bytes, and an input message may have bytes after the ones it announces.
+
+The pin on controlBroadcastThread in the link-rate wiring check keeps its
+digest: the check puts the handlers' lines back before it compares. It also
+holds the new file and the code of its header whole.
+
+Tests: test_component_stream_control_frame,
+regression_link_rate_session_wiring.
+---
+ cmake/compile_definitions/common.cmake        |   2 +
+ src/stream.cpp                                |  98 ++++----
+ src/stream_control_frame.cpp                  |  71 ++++++
+ src/stream_control_frame.h                    |  63 +++++
+ tests/CMakeLists.txt                          |   4 +
+ ...est_pyrovision_link_rate_session_wiring.py | 237 ++++++++++++++++++
+ tests/unit/test_stream_control_frame.cpp      |  93 +++++++
+ 7 files changed, 515 insertions(+), 53 deletions(-)
+ create mode 100644 src/stream_control_frame.cpp
+ create mode 100644 src/stream_control_frame.h
+ create mode 100644 tests/unit/test_stream_control_frame.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index cb41efa..86dab63 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -165,6 +165,8 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/rtsp.cpp"
+         "${CMAKE_SOURCE_DIR}/src/rtsp.h"
+         "${CMAKE_SOURCE_DIR}/src/stream.cpp"
++        "${CMAKE_SOURCE_DIR}/src/stream_control_frame.cpp"
++        "${CMAKE_SOURCE_DIR}/src/stream_control_frame.h"
+         "${CMAKE_SOURCE_DIR}/src/stream_protocol.cpp"
+         "${CMAKE_SOURCE_DIR}/src/stream.h"
+         "${CMAKE_SOURCE_DIR}/src/video.cpp"
+diff --git a/src/stream.cpp b/src/stream.cpp
+index f27abd2..b49af68 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -78,6 +78,7 @@ extern "C" {
+ #include "rtsp_pending_policy.h"
+ #include "session_history.h"
+ #include "stream.h"
++#include "stream_control_frame.h"
+ #include "sync.h"
+ #include "system_tray.h"
+ #include "thread_safe.h"
+@@ -490,6 +491,8 @@ namespace stream {
+     // encrypted control_header_v2 and payload data follow
+   } *control_encrypted_p;
+ 
++  static_assert(sizeof(control_encrypted_t) == stream_control_frame::encrypted_header_size);  // Pyrovision (0282)
++
+   struct audio_fec_packet_t {
+     RTP_PACKET rtp;
+     AUDIO_FEC_HEADER fecHeader;
+@@ -2151,17 +2154,15 @@ namespace stream {
+     }
+ 
+     server->map(packetTypes[IDX_LOSS_STATS], [&](session_t *session, const std::string_view &payload) {
+-      const auto count_value = util::packet::read_i32_le(payload, 0);
+-      const auto elapsed_ms = util::packet::read_i32_le(payload, sizeof(std::int32_t));
+-      const auto last_good_frame = util::packet::read_i32_le(payload, sizeof(std::int32_t) * 3);
+-      if (!count_value || !elapsed_ms || !last_good_frame) {
++      const auto stats = stream_control_frame::read_loss_stats(payload);  // Pyrovision (0282)
++      if (!stats) {
+         BOOST_LOG(warning) << "Ignoring short IDX_LOSS_STATS payload (" << payload.size() << " bytes)";
+         return;
+       }
+ 
+-      auto count = std::clamp(*count_value, 0, 1'000'000);
+-      std::chrono::milliseconds t {*elapsed_ms};
+-      auto lastGoodFrame = *last_good_frame;
++      auto count = std::clamp(stats->count, 0, 1'000'000);
++      std::chrono::milliseconds t {stats->elapsed_ms};
++      auto lastGoodFrame = stats->last_good_frame;
+ 
+       saturating_add_relaxed(session->stats.client_reported_losses, static_cast<std::int64_t>(count));
+ 
+@@ -2346,20 +2347,18 @@ namespace stream {
+     server->map(packetTypes[IDX_INPUT_DATA], [&](session_t *session, const std::string_view &payload) {
+       BOOST_LOG(debug) << "type [IDX_INPUT_DATA]"sv;
+ 
+-      const auto tagged_cipher_length = util::packet::read_i32_be(payload, 0);
+-      if (!tagged_cipher_length || *tagged_cipher_length < 0) {
++      // Pyrovision (0282): read in stream_control_frame.cpp
++      stream_control_frame::input_t frame;
++      const auto refusal = stream_control_frame::read_input(payload, frame);
++      if (refusal == stream_control_frame::refusal_e::malformed_header) {
+         BOOST_LOG(warning) << "Ignoring malformed IDX_INPUT_DATA payload (" << payload.size() << " bytes)";
+         session::stop(*session);
+         return;
+       }
+ 
+-      const auto tagged_cipher = util::packet::slice(
+-        payload,
+-        sizeof(std::int32_t),
+-        static_cast<std::size_t>(*tagged_cipher_length));
+-      if (!tagged_cipher) {
++      if (refusal != stream_control_frame::refusal_e::none) {
+         BOOST_LOG(warning) << "Ignoring truncated IDX_INPUT_DATA payload (" << payload.size() << " bytes, cipher="
+-                           << *tagged_cipher_length << ')';
++                           << frame.length << ')';
+         session::stop(*session);
+         return;
+       }
+@@ -2368,7 +2367,7 @@ namespace stream {
+ 
+       auto &cipher = session->control.cipher;
+       auto &iv = session->control.legacy_input_enc_iv;
+-      if (cipher.decrypt(*tagged_cipher, plaintext, &iv)) {
++      if (cipher.decrypt(frame.tagged_cipher, plaintext, &iv)) {
+         // something went wrong :(
+ 
+         BOOST_LOG(error) << "Failed to verify tag"sv;
+@@ -2377,7 +2376,7 @@ namespace stream {
+         return;
+       }
+ 
+-      if (tagged_cipher->size() >= 16 + iv.size()) {
++      if (frame.tagged_cipher.size() >= 16 + iv.size()) {
+         std::copy(payload.end() - 16, payload.end(), std::begin(iv));
+       }
+ 
+@@ -2444,40 +2443,33 @@ namespace stream {
+     server->map(packetTypes[IDX_ENCRYPTED], [server](session_t *session, const std::string_view &payload) {
+       BOOST_LOG(verbose) << "type [IDX_ENCRYPTED]"sv;
+ 
+-      if (payload.size() < sizeof(control_encrypted_t) - sizeof(std::uint16_t)) {
+-        BOOST_LOG(warning) << "Control: Runt encrypted packet payload";
+-        return;
+-      }
+-
++      // Pyrovision (0282): checked in stream_control_frame.cpp, which takes the whole packet: payload
++      // starts behind its 2-byte type
+       const std::string_view packet_bytes {payload.data() - sizeof(std::uint16_t), payload.size() + sizeof(std::uint16_t)};
+-      const auto encrypted_header_type = util::packet::read_u16_le(packet_bytes, 0);
+-      const auto length = util::packet::read_u16_le(packet_bytes, sizeof(std::uint16_t));
+-      const auto seq = util::packet::read_u32_le(packet_bytes, sizeof(std::uint16_t) * 2);
+-      if (!encrypted_header_type || !length || !seq) {
+-        BOOST_LOG(warning) << "Control: malformed encrypted packet header";
+-        return;
+-      }
+-      if (*encrypted_header_type != packetTypes[IDX_ENCRYPTED]) {
+-        BOOST_LOG(warning) << "Control: unexpected encrypted packet header type 0x"
+-                           << util::hex(*encrypted_header_type).to_string_view();
+-        return;
+-      }
+-      if (packet_bytes.size() != static_cast<std::size_t>(*length) + sizeof(std::uint16_t) * 2) {
+-        BOOST_LOG(warning) << "Control: malformed encrypted packet length " << *length
+-                           << " for payload " << packet_bytes.size();
+-        return;
+-      }
+-
+-      if (*length < (16 + 4 + 4)) {
+-        BOOST_LOG(warning) << "Control: Runt packet"sv;
+-        return;
+-      }
+-
+-      const auto tagged_cipher_length = static_cast<std::size_t>(*length) - sizeof(std::uint32_t);
+-      const auto tagged_cipher = util::packet::slice(packet_bytes, sizeof(control_encrypted_t), tagged_cipher_length);
+-      if (!tagged_cipher) {
+-        BOOST_LOG(warning) << "Control: truncated encrypted payload";
+-        return;
++      stream_control_frame::encrypted_t frame;
++      switch (stream_control_frame::read_encrypted(packet_bytes, frame)) {
++        case stream_control_frame::refusal_e::none:
++          break;
++        case stream_control_frame::refusal_e::runt:
++          BOOST_LOG(warning) << "Control: Runt encrypted packet payload";
++          return;
++        case stream_control_frame::refusal_e::malformed_header:
++          BOOST_LOG(warning) << "Control: malformed encrypted packet header";
++          return;
++        case stream_control_frame::refusal_e::wrong_type:
++          BOOST_LOG(warning) << "Control: unexpected encrypted packet header type 0x"
++                             << util::hex(frame.type).to_string_view();
++          return;
++        case stream_control_frame::refusal_e::length_mismatch:
++          BOOST_LOG(warning) << "Control: malformed encrypted packet length " << frame.length
++                             << " for payload " << packet_bytes.size();
++          return;
++        case stream_control_frame::refusal_e::short_length:
++          BOOST_LOG(warning) << "Control: Runt packet"sv;
++          return;
++        case stream_control_frame::refusal_e::truncated:
++          BOOST_LOG(warning) << "Control: truncated encrypted payload";
++          return;
+       }
+ 
+       auto &cipher = session->control.cipher;
+@@ -2492,18 +2484,18 @@ namespace stream {
+         // The sequence number is 32 bits long which allows for 2^32 control stream messages
+         // to be received from each client before the IV repeats.
+         iv.resize(12);
+-        std::copy_n(reinterpret_cast<const uint8_t *>(&*seq), sizeof(*seq), std::begin(iv));
++        std::copy_n(reinterpret_cast<const uint8_t *>(&frame.seq), sizeof(frame.seq), std::begin(iv));
+         iv[10] = 'C';  // Client originated
+         iv[11] = 'C';  // Control stream
+       } else {
+         // Nvidia's old style encryption uses a 16-byte IV
+         iv.resize(16);
+ 
+-        iv[0] = static_cast<std::uint8_t>(*seq);
++        iv[0] = static_cast<std::uint8_t>(frame.seq);
+       }
+ 
+       std::vector<uint8_t> plaintext;
+-      if (cipher.decrypt(*tagged_cipher, plaintext, &iv)) {
++      if (cipher.decrypt(frame.tagged_cipher, plaintext, &iv)) {
+         // something went wrong :(
+ 
+         BOOST_LOG(error) << "Failed to verify tag"sv;
+diff --git a/src/stream_control_frame.cpp b/src/stream_control_frame.cpp
+new file mode 100644
+index 0000000..34e9389
+--- /dev/null
++++ b/src/stream_control_frame.cpp
+@@ -0,0 +1,71 @@
++/**
++ * @file src/stream_control_frame.cpp
++ * @brief Pyrovision: the frames a client sends on the control stream, checked and split.
++ */
++#include "stream_control_frame.h"
++
++#include "utility.h"
++
++namespace stream_control_frame {
++  refusal_e read_encrypted(const std::string_view packet_bytes, encrypted_t &out) {
++    if (packet_bytes.size() < encrypted_header_size) {
++      return refusal_e::runt;
++    }
++
++    const auto encrypted_header_type = util::packet::read_u16_le(packet_bytes, 0);
++    const auto length = util::packet::read_u16_le(packet_bytes, sizeof(std::uint16_t));
++    const auto seq = util::packet::read_u32_le(packet_bytes, sizeof(std::uint16_t) * 2);
++    if (!encrypted_header_type || !length || !seq) {
++      return refusal_e::malformed_header;
++    }
++    out.type = *encrypted_header_type;
++    out.length = *length;
++    out.seq = *seq;
++    if (*encrypted_header_type != encrypted_type) {
++      return refusal_e::wrong_type;
++    }
++    if (packet_bytes.size() != static_cast<std::size_t>(*length) + sizeof(std::uint16_t) * 2) {
++      return refusal_e::length_mismatch;
++    }
++
++    if (*length < (16 + 4 + 4)) {
++      return refusal_e::short_length;
++    }
++
++    const auto tagged_cipher_length = static_cast<std::size_t>(*length) - sizeof(std::uint32_t);
++    const auto tagged_cipher = util::packet::slice(packet_bytes, encrypted_header_size, tagged_cipher_length);
++    if (!tagged_cipher) {
++      return refusal_e::truncated;
++    }
++    out.tagged_cipher = *tagged_cipher;
++    return refusal_e::none;
++  }
++
++  std::optional<loss_stats_t> read_loss_stats(const std::string_view payload) {
++    const auto count_value = util::packet::read_i32_le(payload, 0);
++    const auto elapsed_ms = util::packet::read_i32_le(payload, sizeof(std::int32_t));
++    const auto last_good_frame = util::packet::read_i32_le(payload, sizeof(std::int32_t) * 3);
++    if (!count_value || !elapsed_ms || !last_good_frame) {
++      return std::nullopt;
++    }
++    return loss_stats_t {*count_value, *elapsed_ms, *last_good_frame};
++  }
++
++  refusal_e read_input(const std::string_view payload, input_t &out) {
++    const auto tagged_cipher_length = util::packet::read_i32_be(payload, 0);
++    if (!tagged_cipher_length || *tagged_cipher_length < 0) {
++      return refusal_e::malformed_header;
++    }
++    out.length = *tagged_cipher_length;
++
++    const auto tagged_cipher = util::packet::slice(
++      payload,
++      sizeof(std::int32_t),
++      static_cast<std::size_t>(*tagged_cipher_length));
++    if (!tagged_cipher) {
++      return refusal_e::truncated;
++    }
++    out.tagged_cipher = *tagged_cipher;
++    return refusal_e::none;
++  }
++}  // namespace stream_control_frame
+diff --git a/src/stream_control_frame.h b/src/stream_control_frame.h
+new file mode 100644
+index 0000000..796307f
+--- /dev/null
++++ b/src/stream_control_frame.h
+@@ -0,0 +1,63 @@
++/**
++ * @file src/stream_control_frame.h
++ * @brief Pyrovision: the frames a client sends on the control stream, checked and split.
++ *
++ * Apart from stream.cpp's controlBroadcastThread so that a test and a fuzzer can call it. Nothing is
++ * decrypted or logged here. Every view points into the bytes given to the reader.
++ */
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <string_view>
++
++namespace stream_control_frame {
++  enum class refusal_e {
++    none,  ///< accepted
++    runt,  ///< shorter than its header
++    malformed_header,  ///< a header field can't be read
++    wrong_type,  ///< not an encrypted packet
++    length_mismatch,  ///< its length isn't the packet's
++    short_length,  ///< no room for the sequence number, the tag and a type and length inside
++    truncated,  ///< the data it announces isn't all there
++  };
++
++  inline constexpr std::uint16_t encrypted_type = 0x0001;
++  inline constexpr std::size_t encrypted_header_size = 8;
++
++  struct encrypted_t {
++    std::uint16_t type = 0;
++    std::uint16_t length = 0;  ///< of what follows it: sequence number, 16-byte tag, data
++    std::uint32_t seq = 0;
++    std::string_view tagged_cipher;  ///< the tag, then the data
++  };
++
++  /**
++   * @brief Read an encrypted packet: type, length and sequence number (little-endian), tag, data.
++   * @param packet_bytes The whole packet, its 2-byte type included.
++   * @param out The header also when the packet is refused after it was read, for the log line.
++   */
++  refusal_e read_encrypted(std::string_view packet_bytes, encrypted_t &out);
++
++  struct loss_stats_t {
++    std::int32_t count = 0;
++    std::int32_t elapsed_ms = 0;
++    std::int32_t last_good_frame = 0;
++  };
++
++  /// Read a loss report's payload (little-endian, at bytes 0, 4 and 12); nothing when it is too short.
++  std::optional<loss_stats_t> read_loss_stats(std::string_view payload);
++
++  struct input_t {
++    std::int32_t length = 0;
++    std::string_view tagged_cipher;
++  };
++
++  /**
++   * @brief Read an input message's payload: a big-endian length, then that many bytes. More may follow.
++   * @param out The length also when the bytes behind it are cut short, for the log line.
++   * @return none, malformed_header (no length, or a negative one) or truncated.
++   */
++  refusal_e read_input(std::string_view payload, input_t &out);
++}  // namespace stream_control_frame
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index bc47f4a..89c75da 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -485,6 +485,10 @@ endif()
+ # Pyrovision (0281): the ANNOUNCE's lines, attributes and defaults
+ sunshine_register_component(NAME test_component_rtsp_announce TEST_SOURCE unit/test_rtsp_announce.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/rtsp_announce.cpp")
++# Pyrovision (0282): the checks on what a client sends on the control stream
++sunshine_register_component(NAME test_component_stream_control_frame TEST_SOURCE unit/test_stream_control_frame.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_control_frame.cpp"
++    LINK_LIBRARIES nlohmann_json::nlohmann_json)
+ sunshine_register_component(NAME test_component_remote_session TEST_SOURCE unit/test_remote_session.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/remote_session.cpp")
+ sunshine_register_component(NAME test_component_rtsp_pending_policy TEST_SOURCE unit/test_rtsp_pending_policy.cpp
+diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+index 9eff517..c935b06 100644
+--- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+@@ -434,6 +434,243 @@ pinned(body(stream, "  int fec_client_adapts_bitrate(const std::string &client_u
+        "d1576ea4258f92d87a405306873bad84b6966136a8dd1f558eb6215c0f0a5346", "stream.cpp fec_client_adapts_bitrate (0147's mark)")
+ # Re-pinned by 0174 (its inserted lines taken out: pyrovision_n6_lines.py), the digests release 36's
+ control_text = body(stream, "  void controlBroadcastThread(control_server_t *server) {", "  void recvThread(broadcast_ctx_t &ctx) {")
++# 0282 (not N6) moved the checks on a loss report, an input message and an encrypted packet to
++# stream_control_frame.cpp: the handlers' lines are put back, so the pin below still holds what stayed.
++# That file and its header's code are held whole: a change there would change what the handlers accept
++control_text = put_back(control_text, [
++    ("""      const auto stats = stream_control_frame::read_loss_stats(payload);  // Pyrovision (0282)
++      if (!stats) {
++""", """      const auto count_value = util::packet::read_i32_le(payload, 0);
++      const auto elapsed_ms = util::packet::read_i32_le(payload, sizeof(std::int32_t));
++      const auto last_good_frame = util::packet::read_i32_le(payload, sizeof(std::int32_t) * 3);
++      if (!count_value || !elapsed_ms || !last_good_frame) {
++"""),
++    ("""      auto count = std::clamp(stats->count, 0, 1'000'000);
++      std::chrono::milliseconds t {stats->elapsed_ms};
++      auto lastGoodFrame = stats->last_good_frame;
++""", """      auto count = std::clamp(*count_value, 0, 1'000'000);
++      std::chrono::milliseconds t {*elapsed_ms};
++      auto lastGoodFrame = *last_good_frame;
++"""),
++    ("""      // Pyrovision (0282): read in stream_control_frame.cpp
++      stream_control_frame::input_t frame;
++      const auto refusal = stream_control_frame::read_input(payload, frame);
++      if (refusal == stream_control_frame::refusal_e::malformed_header) {
++""", """      const auto tagged_cipher_length = util::packet::read_i32_be(payload, 0);
++      if (!tagged_cipher_length || *tagged_cipher_length < 0) {
++"""),
++    ("""      if (refusal != stream_control_frame::refusal_e::none) {
++        BOOST_LOG(warning) << "Ignoring truncated IDX_INPUT_DATA payload (" << payload.size() << " bytes, cipher="
++                           << frame.length << ')';
++""", """      const auto tagged_cipher = util::packet::slice(
++        payload,
++        sizeof(std::int32_t),
++        static_cast<std::size_t>(*tagged_cipher_length));
++      if (!tagged_cipher) {
++        BOOST_LOG(warning) << "Ignoring truncated IDX_INPUT_DATA payload (" << payload.size() << " bytes, cipher="
++                           << *tagged_cipher_length << ')';
++"""),
++    ("""      auto &iv = session->control.legacy_input_enc_iv;
++      if (cipher.decrypt(frame.tagged_cipher, plaintext, &iv)) {
++""", """      auto &iv = session->control.legacy_input_enc_iv;
++      if (cipher.decrypt(*tagged_cipher, plaintext, &iv)) {
++"""),
++    ("""      if (frame.tagged_cipher.size() >= 16 + iv.size()) {
++""", """      if (tagged_cipher->size() >= 16 + iv.size()) {
++"""),
++    ("""      // Pyrovision (0282): checked in stream_control_frame.cpp, which takes the whole packet: payload
++      // starts behind its 2-byte type
++      const std::string_view packet_bytes {payload.data() - sizeof(std::uint16_t), payload.size() + sizeof(std::uint16_t)};
++      stream_control_frame::encrypted_t frame;
++      switch (stream_control_frame::read_encrypted(packet_bytes, frame)) {
++        case stream_control_frame::refusal_e::none:
++          break;
++        case stream_control_frame::refusal_e::runt:
++          BOOST_LOG(warning) << "Control: Runt encrypted packet payload";
++          return;
++        case stream_control_frame::refusal_e::malformed_header:
++          BOOST_LOG(warning) << "Control: malformed encrypted packet header";
++          return;
++        case stream_control_frame::refusal_e::wrong_type:
++          BOOST_LOG(warning) << "Control: unexpected encrypted packet header type 0x"
++                             << util::hex(frame.type).to_string_view();
++          return;
++        case stream_control_frame::refusal_e::length_mismatch:
++          BOOST_LOG(warning) << "Control: malformed encrypted packet length " << frame.length
++                             << " for payload " << packet_bytes.size();
++          return;
++        case stream_control_frame::refusal_e::short_length:
++          BOOST_LOG(warning) << "Control: Runt packet"sv;
++          return;
++        case stream_control_frame::refusal_e::truncated:
++          BOOST_LOG(warning) << "Control: truncated encrypted payload";
++          return;
++      }
++""", """      if (payload.size() < sizeof(control_encrypted_t) - sizeof(std::uint16_t)) {
++        BOOST_LOG(warning) << "Control: Runt encrypted packet payload";
++        return;
++      }
++
++      const std::string_view packet_bytes {payload.data() - sizeof(std::uint16_t), payload.size() + sizeof(std::uint16_t)};
++      const auto encrypted_header_type = util::packet::read_u16_le(packet_bytes, 0);
++      const auto length = util::packet::read_u16_le(packet_bytes, sizeof(std::uint16_t));
++      const auto seq = util::packet::read_u32_le(packet_bytes, sizeof(std::uint16_t) * 2);
++      if (!encrypted_header_type || !length || !seq) {
++        BOOST_LOG(warning) << "Control: malformed encrypted packet header";
++        return;
++      }
++      if (*encrypted_header_type != packetTypes[IDX_ENCRYPTED]) {
++        BOOST_LOG(warning) << "Control: unexpected encrypted packet header type 0x"
++                           << util::hex(*encrypted_header_type).to_string_view();
++        return;
++      }
++      if (packet_bytes.size() != static_cast<std::size_t>(*length) + sizeof(std::uint16_t) * 2) {
++        BOOST_LOG(warning) << "Control: malformed encrypted packet length " << *length
++                           << " for payload " << packet_bytes.size();
++        return;
++      }
++
++      if (*length < (16 + 4 + 4)) {
++        BOOST_LOG(warning) << "Control: Runt packet"sv;
++        return;
++      }
++
++      const auto tagged_cipher_length = static_cast<std::size_t>(*length) - sizeof(std::uint32_t);
++      const auto tagged_cipher = util::packet::slice(packet_bytes, sizeof(control_encrypted_t), tagged_cipher_length);
++      if (!tagged_cipher) {
++        BOOST_LOG(warning) << "Control: truncated encrypted payload";
++        return;
++      }
++"""),
++    ("""        std::copy_n(reinterpret_cast<const uint8_t *>(&frame.seq), sizeof(frame.seq), std::begin(iv));
++""", """        std::copy_n(reinterpret_cast<const uint8_t *>(&*seq), sizeof(*seq), std::begin(iv));
++"""),
++    ("""        iv[0] = static_cast<std::uint8_t>(frame.seq);
++""", """        iv[0] = static_cast<std::uint8_t>(*seq);
++"""),
++    ("""      std::vector<uint8_t> plaintext;
++      if (cipher.decrypt(frame.tagged_cipher, plaintext, &iv)) {
++""", """      std::vector<uint8_t> plaintext;
++      if (cipher.decrypt(*tagged_cipher, plaintext, &iv)) {
++"""),
++], "stream.cpp controlBroadcastThread (0282)")
++check(read("src/stream_control_frame.cpp") == """/**
++ * @file src/stream_control_frame.cpp
++ * @brief Pyrovision: the frames a client sends on the control stream, checked and split.
++ */
++#include "stream_control_frame.h"
++
++#include "utility.h"
++
++namespace stream_control_frame {
++  refusal_e read_encrypted(const std::string_view packet_bytes, encrypted_t &out) {
++    if (packet_bytes.size() < encrypted_header_size) {
++      return refusal_e::runt;
++    }
++
++    const auto encrypted_header_type = util::packet::read_u16_le(packet_bytes, 0);
++    const auto length = util::packet::read_u16_le(packet_bytes, sizeof(std::uint16_t));
++    const auto seq = util::packet::read_u32_le(packet_bytes, sizeof(std::uint16_t) * 2);
++    if (!encrypted_header_type || !length || !seq) {
++      return refusal_e::malformed_header;
++    }
++    out.type = *encrypted_header_type;
++    out.length = *length;
++    out.seq = *seq;
++    if (*encrypted_header_type != encrypted_type) {
++      return refusal_e::wrong_type;
++    }
++    if (packet_bytes.size() != static_cast<std::size_t>(*length) + sizeof(std::uint16_t) * 2) {
++      return refusal_e::length_mismatch;
++    }
++
++    if (*length < (16 + 4 + 4)) {
++      return refusal_e::short_length;
++    }
++
++    const auto tagged_cipher_length = static_cast<std::size_t>(*length) - sizeof(std::uint32_t);
++    const auto tagged_cipher = util::packet::slice(packet_bytes, encrypted_header_size, tagged_cipher_length);
++    if (!tagged_cipher) {
++      return refusal_e::truncated;
++    }
++    out.tagged_cipher = *tagged_cipher;
++    return refusal_e::none;
++  }
++
++  std::optional<loss_stats_t> read_loss_stats(const std::string_view payload) {
++    const auto count_value = util::packet::read_i32_le(payload, 0);
++    const auto elapsed_ms = util::packet::read_i32_le(payload, sizeof(std::int32_t));
++    const auto last_good_frame = util::packet::read_i32_le(payload, sizeof(std::int32_t) * 3);
++    if (!count_value || !elapsed_ms || !last_good_frame) {
++      return std::nullopt;
++    }
++    return loss_stats_t {*count_value, *elapsed_ms, *last_good_frame};
++  }
++
++  refusal_e read_input(const std::string_view payload, input_t &out) {
++    const auto tagged_cipher_length = util::packet::read_i32_be(payload, 0);
++    if (!tagged_cipher_length || *tagged_cipher_length < 0) {
++      return refusal_e::malformed_header;
++    }
++    out.length = *tagged_cipher_length;
++
++    const auto tagged_cipher = util::packet::slice(
++      payload,
++      sizeof(std::int32_t),
++      static_cast<std::size_t>(*tagged_cipher_length));
++    if (!tagged_cipher) {
++      return refusal_e::truncated;
++    }
++    out.tagged_cipher = *tagged_cipher;
++    return refusal_e::none;
++  }
++}  // namespace stream_control_frame
++""", "stream_control_frame.cpp: the checks 0282 moved out of controlBroadcastThread, nothing else")
++control_frame_header = re.sub(r"/\*.*?\*/|//[^\n]*", "", read("src/stream_control_frame.h"), flags=re.S)
++check([line.strip() for line in control_frame_header.splitlines() if line.strip()] == [
++    "#pragma once",
++    "#include <cstddef>",
++    "#include <cstdint>",
++    "#include <optional>",
++    "#include <string_view>",
++    "namespace stream_control_frame {",
++    "enum class refusal_e {",
++    "none,",
++    "runt,",
++    "malformed_header,",
++    "wrong_type,",
++    "length_mismatch,",
++    "short_length,",
++    "truncated,",
++    "};",
++    "inline constexpr std::uint16_t encrypted_type = 0x0001;",
++    "inline constexpr std::size_t encrypted_header_size = 8;",
++    "struct encrypted_t {",
++    "std::uint16_t type = 0;",
++    "std::uint16_t length = 0;",
++    "std::uint32_t seq = 0;",
++    "std::string_view tagged_cipher;",
++    "};",
++    "refusal_e read_encrypted(std::string_view packet_bytes, encrypted_t &out);",
++    "struct loss_stats_t {",
++    "std::int32_t count = 0;",
++    "std::int32_t elapsed_ms = 0;",
++    "std::int32_t last_good_frame = 0;",
++    "};",
++    "std::optional<loss_stats_t> read_loss_stats(std::string_view payload);",
++    "struct input_t {",
++    "std::int32_t length = 0;",
++    "std::string_view tagged_cipher;",
++    "};",
++    "refusal_e read_input(std::string_view payload, input_t &out);",
++    "}",
++], "stream_control_frame.h: the readers' declarations, types and constants, nothing else")
++# The two values of stream.cpp that the encrypted packet's reader has a copy of
++packet_types = re.findall(r"^  (0x[0-9a-f]{4}),", body(stream, "static const short packetTypes[] = {", "};"), re.MULTILINE)
++check("#define IDX_ENCRYPTED 10\n" in stream and len(packet_types) > 10 and packet_types[10] == "0x0001",
++      "stream.cpp: packetTypes[IDX_ENCRYPTED] is stream_control_frame::encrypted_type")
++check("  static_assert(sizeof(control_encrypted_t) == stream_control_frame::encrypted_header_size);  // Pyrovision (0282)\n" in stream,
++      "stream.cpp: control_encrypted_t has the size stream_control_frame reads")
+ # 0208 (not N6): its one replaced line, the clipboard handler's log line, put back before N6's rules
+ control_text = put_back(control_text, [(
+     """      // Pyrovision: only the size, never the clipboard's contents
+diff --git a/tests/unit/test_stream_control_frame.cpp b/tests/unit/test_stream_control_frame.cpp
+new file mode 100644
+index 0000000..6870f71
+--- /dev/null
++++ b/tests/unit/test_stream_control_frame.cpp
+@@ -0,0 +1,93 @@
++/**
++ * @file tests/unit/test_stream_control_frame.cpp
++ * @brief What the control stream's readers accept, refuse and take out of a packet.
++ */
++#include "../tests_common.h"
++
++#include "src/stream_control_frame.h"
++
++#include <string>
++#include <string_view>
++
++using namespace std::literals;
++using stream_control_frame::refusal_e;
++
++namespace {
++  /// An encrypted packet with the given length field and body
++  std::string encrypted(const std::uint8_t length, const std::size_t body) {
++    return "\x01\x00"s + static_cast<char>(length) + "\x00\x07\x00\x00\x80"s + std::string(body, 't');
++  }
++}  // namespace
++
++TEST(ControlFrame, EncryptedReaderTakesTheWholePacket) {
++  const auto packet = encrypted(24, 20);
++  stream_control_frame::encrypted_t frame;
++  ASSERT_EQ(stream_control_frame::read_encrypted(packet, frame), refusal_e::none);
++  EXPECT_EQ(frame.type, 1);
++  EXPECT_EQ(frame.length, 24);
++  EXPECT_EQ(frame.seq, 0x80000007u);
++  EXPECT_EQ(frame.tagged_cipher.data(), packet.data() + 8);
++  EXPECT_EQ(frame.tagged_cipher.size(), 20u);
++}
++
++TEST(ControlFrame, EncryptedLengthHasTwoBytes) {
++  const auto packet = "\x01\x00\x04\x01\x07\x00\x00\x00"s + std::string(256, 't');
++  stream_control_frame::encrypted_t frame;
++  ASSERT_EQ(stream_control_frame::read_encrypted(packet, frame), refusal_e::none);
++  EXPECT_EQ(frame.length, 260);
++  EXPECT_EQ(frame.tagged_cipher.size(), 256u);
++}
++
++TEST(ControlFrame, EncryptedRuntsAreRefused) {
++  stream_control_frame::encrypted_t frame;
++  EXPECT_EQ(stream_control_frame::read_encrypted({}, frame), refusal_e::runt);
++  EXPECT_EQ(stream_control_frame::read_encrypted("\x01\x00\x03\x00\x07\x00\x00"sv, frame), refusal_e::runt);
++  // a header alone is read, and its length refused
++  EXPECT_EQ(stream_control_frame::read_encrypted("\x01\x00\x04\x00\x07\x00\x00\x00"sv, frame), refusal_e::short_length);
++}
++
++TEST(ControlFrame, EncryptedLengthMismatchesAreRefusedBeforeShortLengths) {
++  stream_control_frame::encrypted_t frame;
++  EXPECT_EQ(stream_control_frame::read_encrypted(encrypted(24, 21), frame), refusal_e::length_mismatch);
++  EXPECT_EQ(frame.length, 24);
++  EXPECT_EQ(stream_control_frame::read_encrypted(encrypted(24, 19), frame), refusal_e::length_mismatch);
++  EXPECT_EQ(stream_control_frame::read_encrypted(encrypted(23, 18), frame), refusal_e::length_mismatch);
++  EXPECT_EQ(stream_control_frame::read_encrypted(encrypted(23, 19), frame), refusal_e::short_length);
++}
++
++TEST(ControlFrame, AnotherTypeIsRefusedBeforeItsLength) {
++  stream_control_frame::encrypted_t frame;
++  EXPECT_EQ(stream_control_frame::read_encrypted("\x06\x02\x18\x00\x07\x00\x00\x00"sv, frame), refusal_e::wrong_type);
++  EXPECT_EQ(frame.type, 0x0206);
++}
++
++TEST(ControlFrame, LossStatsNeedSixteenBytes) {
++  const auto payload = "\x02\x00\x00\x00\x0a\x00\x00\x00\xff\xff\xff\xff\xfe\xff\xff\xff+"sv;
++  EXPECT_FALSE(stream_control_frame::read_loss_stats({}));
++  EXPECT_FALSE(stream_control_frame::read_loss_stats(payload.substr(0, 15)));
++  for (const auto size : {16u, 17u}) {
++    const auto stats = stream_control_frame::read_loss_stats(payload.substr(0, size));
++    ASSERT_TRUE(stats);
++    EXPECT_EQ(stats->count, 2);
++    EXPECT_EQ(stats->elapsed_ms, 10);
++    EXPECT_EQ(stats->last_good_frame, -2);
++  }
++}
++
++TEST(ControlFrame, InputTakesTheAnnouncedBytesAndMayHaveMore) {
++  const auto payload = "\x00\x00\x00\x20"s + std::string(32, 't') + "more";
++  stream_control_frame::input_t frame;
++  ASSERT_EQ(stream_control_frame::read_input(payload, frame), refusal_e::none);
++  EXPECT_EQ(frame.length, 32);
++  EXPECT_EQ(frame.tagged_cipher.data(), payload.data() + 4);
++  EXPECT_EQ(frame.tagged_cipher.size(), 32u);
++}
++
++TEST(ControlFrame, InputLengthsPastTheEndAndNegativeOnesAreRefusedApart) {
++  stream_control_frame::input_t frame;
++  EXPECT_EQ(stream_control_frame::read_input("\x00\x00\x00\x20" "abc"sv, frame), refusal_e::truncated);
++  EXPECT_EQ(frame.length, 32);
++  EXPECT_EQ(stream_control_frame::read_input("\x7f\xff\xff\xff" "abc"sv, frame), refusal_e::truncated);
++  EXPECT_EQ(stream_control_frame::read_input("\xff\xff\xff\xff" "abc"sv, frame), refusal_e::malformed_header);
++  EXPECT_EQ(stream_control_frame::read_input("\x00\x00\x00"sv, frame), refusal_e::malformed_header);
++}
+-- 
+2.56.1
+

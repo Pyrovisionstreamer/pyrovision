@@ -83,6 +83,20 @@ public class FrameTraceTest {
     }
 
     @Test
+    public void aFrameCanBeReleasedBeforeItsQueuedTimeIsKnown() throws Exception {
+        FrameTrace t = new FrameTrace();
+        t.onSubmit(7, 15000, 36, 1000, 1500, 10, 0, 5000);
+        assertEquals("0", rows(t).get(0)[6]);
+        assertEquals(7, t.onRelease(5000, 30, 30, true));
+        t.onQueued(5000, 40);
+        t.onQueued(6000, 50);
+        String[] r = rows(t).get(0);
+        assertEquals("40", r[6]);
+        assertEquals("30", r[9]);
+        assertEquals("shown", r[12]);
+    }
+
+    @Test
     public void ringKeepsTheNewestOldestFirst() throws Exception {
         FrameTrace t = new FrameTrace(4);
         for (int f = 1; f <= 10; f++) t.onSubmit(f, f * 1500, 0, 0, 0, f, f, f * 1000L);
@@ -161,5 +175,14 @@ public class FrameTraceTest {
         assertEquals(offset, best[0]);
         assertEquals(5105, best[2]);
         assertNull(ClockSync.best(new long[][] {{10, 100, 100, 5}}, 1));
+    }
+
+    @Test
+    public void onReleaseReturnsTheFrameNumberOnce() {
+        FrameTrace t = new FrameTrace(4);
+        t.onSubmit(41, 0, 0, 1, 2, 3, 4, 1000);
+        assertEquals(41, t.onRelease(1000, 5, 5, true));
+        assertEquals(-1, t.onRelease(1000, 6, 6, true));
+        assertEquals(-1, t.onRelease(999, 5, 5, true));
     }
 }

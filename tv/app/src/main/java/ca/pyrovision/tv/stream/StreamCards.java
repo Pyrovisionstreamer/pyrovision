@@ -21,6 +21,8 @@ import java.util.List;
 import java.util.Set;
 
 import ca.pyrovision.tv.R;
+import ca.pyrovision.tv.ui.Focus;
+import ca.pyrovision.tv.ui.TouchUi;
 
 public final class StreamCards {
     public static final long NOTICE_MS = 5_000;
@@ -175,13 +177,15 @@ public final class StreamCards {
         }
         Card c = new Card(key, v, true, choices, safe, ASK_MS);
         for (int i : askOrder(choices.length, safe)) {
-            TextView b = text(14, R.color.pyro_text, 500);
+            TextView b = text(14, touch ? R.color.pyro_text : R.color.pyro_menu_text, 500);
             b.setText(choices[i].label);
             b.setGravity(Gravity.CENTER);
-            b.setBackgroundResource(R.drawable.pyro_button_bg);
+            b.setBackgroundResource(touch ? R.drawable.pyro_button_bg : R.drawable.pyro_menu_chip_bg);
             b.setPadding(dp(14), dp(8), dp(14), dp(8));
+            TouchUi.fingerSize(b, touch);
             b.setFocusable(true);
             b.setClickable(true);
+            Focus.lift(b, 1.012f, null);
             final int which = i;
             b.setOnClickListener(x -> answer(c, which));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
@@ -427,7 +431,7 @@ public final class StreamCards {
         float h = root.getHeight() > 0 ? root.getHeight() / density
                 : activity.getResources().getDisplayMetrics().heightPixels / density;
         float badgeRight = badge != null && badge.getVisibility() == View.VISIBLE ? badge.getRight() / density : 0;
-        return CardPlacement.place(w, h, menuOpen, badgeRight);
+        return CardPlacement.place(w, h, menuOpen ? CardPlacement.menuWidthDp(touch) : 0, badgeRight);
     }
 
     private void place() {
@@ -465,7 +469,7 @@ public final class StreamCards {
         Context c = activity;
         TextView t = new TextView(c);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
-        t.setTextColor(c.getColor(colorRes));
+        t.setTextColor(c.getColorStateList(colorRes));
         t.setIncludeFontPadding(false);
         Typeface base = c.getResources().getFont(R.font.outfit);
         t.setTypeface(Typeface.create(base, weight, false));

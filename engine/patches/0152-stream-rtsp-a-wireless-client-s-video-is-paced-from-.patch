@@ -172,13 +172,12 @@ regression_adaptive_fec_wiring reads the room's link from fec_room_link_bps.
  src/stream.h                                  |   14 +
  src/video.cpp                                 |   14 +-
  src/video.h                                   |   27 +-
- .../assets/web/public/assets/locale/en.json   |    2 +
  tests/CMakeLists.txt                          |    8 +
  .../test_pyrovision_adaptive_fec_wiring.py    |    4 +-
  tests/unit/test_pyrovision_wifi_pacing.cpp    | 1549 ++++++++++++++++
  .../unit/test_pyrovision_wifi_pacing_sim.cpp  |  847 +++++++++
- .../test_pyrovision_wifi_pacing_wiring.py     |  220 +++
- 21 files changed, 4709 insertions(+), 24 deletions(-)
+ .../test_pyrovision_wifi_pacing_wiring.py     |  218 +++
+ 20 files changed, 4705 insertions(+), 24 deletions(-)
  create mode 100644 src/pyrovision_wifi_pacing.h
  create mode 100644 tests/unit/test_pyrovision_wifi_pacing.cpp
  create mode 100644 tests/unit/test_pyrovision_wifi_pacing_sim.cpp
@@ -197,10 +196,10 @@ index 4e01112..40ddbac 100644
          "${CMAKE_SOURCE_DIR}/src/pyrovision_input_grace.h"
          "${CMAKE_SOURCE_DIR}/src/pyrovision_text_input.h"
 diff --git a/docs/configuration.md b/docs/configuration.md
-index 4025ead..f9e5821 100644
+index b297cca..ae8de14 100644
 --- a/docs/configuration.md
 +++ b/docs/configuration.md
-@@ -2773,6 +2773,45 @@ back to a physical output, the virtual-only promotion is not applied.
+@@ -2787,6 +2787,45 @@ back to a physical output, the virtual-only promotion is not applied.
      </tr>
  </table>
  
@@ -247,7 +246,7 @@ index 4025ead..f9e5821 100644
  
  ### file_apps
 diff --git a/src/config.cpp b/src/config.cpp
-index fcfd2dc..8d45934 100644
+index 83c9872..7d4dda5 100644
 --- a/src/config.cpp
 +++ b/src/config.cpp
 @@ -56,6 +56,7 @@
@@ -266,7 +265,7 @@ index fcfd2dc..8d45934 100644
      0,  // packetsize (0 = off)
      true,  // fec_adaptive (fec_mode = adaptive)
      true,  // dscp_tagging
-@@ -2224,6 +2226,20 @@ namespace config {
+@@ -2226,6 +2228,20 @@ namespace config {
      }
      bool_f(vars, "dscp_tagging", stream.dscp_tagging);
      int_between_f(vars, "pacing_max_bitrate_kbps", stream.pacing_max_bitrate_kbps, {0, 10000000});
@@ -2175,7 +2174,7 @@ index 0f95fb4..aa748c8 100644
        BOOST_LOG(warning) << "HEVC is disabled, yet the client requested HEVC"sv;
  
 diff --git a/src/stream.cpp b/src/stream.cpp
-index 9153b8c..910bc9e 100644
+index 1be71f3..faa14b7 100644
 --- a/src/stream.cpp
 +++ b/src/stream.cpp
 @@ -69,6 +69,7 @@ extern "C" {
@@ -2651,21 +2650,8 @@ index d652e4c..049bd4a 100644
      // Highest loss-free frame pace the client calibrated (0 = not calibrated).
      std::uint64_t pyrowave_peer_pace_bps = 0;
      // Pyrovision: the client asked for decoder nudges and may get them (pyrovision_decoder_nudge.h):
-diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
-index 8059886..7d55a5f 100644
---- a/src_assets/common/assets/web/public/assets/locale/en.json
-+++ b/src_assets/common/assets/web/public/assets/locale/en.json
-@@ -832,6 +832,8 @@
-     "vram_check_desc": "Before a stream starts, compare the graphics memory free on the GPU (NVIDIA, through NVML) with what the stream needs, and refuse it with a clear \"not enough graphics memory\" message only when it clearly cannot fit, instead of failing inside the driver. A stream that runs out of graphics memory anyway ends with the same message. Disable to always try.",
-     "vram_check_margin": "Graphics Memory Check Margin",
-     "vram_check_margin_desc": "MiB added to the free-memory level below which the graphics memory check refuses a stream (negative values refuse later). 0 uses the calibrated level.",
-+    "wifi_pacing": "Wi-Fi Pacing",
-+    "wifi_pacing_desc": "Adaptive (default): a client on Wi-Fi gets each H.264, HEVC or AV1 frame spread at a pace that starts at its own estimate of its link (or twice the video's rate), slows down at once on loss and speeds up slowly while the link stays clean; keyframes go no faster than that start. The radio's rate and a link the client announces bound it, but it never goes under 1.25 times the video's rate. Fixed: twice the video's rate from the first frame, at most the pace for a link the client announces (never under 1.25 times the video), for comparisons. Off: as before, each frame leaves in one burst unless the client announces a link. Wired clients and PyroWave are not affected.",
-     "wlr_capture_mode": "wlr Capture Mode",
-     "wlr_capture_mode_desc": "Auto (default): on an output that refreshes at least 1.5 times as fast as the stream, wlr capture takes each frame when the compositor has a new one, which avoids repeated and missed frames; on a still picture the encoder repeats the last frame at the minimum FPS target. Paced: always ask for a frame on the engine's own clock at the stream's rate, as before. Linux only.",
-     "rtx_hdr_title": "RTX HDR (AI SDR → HDR)",
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 233fd0d..90f6239 100644
+index cd52fc9..3d97750 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -957,6 +957,11 @@ sunshine_register_component(NAME test_component_pyrovision_fec_cap TEST_SOURCE u
@@ -2680,7 +2666,7 @@ index 233fd0d..90f6239 100644
  sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
  sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
  sunshine_register_component(NAME test_component_pyrovision_wlr_capture TEST_SOURCE unit/test_pyrovision_wlr_capture.cpp)
-@@ -1445,6 +1450,9 @@ if(Python3_Interpreter_FOUND)
+@@ -1449,6 +1454,9 @@ if(Python3_Interpreter_FOUND)
      # Pyrovision: each stream's 5 s timings line
      add_test(NAME regression_stream_timings_wiring
          COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_stream_timings_wiring.py")
@@ -2691,10 +2677,10 @@ index 233fd0d..90f6239 100644
      add_test(NAME regression_dscp_tagging
          COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_dscp_tagging.py")
 diff --git a/tests/unit/test_pyrovision_adaptive_fec_wiring.py b/tests/unit/test_pyrovision_adaptive_fec_wiring.py
-index e2fbba1..1e27885 100644
+index 9765713..6a98f94 100644
 --- a/tests/unit/test_pyrovision_adaptive_fec_wiring.py
 +++ b/tests/unit/test_pyrovision_adaptive_fec_wiring.py
-@@ -64,7 +64,9 @@ check(re.search(r"session->fec_adaptive\.start\(std::chrono::steady_clock::now\(
+@@ -62,7 +62,9 @@ check(re.search(r"session->fec_adaptive\.start\(std::chrono::steady_clock::now\(
        "stream.cpp: each session's controller starts with fec_mode, fec_percentage and the client's minimum parity")
  sender = body(stream, "void videoSendThread(", "void audioBroadcastThread(")
  pick = body(sender, "auto fecPercentage = pyrowave_session ? 0 : config::stream.fec_percentage;", "constexpr auto MAX_FEC_BLOCKS")
@@ -5115,10 +5101,10 @@ index 0000000..817bd02
 +}  // namespace
 diff --git a/tests/unit/test_pyrovision_wifi_pacing_wiring.py b/tests/unit/test_pyrovision_wifi_pacing_wiring.py
 new file mode 100644
-index 0000000..dfc9d88
+index 0000000..b7e5a65
 --- /dev/null
 +++ b/tests/unit/test_pyrovision_wifi_pacing_wiring.py
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,218 @@
 +#!/usr/bin/env python3
 +"""Pyrovision: a wireless client's video is paced adaptively from the first frame (wiring).
 +
@@ -5330,8 +5316,6 @@ index 0000000..dfc9d88
 +section = body(docs, "### wifi_pacing", "\n## ")
 +check("adaptive" in section and "wifi_pacing = off" in section and "adaptive, fixed, off" in section,
 +      "docs/configuration.md: wifi_pacing documented, default adaptive, the three choices")
-+locale = read("src_assets/common/assets/web/public/assets/locale/en.json")
-+check('"wifi_pacing":' in locale and '"wifi_pacing_desc":' in locale, "en.json: wifi_pacing named and described")
 +
 +api = read("src/confighttp_pyrovision.cpp")
 +check('{"pacing", pacing_json(info)},' in body(api, "void getStats(", "void getPendingPairings("), "/api/stats: each session's pacing")

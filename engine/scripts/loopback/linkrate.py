@@ -952,12 +952,11 @@ def check_group(arm, engine, config, runs, facts, all_groups):
             b = ev.get('bitrate=20000') or {}
             if b.get('status') != '200' or b.get('applied') != '20000':
                 bad.append(f'/bitrate 20000 {b or "missing"}')
-            for k in ('fail0', 'failneg'):
+            for k in ('fail0', 'failneg', 'failbad'):
                 if k in ev and (ev.get(k) or {}).get('status') != '400':
                     bad.append(f'{k} {ev.get(k)}')
-            # The client's value is the last /bitrate answered 200 (failbad's "abc" counts: the
-            # engine's number parser reads it as 5451)
-            accepted = [e for e in r.get('calls') or [] if e['call'].startswith(('bitrate=', 'failbad')) and e.get('status') == '200']
+            # The client's value is the last /bitrate answered 200
+            accepted = [e for e in r.get('calls') or [] if e['call'].startswith('bitrate=') and e.get('status') == '200']
             want = int(accepted[-1]['applied']) if accepted else None
             last = f['bitrates'][-1][1] if f['bitrates'] else None
             if want is not None and last != want:

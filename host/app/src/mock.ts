@@ -1,5 +1,5 @@
 // In-memory backend for working on the UI in a browser (npm run dev). Not used in the app.
-import type { AppDetail, AppEntry, Check, MoonlightRequest, PickerApp, PvEvent, RedactGroup, ReportFile, ReportPreview, SteamLibrary, UiState } from "./api";
+import type { AppDetail, AppEntry, Check, CodeDevice, DriverRowState, DriverView, MoonlightRequest, Pending, PickerApp, PvEvent, RedactGroup, ReportFile, ReportPreview, SteamLibrary, UiState } from "./api";
 
 const listeners: ((e: PvEvent) => void)[] = [];
 const emit = (t: string | PvEvent) => listeners.forEach((l) => l(typeof t === "string" ? { type: t } : t));
@@ -46,7 +46,7 @@ const state: UiState = {
       encrypted: false, pair_again: false },
   ],
   profiles: [
-    { id: "couch", name: "Couch gaming", description: "40 Mbps · Big Picture", max_bitrate_kbps: 40000, app: "Steam Big Picture", engine_config: {} },
+    { id: "couch", name: "Games", description: "40 Mbps · Big Picture", max_bitrate_kbps: 40000, app: "Steam Big Picture", engine_config: {} },
     { id: "desktop", name: "Desktop", description: "Sharper text", max_bitrate_kbps: 50000, app: "Desktop", engine_config: {} },
     { id: "movie", name: "Movie", description: "Higher bitrate", max_bitrate_kbps: 60000, app: "Desktop", engine_config: {} },
   ],
@@ -61,6 +61,7 @@ const state: UiState = {
   stop_engine_on_quit: false,
   update: { state: "idle", version: null, message: null, results: [], host_restart_needed: false },
   update_folder: "~/Downloads",
+  drivers: [],
   update_check: {
     auto: true, key_set: true, state: "ok", checked_at: Math.floor(Date.now() / 1000) - 3 * 3600, error: null,
     latest: "0.1.0.e9",
@@ -154,6 +155,23 @@ const checks: Check[] = [
   { id: "package", title: "Engine package pinned", state: "ok", detail: "The package is pinned in /etc/pacman.conf", fix: null },
 ];
 
+const encodersRow = () => checks.find((c) => c.id === "encoders")!;
+const encodersFound = encodersRow().detail;
+/** The encoders row as the core gives it while the engine's probe runs, and once it found them. */
+const startProbe = () => void Object.assign(encodersRow(), { state: "unknown", pending: true, detail: "The engine is still probing its encoders." });
+const endProbe = () => void Object.assign(encodersRow(), { state: "ok", pending: undefined, blocks_all: undefined, detail: encodersFound });
+/** The service runs and its API doesn't answer yet, then it does. */
+function engineStarts() {
+  state.engine.active = true;
+  Object.assign(checks.find((c) => c.id === "engine")!, { state: "unknown", pending: true, blocks_all: undefined, detail: "Pyrovision Engine is starting. Check again in a moment.", fix: null });
+  emit("config");
+}
+function engineAnswers() {
+  state.status.engine.running = true;
+  Object.assign(checks.find((c) => c.id === "engine")!, { state: "ok", pending: undefined, detail: "Version 2026.914.233613-pyrovision.1" });
+  emit("config");
+}
+
 // Screenshot presets (mock only): ?state=streaming (default) | healthy | idle | engine-down | empty |
 // pair-again
 function applyPreset(name: string | null) {
@@ -177,10 +195,21 @@ function applyPreset(name: string | null) {
       notStreaming();
       state.pending = [];
       state.status.engine = { running: false, version: null } as typeof state.status.engine;
+      state.engine.active = false;
       const e = checks.find((c) => c.id === "engine")!;
-      Object.assign(e, { state: "fail", detail: "pyrovision-engine.service is not running.", fix: { label: "Start the engine", command: null, confirm: null } });
+      Object.assign(e, { state: "fail", blocks_all: true, detail: "Pyrovision Engine is stopped.", fix: { label: "Start the engine", command: null, confirm: null } });
       break;
     }
+    case "no-encoder":
+      Object.assign(checks.find((c) => c.id === "encoders")!, { state: "fail", blocks_all: true, detail: "The engine found no working video encoder. Check the graphics driver, then restart the engine." });
+      break;
+    // The engine started a moment ago; its probe has no result until pvMock.endProbe()
+    case "probing":
+      allOk();
+      state.pending = [];
+      notStreaming();
+      startProbe();
+      break;
     case "apps-empty":
       allOk();
       state.pending = [];
@@ -225,6 +254,62 @@ function applyPreset(name: string | null) {
   }
 }
 applyPreset(new URLSearchParams(location.search).get("state"));
+// ?drivers=off|on|…: the Windows driver rows, in that state (DriverRowState, or updating) or as a change that
+// ended so left them (DRIVER_ENDS); two with a comma: display, controllers. Without it there are
+// none, as in every build until win_driver.rs' switch_ready. ?driverend=…: how the next change
+// ends (else it works). ?devices=none: no device is paired yet
+const DRIVER_ENDS: Record<string, string> = {
+  declined: "Windows didn't get your permission. Nothing was changed.",
+  failed: "The driver didn't install. Try again and choose Install if Windows asks. If that doesn't help, restart Windows.",
+  refused: "Pyrovision Host couldn't make this change. Install Pyrovision again.",
+  streaming: "Nothing was changed. End the stream or restart the engine, then try again.",
+  files: "The driver's files are missing or changed. Install Pyrovision again.",
+  "engine-down": "The change is made, but the engine didn't come back. Restart the engine.",
+  "failed-engine-down": "The change didn't go through, and the engine didn't come back. Restart the engine, then try again.",
+  kept: "This PC already has a newer driver or another publisher's, so it stays. Nothing was installed.",
+  "not-ours": "Pyrovision has no record of adding this driver. Remove it in Windows' Device Manager.",
+  "other-host": "Another streaming program on this PC may use this driver, so it stays. Remove that program first.",
+  "not-confirmed": "Windows didn't trust the driver's publisher or didn't get your OK. Try again and choose Install if Windows asks.",
+  "failed-restart": "The driver wasn't installed. Restart Windows, then try again.",
+  disabled: "The driver is on this PC, but Windows keeps it off. Restart Windows, then try again.",
+  busy: "Another installation is running. Try again when it's done.",
+  "on-not-ours": "Pyrovision has no record of adding this driver, so it can't turn it off.",
+  "next-start": "It works once the engine restarts. Restart it in Settings.",
+  stopped: "The change didn't go through. Try again in a moment (code 101).",
+};
+const DRIVER_FOREIGN = ["not-ours", "on-not-ours", "kept"];
+/** The ends that made the change, and those that leave the driver on. */
+const DRIVER_MADE = ["on-not-ours", "next-start"];
+const driverAfter = (end: string): DriverRowState => (end === "disabled" ? "not_started" : [...DRIVER_MADE, "engine-down", "not-ours", "other-host", "kept"].includes(end) ? "on" : "off");
+{
+  const q = new URLSearchParams(location.search);
+  const how = q.get("drivers")?.split(",") ?? [];
+  if (how.length) state.drivers = (["display", "gamepad"] as const).map((driver, i): DriverView => {
+    const s = how[i] ?? how[0];
+    return s in DRIVER_ENDS ? { driver, state: driverAfter(s), turning_on: false, updating: false, ours: !DRIVER_FOREIGN.includes(s), message: DRIVER_ENDS[s], made: DRIVER_MADE.includes(s), engine_down: s.endsWith("engine-down") }
+      : { driver, state: (s === "updating" ? "working" : s) as DriverRowState, turning_on: true, updating: s === "updating", ours: true, message: null, made: true, engine_down: false };
+  });
+  if (q.get("devices") === "none") state.devices = [];
+}
+async function switchDriver(driver: string, on: boolean): Promise<DriverView> {
+  const d = state.drivers.find((x) => x.driver === driver)!;
+  const was = d.state;
+  const end = new URLSearchParams(location.search).get("driverend") ?? "";
+  const step = async (next: DriverRowState, ms: number) => {
+    Object.assign(d, { state: next, turning_on: on, updating: on && was === "update", message: null, made: true, engine_down: false });
+    emit("config");
+    await new Promise((r) => setTimeout(r, ms));
+  };
+  await step("asking", 1500);
+  if (end !== "declined") await step("working", 2500);
+  d.updating = false;
+  if (end === "restart") d.state = "restart";
+  else if (end in DRIVER_ENDS) Object.assign(d, { ours: !DRIVER_FOREIGN.includes(end), state: end === "engine-down" || DRIVER_MADE.includes(end) ? (on ? "on" : "off") : was,
+    message: DRIVER_ENDS[end], made: DRIVER_MADE.includes(end), engine_down: end.endsWith("engine-down") });
+  else d.state = on ? "on" : "off";
+  emit("config");
+  return structuredClone(d);
+}
 // ?platform=windows|linux: the platform-only parts (approval on the device, Remove Pyrovision);
 // linux-gnome or linux-kde: a desk monitor only (no screen choices, no Programs)
 {
@@ -274,8 +359,29 @@ if (moonlightMode === "refused") {
 }
 let moonlightAsks = 0;
 
+/** The browser tests' hooks (ui-tests/): `calls` lists every command, `failNext` fails the
+ *  next call of one, `answers` lists the pairing requests answered, `delay` is how long a call
+ *  takes. `window.pvMockFail`, set before the page loads, fails the first calls. */
+const calls: string[] = [];
+const failures = new Map<string, string>(Object.entries((window as unknown as { pvMockFail?: Record<string, string> }).pvMockFail ?? {}));
+const hooks = {
+  state, emit, calls, checks, startProbe, endProbe, engineStarts, engineAnswers,
+  answers: [] as string[], delay: 60,
+  addPending(r: Pending) { state.pending.push(r); emit("pairing"); },
+  addMoonlight(m: MoonlightRequest) { moonlightWaiting.push(m); },
+  addCodeDevice(d: CodeDevice) { mockCodeDevices.push(d); },
+  failNext(cmd: string, message: string) { failures.set(cmd, message); },
+};
+(window as unknown as { pvMock: typeof hooks }).pvMock = hooks;
+
 export async function invoke(cmd: string, args: Record<string, any> = {}): Promise<unknown> {
-  await new Promise((r) => setTimeout(r, 60));
+  calls.push(cmd);
+  await new Promise((r) => setTimeout(r, hooks.delay));
+  const failure = failures.get(cmd);
+  if (failure !== undefined) {
+    failures.delete(cmd);
+    throw failure; // a string, as the real invoke rejects
+  }
   const s = state;
   switch (cmd) {
     case "code_devices":
@@ -361,6 +467,7 @@ export async function invoke(cmd: string, args: Record<string, any> = {}): Promi
     case "approve_pairing":
     case "deny_pairing": {
       const r = s.pending.find((x) => x.request_id === args.requestId);
+      hooks.answers.push(`${cmd === "approve_pairing" ? "approve" : "deny"} ${args.requestId}`);
       s.pending = s.pending.filter((x) => x.request_id !== args.requestId);
       if (cmd === "approve_pairing" && r) s.devices.push({ device_id: r.device_id, device_name: r.device_name, paired_at: Date.now() / 1000, last_seen: Date.now() / 1000, encrypted: true, pair_again: false });
       emit("pairing");
@@ -401,15 +508,21 @@ export async function invoke(cmd: string, args: Record<string, any> = {}): Promi
       emit("config");
       return null;
     case "restart_engine":
+      for (const d of s.drivers.filter((x) => x.engine_down || x.message === DRIVER_ENDS["next-start"])) Object.assign(d, { engine_down: false, message: null, made: true });
+      emit("config");
       return null;
     case "end_stream_for_approval":
       s.status.streaming = false;
       emit("status");
       return null;
     case "start_engine":
+      engineStarts();
+      setTimeout(engineAnswers, 400);
+      return null;
     case "stop_engine":
-      s.engine.active = cmd === "start_engine";
-      s.status.engine.running = s.engine.active;
+      s.engine.active = s.status.engine.running = false;
+      // As the core: the row changes when Health runs next
+      Object.assign(checks.find((c) => c.id === "engine")!, { state: "fail", pending: undefined, blocks_all: true, detail: "Pyrovision Engine is stopped.", fix: { label: "Start the engine", command: null, confirm: null } });
       emit("config");
       return null;
     case "engine_info":
@@ -424,8 +537,8 @@ export async function invoke(cmd: string, args: Record<string, any> = {}): Promi
       return {
         path: args.path, installer_ready: true,
         sets: [
-          { version: "2:0.2.0.e9-1", engine: f("pyrovision-engine", "2:0.2.0.e9-1"), host: f("pyrovision-host", "2:0.2.0.e9-1"), newer: true },
-          { version: "2:0.1.0.e8-1", engine: f("pyrovision-engine", "2:0.1.0.e8-1"), host: f("pyrovision-host", "2:0.1.0.e8-1"), newer: false },
+          { version: "2:0.2.0.e9-1", package: f("pyrovision", "2:0.2.0.e9-1"), newer: true },
+          { version: "2:0.1.0.e8-1", package: f("pyrovision", "2:0.1.0.e8-1"), newer: false },
         ],
         last: { time: "2026-10-22T16:24:05Z", result: "installed", results: [
           { file: "pyrovision-engine-2:0.1.0.e8-1-x86_64.pkg.tar.zst", package: "pyrovision-engine", result: "installed", version: "2:0.1.0.e8-1" },
@@ -457,6 +570,8 @@ export async function invoke(cmd: string, args: Record<string, any> = {}): Promi
       s.update_check.checked_at = Math.floor(Date.now() / 1000);
       emit("config");
       return structuredClone(s.update_check);
+    case "switch_driver":
+      return switchDriver(args.driver, !!args.on);
     case "install_update":
       s.update_check.install = { version: "0.2.5", version_code: Number(args.versionCode), state: "waiting",
         message: "Installing the update. Windows may ask for permission first. If its installer says another installation is in progress, let that one end, then choose Retry." };
@@ -568,7 +683,7 @@ export async function invoke(cmd: string, args: Record<string, any> = {}): Promi
       const c = "/home/jo/.config", st = "/home/jo/.local/state", d = "/home/jo/.local/share";
       return {
         user: withCommands([
-          { id: "engine-login", label: "Streaming service at login", help: "The link that starts the streaming service when you log in.", kind: "link", path: `${c}/systemd/user/graphical-session.target.wants/pyrovision-engine.service`, found: "present", remove_by_default: true },
+          { id: "engine-login", label: "Pyrovision service at login", help: "The link that starts the Pyrovision service when you log in.", kind: "link", path: `${c}/systemd/user/graphical-session.target.wants/pyrovision-engine.service`, found: "present", remove_by_default: true },
           { id: "autostart", label: "Start at login entry", help: "Starts Pyrovision Host when you log in.", kind: "file", path: `${c}/autostart/pyrovision-host.desktop`, found: "present", remove_by_default: true },
           { id: "state", label: "Reports and stream records", help: "Saved reports, the stream history and crash records.", kind: "folder", path: `${st}/pyrovision`, found: "present", remove_by_default: true },
           { id: "web-data", label: "Window data", help: "What the Pyrovision Host window keeps between starts.", kind: "folder", path: `${d}/app.pyrovision.host`, found: "nothing", remove_by_default: true },
@@ -588,7 +703,7 @@ export async function invoke(cmd: string, args: Record<string, any> = {}): Promi
       // ?remove=fail: one item stays; ?remove=stuck: the engine didn't stop, nothing goes
       const how = new URLSearchParams(location.search).get("remove");
       // ?remove=broken: the removal stopped part way (an error, not an outcome)
-      if (how === "stuck") return { state: "not_stopped", reason: "The streaming service didn't stop, so nothing was removed. Stop it in a terminal with systemctl --user stop pyrovision-engine.service, then try again." };
+      if (how === "stuck") return { state: "not_stopped", reason: "The Pyrovision service didn't stop, so nothing was removed. Stop it in a terminal with systemctl --user stop pyrovision-engine.service, then try again." };
       if (how === "broken") throw "Pyrovision Host couldn't finish that. Try again.";
       // ?remove=changed: the first item no longer looks like Pyrovision's, so it stays
       const fail = how === "fail", changed = how === "changed";

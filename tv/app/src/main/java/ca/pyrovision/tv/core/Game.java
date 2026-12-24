@@ -251,8 +251,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     public static final String EXTRA_SERVER_CERT = "ServerCert";
 
     @Override
+    protected void attachBaseContext(Context base) {
+        UiHelper.applyTvScale(this, base);
+        super.attachBaseContext(base);
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        ca.pyrovision.tv.pyrowave.PyroProbe.streamStarts();
 
         UiHelper.setLocale(this);
 
@@ -298,9 +305,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         pyroStreamNet = pyroSession.streamNetwork;
         if (pyroTvScreen != null) {
             pyroAdaptPrefsForTv();
-        }
-        if (pyroSession.linkModeNotice != null) {
-            pyroNotice(pyroSession.linkModeNotice);
         }
         pyroBadgeAlways = prefConfig.enablePerfOverlay;
         prefConfig.enablePerfOverlay = true;
@@ -553,6 +557,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         pyroApplyHighFrameRate(pyroPlan.pyrowave());
+        pyroNotice(pyroSession.startNotice(this));
 
         float displayRefreshRate = prepareDisplayForRendering();
         LimeLog.info("Display refresh rate: "+displayRefreshRate);
@@ -1137,6 +1142,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        ca.pyrovision.tv.pyrowave.PyroProbe.streamEnds();
         ca.pyrovision.tv.stream.NetBinding.unpin(pyroNetPin);
         pyroNetPin = null;
 
@@ -3090,8 +3096,24 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(() -> {
             if (displayedFailureDialog || pyroOverlay == null || isFinishing() || pyroGpuMemoryFailed) return;
             displayedFailureDialog = true;
-            pyroOverlay.pyroWaveFallback(why);
+            if (pyroSession.namedFormat() != null) {
+                pyroWaveStopped(why);
+            } else {
+                pyroOverlay.pyroWaveFallback(why);
+            }
         });
+    }
+
+    private void pyroWaveStopped(String why) {
+        LimeLog.warning("Pyrovision: PyroWave is chosen in Settings and stopped, so the stream ends: " + why);
+        pyroOverlay.onStreamFailure();
+        if (spinner != null) {
+            spinner.dismiss();
+            spinner = null;
+        }
+        stopConnection();
+        Dialog.displayDialog(this, getString(R.string.conn_terminated_title), getString(R.string.pyro_pyrowave_stopped),
+                true);
     }
 
     @Override
@@ -3281,13 +3303,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             LimeLog.warning("Pyrovision: no reconnect, the PC is out of graphics memory");
             pyroRestartIntent = null;
             pyroFinishReport();
-            Toast.makeText(getApplicationContext(), R.string.pyro_gpu_memory_msg, Toast.LENGTH_LONG).show();
+            Toast.makeText(getApplicationContext(), ca.pyrovision.tv.stream.GpuMemory.message(this, pyroSession.namedFormat(), null),
+                    Toast.LENGTH_LONG).show();
             return;
         }
         if (displayedFailureDialog || isFinishing()) return;
         displayedFailureDialog = true;
         Dialog.displayDialog(this, getString(R.string.pyro_gpu_memory_title),
-                ca.pyrovision.tv.stream.GpuMemory.message(this, pyroGpuMemoryDetail), false, this::finish);
+                ca.pyrovision.tv.stream.GpuMemory.message(this,
+                        pyroSession != null ? pyroSession.namedFormat() : null, pyroGpuMemoryDetail), false, this::finish);
     }
 
     private void pyroPcLockedFailure() {
@@ -3329,6 +3353,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void pyroApplyHighFrameRate(boolean pyrowave) {
+        if (getIntent().hasExtra(ca.pyrovision.tv.PyroStream.EXTRA_FPS)) return;
         ca.pyrovision.tv.stream.HighFrameRate.Inputs in = pyroHighFrameRateInputs();
         if (in == null) return;
         in.pyrowave = pyrowave;
@@ -3336,6 +3361,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         ca.pyrovision.tv.stream.HighFrameRate.Decision d = ca.pyrovision.tv.stream.HighFrameRate.decide(in);
         LimeLog.info("Pyrovision: 120 fps when possible: " + d);
         prefConfig.fps = d.fps;
+        pyroSession.runsAt(prefConfig.fps);
     }
 
     private ca.pyrovision.tv.stream.HighFrameRate.Inputs pyroHighFrameRateInputs() {
@@ -3546,10 +3572,21 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         @Override
+        public void restartWithSavedMode(boolean noLive) {
+            pyroRestartIntent = ca.pyrovision.tv.PyroStream.pickedMode(pyroKeepShownSource(
+                    ca.pyrovision.tv.PyroStream.restartIntent(getIntent(), 0, 0, 0, false, noLive)));
+            finish();
+        }
+
+        @Override
         public void restartWithMode(int width, int height, int fps, int hintKbps) {
             Intent i = pyroKeepShownSource(ca.pyrovision.tv.PyroStream.restartIntent(getIntent(),
                     0, width, height, false, false));
             i.putExtra(ca.pyrovision.tv.PyroStream.EXTRA_FPS, fps);
+            if (pyroSession.codecPlan.offForSize && i.hasExtra(ca.pyrovision.tv.PyroStream.EXTRA_WIDTH)) {
+                i.putExtra(ca.pyrovision.tv.PyroStream.EXTRA_SIZE_PICK,
+                        ca.pyrovision.tv.pyrowave.CodecPlanner.SizePick.LOWERED.name());
+            }
             if (hintKbps > 0) i.putExtra(ca.pyrovision.tv.PyroStream.EXTRA_START_HINT_KBPS, hintKbps);
             else i.removeExtra(ca.pyrovision.tv.PyroStream.EXTRA_START_HINT_KBPS);
             pyroRestartIntent = i;

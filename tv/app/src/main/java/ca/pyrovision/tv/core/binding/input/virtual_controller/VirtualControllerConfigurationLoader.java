@@ -20,7 +20,7 @@ public class VirtualControllerConfigurationLoader {
         return (int) (((float) total / (float) 100) * (float) percent);
     }
 
-    private static int screenScale(int units, int height) {
+    static int screenScale(int units, int height) {
         return (int) (((float) height / (float) 72) * (float) units);
     }
 
@@ -165,11 +165,11 @@ public class VirtualControllerConfigurationLoader {
     private static final int DPAD_BASE_Y = 41;
     private static final int DPAD_SIZE = 30;
 
-    private static final int ANALOG_L_BASE_X = 6;
-    private static final int ANALOG_L_BASE_Y = 4;
+    static final int ANALOG_L_BASE_X = 6;
+    static final int ANALOG_L_BASE_Y = 4;
     private static final int ANALOG_R_BASE_X = 98;
     private static final int ANALOG_R_BASE_Y = 42;
-    private static final int ANALOG_SIZE = 26;
+    static final int ANALOG_SIZE = 26;
 
     private static final int L3_R3_BASE_Y = 60;
 

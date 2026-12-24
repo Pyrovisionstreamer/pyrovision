@@ -316,10 +316,10 @@ index 0000000..db0104a
 +  };
 +}  // namespace pyrovision_send_refusal
 diff --git a/src/stream.cpp b/src/stream.cpp
-index 76f599e..d38d4f2 100644
+index 7976ac1..dbb2443 100644
 --- a/src/stream.cpp
 +++ b/src/stream.cpp
-@@ -62,6 +62,7 @@ extern "C" {
+@@ -63,6 +63,7 @@ extern "C" {
  #include "pyrovision_fec_status.h"
  #include "pyrovision_idr_limiter.h"
  #include "pyrovision_link_pacing.h"
@@ -327,7 +327,7 @@ index 76f599e..d38d4f2 100644
  #include "pyrovision_session_hook.h"
  #include "remote_display_topology.h"
  #include "rtsp.h"
-@@ -801,6 +802,11 @@ namespace stream {
+@@ -802,6 +803,11 @@ namespace stream {
        std::atomic<std::uint32_t> idr_requests {0};
        std::atomic<std::uint32_t> invalidate_ref_count {0};
        std::atomic<std::int64_t> client_reported_losses {0};
@@ -339,7 +339,7 @@ index 76f599e..d38d4f2 100644
        std::atomic<std::uint16_t> last_encode_latency_us10 {0};  // in 1/10 ms units
        std::atomic<std::int64_t> last_frame_index {0};
        std::chrono::steady_clock::time_point start_time {std::chrono::steady_clock::now()};
-@@ -1055,6 +1061,9 @@ namespace stream {
+@@ -1056,6 +1062,9 @@ namespace stream {
        info.idr_requests = session->stats.idr_requests.load(std::memory_order_relaxed);
        info.invalidate_ref_count = session->stats.invalidate_ref_count.load(std::memory_order_relaxed);
        info.client_reported_losses = session->stats.client_reported_losses.load(std::memory_order_relaxed);
@@ -349,7 +349,7 @@ index 76f599e..d38d4f2 100644
        {
          std::lock_guard lg {session->fec_status_mutex};
          info.fec_status = session->fec_status.counters();
-@@ -2436,6 +2445,34 @@ namespace stream {
+@@ -2437,6 +2446,34 @@ namespace stream {
        bool cancelled;
        unsigned block;
        std::size_t packets_accepted;
@@ -384,7 +384,7 @@ index 76f599e..d38d4f2 100644
      };
  
      crypto::aes_t iv(12);
-@@ -2519,6 +2556,18 @@ namespace stream {
+@@ -2520,6 +2557,18 @@ namespace stream {
          ).first;
        }
        auto &wire_timeline_state = wire_state_it->second;
@@ -403,7 +403,7 @@ index 76f599e..d38d4f2 100644
  
        // Pyrovision link pacing (0042): on a paced link the queue can fall behind (a keyframe
        // takes several frame intervals). The mail queue clears itself, every frame, when 32 are
-@@ -2559,8 +2608,10 @@ namespace stream {
+@@ -2560,8 +2609,10 @@ namespace stream {
            // requests (0041): an ask far above the link would otherwise make every few frames
            // a keyframe. Until it comes the frames are skipped (they reference what was dropped).
            if (wire_timeline_state.awaiting_idr && !idr_pending && session->video.idr_events &&
@@ -415,7 +415,7 @@ index 76f599e..d38d4f2 100644
              session->video.idr_events->raise(true);
            }
            if (packet_pop_timestamp - wire_timeline_state.last_backlog_log >= 1s) {
-@@ -2573,6 +2624,35 @@ namespace stream {
+@@ -2574,6 +2625,35 @@ namespace stream {
            continue;
          }
        }
@@ -451,7 +451,7 @@ index 76f599e..d38d4f2 100644
        packet_queue_latency_logger.collect_and_log(std::chrono::duration<double, std::milli>(packet_pop_timestamp - packet->packet_enqueue_timestamp).count());
        if (packet->frame_timestamp && !packet->decoder_nudge) {
          if (last_frame_timestamp) {
-@@ -3113,11 +3193,17 @@ namespace stream {
+@@ -3114,11 +3194,17 @@ namespace stream {
                if (!burst_first_send) {
                  burst_first_send = send_start;
                }
@@ -470,7 +470,7 @@ index 76f599e..d38d4f2 100644
                    auto send_info = platf::send_info_t {
                      shards.prefix(next_shard_to_send + y),
                      shards.prefixsize,
-@@ -3142,7 +3228,19 @@ namespace stream {
+@@ -3143,7 +3229,19 @@ namespace stream {
                ratecontrol_next_frame_start = ratecontrol_frame_start +
                                               frame_pacing_delay(ratecontrol_frame_packets_sent);
                if (!send_result.sent) {
@@ -491,7 +491,7 @@ index 76f599e..d38d4f2 100644
                }
                frame_send_batch_latency_logger.second_point_now_and_log();
                burst_last_return = std::chrono::steady_clock::now();
-@@ -3360,12 +3458,34 @@ namespace stream {
+@@ -3361,12 +3459,34 @@ namespace stream {
          if (!e.cancelled) {
            ++failed_video_frames;
            const auto now = std::chrono::steady_clock::now();
@@ -544,10 +544,10 @@ index dd16c01..b21c910 100644
      std::int64_t last_frame_index;
      double uptime_seconds;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index c22cd20..c602a8b 100644
+index 8fb4fff..1e3f1a0 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -952,6 +952,7 @@ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOUR
+@@ -953,6 +953,7 @@ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOUR
      PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp")
  sunshine_register_component(NAME test_component_pyrovision_idr_limiter TEST_SOURCE unit/test_pyrovision_idr_limiter.cpp)
  sunshine_register_component(NAME test_component_pyrovision_fec_status TEST_SOURCE unit/test_pyrovision_fec_status.cpp)
@@ -555,7 +555,7 @@ index c22cd20..c602a8b 100644
  sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
  sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
  sunshine_register_component(NAME test_component_pyrovision_session_end TEST_SOURCE unit/test_pyrovision_session_end.cpp)
-@@ -1427,6 +1428,9 @@ if(Python3_Interpreter_FOUND)
+@@ -1432,6 +1433,9 @@ if(Python3_Interpreter_FOUND)
      # Pyrovision: the client's FEC report (0x5502) is counted and shown in /api/stats
      add_test(NAME regression_fec_status_wiring
          COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_fec_status_wiring.py")

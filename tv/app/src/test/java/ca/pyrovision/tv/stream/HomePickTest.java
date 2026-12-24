@@ -67,27 +67,70 @@ public class HomePickTest {
     @Test
     public void aSlowHostDoesntStart() {
         assertEquals(Answer.LATE, pick(true).failed(new SocketTimeoutException(), false));
-        assertEquals(Answer.LATE, pick(true).late());
-        assertEquals(Answer.NO_HOST, pick(false).late());
+        assertEquals(Answer.LATE, pick(true).late(Answer.NO_HOST));
+        assertEquals(Answer.NO_HOST, pick(false).late(Answer.NO_HOST));
         assertFalse(Answer.LATE.starts());
     }
 
     @Test
     public void aLostLinkDoesntStart() {
         HomePick p = pick(true);
-        assertNull(p.link(true));
-        assertEquals(Answer.NO_HOST, p.link(false));
+        assertNull(p.link(true, Answer.NO_HOST));
+        assertEquals(Answer.NO_HOST, p.link(false, Answer.NO_HOST));
         assertNull("the late answer counts for nothing", p.accepted());
         p = pick(false);
-        assertNull("still offline is no news", p.link(false));
-        assertNull(p.link(true));
-        assertEquals(Answer.NO_HOST, p.link(false));
+        assertNull("still offline is no news", p.link(false, Answer.NO_HOST));
+        assertNull(p.link(true, Answer.NO_HOST));
+        assertEquals(Answer.NO_HOST, p.link(false, Answer.NO_HOST));
+    }
+
+    @Test
+    public void anotherKeyIsNotAStoppedHost() {
+        assertEquals(Answer.OTHER_KEY, pick(true).link(false, Answer.OTHER_KEY));
+        HomePick p = pick(false);
+        assertNull(p.link(false, Answer.OTHER_KEY));
+        assertEquals(Answer.OTHER_KEY, p.late(Answer.OTHER_KEY));
+        assertEquals("the link is up again", Answer.LATE, pick(true).late(Answer.OTHER_KEY));
+        assertFalse(Answer.OTHER_KEY.starts());
+        assertEquals("a refusal without a key", Answer.REFUSED,
+                pick(true).failed(new LinkException(401, "unauthorized", "x"), false));
+        assertEquals(Answer.NO_HOST, pick(true).failed(new javax.net.ssl.SSLHandshakeException("closed"), false));
+    }
+
+    private static Answer offline(State link) {
+        return HomePick.unreachable(link, false);
+    }
+
+    @Test
+    public void aForgottenPairingIsTold() {
+        assertEquals(R.string.pyro_link_not_paired, HomePick.text(Answer.NOT_PAIRED));
+        assertEquals(Answer.NOT_PAIRED, HomePick.unreachable(State.UNPAIRED, true));
+        assertEquals("the first 401 took the link down before", Answer.NOT_PAIRED,
+                pick(false).link(false, offline(State.UNPAIRED)));
+        assertEquals(Answer.NOT_PAIRED, pick(true).link(false, offline(State.UNPAIRED)));
+        assertEquals(Answer.NOT_PAIRED, pick(false).late(offline(State.UNPAIRED)));
+        assertFalse(Answer.NOT_PAIRED.starts());
+    }
+
+    @Test
+    public void otherFailuresKeepTheirText() {
+        assertEquals("a drop, or one 401", Answer.NO_HOST, pick(true).link(false, offline(State.OFFLINE)));
+        assertEquals(Answer.NO_HOST, pick(false).late(offline(State.OFFLINE)));
+        assertEquals("one 401", Answer.REFUSED,
+                pick(true).failed(new LinkException(401, "unauthorized", "x"), false));
+        assertEquals("the move to the encrypted link may still be running", Answer.REFUSED,
+                pick(true).failed(new LinkException(403, "tls_required", "x"), false));
+        assertEquals(Answer.LATE, pick(true).failed(new SocketTimeoutException(), false));
+        assertEquals(Answer.NO_HOST, pick(true).failed(new ConnectException(), false));
+        for (Answer a : new Answer[] {Answer.NO_HOST, Answer.LATE, Answer.REFUSED}) {
+            assertEquals(a.name(), 0, HomePick.text(a));
+        }
     }
 
     @Test
     public void onlyTheFirstAnswerCounts() {
         HomePick p = pick(true);
-        assertEquals(Answer.LATE, p.late());
+        assertEquals(Answer.LATE, p.late(Answer.NO_HOST));
         assertNull(p.accepted());
         assertNull(p.failed(new ConnectException(), false));
     }
@@ -166,7 +209,7 @@ public class HomePickTest {
     public void aPickThatWasGivenUpIsntSent() {
         HomePick p = pick(true);
         assertTrue(p.wanted());
-        p.late();
+        p.late(Answer.NO_HOST);
         assertFalse(p.wanted());
         p = pick(true);
         p.drop();

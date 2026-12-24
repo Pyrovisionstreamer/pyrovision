@@ -85,6 +85,8 @@ SITE_COMMIT_FILE = "SITE_COMMIT"
 TAURI_CONF = "host/app/src-tauri/tauri.conf.json"
 CARGO_TOML = "host/app/Cargo.toml"
 CARGO_LOCK = "host/app/Cargo.lock"
+# The fuzz targets' own lock names the Host core; the public tree doesn't have it
+FUZZ_LOCK = "fuzz/rust/Cargo.lock"
 PACKAGE_JSON = "host/app/package.json"
 PACKAGE_LOCK = "host/app/package-lock.json"
 HOST_CRATES = ("pyrovision-host", "pyrovision-host-core", "pyrovision-headless")
@@ -191,6 +193,10 @@ def versions(ref=None):
         found = {p["name"]: p["version"] for p in tomllib.loads(clock).get("package", []) if p["name"] in HOST_CRATES}
         for crate in HOST_CRATES:
             v[f"host.Cargo.lock.{crate}"] = found.get(crate)
+    fuzz = read(FUZZ_LOCK, ref)
+    if fuzz:
+        found = {p["name"]: p["version"] for p in tomllib.loads(fuzz).get("package", [])}
+        v[f"host.{FUZZ_LOCK}.pyrovision-host-core"] = found.get("pyrovision-host-core")
 
     gradle = read(TV_GRADLE, ref) or ""
     m = re.search(r'^\s*versionName\s+"([^"]+)"', gradle, re.M)
@@ -455,7 +461,8 @@ def notes(v, prev):
                  "(vendored in tv/, submodules in tv/UPSTREAM)")
     tv_pins = tv_pyrowave_pins(read(TV_PYROWAVE_BUILD))
     if len(tv_pins) == len(TV_PYROWAVE_PINS):
-        lines.append(f"        PyroWave library: pyrowave {tv_pins['PYROWAVE_COMMIT']} + tv/tools/pyrowave/patches, "
+        lines.append(f"        PyroWave library: pyrowave {tv_pins['PYROWAVE_COMMIT']} "
+                     "+ the patches in tv/tools/pyrowave/patches/series, "
                      f"shader modules of {tv_pins['PYROWAVE_IDWT_FIX_COMMIT'][:7]} and "
                      f"{tv_pins['PYROWAVE_DEQUANT_FIX_COMMIT'][:7]};")
         lines.append(f"        Granite {tv_pins['GRANITE_COMMIT']}, volk {tv_pins['VOLK_COMMIT'][:7]}, "
@@ -619,6 +626,8 @@ def bump(new, tv_code=None):
     for crate in HOST_CRATES:
         clock = sub_once(clock, rf'^(name = "{q(crate)}"\nversion = )"[^"]*"', rf'\g<1>"{new}"', f"{CARGO_LOCK} {crate}")
     write(CARGO_LOCK, clock)
+    if fuzz := read(FUZZ_LOCK):
+        write(FUZZ_LOCK, sub_once(fuzz, r'^(name = "pyrovision-host-core"\nversion = )"[^"]*"', rf'\g<1>"{new}"', FUZZ_LOCK))
     gradle = read(TV_GRADLE)
     code = tv_code if tv_code is not None else v["tv.versionCode"] + 1
     if code <= v["tv.versionCode"]:

@@ -87,7 +87,7 @@ unknown names.
  src/nvhttp.cpp                                |  28 +
  src/platform/linux/display_backend.cpp        | 177 +++++
  src/platform/linux/display_backend.h          |  29 +
- src/platform/linux/wlgrab.cpp                 |  44 +-
+ src/platform/linux/wlgrab.cpp                 |  40 +-
  src/pyrovision_display_command.cpp            | 635 ++++++++++++++++++
  src/pyrovision_display_command.h              | 261 +++++++
  src/pyrovision_output_mode.h                  |  42 +-
@@ -98,7 +98,7 @@ unknown names.
  tests/CMakeLists.txt                          |   4 +
  .../unit/test_pyrovision_display_command.cpp  | 542 +++++++++++++++
  tests/unit/test_pyrovision_output_mode.cpp    |  38 ++
- 19 files changed, 1884 insertions(+), 22 deletions(-)
+ 19 files changed, 1882 insertions(+), 20 deletions(-)
  create mode 100644 src/pyrovision_display_command.cpp
  create mode 100644 src/pyrovision_display_command.h
  create mode 100644 tests/unit/test_pyrovision_display_command.cpp
@@ -576,8 +576,6 @@ index a7965fd..85352d9 100644
 -          auto streamedMonitor = util::from_view(display_name);
 -          if (streamedMonitor >= 0 && streamedMonitor < interface.monitors.size()) {
 -            monitor = interface.monitors[streamedMonitor].get();
--          }
--        }
 +      // Match by xdg_output name first (stable across hotplug, e.g. "eDP-1", "HEADLESS-2"),
 +      // then by numeric index for backward compatibility with existing configs. Pyrovision: a
 +      // name that matches nothing is refused instead of streaming the first output
@@ -585,7 +583,7 @@ index a7965fd..85352d9 100644
 +      std::vector<std::string> output_names;
 +      for (auto &m : interface.monitors) {
 +        output_names.push_back(m->name);
-       }
++      }
 +      const auto selected = pyrovision_output_mode::select_output(output_names, display_name);
 +      if (!selected) {
 +        static std::atomic<std::uint64_t> unknown_name_refusals {0};
@@ -594,12 +592,12 @@ index a7965fd..85352d9 100644
 +          std::string known;
 +          for (const auto &name : output_names) {
 +            known += (known.empty() ? "" : ", ") + name;
-+          }
+           }
 +          BOOST_LOG(error) << "[wlgrab] No output named ["sv << display_name << "] (outputs: "sv << known
 +                           << "); not streaming another one instead ("sv << n << " refusals so far)"sv;
-+        }
+         }
 +        return -1;
-+      }
+       }
 +      auto monitor = interface.monitors[*selected].get();
  
        output = monitor->output;
@@ -1574,7 +1572,7 @@ index 41def6b..b780fa6 100644
 +  }
  }  // namespace pyrovision_output_mode
 diff --git a/src/stream.cpp b/src/stream.cpp
-index cf6d0b2..81e66aa 100644
+index d6d7063..1a757a4 100644
 --- a/src/stream.cpp
 +++ b/src/stream.cpp
 @@ -3699,6 +3699,10 @@ namespace stream {

@@ -65,4 +65,9 @@ public class TouchUiTest {
         assertFalse(TouchUi.onScreenKeyboardRow(TouchUi.touchOnly(false, false)));
         assertFalse(TouchUi.onScreenKeyboardRow(TouchUi.touchOnly(true, true)));
     }
+
+    @Test
+    public void fingerSizeLeavesTheTvAlone() {
+        TouchUi.fingerSize(null, false);
+    }
 }

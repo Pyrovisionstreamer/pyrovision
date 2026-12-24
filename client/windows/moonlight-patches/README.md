@@ -12,15 +12,16 @@ come from the packaging script `client/windows/post-package.ps1`.
 | 0003 | Prefers Qualcomm's Vulkan driver over Dozen and logs the decode device |
 | 0004 | Logs the Pyrovision build first; no update offers |
 | 0005 | Render-target surfaces for PyroWave's fragment path, and logs failures |
-| 0006 | Vendors the decoder patch `client/pyrowave-decoder/0015-pyrovision-decode-speed.patch` (fixes F0, F2 and F3) |
+| 0006 | Vendors the decoder patch `tv/tools/pyrowave/patches/0015-pyrovision-decode-speed.patch` (fixes F0, F2 and F3) |
 | 0007 | Logs the decode fixes in use, through a new C call (`pyrowave_decoder_get_pv_decode_fixes()`, vendored 0016) |
 | 0008 | Logs the self-test result, and keeps a PyroWave pipeline cache file per GPU and driver version (vendored 0017) |
 | 0009 | Recreates the decoder when the GPU is lost (vendored 0018 and 0019) |
 | 0010 | A test-only GPU fault hook (vendored 0020) |
 | 0011 | The per-band dequant fix for subgroups below 16 (vendored 0021) |
 | 0012 | Lets the fragment path run on Snapdragon |
+| 0013 | The payload is padded with zero bytes, and a lost GPU's Vulkan instance is kept (vendored 0022 and 0023) |
 
-0006-0012 are generated, not hand-edited: `client/pyrowave-decoder/make-moonlight-patch.sh`
+0006-0013 are generated, not hand-edited: `client/pyrowave-decoder/make-moonlight-patch.sh`
 rebuilds them, and the maintainers' `check.sh` (not in this repository; see
 `client/pyrowave-decoder/README.md`) checks that the vendored copies are byte-identical. pwprobe,
 the maintainers' decode benchmark, applies the same 0015, so the probe and the client run one
@@ -56,5 +57,5 @@ render targets. `PV_PYROWAVE_FORCE_COMPUTE=1` forces compute.
 - PyroWave's fragment path (0005) hasn't run anywhere yet: it needs an Adreno.
 - Nothing has run at a dequant subgroup size below 16.
 
-Each patch from 0007 sets the build string `6.2.0-daily.196+pv.N` in `app/app.pro`, so 0001-0012
-build `+pv.12`.
+Each patch from 0007 sets the build string `6.2.0-daily.196+pv.N` in `app/app.pro`, so 0001-0013
+build `+pv.13`.

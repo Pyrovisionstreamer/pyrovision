@@ -334,8 +334,8 @@ public class LinkClient {
         execute(req(url("v1/client/display"), true).post(body).build());
     }
 
-    public void clientApp(int versionCode, String versionName) throws IOException {
-        RequestBody body = RequestBody.create(LinkJson.clientAppBody(versionCode, versionName), JSON);
+    public void clientApp(int versionCode, String versionName, String kind) throws IOException {
+        RequestBody body = RequestBody.create(LinkJson.clientAppBody(versionCode, versionName, kind), JSON);
         execute(req(url("v1/client/app"), true).post(body).build());
     }
 

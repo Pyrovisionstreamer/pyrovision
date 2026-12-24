@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-only
 # Regenerate client/windows/moonlight-patches/0006-PyroWave-decode-speed-patch-0015.patch from
-# client/pyrowave-decoder/0015-pyrovision-decode-speed.patch (the one decoder patch set that
+# tv/tools/pyrowave/patches/0015-pyrovision-decode-speed.patch (the one decoder patch set that
 # pwprobe, a maintainer tool the public repository does not include, uses too).
 #
 #   client/pyrowave-decoder/make-moonlight-patch.sh
@@ -27,16 +27,20 @@
 # dequant fix for subgroups below 16, upstream a32b05e) and sets +pv.11 (moonlight-0011-edit.py).
 # Then 0012 on top of 0011: app edits only (moonlight-0012-edit.py): the D3D11 surfaces ask the
 # library per adapter LUID whether the driver takes the fragment path (vendor ids as fallback) and +pv.12.
+# Then 0013 on top of 0012: vendors 0022-pyrovision-payload-tail.patch (pads the payload with
+# zero bytes) and 0023-pyrovision-granite-lost-device-instance.patch, and sets +pv.13
+# (moonlight-0013-edit.py). 0009's text calls 0019 client only; the TV's library has it too now.
 # Scratch: $PV_SCRATCH or ~/Work/.scratch/pyrowave-adreno/work, folder moonlight/ (never /tmp).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 patches=$repo/client/windows/moonlight-patches
+shared=$repo/tv/tools/pyrowave/patches
 # MOONLIGHT_PATCHES_OUT: write the patches there instead (the maintainers' check.sh regenerates into scratch).
 outdir=${MOONLIGHT_PATCHES_OUT:-$patches}
 mkdir -p "$outdir"
-p0015=$here/0015-pyrovision-decode-speed.patch
+p0015=$shared/0015-pyrovision-decode-speed.patch
 out=$outdir/0006-PyroWave-decode-speed-patch-0015.patch
 scratch=${PV_SCRATCH:-$HOME/Work/.scratch/pyrowave-adreno/work}/moonlight
 base_commit=76ee502543a2305afe06205644611975e3636737
@@ -164,7 +168,7 @@ echo "wrote $out ($(wc -c < "$out") bytes, sha256 $(sha256sum "$out" | cut -c1-6
 
 # ---- 0007: the decode-fix log line (vendored C API patch 0016) and the +pv.7 build string ----
 # On top of base + 0001-0006 (= the tree 0006 produced above).
-p0016=$here/0016-pyrovision-decode-fixes-c-api.patch
+p0016=$shared/0016-pyrovision-decode-fixes-c-api.patch
 out7=$outdir/0007-PyroWave-log-the-decode-fixes-in-use-build-pv.7.patch
 cp -a "$work/post" "$work/post7"
 cp "$p0016" "$work/post7/pyrowave/patches/0016-pyrovision-decode-fixes-c-api.patch"
@@ -242,7 +246,7 @@ echo "wrote $out7 ($(wc -c < "$out7") bytes, sha256 $(sha256sum "$out7" | cut -c
 
 # ---- 0008: the self-test log line, the pipeline cache file (vendored C API patch 0017), +pv.8 ----
 # On top of base + 0001-0007 (= the tree 0007 produced above).
-p0017=$here/0017-pyrovision-selftest-and-pipeline-cache-c-api.patch
+p0017=$shared/0017-pyrovision-selftest-and-pipeline-cache-c-api.patch
 out8=$outdir/0008-PyroWave-self-test-log-and-pipeline-cache-build-pv.8.patch
 cp -a "$work/post7" "$work/post8"
 cp "$p0017" "$work/post8/pyrowave/patches/0017-pyrovision-selftest-and-pipeline-cache-c-api.patch"
@@ -329,8 +333,8 @@ echo "wrote $out8 ($(wc -c < "$out8") bytes, sha256 $(sha256sum "$out8" | cut -c
 
 # ---- 0009: Granite's bounded waits (vendored patch 0018), +pv.9 ----
 # On top of base + 0001-0008 (= the tree 0008 produced above).
-p0018=$here/0018-pyrovision-granite-bounded-waits.patch
-p0019=$here/0019-pyrovision-lost-device-c-api.patch
+p0018=$shared/0018-pyrovision-granite-bounded-waits.patch
+p0019=$shared/0019-pyrovision-lost-device-c-api.patch
 out9=$outdir/0009-PyroWave-recreate-the-decoder-on-a-lost-GPU-build-pv.9.patch
 cp -a "$work/post8" "$work/post9"
 cp "$p0018" "$work/post9/pyrowave/patches/0018-pyrovision-granite-bounded-waits.patch"
@@ -429,7 +433,7 @@ echo "wrote $out9 ($(wc -c < "$out9") bytes, sha256 $(sha256sum "$out9" | cut -c
 
 # ---- 0010: Granite's test-only fault hook (vendored patch 0020), +pv.10 ----
 # On top of base + 0001-0009 (= the tree 0009 produced above).
-p0020=$here/0020-pyrovision-granite-test-fault-hook.patch
+p0020=$shared/0020-pyrovision-granite-test-fault-hook.patch
 out10=$outdir/0010-PyroWave-test-only-GPU-fault-hook-build-pv.10.patch
 cp -a "$work/post9" "$work/post10"
 cp "$p0020" "$work/post10/pyrowave/patches/0020-pyrovision-granite-test-fault-hook.patch"
@@ -648,3 +652,76 @@ MSG
 } > "$out12.part"
 mv "$out12.part" "$out12"
 echo "wrote $out12 ($(wc -c < "$out12") bytes, sha256 $(sha256sum "$out12" | cut -c1-64))"
+
+# ---- 0013: payload tail and a lost device's instance (vendored 0022 and 0023), +pv.13 ----
+# On top of base + 0001-0012 (= the tree 0012 produced above).
+p0022=$shared/0022-pyrovision-payload-tail.patch
+p0023=$shared/0023-pyrovision-granite-lost-device-instance.patch
+out13=$outdir/0013-PyroWave-payload-tail-and-lost-device-instance-build-pv.13.patch
+cp -a "$work/post12" "$work/post13"
+for p in "$p0022" "$p0023"; do
+  cp "$p" "$work/post13/pyrowave/patches/"
+  patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$work/post13/pyrowave/pyrowave" < "$p"
+done
+para13='Local patch 0022-pyrovision-payload-tail.patch (Pyrovision) pads the payload of every frame
+with 2560 zero bytes, the size of the longest block rounded up. Local patch
+0023-pyrovision-granite-lost-device-instance.patch (Pyrovision) keeps the VkInstance of a lost
+device, since a driver thread may still run. The TV library is built with both, and
+with 0018 and 0019.'
+printf '\n%s\n' "$para13" >> "$work/post13/pyrowave/VENDOR.txt"
+python3 -I - "$work/post13/pyrowave/vendor-pyrowave.ps1" "$para13" <<'PY'
+import sys
+path, para = sys.argv[1], sys.argv[2]
+s = open(path, newline="").read()
+marker = '"@ | Set-Content -Encoding utf8 (Join-Path (Split-Path $Destination) "VENDOR.txt")'
+assert s.count(marker) == 1, "VENDOR block end not found"
+s = s.replace(marker, "\n" + para + "\n" + marker)
+open(path, "w", newline="").write(s)
+PY
+python3 -I "$here/moonlight-0013-edit.py" "$work/post13"
+
+mapfile -t files13 < <({ printf '%s\n' pyrowave/VENDOR.txt pyrowave/vendor-pyrowave.ps1 app/app.pro \
+  "pyrowave/patches/${p0022##*/}" "pyrowave/patches/${p0023##*/}";
+  sed -n 's#^+++ b/#pyrowave/pyrowave/#p' "$p0022" "$p0023"; } | LC_ALL=C sort -u)
+rm -rf "$work/a13" "$work/b13"
+for f in "${files13[@]}"; do
+  mkdir -p "$work/a13/$(dirname "$f")" "$work/b13/$(dirname "$f")"
+  [[ -f $work/post12/$f ]] && cp "$work/post12/$f" "$work/a13/$f"
+  cp "$work/post13/$f" "$work/b13/$f"
+done
+diff13=$work/body13.diff
+(cd "$work" && git -c core.quotepath=off -c diff.noprefix=false -c diff.mnemonicPrefix=false diff --no-index --no-color --no-ext-diff \
+  --src-prefix=SRC/ --dst-prefix=DST/ a13 b13 || true) |
+  sed -e 's#SRC/a13/#a/#g; s#DST/b13/#b/#g' > "$diff13"
+[[ -s $diff13 ]] || { echo "error: empty 0013 diff" >&2; exit 1; }
+{
+  echo "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001"
+  echo "From: Pyrovision <pyrovision@users.noreply.github.com>"
+  echo "Date: Tue, 22 Dec 2026 17:00:00 +0000"
+  echo "Subject: [PATCH 13/13] PyroWave: pad the payload with zero bytes, and keep a lost"
+  echo " device's VkInstance (vendored patches 0022 and 0023); build +pv.13"
+  cat <<'MSG'
+
+0022: the decoder pads the payload of every frame with 2560 zero bytes, the longest block's size
+rounded up.
+
+0023: the client's decoder device comes from pyrowave_create_device_by_compat, so the library
+owns its VkInstance. After a lost GPU, 0009 recreates the decoder. Granite leaks the lost VkDevice
+(0018) and its VkInstance, which keeps the driver loaded: one of its threads may still run.
+
+Both are vendored as pyrowave/patches/0022-... and 0023-... plus their applied hunks. The TV app's
+library is built with them too, and since 2026-12-22 with 0015-0019: 0019 is not client only.
+The build string becomes 6.2.0-daily.196+pv.13 (app/app.pro).
+
+Generated by client/pyrowave-decoder/make-moonlight-patch.sh in the Pyrovision repository.
+---
+MSG
+  (cd "$work" && git apply --stat "$diff13")
+  echo
+  cat "$diff13"
+  echo "-- "
+  echo "2.51.0"
+  echo
+} > "$out13.part"
+mv "$out13.part" "$out13"
+echo "wrote $out13 ($(wc -c < "$out13") bytes, sha256 $(sha256sum "$out13" | cut -c1-64))"

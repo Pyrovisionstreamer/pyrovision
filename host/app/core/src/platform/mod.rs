@@ -18,6 +18,7 @@ pub mod fake;
 pub mod headless;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod win_driver;
 pub mod win_engine;
 pub mod win_firewall;
 #[cfg(windows)]
@@ -39,6 +40,10 @@ pub trait Outputs: Send + Sync {
     /// instead of creating a screen.
     fn engine_makes_virtual(&self) -> bool {
         false
+    }
+    /// `engine_makes_virtual`: the engine's display is listed, so `create_virtual` works now.
+    fn virtual_ready(&self) -> bool {
+        true
     }
     /// A device can get a screen of its own here (the Host's or the engine's). False where
     /// the engine only streams a desk monitor as it is (GNOME and KDE for now): `display
@@ -285,6 +290,24 @@ pub fn is_non_game_exe(name: &str) -> bool {
     NON_GAME_EXES.contains(&n)
 }
 
+/// Windows: whether a monitor (its device path, `\\?\DISPLAY#SDD5000#…`) is a display the
+/// engine made for a stream. Its friendly name is the paired device's, so only the hardware id
+/// tells:
+/// - the engine's own driver: maker `SDD` and a product code from 0x5000 (libvirtualdisplay's
+///   `display_identity.h`, `kSunshineDriverManufacturerId` and
+///   `kTemporaryDisplayProductCodeBase`). 0x4000 is its always-present displays, there without
+///   a stream: they stay monitors here;
+/// - SudoVDA (`dd_use_sunshine_virtual_display_driver` off): `SMKD1CE`, from the EDID in the
+///   packaged `SudoVDA.dll` and the engine's `virtual_display_sudovda.cpp`
+///   (`get_color_profile_registry_path`).
+pub fn is_engine_virtual(device_path: &str) -> bool {
+    let id = device_path.split('#').nth(1).unwrap_or_default();
+    id.eq_ignore_ascii_case("SMKD1CE")
+        || id
+            .get(..4)
+            .is_some_and(|start| start.eq_ignore_ascii_case("SDD5"))
+}
+
 /// The process id in a `\GPU Engine(…)` counter instance name
 /// (`pid_1234_luid_0x00000000_0x0000D3F1_phys_0_eng_0_engtype_3D`).
 pub fn gpu_instance_pid(name: &str) -> Option<u32> {
@@ -445,6 +468,34 @@ pub struct ServiceRunState {
     pub detail: String,
 }
 
+/// Whether a driver the user can turn on is there ([`EngineService::driver_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverState {
+    Off,
+    On,
+    /// On, ours, and older than the one this version came with.
+    Update,
+    /// Installed, but Windows hasn't started it.
+    NotStarted,
+    /// Ours isn't there, and another driver does the same job.
+    Other,
+    /// Windows didn't say.
+    Unknown,
+}
+
+impl DriverState {
+    pub fn word(self) -> &'static str {
+        match self {
+            DriverState::Off => "off",
+            DriverState::On => "on",
+            DriverState::Update => "update",
+            DriverState::NotStarted => "not_started",
+            DriverState::Other => "other",
+            DriverState::Unknown => "unknown",
+        }
+    }
+}
+
 pub trait EngineService: Send + Sync {
     fn status(&self) -> ServiceStatus;
     /// The service's phase and restart count, read without changing anything (Linux:
@@ -476,7 +527,25 @@ pub trait EngineService: Send + Sync {
     fn read_host_log(&self) -> Option<String> {
         crate::hostlog::read_file()
     }
-    /// OS-specific health checks: package pin (Linux), virtual display driver (Windows).
+    /// Whether a driver for the devices' own screens is installed (Windows, where it is
+    /// optional). `None`: Windows didn't say, or the platform needs none.
+    fn screen_driver_installed(&self) -> Option<bool> {
+        None
+    }
+    /// Whether one of the drivers the user can turn on is there (Windows).
+    fn driver_state(&self, _driver: admin::Driver) -> DriverState {
+        DriverState::Unknown
+    }
+    /// Whether Pyrovision put that driver on this PC, so it may take it away.
+    fn driver_ours(&self, _driver: admin::Driver) -> bool {
+        false
+    }
+    /// Whether an elevated driver change runs, whoever started it (Windows). It stops the engine
+    /// while it works and brings it back.
+    fn driver_change_running(&self) -> bool {
+        false
+    }
+    /// OS-specific health checks: package pin (Linux), gamepad driver (Windows).
     fn platform_checks(&self) -> Vec<HealthCheck>;
     /// Run the fix for one of the checks returned by `platform_checks`.
     fn fix(&self, check_id: &str) -> Result<()>;
@@ -608,6 +677,8 @@ pub struct FirewallReport {
     /// With `ok`: nothing for the fix to do, but something to tell (Windows: a rule that may
     /// block, or a setting on only one of this PC's networks). Health shows a warning.
     pub warning: bool,
+    /// Something besides `missing` keeps every device out.
+    pub blocks_all: bool,
 }
 
 pub trait Firewall: Send + Sync {
@@ -733,16 +804,15 @@ pub fn start_at_login_cli(platform: &Platform, args: &[String]) -> i32 {
     }
 }
 
-/// The text of the engine patch whose name starts with `prefix` (`engine/patches`).
+/// An installer file as the engine ships it (`engine/packaging/windows-installer/files`).
 #[cfg(test)]
-pub(crate) fn engine_patch(prefix: &str) -> String {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../engine/patches");
-    let patch = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
-        .unwrap_or_else(|| panic!("no engine patch {prefix}*"));
-    std::fs::read_to_string(patch).unwrap()
+pub(crate) fn engine_installer_file(rel: &str) -> String {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../engine/packaging/windows-installer/files/"
+    );
+    std::fs::read_to_string(format!("{dir}{rel}"))
+        .unwrap_or_else(|e| panic!("no installer file {rel}: {e}"))
 }
 
 #[cfg(test)]
@@ -757,6 +827,32 @@ mod tests {
         assert!(is_non_game_exe("vlc"));
         assert!(!is_non_game_exe("eldenring"));
         assert!(!is_non_game_exe("steam"));
+    }
+
+    /// The path's form: `get_color_profile_registry_path` in the engine's
+    /// `virtual_display_sunshine.cpp`.
+    #[test]
+    fn engine_virtual_display_paths() {
+        let path = |id: &str| {
+            format!(
+                r"\\?\DISPLAY#{id}#1&28a6823a&2&UID265#{{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}}"
+            )
+        };
+        assert!(is_engine_virtual(&path("SDD5000")));
+        assert!(is_engine_virtual(&path("SDD5C99")));
+        assert!(is_engine_virtual(&path("sdd5c99").to_lowercase()));
+        // The driver's always-present displays, which no stream makes
+        assert!(!is_engine_virtual(&path("SDD4000")));
+        // The same maker's id on another product
+        assert!(!is_engine_virtual(&path("SDD1000")));
+        assert!(is_engine_virtual(&path("SMKD1CE")));
+        assert!(!is_engine_virtual(&path("SMK0001")));
+        assert!(!is_engine_virtual(&path("GSM5BBF")));
+        // Only the hardware id counts
+        assert!(!is_engine_virtual(r"\\?\DISPLAY#GSM5BBF#SDD5000#{guid}"));
+        assert!(!is_engine_virtual("Sunshine Virtual Display"));
+        assert!(!is_engine_virtual("SDD5000"));
+        assert!(!is_engine_virtual(""));
     }
 
     #[test]

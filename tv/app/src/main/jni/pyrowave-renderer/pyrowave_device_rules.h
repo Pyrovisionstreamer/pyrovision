@@ -1,6 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -82,6 +86,99 @@ struct Facts {
         return storage8 && storage16;
     }
 };
+
+// One device in the probe's dump. Device is PyroVulkanDevice::DeviceInfo; a template, so that the
+// tests can call it without Vulkan headers.
+template <typename Device>
+void appendDump(std::string &out, int index, const Device &d) {
+    char line[256];
+    auto add = [&](const char *key, unsigned long long value) {
+        snprintf(line, sizeof(line), "device.%d.%s=%llu\n", index, key, value);
+        out += line;
+    };
+    snprintf(line, sizeof(line), "device.%d.deviceName=%s\n", index, d.name);
+    out += line;
+    const auto &f = d.facts;
+    add("apiVersion", f.apiVersion);
+    add("usedApiVersion", f.usedVersion);
+    add("driverVersion", d.driverVersion);
+    add("vendorID", d.vendorID);
+    add("deviceID", d.deviceID);
+    add("driverID", d.driverID);
+    add("shaderInt16", f.shaderInt16);
+    add("storageBuffer8BitAccess", f.storage8);
+    add("timelineSemaphore", f.timeline);
+    add("synchronization2", f.sync2);
+    add("subgroupSizeControl", f.sizeControl);
+    add("computeFullSubgroups", f.fullSubgroups);
+    add("shaderFloat16", f.float16);
+    add("storageBuffer16BitAccess", f.storage16);
+    add("shaderStorageImageWriteWithoutFormat", f.writeWithoutFormat);
+    add("subgroupSize", f.subgroupSize);
+    add("minSubgroupSize", f.minSubgroupSize);
+    add("maxSubgroupSize", f.maxSubgroupSize);
+    add("requiredSubgroupSizeStages", f.requiredSubgroupSizeStages);
+    add("subgroupSupportedStages", f.subgroupStages);
+    add("subgroupSupportedOperations", f.subgroupOps);
+    add("maxTexelBufferElements", f.maxTexelBufferElements);
+    add("extCreateRenderpass2", f.hasCreateRenderpass2);
+    add("extSubgroupSizeControl", f.hasSizeControl);
+    add("ext8BitStorage", f.has8BitStorage);
+    add("extShaderFloat16Int8", f.hasFloat16Int8);
+    add("extDriverProperties", f.hasDriverProperties);
+    add("extTimelineSemaphore", d.hasTimeline);
+    add("extSynchronization2", d.hasSync2);
+    out += "device." + std::to_string(index) + ".unmet=" + f.unmet() + "\n";
+}
+
+// The value of "device.<index>.<key>=" in a probe dump. A repeated key counts with its last value.
+inline std::optional<std::string> dumpValue(const std::string &text, int index, const std::string &key) {
+    const std::string start = "device." + std::to_string(index) + "." + key + "=";
+    std::optional<std::string> value;
+    for (size_t at = 0; at < text.size();) {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        if (text.compare(at, start.size(), start) == 0) {
+            value = text.substr(at + start.size(), end - at - start.size());
+        }
+        at = end + 1;
+    }
+    return value;
+}
+
+// The facts in a probe dump, for the tests. An older dump lacks storageBuffer16BitAccess and
+// shaderStorageImageWriteWithoutFormat, which counted as present before the probe reported them.
+inline std::optional<Facts> parseDump(const std::string &text, int index) {
+    if (("\n" + text).find("\ndevice." + std::to_string(index) + ".") == std::string::npos) return std::nullopt;
+    auto number = [&](const char *key, uint32_t absent = 0) {
+        const auto v = dumpValue(text, index, key);
+        return v ? uint32_t(std::strtoul(v->c_str(), nullptr, 10)) : absent;
+    };
+    Facts f;
+    f.apiVersion = number("apiVersion");
+    f.usedVersion = majorMinor(number("usedApiVersion", usedVersion(kVersion13, f.apiVersion)));
+    f.shaderInt16 = number("shaderInt16");
+    f.storage8 = number("storageBuffer8BitAccess");
+    f.float16 = number("shaderFloat16");
+    f.storage16 = number("storageBuffer16BitAccess", 1);
+    f.writeWithoutFormat = number("shaderStorageImageWriteWithoutFormat", 1);
+    f.timeline = number("timelineSemaphore");
+    f.sync2 = number("synchronization2");
+    f.sizeControl = number("subgroupSizeControl");
+    f.fullSubgroups = number("computeFullSubgroups");
+    f.subgroupSize = number("subgroupSize");
+    f.minSubgroupSize = number("minSubgroupSize");
+    f.maxSubgroupSize = number("maxSubgroupSize");
+    f.requiredSubgroupSizeStages = number("requiredSubgroupSizeStages");
+    f.subgroupStages = number("subgroupSupportedStages");
+    f.subgroupOps = number("subgroupSupportedOperations");
+    f.maxTexelBufferElements = number("maxTexelBufferElements");
+    f.hasSizeControl = number("extSubgroupSizeControl");
+    f.hasCreateRenderpass2 = number("extCreateRenderpass2");
+    f.has8BitStorage = number("ext8BitStorage");
+    f.hasFloat16Int8 = number("extShaderFloat16Int8");
+    f.hasDriverProperties = number("extDriverProperties");
+    return f;
+}
 
 struct CreatePlan {
     bool core13 = false;

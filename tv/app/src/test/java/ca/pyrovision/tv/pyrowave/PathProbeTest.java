@@ -370,4 +370,10 @@ public class PathProbeTest {
         assertNull(c.path);
         assertTrue(c.retryable);
     }
+
+    @Test
+    public void measuringASizeAgainRunsOnlyThatSize() {
+        new PathProbe(gpu, sink).sizes(DecodePath.FRAGMENT, PyroModes.Tier.P1440);
+        assertEquals(List.of("time 1440 1", "size fragment 1440 5333"), events);
+    }
 }

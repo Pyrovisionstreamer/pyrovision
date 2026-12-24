@@ -145,18 +145,17 @@ cancel()'s slot release and the output-removal path (Wayland and GBM). Not run
 against a compositor: the batch's measurement plan has the live checks.
 
 ---
- cmake/compile_definitions/common.cmake        |   1 +
- docs/configuration.md                         |  32 +-
- src/config.cpp                                |  15 +
- src/config.h                                  |   4 +
- src/platform/linux/wayland.cpp                |  63 +-
- src/platform/linux/wayland.h                  |  22 +
- src/platform/linux/wlgrab.cpp                 | 227 ++++--
- src/pyrovision_wlr_capture.h                  | 269 +++++++
- .../assets/web/public/assets/locale/en.json   |   2 +
- tests/CMakeLists.txt                          |   1 +
- tests/unit/test_pyrovision_wlr_capture.cpp    | 654 ++++++++++++++++++
- 11 files changed, 1213 insertions(+), 77 deletions(-)
+ cmake/compile_definitions/common.cmake     |   1 +
+ docs/configuration.md                      |  32 +-
+ src/config.cpp                             |  15 +
+ src/config.h                               |   4 +
+ src/platform/linux/wayland.cpp             |  63 +-
+ src/platform/linux/wayland.h               |  22 +
+ src/platform/linux/wlgrab.cpp              | 227 ++++---
+ src/pyrovision_wlr_capture.h               | 269 +++++++++
+ tests/CMakeLists.txt                       |   1 +
+ tests/unit/test_pyrovision_wlr_capture.cpp | 654 +++++++++++++++++++++
+ 10 files changed, 1211 insertions(+), 77 deletions(-)
  create mode 100644 src/pyrovision_wlr_capture.h
  create mode 100644 tests/unit/test_pyrovision_wlr_capture.cpp
 
@@ -173,10 +172,10 @@ index 85f8d64..4e01112 100644
          "${CMAKE_SOURCE_DIR}/src/pyrovision_link_pacing.h"
          "${CMAKE_SOURCE_DIR}/src/pyrovision_idr_limiter.h"
 diff --git a/docs/configuration.md b/docs/configuration.md
-index 80c05d5..4025ead 100644
+index d3feece..b297cca 100644
 --- a/docs/configuration.md
 +++ b/docs/configuration.md
-@@ -2379,6 +2379,34 @@ back to a physical output, the virtual-only promotion is not applied.
+@@ -2393,6 +2393,34 @@ back to a physical output, the virtual-only promotion is not applied.
      </tr>
  </table>
  
@@ -211,7 +210,7 @@ index 80c05d5..4025ead 100644
  ## Network
  
  ### upnp
-@@ -3290,7 +3318,9 @@ back to a physical output, the virtual-only promotion is not applied.
+@@ -3304,7 +3332,9 @@ back to a physical output, the virtual-only promotion is not applied.
      <tr>
          <td>wlr</td>
          <td>Capture for wlroots based Wayland compositors via wlr-screencopy-unstable-v1. It is possible to capture
@@ -223,7 +222,7 @@ index 80c05d5..4025ead 100644
      </tr>
      <tr>
 diff --git a/src/config.cpp b/src/config.cpp
-index 8c2d63f..fcfd2dc 100644
+index d3d5f2d..83c9872 100644
 --- a/src/config.cpp
 +++ b/src/config.cpp
 @@ -56,6 +56,7 @@
@@ -242,7 +241,7 @@ index 8c2d63f..fcfd2dc 100644
    };
  
    audio_t audio {
-@@ -2042,6 +2044,19 @@ namespace config {
+@@ -2044,6 +2046,19 @@ namespace config {
      // Pyrovision: the graphics memory check at launch and stream start
      bool_f(vars, "vram_check", video.vram_check);
      int_between_f(vars, "vram_check_margin", video.vram_check_margin_mib, {-4096, 4096});
@@ -1061,21 +1060,8 @@ index 0000000..dc0d675
 +    return event_driven ? std::chrono::milliseconds(50) : std::chrono::milliseconds(1000);
 +  }
 +}  // namespace pyrovision_wlr_capture
-diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
-index 30dfc63..8059886 100644
---- a/src_assets/common/assets/web/public/assets/locale/en.json
-+++ b/src_assets/common/assets/web/public/assets/locale/en.json
-@@ -832,6 +832,8 @@
-     "vram_check_desc": "Before a stream starts, compare the graphics memory free on the GPU (NVIDIA, through NVML) with what the stream needs, and refuse it with a clear \"not enough graphics memory\" message only when it clearly cannot fit, instead of failing inside the driver. A stream that runs out of graphics memory anyway ends with the same message. Disable to always try.",
-     "vram_check_margin": "Graphics Memory Check Margin",
-     "vram_check_margin_desc": "MiB added to the free-memory level below which the graphics memory check refuses a stream (negative values refuse later). 0 uses the calibrated level.",
-+    "wlr_capture_mode": "wlr Capture Mode",
-+    "wlr_capture_mode_desc": "Auto (default): on an output that refreshes at least 1.5 times as fast as the stream, wlr capture takes each frame when the compositor has a new one, which avoids repeated and missed frames; on a still picture the encoder repeats the last frame at the minimum FPS target. Paced: always ask for a frame on the engine's own clock at the stream's rate, as before. Linux only.",
-     "rtx_hdr_title": "RTX HDR (AI SDR → HDR)",
-     "rtx_hdr_intro": "Default tuning values for app-enabled RTX HDR conversion. During an RTX HDR stream, desktop and non-matching frames use SDR Brightness with neutral contrast and saturation.",
-     "rtx_hdr": "RTX HDR",
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 7efecbe..233fd0d 100644
+index a7cb499..cd52fc9 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -959,6 +959,7 @@ sunshine_register_component(NAME test_component_pyrovision_send_refusal TEST_SOU

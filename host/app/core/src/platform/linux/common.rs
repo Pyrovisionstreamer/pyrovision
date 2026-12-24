@@ -709,8 +709,9 @@ fn waiting_check(reason: &str) -> HealthCheck {
         "state_move",
         "Settings and pairings",
         CheckState::Fail,
-        format!("The streaming service is waiting to start: {reason}"),
+        format!("The Pyrovision service is waiting to start: {reason}"),
     )
+    .with_blocks_all()
 }
 
 fn not_moved_check(reason: &str) -> HealthCheck {
@@ -1108,6 +1109,35 @@ pub fn ufw_fix_commands(missing: &[PortRule], lan: &Subnet) -> Vec<String> {
     out
 }
 
+/// ufw's verdict from its rules file, `None` when it can't be read (Debian and Ubuntu: only root
+/// may): unknown, so a warning that keeps the fix, as [`firewalld_unread_report`].
+fn ufw_report(text: Option<&str>, rules: &[PortRule], lan: &Subnet) -> FirewallReport {
+    let (missing, detail) = match text {
+        Some(text) => {
+            let m = ufw_missing(text, rules, lan);
+            let d = if m.is_empty() {
+                format!("Stream and link ports are open to {lan}")
+            } else {
+                format!("{} port rule(s) missing for {lan}", m.len())
+            };
+            (m, d)
+        }
+        None => (
+            rules.to_vec(),
+            "Can't read the ufw rules without root.".to_string(),
+        ),
+    };
+    let cmds = ufw_fix_commands(&missing, lan);
+    FirewallReport {
+        ok: text.is_none() || missing.is_empty(),
+        detail,
+        fix_command: (!cmds.is_empty()).then(|| format!("pkexec sh -c '{}'", cmds.join(" && "))),
+        missing,
+        warning: text.is_none(),
+        blocks_all: false,
+    }
+}
+
 impl Firewall for Ufw {
     fn check(&self, rules: &[PortRule], _engine_port: Option<u16>) -> FirewallReport {
         if !have("ufw") {
@@ -1119,6 +1149,7 @@ impl Firewall for Ufw {
                 missing: vec![],
                 fix_command: None,
                 warning: false,
+                blocks_all: false,
             };
         }
         let conf = std::fs::read_to_string("/etc/ufw/ufw.conf").unwrap_or_default();
@@ -1129,33 +1160,12 @@ impl Firewall for Ufw {
                 missing: vec![],
                 fix_command: None,
                 warning: false,
+                blocks_all: false,
             };
         }
         let lan = lan_subnet();
-        let (missing, detail) = match std::fs::read_to_string("/etc/ufw/user.rules") {
-            Ok(text) => {
-                let m = ufw_missing(&text, rules, &lan);
-                let d = if m.is_empty() {
-                    format!("Stream and link ports are open to {lan}")
-                } else {
-                    format!("{} port rule(s) missing for {lan}", m.len())
-                };
-                (m, d)
-            }
-            Err(_) => (
-                rules.to_vec(),
-                "Can't read the ufw rules without root.".to_string(),
-            ),
-        };
-        let cmds = ufw_fix_commands(&missing, &lan);
-        FirewallReport {
-            ok: missing.is_empty(),
-            detail,
-            fix_command: (!cmds.is_empty())
-                .then(|| format!("pkexec sh -c '{}'", cmds.join(" && "))),
-            missing,
-            warning: false,
-        }
+        let text = std::fs::read_to_string("/etc/ufw/user.rules").ok();
+        ufw_report(text.as_deref(), rules, &lan)
     }
 
     fn fix(&self, report: &FirewallReport) -> Result<()> {
@@ -1501,6 +1511,7 @@ fn firewalld_unread_report(rules: &[PortRule], cmds: Vec<String>) -> FirewallRep
         fix_command: (!cmds.is_empty()).then(|| format!("pkexec sh -c '{}'", cmds.join(" && "))),
         missing: rules.to_vec(),
         warning: true,
+        blocks_all: false,
     }
 }
 
@@ -1553,6 +1564,7 @@ impl Firewall for Firewalld {
                 .then(|| format!("pkexec sh -c '{}'", cmds.join(" && "))),
             missing,
             warning: false,
+            blocks_all: false,
         }
     }
 
@@ -1916,6 +1928,21 @@ sunshine
     }
 
     #[test]
+    fn ufw_unread_rules_warn_and_keep_the_fix() {
+        let lan = Subnet::parse("192.168.7.0/24").unwrap();
+        let rules = required_ports(47970);
+        let r = ufw_report(None, &rules, &lan);
+        assert!(r.ok && r.warning && !r.blocks_all, "{r:?}");
+        assert_eq!(r.missing, rules, "the fix adds every rule");
+        assert_eq!(r.detail, "Can't read the ufw rules without root.");
+        let cmd = r.fix_command.unwrap();
+        assert!(cmd.starts_with("pkexec sh -c 'ufw allow from "), "{cmd}");
+        // Read, and nothing is open
+        let r = ufw_report(Some(""), &rules, &lan);
+        assert!(!r.ok && !r.warning && r.missing == rules, "{r:?}");
+    }
+
+    #[test]
     fn firewalld_unread_rules_warn_and_keep_the_fix() {
         let lan = Subnet::parse("192.168.7.0/24").unwrap();
         let rules = required_ports(47970);
@@ -2240,7 +2267,7 @@ sunshine
         .unwrap();
         let reason = read_waiting(&d).unwrap();
         let check = waiting_check(&reason);
-        assert_eq!(check.state, CheckState::Fail);
+        assert_eq!((check.state, check.blocks_all), (CheckState::Fail, true));
         assert!(check.detail.contains("waiting") && check.detail.contains("Another engine"));
         std::fs::remove_dir_all(&d).unwrap();
     }

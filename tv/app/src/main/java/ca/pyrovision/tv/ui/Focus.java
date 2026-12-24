@@ -7,9 +7,9 @@ import android.view.View;
 import android.view.ViewOutlineProvider;
 import android.view.animation.OvershootInterpolator;
 
-public final class Focus {
-    public static final int BUBBLEGUM = 0xFFFF8FC7;
+import ca.pyrovision.tv.R;
 
+public final class Focus {
     private Focus() {}
 
     public static boolean reduceMotion(Context c) {
@@ -23,8 +23,9 @@ public final class Focus {
 
     public static void lift(View v, float scale, View.OnFocusChangeListener extra) {
         final float density = v.getResources().getDisplayMetrics().density;
-        v.setOutlineSpotShadowColor(BUBBLEGUM);
-        v.setOutlineAmbientShadowColor(BUBBLEGUM);
+        final int glow = v.getContext().getColor(R.color.pyro_bubblegum);
+        v.setOutlineSpotShadowColor(glow);
+        v.setOutlineAmbientShadowColor(glow);
         v.setOnFocusChangeListener((view, hasFocus) -> {
             float s = hasFocus ? scale : 1f;
             float z = hasFocus ? 14 * density : 0;
@@ -39,6 +40,19 @@ public final class Focus {
             }
             if (extra != null) extra.onFocusChange(view, hasFocus);
         });
+    }
+
+    /** Lays a lifted view flat while a dialog lies over it; {@link #liftAgain} undoes it. */
+    public static void settle(View v) {
+        v.animate().cancel();
+        v.setScaleX(1f);
+        v.setScaleY(1f);
+        v.setTranslationZ(0);
+    }
+
+    public static void liftAgain(View v) {
+        View.OnFocusChangeListener l = v.getOnFocusChangeListener();
+        if (l != null && v.isFocused()) l.onFocusChange(v, true);
     }
 
     public static void lift(View v) {

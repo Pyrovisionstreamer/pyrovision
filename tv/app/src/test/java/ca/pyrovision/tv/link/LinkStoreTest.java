@@ -67,6 +67,16 @@ public class LinkStoreTest {
     }
 
     @Test
+    public void pickingTheBitrateThatRunsStillReplacesTheSavedOne() {
+        LinkStore store = new LinkStore(new MemPrefs());
+        store.setBitrateMode(300_000);
+        assertFalse(store.pickBitrate(LinkStore.BITRATE_AUTO, LinkStore.BITRATE_AUTO));
+        assertEquals(LinkStore.BITRATE_AUTO, store.bitrateMode());
+        assertTrue(store.pickBitrate(40_000, LinkStore.BITRATE_AUTO));
+        assertEquals(40_000, store.bitrateMode());
+    }
+
+    @Test
     public void lastStreamIsPerPc() {
         LinkStore s = new LinkStore(new MemPrefs());
         pair(s, "host-desktop", "desktop");

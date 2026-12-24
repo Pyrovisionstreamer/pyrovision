@@ -27,7 +27,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File post-package.ps1 `
 #     -DeployFolder C:\build\src\build\deploy-arm64-release -Arch arm64 `
 #     -SourceTree C:\build\src -PatchDir C:\build\pyrovision\client\windows\moonlight-patches `
-#     -BuildString 6.2.0-daily.196+pv.12 -OutDir C:\build\out
+#     -BuildString 6.2.0-daily.196+pv.13 -OutDir C:\build\out
 
 param(
     [Parameter(Mandatory = $true)] [string] $DeployFolder,
@@ -94,6 +94,9 @@ $Descriptions = @{
                'Whether the decode surfaces are render targets is asked of the PyroWave library',
                'for each GPU instead of judged from the DXGI vendor id, so Snapdragon laptops',
                'take the faster fragment path.')
+    '0013' = @('PyroWave: pad the payload with zero bytes; keep a lost GPU''s Vulkan instance',
+               'The padding is the longest block''s size. After a lost GPU the driver stays',
+               'loaded, since one of its threads may still run.')
 }
 # The notices of the third-party code compiled into Moonlight.exe on the PyroWave path, as in the
 # pinned tree: the fork's vendored PyroWave (pyrowave 186f0393, Granite b6cffd5c, volk 47cddf7e per
@@ -190,7 +193,7 @@ $mit.Add('under the MIT licence, and two libraries compiled in with them: volk, 
 $mit.Add('under the MIT licence, and LZ4, which the build uses for PyroWave compression, under the')
 $mit.Add('BSD 2-Clause licence. Their notices follow, as in the source of this build (SOURCE.txt).')
 $mit.Add('Of these, Pyrovision changes only PyroWave and Granite.')
-$mit.Add('Pyrovision''s changes to them (PyroWave patches 0012-0021, carried by the files in the')
+$mit.Add('Pyrovision''s changes to them (PyroWave patches 0012-0023, carried by the files in the')
 $mit.Add('patches folder) are under the same licence: New code (c) 2026 Pyrovision Inc., MIT.')
 foreach ($m in $MitNotices) {
     $mit.Add('')

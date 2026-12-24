@@ -58,6 +58,7 @@ import ca.pyrovision.tv.stream.NetworkState;
 import ca.pyrovision.tv.update.TvUpdateNotice;
 import ca.pyrovision.tv.update.UpdateActivity;
 import ca.pyrovision.tv.ui.Focus;
+import ca.pyrovision.tv.ui.TouchUi;
 
 public class HomeActivity extends Activity implements LinkManager.Listener {
 
@@ -86,11 +87,16 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
     private LinkManager link;
     private LinkStore store;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private static final long IDLE_MS = 3000;
+    private final Runnable whenIdle = () -> {
+        if (!startPending()) ca.pyrovision.tv.pyrowave.PyroProbe.whenIdle(this);
+    };
 
     private ComputerManagerService.ComputerManagerBinder managerBinder;
     private boolean bound;
     private final Map<String, ComputerDetails> computers = new HashMap<>();
     private boolean starting;
+    private PyroStream.Start launch;
     private boolean resumed;
     private boolean pairStreamWanted;
     private boolean pairingStream;
@@ -113,8 +119,9 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
     private TextView hostName, hostState, lastLatency, lastLatencyUnit, lastDetails, emptyNote, programsHint;
     private View hostDot;
     private ViewGroup displaysTiles, programsTiles, appsTiles;
-    private View appsSection, chipQuit;
-    private TextView updatePill;
+    private View appsSection;
+    private boolean noSources = true;
+    private TextView updatePill, chipQuit;
     private TvUpdate pillUpdate;
     private TvUpdateNotice updateNotice;
     private ca.pyrovision.tv.report.ReportNotice reportNotice;
@@ -144,6 +151,12 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
             managerBinder = null;
         }
     };
+
+    @Override
+    protected void attachBaseContext(android.content.Context base) {
+        UiHelper.applyTvScale(this, base);
+        super.attachBaseContext(base);
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -233,7 +246,11 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
         });
 
         chipQuit = findViewById(R.id.chipQuit);
-        View settings = findViewById(R.id.chipSettings);
+        TextView settings = findViewById(R.id.chipSettings);
+        boolean touch = TouchUi.touchOnly(this);
+        TouchUi.fingerSize(updatePill, touch);
+        TouchUi.fingerSize(chipQuit, touch);
+        TouchUi.fingerSize(settings, touch);
         for (View chip : new View[]{chipQuit, settings}) Focus.lift(chip, 1.05f, null);
         chipQuit.setOnClickListener(v -> confirmQuit());
         settings.setOnClickListener(v -> startActivity(new Intent(this, StreamSettings.class)));
@@ -262,6 +279,7 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
         link.addListener(this);
         startPolling();
         updateLastSession();
+        main.postDelayed(whenIdle, IDLE_MS);
         if (onResumeStart != null) {
             Runnable r = onResumeStart;
             onResumeStart = null;
@@ -273,14 +291,22 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
         maybeAutoNetTest();
     }
 
+    private boolean startPending() {
+        return starting || streamWhenReady || onResumeStart != null || afterStreamPaired != null
+                || afterEngineApplied != null;
+    }
+
     @Override
     protected void onPause() {
         super.onPause();
         resumed = false;
+        main.removeCallbacks(whenIdle);
+        ca.pyrovision.tv.pyrowave.PyroProbe.disturb();
         endHomePick();
         if (reportNotice != null) reportNotice.onPause();
         dismissLaunchDialog();
         abandonTestBeforeStream();
+        if (launch != null) launch.callOff();
         link.removeListener(this);
         if (managerBinder != null) managerBinder.stopPolling();
         engineWatch.disarm();
@@ -296,6 +322,8 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        // unpaired, Home starts the check and finishes without ever pausing
+        ca.pyrovision.tv.pyrowave.PyroProbe.disturb();
         cancelEngineRechecks();
         if (engineDialog != null) {
             engineDialog.dismiss();
@@ -566,7 +594,7 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
         }
         HomePick pick = homePick;
         if (pick != null) {
-            onPicked(pick, pick.link(state == LinkManager.State.ONLINE), null);
+            onPicked(pick, pick.link(state == LinkManager.State.ONLINE, unreachable()), null);
         }
         if (hostName == null) return;
         hostName.setText(store.isPaired() ? store.hostName() : getString(R.string.pyro_pair_pc));
@@ -608,6 +636,7 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
         updateContinue();
         updateQuitChip();
         updateUpdatePill();
+        showEmptyNote();
     }
 
     private final ca.pyrovision.tv.stream.EngineDownWatch engineWatch = new ca.pyrovision.tv.stream.EngineDownWatch();
@@ -659,7 +688,7 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
             updatePill.setVisibility(View.GONE);
             return;
         }
-        updatePill.setText(getString(R.string.pyro_update_available, u.versionName));
+        updatePill.setText(R.string.pyro_update_available);
         updatePill.setVisibility(View.VISIBLE);
     }
 
@@ -695,6 +724,7 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
                 .setMessage(getString(link.pairAgainMoved() ? R.string.pyro_pair_again_moved_msg
                         : R.string.pyro_pair_again_msg, store.hostName()))
                 .setPositiveButton(R.string.pyro_pair_again, (d, w) -> {
+                    endHomePick();
                     // A pinned pairing stays until a v2 pairing replaces it, so this prompt can't downgrade it.
                     if (store.pairAgainForgetsFirst()) link.forgetByUser("user Pair again");
                     openPairing();
@@ -827,15 +857,20 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
                 noDisplays || sources.programs.isEmpty() ? View.GONE : View.VISIBLE);
         findViewById(R.id.programsSection).setVisibility(sources.programs.isEmpty() ? View.GONE : View.VISIBLE);
 
-        boolean empty = noDisplays && sources.programs.isEmpty();
-        emptyNote.setVisibility(empty && link.state() == LinkManager.State.ONLINE ? View.VISIBLE : View.GONE);
-        emptyNote.setText(R.string.pyro_no_sources);
+        noSources = noDisplays && sources.programs.isEmpty();
+        showEmptyNote();
 
         if (focusedTag instanceof SourceRef && !((SourceRef) focusedTag).isApp()) {
             View again = findTile((SourceRef) focusedTag);
             if (again != null) again.requestFocus();
             else continueTile.requestFocus();
         }
+    }
+
+    private void showEmptyNote() {
+        int note = HomeNote.emptyNote(link.state(), noSources, link.sourcesKnown(), link.refused());
+        emptyNote.setVisibility(note == 0 ? View.GONE : View.VISIBLE);
+        if (note != 0) emptyNote.setText(getString(note, store.hostName()));
     }
 
     private View findTile(SourceRef ref) {
@@ -956,7 +991,7 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
         homePick = pick;
         homePickToast = Toast.makeText(this, getString(R.string.pyro_status_switching, name), Toast.LENGTH_SHORT);
         homePickToast.show();
-        main.postDelayed(() -> onPicked(pick, pick.late(), null), HomePick.WAIT_MS);
+        main.postDelayed(() -> onPicked(pick, pick.late(unreachable()), null), HomePick.WAIT_MS);
         link.select(ref, store.selectHint(link.lastStatus()), pick::wanted, new LinkManager.Callback<SelectResult>() {
             @Override
             public void onResult(SelectResult result) {
@@ -969,6 +1004,10 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
                 onPicked(pick, pick.failed(e, s != null && s.engineMakesScreen), e.getMessage());
             }
         });
+    }
+
+    private HomePick.Answer unreachable() {
+        return HomePick.unreachable(link.state(), link.otherKey());
     }
 
     private void endHomePick() {
@@ -998,6 +1037,7 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
 
     private void tellPickFailed(HomePick pick, HomePick.Answer answer, String why) {
         String msg = answer == HomePick.Answer.NO_HOST ? noHostText()
+                : HomePick.text(answer) != 0 ? getString(HomePick.text(answer))
                 : answer == HomePick.Answer.LATE || why == null || why.isEmpty()
                 ? getString(R.string.pyro_link_error_late) : why;
         dismissLaunchDialog();
@@ -1064,12 +1104,11 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
         if (testBeforeStream(pc, () -> startStream(pending, pendingName, kind))) return;
         starting = true;
         updateUpdatePill();
-        PyroStream.start(this, pc, managerBinder, pending, pendingName, kind, error -> {
-            if (error != null) {
-                starting = false;
-                updateUpdatePill();
-                Toast.makeText(this, error, Toast.LENGTH_LONG).show();
-            }
+        launch = PyroStream.start(this, pc, managerBinder, pending, pendingName, kind, (started, error) -> {
+            if (started) return;
+            starting = false;
+            updateUpdatePill();
+            if (error != null) Toast.makeText(this, error, Toast.LENGTH_LONG).show();
         });
     }
 
@@ -1220,7 +1259,7 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
                 final String id = t.appId();
                 final String name = t.name();
                 String msg = t.miss() == SourcePick.Miss.NO_HOST ? noHostText()
-                        : t.miss() == SourcePick.Miss.LATE ? getString(R.string.pyro_link_error_late)
+                        : t.miss() != SourcePick.Miss.NONE ? getString(t.miss().text)
                         : t.message() != null && !t.message().isEmpty() ? t.message()
                         : link.lastSources().app(id) == null ? getString(R.string.pyro_launch_gone)
                         : getString(R.string.pyro_launch_failed_default);
@@ -1306,10 +1345,8 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
 
                     @Override
                     public void onError(Exception e) {
-                        boolean none = e instanceof ca.pyrovision.tv.link.LinkException
-                                && ((ca.pyrovision.tv.link.LinkException) e).isNoSession();
-                        Toast.makeText(HomeActivity.this, none ? getString(R.string.pyro_quit_none) : e.getMessage(),
-                                Toast.LENGTH_LONG).show();
+                        ca.pyrovision.tv.core.LimeLog.warning("Pyrovision: End stream failed: " + e);
+                        Toast.makeText(HomeActivity.this, PyroStream.quitFailure(e), Toast.LENGTH_LONG).show();
                         link.refresh();
                     }
                 });
@@ -1416,15 +1453,18 @@ public class HomeActivity extends Activity implements LinkManager.Listener {
 
     private void confirmForget() {
         if (!store.isPaired()) return;
-        PyroDialogs.show(new AlertDialog.Builder(this)
+        AlertDialog d = PyroDialogs.show(new AlertDialog.Builder(this)
                 .setTitle(getString(R.string.pyro_forget_title, store.hostName()))
                 .setMessage(R.string.pyro_forget_msg)
-                .setPositiveButton(R.string.pyro_forget, (d, w) -> {
+                .setPositiveButton(R.string.pyro_forget, (dd, w) -> {
+                    endHomePick();
                     link.forgetByUser("user Forget");
                     openPairing();
                     finish();
                 })
                 .setNegativeButton(R.string.pyro_pair_cancel, null));
+        View cancel = d.getButton(AlertDialog.BUTTON_NEGATIVE);
+        if (cancel != null) cancel.requestFocus();
     }
 
     private boolean maybeSuggestPictureTip() {

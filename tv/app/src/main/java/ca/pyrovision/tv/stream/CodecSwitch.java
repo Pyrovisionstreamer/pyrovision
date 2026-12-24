@@ -51,7 +51,7 @@ public final class CodecSwitch {
         boolean toDisplay = SessionSettings.desktopSource(toKind, null);
         if (toDisplay == started.desktopSource) return null;
         if (fromKind != null && SessionSettings.desktopSource(fromKind, null) == toDisplay) return null;
-        CodecPlanner.Inputs next = started.copy();
+        CodecPlanner.Inputs next = started.asking(started.fresh());
         next.desktopSource = toDisplay;
         CodecPlanner.Plan plan = CodecPlanner.plan(next);
         return plan.codec != planned.codec ? new Switch(plan) : null;

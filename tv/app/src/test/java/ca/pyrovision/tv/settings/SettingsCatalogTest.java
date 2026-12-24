@@ -398,11 +398,33 @@ public class SettingsCatalogTest {
     public void bitrateChoicesAreTheStreamMenuPresets() {
         Setting b = SettingsCatalog.find(SettingsCatalog.build(Caps.fireTv()), SettingsCatalog.BITRATE_MODE_KEY);
         assertEquals(Setting.Store.LINK, b.store);
-        assertEquals(Bitrates.PRESETS_KBPS.length, b.choices.size());
-        for (int i = 0; i < Bitrates.PRESETS_KBPS.length; i++) {
-            assertEquals(String.valueOf(Bitrates.PRESETS_KBPS[i]), b.choices.get(i).value);
+        assertEquals(Bitrates.normal(0).length, b.choices.size());
+        for (int i = 0; i < b.choices.size(); i++) {
+            assertEquals(String.valueOf(Bitrates.normal(0)[i]), b.choices.get(i).value);
+            assertTrue(b.choices.get(i).value, b.choices.get(i).note != 0);
         }
         assertEquals("0", b.recommended);
+    }
+
+    @Test
+    public void pyroWaveHasItsOwnBitratesAndASavedOneIsListed() {
+        Caps c = Caps.everything();
+        c.pyrowave = true;
+        c.storedVideoFormat = "pyrowave";
+        c.storedBitrateKbps = 20000;
+        Setting b = SettingsCatalog.find(SettingsCatalog.build(c), SettingsCatalog.BITRATE_MODE_KEY);
+        assertEquals(ca.pyrovision.tv.R.string.pyro_bitrate_note_low, b.choice("20000").note);
+        assertEquals(ca.pyrovision.tv.R.string.pyro_bitrate_note_pw_1080, b.choice("100000").note);
+        assertNull(b.choice("60000"));
+        assertNotNull(b.choice("500000"));
+        for (Setting.Choice each : b.choices) assertTrue(each.value, each.note != 0);
+
+        c.storedVideoFormat = "forceh265";
+        c.storedBitrateKbps = 300000;
+        b = SettingsCatalog.find(SettingsCatalog.build(c), SettingsCatalog.BITRATE_MODE_KEY);
+        assertEquals(ca.pyrovision.tv.R.string.pyro_bitrate_note_high, b.choice("300000").note);
+        assertNotNull(b.choice("150000"));
+        assertNull(b.choice("200000"));
     }
 
     @Test

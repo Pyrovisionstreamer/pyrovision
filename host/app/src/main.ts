@@ -1,12 +1,13 @@
 import "@fontsource-variable/outfit";
 import "./style.css";
 import {
-  api, errorText, type AppDetail, type AppEntry, type AppState, type AppTest, type Check, type CodeDevice, type Display, type Health,
-  type InstallResult, type MoonlightRequest, type MoonlightRequests, type NetworkTest, type PickerApp, type Device, type DeviceScreen, type StreamScreen, type Program, type Status, type SteamLibrary, type StreamSession, type UiState, type UpdateScan, type UpdateSet,
+  api, errorText, type AppDetail, type AppEntry, type AppState, type AppTest, type Check, type CodeDevice, type Display, type DriverId, type DriverRowState, type DriverView, type Health,
+  type InstallResult, type MoonlightRequest, type MoonlightRequests, type NetworkTest, type PickerApp, type Pending, type Device, type DeviceScreen, type StreamScreen, type Program, type Status, type SteamLibrary, type StreamSession, type UiState, type UpdateScan, type UpdateSet,
   type RedactGroup, type UpdateInstallView, type ReportPreview, type SavedReport, type Leftovers, type Removed,
 } from "./api";
 import { h, icon, ICONS, MARK } from "./dom";
-import { ask, dialogOpen } from "./dialog";
+import { ask, dialogOpen, type DialogSpec } from "./dialog";
+import { formSent, kept, patchChildren } from "./patch";
 import "./press";
 // The app's licence, the same file the packages and the Windows setup ship
 import licenceText from "../LICENSE?raw";
@@ -14,11 +15,28 @@ import licenceText from "../LICENSE?raw";
 type Page = "sources" | "apps" | "profiles" | "tvs" | "health" | "settings";
 
 let ui: UiState | null = null;
+/** Why the first state didn't load, until it is asked for again. */
+let startError: string | null = null;
+/** It failed or kept us waiting: Try again stays on the page, off while the next answer is awaited. */
+let startFailed = false;
+let startOverdue = false;
+let startTimer = 0;
+const START_WAIT_MS = 10_000;
 const PAGES: Page[] = ["sources", "apps", "profiles", "tvs", "health", "settings"];
 /** ?page=health opens a page directly (the app itself never has a query string). */
 const startPage = new URLSearchParams(location.search).get("page") as Page | null;
 let page: Page = startPage && PAGES.includes(startPage) ? startPage : "sources";
 let editing: string | null = null;
+/** What the next render focuses, once: a field that opens, or its button again. Not when the
+ *  focus has left `from`: that render may come only with the engine's answer. */
+let refocus: { to: string; from: Element | null } | null = null;
+const focusNext = (to: string) => { refocus = { to, from: document.activeElement }; };
+/** The button that got the focus as its rename closed, and when. */
+let renameClosed: { button: Element; at: number } | null = null;
+function focusAfterRender(el: HTMLElement | null) {
+  el?.focus();
+  if (el instanceof HTMLButtonElement) renameClosed = { button: el, at: performance.now() };
+}
 let busy = false;
 const thumbs = new Map<string, string>();
 
@@ -27,6 +45,9 @@ const toastEl = document.getElementById("toast")!;
 let toastTimer = 0;
 
 function toast(msg: string, error = false, onSelect?: () => void) {
+  // Before the text: a screen reader says it the way the region is marked then
+  toastEl.setAttribute("role", onSelect ? "button" : error ? "alert" : "status");
+  toastEl.setAttribute("aria-live", error ? "assertive" : "polite");
   toastEl.textContent = msg;
   toastEl.className = "show" + (error ? " error" : "") + (onSelect ? " link" : "");
   // A toast with an action opens it when selected (a TV asking to pair: Devices)
@@ -34,25 +55,64 @@ function toast(msg: string, error = false, onSelect?: () => void) {
   toastEl.onclick = select;
   // Reachable by keyboard: Tab to it, Enter or Space (review 4 L5)
   toastEl.onkeydown = select ? (e: KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(); } } : null;
-  if (onSelect) { toastEl.setAttribute("role", "button"); toastEl.tabIndex = 0; }
-  else { toastEl.removeAttribute("role"); toastEl.removeAttribute("tabindex"); }
+  if (onSelect) toastEl.tabIndex = 0;
+  else toastEl.removeAttribute("tabindex");
   clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => (toastEl.className = ""), error || onSelect ? 6000 : 2500);
 }
 
-/** Run an action, report errors, refresh the state. */
-async function act(f: () => Promise<unknown>, ok?: string) {
+/** Run an action, report errors, refresh the state. True when the action worked. */
+async function act(f: () => Promise<unknown>, ok?: string): Promise<boolean> {
   try {
     busy = true;
     await f();
     if (ok) toast(ok);
+    return true;
   } catch (e) {
     toast(errorText(e), true);
+    return false;
   } finally {
     busy = false;
     await refresh();
   }
 }
+
+/** Rows (by data-key) whose action runs, and what the last one that failed said. */
+const rowBusy = new Set<string>();
+const rowError = new Map<string, string>();
+
+/** `act` for one row: it is busy until the page has the answer, and an error stays on it. `redraw`
+ *  draws the row. */
+async function rowAct(key: string, f: () => Promise<unknown>, ok?: string, redraw: () => void = render) {
+  if (rowBusy.has(key)) return;
+  rowBusy.add(key);
+  rowError.delete(key);
+  redraw();
+  try {
+    await f();
+    if (ok) toast(ok);
+  } catch (e) {
+    rowError.set(key, errorText(e));
+  }
+  await refresh();
+  rowBusy.delete(key);
+  redraw();
+  const why = rowError.get(key);
+  // The row went away, or another page is open. Not asked of the page: its render may be put off
+  if (why !== undefined && !(page === "tvs" && rowExists(key))) {
+    rowError.delete(key);
+    redraw();
+    toast(why, true);
+  }
+}
+
+/** Whether Devices has a row with this data-key. */
+const rowExists = (key: string) =>
+  !!ui?.pending.some((r) => key === `pending:${r.request_id}`) || !!ui?.devices.some((d) => key === `dev:${d.device_id}`)
+  || codeDevices.some((d) => key === `code:${d.uuid}`);
+
+const rowErrorLine = (key: string) =>
+  rowError.has(key) ? h("span", { class: "small", role: "alert", style: "color:var(--red)" }, rowError.get(key)) : null;
 
 /** A name inside a dialog's sentence: Text, semibold (Dialog.dc.html). */
 const named = (name: string) => h("b", { class: "dl-name" }, name);
@@ -70,11 +130,12 @@ function fill(text: string, values: Record<string, Node | string>): (Node | stri
  * Ask before an action that can't be undone or ends a stream: Cancel first, focus on Cancel
  * (a stray Enter does nothing). `danger`: a red label (Unpair, Delete); otherwise the action is
  * the primary button. `focusAction`: nothing is lost (no stream to end), so focus starts on it.
+ * `settle`, `until`, `opener`: see DialogSpec.
  */
 async function confirmed(title: string, body: (Node | string)[] | string, action: string,
-  how: { danger?: boolean; focusAction?: boolean; shield?: boolean } = {}): Promise<boolean> {
+  how: { danger?: boolean; focusAction?: boolean; shield?: boolean } & Pick<DialogSpec, "settle" | "until" | "opener"> = {}): Promise<boolean> {
   const answer = await ask({
-    title, body,
+    title, body, settle: how.settle, until: how.until, opener: how.opener,
     buttons: [{ id: "cancel", label: "Cancel" }, { id: "go", label: action, kind: how.danger ? "danger" : "primary", shield: how.shield }],
     focus: how.focusAction ? "go" : "cancel",
   });
@@ -93,9 +154,11 @@ function toastNewPairing() {
   // (review 5 L-b); the window's focus event shows it then
   if (!fresh.length || document.hidden || !document.hasFocus()) return;
   for (const r of fresh) pairingToasted.add(r.request_id);
+  // Its row is on the page
+  if (page === "tvs") return;
   const r = fresh[fresh.length - 1];
   // The window stays on its page (no edit is lost): selecting the toast opens Devices
-  toast(`${r.device_name} wants to pair (code ${r.code}).`, false, page === "tvs" ? undefined : () => openPage("tvs"));
+  toast(`${r.device_name} wants to pair (code ${r.code}).`, false, () => openPage("tvs"));
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) toastNewPairing(); });
 window.addEventListener("focus", () => toastNewPairing());
@@ -105,11 +168,24 @@ let refreshQueued = false;
 let lastFullRefresh = 0;
 async function refresh() {
   lastFullRefresh = performance.now();
+  const was = ui && { running: ui.status.engine.running, active: ui.engine.active };
   try {
     ui = await api.state();
+    startError = null;
   } catch (e) {
-    toast(errorText(e), true);
+    if (ui) {
+      toast(errorText(e), true);
+    } else {
+      startError = errorText(e);
+      startFailed = true;
+    }
   }
+  // A row that went away during its rename must not come back with the field open
+  if (ui && !ui.sources.displays.some((d) => d.id === editing) && !ui.devices.some((d) => `dev:${d.device_id}` === editing)) editing = null;
+  // However it was started: the checks are about an engine that was down
+  if (was && !was.running && ui?.status.engine.running) engineCameUp("running");
+  else if (was && !was.active && ui?.engine.active) engineCameUp("active");
+  else followHealth();
   toastNewPairing();
   // An update finished: the listed versions' "newer" marks changed
   const updateState = ui?.update.state ?? "";
@@ -118,6 +194,7 @@ async function refresh() {
   }
   lastUpdateState = updateState;
   render();
+  if (approving && !waits(approving.id)) approving.gone.abort();
 }
 let lastUpdateState = "";
 
@@ -181,6 +258,11 @@ const ago = (unix: number) => {
   if (s < 86400) return `${Math.round(s / 3600)} h ago`;
   return new Date(unix * 1000).toLocaleDateString();
 };
+/** A stored time in the user's format; as it stands when it isn't a date. */
+const when = (iso: string) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+};
 
 function thumbImg(key: string, alt: string): HTMLImageElement | null {
   const src = thumbs.get(key);
@@ -193,7 +275,7 @@ function nav(): HTMLElement {
   const item = (id: Page, label: string, ic: string, badge = 0) =>
     h(
       "button",
-      { class: "pv-nav", "data-active": String(page === id), onclick: () => { openPage(id); if (id === "health") void runHealth(); } },
+      { class: "pv-nav", "data-key": `nav:${id}`, "data-active": String(page === id), onclick: () => { openPage(id); if (id === "health") void runHealth(); } },
       icon(ic),
       label,
       badge > 0 ? h("span", { class: "badge" }, badge) : null,
@@ -221,15 +303,22 @@ function pcReadiness(): PcReadiness | null {
   if (!ui) return null;
   const fails = ui.health.filter((c) => c.state === "fail").length;
   const warns = ui.health.filter((c) => c.state === "warn").length;
+  const checking: PcReadiness = { ready: false, value: "Not ready", line: "Checking…", tone: "idle", canStart: false };
   if (!ui.status.engine.running) {
+    if (engineStarting()) return checking;
     // A service that is there but stopped can be started from here; otherwise Health says why
     const stopped = ui.engine.installed && !ui.engine.active;
-    return { ready: false, value: "Not ready", line: stopped ? "Streaming service stopped" : "Streaming service not reachable", tone: "poor", canStart: stopped };
+    return { ready: false, value: "Not ready", line: stopped ? "Pyrovision service stopped" : "Pyrovision service not reachable", tone: "poor", canStart: stopped };
   }
+  // The engine takes no device before its encoder probe ends, however long that takes
+  if (healthStale || ui.health.some((c) => c.pending)) return checking;
+  // Only a check that stops every device; any other failing check leaves some that can stream
+  const blocking = ui.health.filter((c) => c.state === "fail" && c.blocks_all).length;
+  if (blocking) return { ready: false, value: "Not ready", line: checksNeedAttention(blocking), tone: "poor", canStart: false };
   if (!ui.health.length) return { ready: true, value: "Ready for devices", line: "Health not checked yet", tone: "idle", canStart: false };
-  // Failing checks first (red), then warnings (amber), as Sources' banner counts them
+  // Failing checks first, then warnings, as Sources' banner counts them
   const n = fails || warns;
-  return { ready: true, value: "Ready for devices", line: n ? checksNeedAttention(n) : "All checks passing", tone: fails ? "poor" : warns ? "fair" : "good", canStart: false };
+  return { ready: true, value: "Ready for devices", line: n ? checksNeedAttention(n) : "All checks passing", tone: n ? "fair" : "good", canStart: false };
 }
 
 /** The sidebar's This PC card (Main.dc.html): readiness in place of the engine card. Opens Health. */
@@ -237,18 +326,18 @@ function thisPcCard(): HTMLElement | null {
   const r = pcReadiness();
   if (!r) return null;
   return h("div", { class: "pc-card" },
-    h("button", { class: "pc-card-open", title: "Open Health", onclick: () => { openPage("health"); void runHealth(); } },
+    h("button", { class: "pc-card-open", "data-key": "pc-card", title: "Open Health", onclick: () => { openPage("health"); void runHealth(); } },
       h("span", { class: "small muted" }, "This PC"),
       h("span", { class: "pc-value" }, r.value),
       h("span", { class: `pc-line ${r.tone}-text` }, h("span", { class: `dot ${r.tone}` }), r.line)),
     r.canStart
-      ? h("button", { class: "pv-btn small", disabled: busy, onclick: () => act(() => api.startEngine(), "Streaming service started") }, "Start")
+      ? h("button", { class: "pv-btn small", disabled: busy, onclick: () => act(() => thenHealth(api.startEngine()), "Pyrovision service started") }, "Start")
       : null);
 }
 
 function header(title: string, sub: string, extra?: Node | null) {
   return h("header", { class: "page-head" },
-    h("div", { style: "display:flex;flex-direction:column;gap:4px" }, h("h1", null, title), h("span", { class: "sub" }, sub)),
+    h("div", { style: "display:flex;flex-direction:column;gap:4px" }, h("h1", { tabindex: "-1" }, title), h("span", { class: "sub" }, sub)),
     extra ?? null);
 }
 
@@ -278,7 +367,7 @@ function streamingTo(s: Status): string | null {
 function sharedNote(): HTMLElement | null {
   const n = sessionsOf(ui!.status).length;
   if (n < 2) return null;
-  return h("div", { class: "card pad", role: "note" },
+  return h("div", { class: "card pad", "data-key": "shared", role: "note" },
     h("span", { class: "muted" }, `${n} devices are watching. Switching changes it for everyone.`));
 }
 
@@ -307,12 +396,16 @@ const totalHealth = (total: number): Health => (total < 10 ? "good" : total < 20
 /** Several devices: one row each, with its own latency and a Disconnect (H1, H2). */
 function sessionsCard(list: StreamSession[]): HTMLElement {
   const row = (x: StreamSession) => {
+    // One device can have two streams. With their number in the name, both names change when one
+    // ends, so a click meant for it doesn't count for the other (press.ts)
+    const own = list.filter((o) => o.client_uuid === x.client_uuid);
+    const press = `disconnect:${x.client_uuid}:${own.indexOf(x) + 1}/${own.length}`;
     const l = x.host_latency_ms;
     const c = x.client ?? null;
     const total = l && c && c.network_ms != null && c.decode_ms != null ? l.host_avg + c.network_ms + c.decode_ms : null;
     const cls: Health = total != null ? totalHealth(total) : l ? (l.host_avg < 5 ? "good" : l.host_avg < 10 ? "fair" : "poor") : "unknown";
     const kbps = c?.bitrate_kbps ?? x.bitrate_kbps;
-    return h("div", { class: "list-item" },
+    return h("div", { class: "list-item", "data-key": `session:${x.client_name}|${x.client_uuid ?? ""}` },
       h("div", { class: "grow" },
         h("h3", null, x.client_name || "A device"),
         h("span", { class: "small muted" }, streamMeta(x, kbps)),
@@ -323,7 +416,7 @@ function sessionsCard(list: StreamSession[]): HTMLElement {
         ].filter(Boolean).join(" · "))),
       h("span", { class: `lat-pill ${cls}` }, total != null ? `${total.toFixed(1)} ms` : l ? `${l.host_avg.toFixed(1)} ms` : "–"),
       x.client_uuid
-        ? h("button", { class: "pv-btn small", "aria-label": `Disconnect ${x.client_name}`, onclick: () => act(() => api.disconnect(x.client_uuid!), `${x.client_name} disconnected`) }, "Disconnect")
+        ? h("button", { class: "pv-btn small", "aria-label": `Disconnect ${x.client_name}`, "data-press": press, onclick: () => act(() => api.disconnect(x.client_uuid!), `${x.client_name} disconnected`) }, "Disconnect")
         : null);
   };
   return h("div", { class: "card pad" },
@@ -334,7 +427,7 @@ function sessionsCard(list: StreamSession[]): HTMLElement {
     h("span", { class: "small muted" }, "Disconnect ends one device's stream. The app keeps running."));
 }
 
-/** One compact card (Main.dc.html): total and rating, the three stages, the mode line. */
+/** One card (Main.dc.html): total and rating, the three stages, the mode line. */
 function latencyCard(): HTMLElement {
   const s = ui!.status;
   const list = sessionsOf(s);
@@ -356,7 +449,7 @@ function latencyCard(): HTMLElement {
   return h("div", { class: "card lat-card" },
     h("div", { class: "lat-row" },
       h("span", { class: "lat-total" },
-        h("span", { class: `n ${s.streaming ? `${cls}-text` : ""} ${s.streaming && cls === "good" ? "shimmer" : ""}` }, n != null ? n.toFixed(1) : "–"),
+        h("span", { class: `n ${s.streaming ? `${cls}-text` : ""}` }, n != null ? n.toFixed(1) : "–"),
         h("span", { class: "u" }, "ms"),
         h("span", { class: `lat-pill ${s.streaming ? cls : "unknown"}` }, healthWord[s.streaming ? cls : "unknown"])),
       stage("PC", l?.host_avg, l ? `Max ${l.host_max.toFixed(1)} ms` : ""),
@@ -367,30 +460,11 @@ function latencyCard(): HTMLElement {
       h("span", null, sess ? streamMeta(sess, kbps) : "No stream")));
 }
 
-/**
- * The Deals slot above the latency card (Main.dc.html; owner 2026-11-08: Deals on by default,
- * gone with Pro). A placeholder for now: no feed, nothing fetched, nothing sent. Its picture
- * area is the size a game cover with a price and store needs. Closed, it stays closed until
- * Pyrovision Host restarts.
- */
-const DEALS_SLOT = true;
-let dealsClosed = false;
-
-function dealsSlot(): HTMLElement | null {
-  if (!DEALS_SLOT || dealsClosed) return null;
-  return h("aside", { class: "deals", "aria-label": "Deals" },
-    h("div", { class: "deals-head" },
-      h("span", { class: "deals-tag" }, "Deals"),
-      h("span", { class: "small muted deals-pro" }, "Pro hides this"),
-      h("button", { class: "pv-icon deals-close", "aria-label": "Close deals", title: "Close deals", onclick: () => { dealsClosed = true; render(); } }, icon(ICONS.close, 14))),
-    h("div", { class: "deals-well" }, "Game deals show here"));
-}
-
 function profilesStrip(): HTMLElement {
   return h("section", { "aria-label": "Profile", style: "gap:12px" },
     h("h3", null, "Profile"),
     h("div", { class: "segs" }, ui!.profiles.map((p) =>
-      h("button", { class: "pv-seg", "data-active": String(ui!.active_profile === p.id), onclick: () => act(() => api.applyProfile(p.id), `${p.name}: applies from the next engine restart`) },
+      h("button", { class: "pv-seg", "data-key": `profile:${p.id}`, "data-active": String(ui!.active_profile === p.id), onclick: () => act(() => api.applyProfile(p.id), `${p.name}: applies from the next engine restart`) },
         h("span", { style: "font-size:15px" }, p.name), h("span", { class: "d" }, p.description)))));
 }
 
@@ -400,21 +474,25 @@ function screenTile(): HTMLElement | null {
   if (ui!.engine_makes_screen || !ui!.makes_screen || !ui!.status.streaming) return null;
   const active = !!sc.active;
   const mode = sc.mode ? `${sc.mode.width} × ${sc.mode.height} · ${sc.mode.refresh} Hz` : "Your desktop at the device's size";
-  return h("button", { class: "pv-tile", "data-selected": String(active), "aria-pressed": String(active), onclick: () => act(() => api.select({ kind: "screen", id: "screen" })) },
+  return h("button", { class: "pv-tile", "data-key": "screen", "data-selected": String(active), "aria-pressed": String(active), onclick: () => act(() => api.select({ kind: "screen", id: "screen" })) },
     h("div", { class: "thumb" }, "Device's display"),
     h("div", { class: "tile-text", style: "padding:0 2px" },
       h("span", { class: "tile-name" }, "The device's display"),
       h("span", { class: "tile-meta" }, mode)));
 }
 
+/** The part `selector` of the row or tile with this data-key. */
+const inRow = (key: string, selector: string) => `[data-key="${CSS.escape(key)}"] ${selector}`;
+
 function displayTile(d: Display): HTMLElement {
   const isEditing = editing === d.id;
+  const key = `display:${d.id}`;
   const nameEl = isEditing
     ? h("input", {
         class: "pv-input", "aria-label": "Monitor name", value: d.name, maxlength: 40,
         onkeydown: (e: KeyboardEvent) => {
           if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-          if (e.key === "Escape") { editing = null; render(); }
+          if (e.key === "Escape") { editing = null; focusNext(inRow(key, '[data-act="rename"]')); render(); }
         },
         onblur: (e: FocusEvent) => {
           const v = (e.target as HTMLInputElement).value;
@@ -424,13 +502,17 @@ function displayTile(d: Display): HTMLElement {
         },
       })
     : h("span", { class: "tile-name", title: d.name }, d.name);
-  const tile = h("div", { class: "pv-tile static", "data-selected": String(d.active), "data-hidden": String(d.hidden) },
-    h("button", { class: "pv-thumb", "aria-label": `Stream ${d.name}`, onclick: () => act(() => api.select({ kind: "display", id: d.id })) },
+  const tile = h("div", { class: "pv-tile static", "data-key": key, "data-selected": String(d.active), "data-hidden": String(d.hidden) },
+    h("button", { class: "pv-thumb", "data-act": "stream", "aria-label": `Stream ${d.name}`, onclick: () => act(() => api.select({ kind: "display", id: d.id })) },
       thumbImg(d.id, d.name) ?? d.connector),
     h("div", { class: "tile-body" },
       h("div", { class: "tile-text" }, nameEl,
         h("span", { class: "tile-meta" }, `${d.connector} · ${d.model} · ${d.width} × ${d.height} · ${hz(d.refresh)}`)),
-      h("button", { class: "pv-icon", "aria-label": `Rename ${d.name}`, title: "Rename (empty restores the default)", onclick: () => { editing = isEditing ? null : d.id; render(); } }, icon(ICONS.pencil, 18))),
+      h("button", { class: "pv-icon", "data-act": "rename", "aria-label": `Rename ${d.name}`, title: "Rename (empty restores the default)", onclick: () => {
+        editing = isEditing ? null : d.id;
+        if (editing) focusNext(inRow(key, ".pv-input"));
+        render();
+      } }, icon(ICONS.pencil, 18))),
     h("label", { class: "check" },
       h("input", { type: "checkbox", checked: !d.hidden, onchange: (e: Event) => act(() => api.setHidden(d.id, !(e.target as HTMLInputElement).checked)) }),
       "Show on TV"));
@@ -438,7 +520,7 @@ function displayTile(d: Display): HTMLElement {
 }
 
 function programTile(p: Program): HTMLElement {
-  return h("button", { class: "pv-tile", "data-selected": String(p.active), "aria-pressed": String(p.active), onclick: () => act(() => api.select({ kind: "program", id: p.id })) },
+  return h("button", { class: "pv-tile", "data-key": `program:${p.id}`, "data-selected": String(p.active), "aria-pressed": String(p.active), onclick: () => act(() => api.select({ kind: "program", id: p.id })) },
     h("div", { class: "thumb" }, thumbImg(p.id, p.name) ?? p.app),
     h("div", { class: "tile-text", style: "padding:0 2px" },
       h("span", { class: "tile-name", title: p.title }, p.name),
@@ -474,22 +556,26 @@ function screenControls(): HTMLElement {
 /** The one-time notice after the update that gave each device a screen at its own size. */
 function screenNotice(): HTMLElement | null {
   if (!ui!.stream_screen.notice || !ui!.makes_screen) return null;
-  return h("div", { class: "card pad", role: "status" },
+  return h("div", { class: "card pad", "data-key": "notice", role: "status" },
     h("div", { class: "row", style: "align-items:flex-start" },
       h("div", { style: "display:flex;flex-direction:column;gap:4px;flex:1 1 320px;min-width:0" },
         h("h3", null, "Displays match each device"),
         h("span", { class: "muted" }, "While a device streams, your desktop moves to a display at its size. To stream a monitor instead: Settings › Streaming.")),
       h("button", { class: "pv-btn small", onclick: () => { page = "settings"; void act(() => api.dismissScreenNotice()); } }, "Settings"),
-      h("button", { class: "pv-btn small primary", onclick: () => act(() => api.dismissScreenNotice()) }, "OK")));
+      h("button", { class: "pv-btn small", onclick: () => act(() => api.dismissScreenNotice()) }, "OK")));
 }
 
-/** The "Advanced" folds the user has open: render() builds each fold anew. */
+/** The "Advanced" folds the user has open: back on its page, a fold is built anew. */
 const openFolds = new Set<string>();
 
 function fold(id: string, ...fields: HTMLElement[]): HTMLElement {
   return h("details", {
     open: openFolds.has(id) || undefined,
-    ontoggle: (e: Event) => { openFolds[(e.target as HTMLDetailsElement).open ? "add" : "delete"](id); },
+    ontoggle: (e: Event) => {
+      const el = e.target as HTMLDetailsElement;
+      // A fold built open says so too, also one that never reaches the page
+      if (el.isConnected) openFolds[el.open ? "add" : "delete"](id);
+    },
   }, h("summary", null, "Advanced"), h("div", { class: "fields", style: "margin-top:12px" }, ...fields));
 }
 
@@ -520,14 +606,14 @@ function streamingCard(): HTMLElement {
     } }, h("option", { value: "" }, "The one ticked in GNOME's window"),
       mons.map((d) => h("option", { value: d.id }, d.name)));
     pick.value = ss.policy === "monitor" && ss.monitor && mons.some((d) => d.id === ss.monitor) ? ss.monitor : "";
-    return h("div", { class: "card pad" },
+    return h("div", { class: "card pad", "data-key": "streaming" },
       h("h2", null, "Streaming"),
       h("div", { class: "fields" },
         h("label", { class: "field" }, "Monitor devices see", pick,
           h("span", { class: "small muted" }, "GNOME shares only the monitors ticked in its window. After a change: Health › Screen sharing › Ask again."))));
   }
   // GNOME and KDE (for now): no display of the device's own, nothing to choose
-  if (!ui!.makes_screen) return h("div", { class: "card pad" },
+  if (!ui!.makes_screen) return h("div", { class: "card pad", "data-key": "streaming" },
     h("h2", null, "Streaming"),
     h("span", { class: "muted" }, "Devices see this PC's monitor as it is. On this desktop they don't get a display at their own size yet."));
   const sc = ui!.sources.screen;
@@ -541,7 +627,7 @@ function streamingCard(): HTMLElement {
     else if (v.startsWith("monitor:")) void save({ policy: "monitor", monitor: v.slice(8) || null });
     else void save({ policy: "match" });
   } },
-    h("option", { value: "match" }, "Their own screen size (recommended)"),
+    h("option", { value: "match" }, "Each device's native resolution (recommended)"),
     displays.map((d) => h("option", { value: "monitor:" + d.id }, `A PC monitor: ${d.name}`)),
     h("option", { value: "fixed" }, `Fixed: ${sc.width} × ${sc.height} · ${sc.fps} fps`));
   what.value = ss.policy === "monitor" ? "monitor:" + (ss.monitor ?? displays[0]?.id ?? "") : ss.policy;
@@ -555,7 +641,7 @@ function streamingCard(): HTMLElement {
   ws.value = ss.workspace;
   const field = (label: string, input: HTMLElement, hint?: string) =>
     h("label", { class: "field" }, label, input, hint ? h("span", { class: "small muted" }, hint) : null);
-  return h("div", { class: "card pad" },
+  return h("div", { class: "card pad", "data-key": "streaming" },
     h("h2", null, "Streaming"),
     h("div", { class: "fields" },
       field("What devices see", what, "Set it per device under Devices."),
@@ -571,9 +657,8 @@ function streamingCard(): HTMLElement {
 }
 
 /**
- * A device row's screen choice. A device that streams desktops from real monitors only (the TV
- * app from 2026-11-02, `display.desktop`) uses its display for programs: only their size is
- * offered there (a stored monitor choice stays visible).
+ * A device row's screen choice. "Force Resolution" (its programs' size, or a stored monitor) for a
+ * device that streams desktops from real monitors only (`display.desktop`, since 2026-11-02).
  */
 function deviceScreenSelect(d: Device): HTMLElement | null {
   if (!ui!.makes_screen) return null;
@@ -581,6 +666,7 @@ function deviceScreenSelect(d: Device): HTMLElement | null {
   const displays = ui!.sources.displays;
   // the stored monitor's id (none stored: the first monitor, as the Host reads it), or null
   const storedMonitor = d.screen?.policy === "monitor" ? (d.screen.monitor ?? displays[0]?.id ?? "") : null;
+  const native = { tv: "Native TV resolution", phone: "Native phone resolution", tablet: "Native tablet resolution", device: "Native device resolution" }[d.app?.kind ?? "device"];
   const sc = ui!.sources.screen;
   const fixedOpts: [number, number, number][] = [];
   for (const [w, hh] of sc.presets) for (const f of [60, 120]) fixedOpts.push([w, hh, f]);
@@ -595,8 +681,8 @@ function deviceScreenSelect(d: Device): HTMLElement | null {
     }
     void act(() => api.setDeviceScreen(d.device_id, screen), "Saved");
   } },
-    h("option", { value: "follow" }, "Follow the PC setting"),
-    h("option", { value: "match" }, programsOnly ? "Its own screen size (recommended)" : "Its own screen size"),
+    h("option", { value: "follow" }, "Follow Host setting"),
+    h("option", { value: "match" }, programsOnly ? `${native} (recommended)` : native),
     displays.filter((m) => !programsOnly || m.id === storedMonitor)
       .map((m) => h("option", { value: "monitor:" + m.id }, `A PC monitor: ${m.name}`)),
     // a stored monitor that isn't listed now stays visible
@@ -607,8 +693,8 @@ function deviceScreenSelect(d: Device): HTMLElement | null {
   const s = d.screen;
   sel.value = !s ? "follow" : s.policy === "monitor" ? "monitor:" + storedMonitor
     : s.policy === "fixed" ? `fixed:${s.width}x${s.height}x${s.fps}` : "match";
-  if (programsOnly) sel.setAttribute("aria-label", `Programs open at, ${d.device_name}`);
-  return h("label", { class: "field" }, programsOnly ? "Programs open at" : "Display", sel);
+  if (programsOnly) sel.setAttribute("aria-label", `Force Resolution, ${d.device_name}`);
+  return h("label", { class: "field" }, programsOnly ? "Force Resolution" : "Display", sel);
 }
 
 /** "3840 × 2160 panel · streaming 1920 × 1080 · 60 fps" from the device's own report. */
@@ -631,10 +717,11 @@ function sourcesPage(): (HTMLElement | null)[] {
     screenNotice(),
     moonlightBanner(),
     healthBanner(),
+    ui!.devices.length ? null : driversCard("Set up this PC"),
     launchCard(),
     h("section", { "aria-label": "Now streaming", class: "grid-2" }, nowCard(),
-      // The slot's top meets the preview card's top and the latency card's bottom its bottom
-      h("div", { class: "now-side" }, dealsSlot(), latencyCard())),
+      // The latency card fills the column: its top and bottom meet the preview card's
+      h("div", { class: "now-side" }, latencyCard())),
     sharedNote(),
     profilesStrip(),
     h("section", { "aria-label": "Displays" },
@@ -648,17 +735,21 @@ function sourcesPage(): (HTMLElement | null)[] {
         h("div", { style: "display:flex;flex-direction:column;gap:4px" }, h("h2", null, "Programs"),
           h("span", { class: "sub" }, "One program, full screen on the TV or phone. Switches instantly.")),
         screenControls()),
-      s.programs.length ? h("div", { class: "tiles programs" }, s.programs.map(programTile)) : h("div", { class: "empty" }, "No open programs. Open a game on this PC to see it here.")),
+      s.programs.length ? h("div", { class: "tiles programs" }, s.programs.map(programTile)) : h("div", { class: "empty" }, "No open programs. Open one on this PC to see it here.")),
   ];
 }
 
 // ------------------------------------------------------------ Profiles
 
+/** Why Restart is off during a stream; the button names it in aria-describedby. */
+const restartWhy = (id: string) => ui!.status.streaming ? h("span", { class: "small muted", id }, "End the stream to restart the engine.") : null;
+
 function profilesPage(): HTMLElement[] {
+  const streaming = ui!.status.streaming;
   return [
     header("Profiles", "One click sets the engine's stream settings."),
     h("div", { class: "list" }, ui!.profiles.map((p) =>
-      h("div", { class: "list-item" },
+      h("div", { class: "list-item", "data-key": `profile:${p.id}` },
         h("div", { class: "grow" },
           h("h3", null, p.name, ui!.active_profile === p.id ? h("span", { class: "state ok", style: "margin-left:10px" }, "Active") : null),
           h("span", { class: "muted" }, p.description),
@@ -666,7 +757,9 @@ function profilesPage(): HTMLElement[] {
         h("button", { class: "pv-btn", onclick: () => act(() => api.applyProfile(p.id), `${p.name} saved to the engine config`) }, "Apply")))),
     h("div", { class: "card pad" },
       h("span", { class: "muted" }, "The engine reads its config at start. Restarting it ends a running stream."),
-      h("div", null, h("button", { class: "pv-btn", disabled: ui!.status.streaming, onclick: () => act(() => api.restartEngine(), "Engine restarting") }, "Restart engine"))),
+      h("div", { style: "display:flex;flex-direction:column;align-items:flex-start;gap:8px" },
+        h("button", { class: "pv-btn", disabled: streaming, "aria-describedby": streaming ? "restart-why-profiles" : null, onclick: () => act(() => thenHealth(api.restartEngine()), "Engine restarting") }, "Restart engine"),
+        restartWhy("restart-why-profiles"))),
   ];
 }
 
@@ -680,31 +773,42 @@ function tvsPage(): HTMLElement[] {
     h("section", null,
       h("h2", null, "Waiting for approval"),
       pending.length
-        ? h("div", { class: "list" }, pending.map((r) =>
-            h("div", { class: "list-item" },
+        ? h("div", { class: "list" }, pending.map((r) => {
+            const key = `pending:${r.request_id}`;
+            const off = rowBusy.has(key);
+            return h("div", { class: "list-item", "data-key": key, "aria-busy": String(off) },
               h("span", { class: "code", "aria-label": `Code ${r.code.split("").join(" ")}` }, r.code),
               h("div", { class: "grow" }, h("h3", null, r.device_name),
-                h("span", { class: "small muted" }, `Check that the device shows the same code · expires in ${Math.ceil(r.expires_in / 60)} min`)),
-              h("button", { class: "pv-btn primary", "data-press": `approve:${r.request_id}`, onclick: () => act(() => api.approve(r.request_id), `${r.device_name} paired`) }, "Approve"),
-              h("button", { class: "pv-btn", "data-press": `deny:${r.request_id}`, onclick: () => act(() => api.deny(r.request_id)) }, "Deny"))))
+                h("span", { class: "small muted" }, `Check that the device shows the same code · expires in ${Math.ceil(r.expires_in / 60)} min`),
+                rowErrorLine(key)),
+              h("button", { class: "pv-btn primary", disabled: off, "data-press": `approve:${r.request_id}`, onclick: () => void approvePairing(r) }, "Approve"),
+              h("button", { class: "pv-btn", disabled: off, "data-press": `deny:${r.request_id}`, onclick: () => rowAct(key, () => api.deny(r.request_id)) }, "Deny"));
+          }))
         : h("div", { class: "empty" }, "No pairing requests right now.")),
     moonlightSection(),
     h("section", null,
       h("h2", null, "Paired"),
       devices.length
         ? h("div", { class: "list" }, devices.map((d) => {
-            const isEditing = editing === "dev:" + d.device_id;
-            return h("div", { class: "list-item" },
+            const key = `dev:${d.device_id}`;
+            const isEditing = editing === key;
+            const off = rowBusy.has(key);
+            return h("div", { class: "list-item", "data-key": key, "aria-busy": String(off) },
               h("div", { class: "grow" },
                 h("div", isEditing ? { style: "display:flex;align-items:center" } : null,
                   isEditing
                     ? h("input", {
                         class: "pv-input", value: d.device_name, maxlength: 64, "aria-label": "Device name",
-                        onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); },
-                        onblur: (e: FocusEvent) => {
+                        // Only Enter saves; Escape or Rename closes the field, leaving it doesn't
+                        onkeydown: (e: KeyboardEvent) => {
+                          // After Enter the field stays until the new name is there
+                          if (editing !== key || (e.key !== "Enter" && e.key !== "Escape")) return;
+                          // Else the same Enter presses Rename, which has the focus by then
+                          e.preventDefault();
                           const v = (e.target as HTMLInputElement).value.trim();
                           editing = null;
-                          if (v && v !== d.device_name) void act(() => api.renameDevice(d.device_id, v));
+                          focusNext(inRow(key, '[data-act="rename"]'));
+                          if (e.key === "Enter" && v && v !== d.device_name) void act(() => api.renameDevice(d.device_id, v));
                           else render();
                         },
                       })
@@ -714,11 +818,19 @@ function tvsPage(): HTMLElement[] {
                   ? h("span", { class: "small muted" }, "In its Pyrovision app, open Settings › PC & connection › Pair a PC.") : null,
                 h("span", { class: "small muted" }, [`Paired ${ago(d.paired_at)}`, `last seen ${ago(d.last_seen)}`, d.app ? `app ${d.app.versionName ?? ""} (${d.app.versionCode})` : ""].filter(Boolean).join(" · ")),
                 networkLine(d.network_test),
-                displayLine(d)),
+                displayLine(d),
+                rowErrorLine(key)),
               deviceScreenSelect(d),
-              h("button", { class: "pv-btn small", onclick: () => { editing = isEditing ? null : "dev:" + d.device_id; render(); } }, "Rename"),
-              h("button", { class: "pv-btn small danger", "data-press": `unpair:${d.device_id}`, onclick: () => void unpairDevice(d) }, "Unpair"));
+              h("button", { class: "pv-btn small", "data-act": "rename", disabled: off, onclick: () => {
+                editing = isEditing ? null : key;
+                if (editing) focusNext(inRow(key, ".pv-input"));
+                render();
+              } }, "Rename"),
+              h("button", { class: "pv-btn small danger", disabled: off, "data-press": `unpair:${d.device_id}`, onclick: () => void unpairDevice(d) }, "Unpair"));
           }))
+        : null,
+      kept("code-devices", codeDevicesList),
+      devices.length || codeDevices.length ? null
         : h("div", { class: "empty" }, "No devices paired yet. Open Pyrovision on the TV and choose Pair a PC.")),
   ];
 }
@@ -732,17 +844,44 @@ function linkState(d: Device): HTMLElement {
 
 /** Settings › Advanced › Encryption key. */
 async function resetLinkIdentity() {
-  if (await confirmed("Reset the encryption key?",
-    "Every encrypted device has to be paired again before it can connect. Devices that aren't encrypted keep working.",
-    "Reset", { danger: true })) {
-    void act(() => api.resetLinkIdentity(), "Encryption key reset");
+  const n = ui!.devices.filter((d) => d.encrypted).length;
+  const one = plural.select(n) === "one";
+  if (!await confirmed("Reset the encryption key?",
+    n === 0 ? "No paired device is encrypted, so all of them keep working."
+    : one ? fill("{n} encrypted device has to be paired again before it can connect. Devices that aren't encrypted keep working.", { n: String(n) })
+    : fill("{n} encrypted devices have to be paired again before they can connect. Devices that aren't encrypted keep working.", { n: String(n) }),
+    "Reset", { danger: true })) return;
+  if (await act(() => api.resetLinkIdentity(), n ? undefined : "Encryption key reset") && n) {
+    toast(one ? `Key reset: ${n} device has to pair again.` : `Key reset: ${n} devices have to pair again.`, false, () => openPage("tvs"));
   }
+}
+
+/** The pairing request whose Approve dialog is open; `gone` closes the dialog. */
+let approving: { id: string; gone: AbortController } | null = null;
+const waits = (id: string) => !!ui?.pending.some((r) => r.request_id === id);
+
+/** Devices › Approve. The dialog names one request and answers only that one: the list behind it
+ *  can change, also while nobody sees the window. */
+async function approvePairing({ request_id: id, device_name: name, code, expires_in }: Pending) {
+  // The page may still show a request that went away: a render waits for the press to end
+  if (approving || !waits(id)) return;
+  const gone = new AbortController();
+  approving = { id, gone };
+  // A device that no longer asks makes no event when its request expires. The Host rounds down
+  const expiry = setTimeout(() => void refresh(), (expires_in + 1) * 1000 - (performance.now() - lastFullRefresh));
+  const yes = await confirmed(`Approve ${name}?`, `Check that the device shows the code ${code}.`, "Approve", {
+    settle: true, until: gone.signal,
+    opener: () => app.querySelector<HTMLElement>(`[data-press="${CSS.escape(`approve:${id}`)}"]`),
+  });
+  clearTimeout(expiry);
+  approving = null;
+  if (yes) void rowAct(`pending:${id}`, () => api.approve(id), `${name} paired`);
 }
 
 /** Devices › Unpair. */
 async function unpairDevice(d: Device) {
   if (await confirmed(`Unpair ${d.device_name}?`, "It can't connect until it pairs again.", "Unpair", { danger: true })) {
-    void act(() => api.unpair(d.device_id), "Unpaired");
+    void rowAct(`dev:${d.device_id}`, () => api.unpair(d.device_id), "Unpaired");
   }
 }
 
@@ -780,7 +919,7 @@ const moonlightCards = new Map<string, MoonlightCard>();
 const moonlightLines = h("div", { class: "list" });
 const moonlightList = h("div", { class: "list" });
 const codeDevicesList = h("div", { class: "list", style: "display:none" });
-const moonlightBox = h("section", null, h("h2", null, "Pair with a code"), moonlightLines, moonlightList, codeDevicesList);
+const moonlightBox = h("section", null, h("h2", null, "Pair with a code"), moonlightLines, moonlightList);
 let moonlightLinesShown = "";
 
 /** `touched`: someone just pressed something here, whatever `hasFocus` says. */
@@ -809,10 +948,12 @@ function showMoonlight(r: MoonlightRequests) {
   moonlight = r;
   if (fresh.length) moonlightNote = null;
   if (fresh.length && page !== "tvs") toastMoonlight(fresh[fresh.length - 1]);
-  syncMoonlight();
-  // The nav's badge and Sources' line; the same people waiting renders nothing
-  if (fresh.length || gone) render();
-  if (fresh.length && page === "tvs" && !(document.activeElement instanceof HTMLInputElement)) {
+  keepFocus(() => {
+    syncMoonlight();
+    // The nav's badge and Sources' line; the same people waiting renders nothing
+    if (fresh.length || gone) render();
+  });
+  if (fresh.length && page === "tvs" && !dialogOpen() && !(document.activeElement instanceof HTMLInputElement)) {
     moonlightCards.get(moonlightKey(fresh[fresh.length - 1]))?.pin.focus();
   }
 }
@@ -855,23 +996,23 @@ function syncMoonlight() {
   }
   for (const card of moonlightCards.values()) card.stale.hidden = now - card.seen < MOONLIGHT_PATIENCE_MS;
   moonlightList.style.display = moonlightCards.size ? "" : "none";
-  // Replaced only when they change: a poll must not take a button from under a press
   const focused = document.hasFocus();
   const lines = JSON.stringify([moonlightNote, moonlight.problem, moonlightCards.size > 0, busy, fixRunning, focused]);
   if (lines === moonlightLinesShown) return;
   moonlightLinesShown = lines;
-  const line = (text: string) =>
-    h("div", { class: "list-item fail", role: "alert" }, h("span", { class: "muted grow" }, text));
+  const line = (key: string, text: string) =>
+    h("div", { class: "list-item pair-error", "data-key": key, role: "alert" }, h("span", { class: "grow" }, text));
   const nodes = [
-    moonlightNote ? line(moonlightNote) : null,
+    moonlightNote ? line("note", moonlightNote) : null,
     moonlight.problem
-      ? line(moonlight.problem)
-      : moonlightCards.size ? null
+      ? line("problem", moonlight.problem)
+      : moonlightCards.size || moonlightNote ? null
       // Without focus nothing asks, so "nothing waiting" wouldn't be known
-      : h("div", { class: "empty" }, focused ? "Nothing waiting. Start pairing on the device to get a code." : "Click here to check for a device."),
+      : h("div", { class: "empty" }, focused ? "Nothing waiting. Start pairing on the device to get a code."
+        : h("button", { class: "pv-btn small", onclick: () => void askMoonlight(true) }, "Check now")),
   ].filter((n) => n !== null);
   moonlightLines.style.display = nodes.length ? "" : "none";
-  moonlightLines.replaceChildren(...nodes);
+  patchChildren(moonlightLines, nodes);
 }
 
 /** The same client asked again: a new request means a new PIN. Only an edited name stays. */
@@ -943,7 +1084,7 @@ function moonlightCard(m: MoonlightRequest): MoonlightCard {
       stale),
     h("label", { class: "field pin" }, "Code", pin),
     h("label", { class: "field pin-name" }, "Name", name, tooLong),
-    pair, cancel);
+    h("div", { class: "pair-btns" }, pair, cancel));
   const card: MoonlightCard = { req: m, el, title, claim, askedBy, stale, pin, name, pair, cancel, seen: Date.now(), cancelling: false };
   showMoonlightClaim(card);
   return card;
@@ -955,10 +1096,12 @@ async function pairMoonlight(card: MoonlightCard) {
   moonlightPairing = id;
   moonlightAsked++;
   moonlightNote = null;
-  for (const c of moonlightCards.values()) c.pair.disabled = true;
-  card.pair.textContent = "Pairing…";
-  card.cancel.disabled = card.pin.disabled = card.name.disabled = true;
-  syncMoonlight();
+  keepFocus(() => {
+    for (const c of moonlightCards.values()) c.pair.disabled = true;
+    card.pair.textContent = "Pairing…";
+    card.cancel.disabled = card.pin.disabled = card.name.disabled = true;
+    syncMoonlight();
+  });
   let paired = false;
   try {
     toast(`${await api.pairMoonlight(id, card.pin.value, card.name.value)} paired`);
@@ -976,7 +1119,7 @@ async function pairMoonlight(card: MoonlightCard) {
     showMoonlight({ ...moonlight, waiting: moonlight.waiting.filter((o) => o.id !== id) });
     void askCodeDevices();
   }
-  else syncMoonlight();
+  else keepFocus(syncMoonlight);
   // A PIN the engine got ended its request, which takes the card away with what's typed;
   // one that never got there (a name too long) stays for another try
   void askMoonlight();
@@ -987,7 +1130,7 @@ async function cancelMoonlight(card: MoonlightCard) {
   moonlightAsked++;
   moonlightNote = null;
   card.cancelling = true;
-  card.pair.disabled = card.cancel.disabled = true;
+  keepFocus(() => { card.pair.disabled = card.cancel.disabled = true; });
   try {
     await api.cancelMoonlight(id);
     // A poll sent while this ran may still list it
@@ -999,17 +1142,17 @@ async function cancelMoonlight(card: MoonlightCard) {
   }
   card.cancelling = false;
   card.pair.disabled = !moonlightPairable(card);
-  syncMoonlight();
+  keepFocus(syncMoonlight);
 }
 
 function moonlightSection(): HTMLElement {
   syncMoonlight();
   if (Date.now() - codeDevicesAskedAt >= CODE_DEVICES_POLL_MS) void askCodeDevices();
-  return moonlightBox;
+  return kept("moonlight", moonlightBox);
 }
 
-// Devices paired with a code: the engine's clients that no paired device owns. The list holds
-// inputs, so it only rebuilds when what it shows changes.
+// Under Paired, the devices paired with a code: the engine's clients that no paired device owns.
+// The list is a node of its own, brought up to date when what it shows changes.
 const CODE_DEVICES_POLL_MS = 10_000;
 let codeDevices: CodeDevice[] = [];
 let codeDevicesShown = "";
@@ -1028,44 +1171,59 @@ async function askCodeDevices() {
 
 function syncCodeDevices() {
   // An open rename keeps what's typed; the next answer after it closes shows any change
-  if (codeDeviceEditing) return;
+  if (codeDevices.some((d) => d.uuid === codeDeviceEditing)) return;
+  codeDeviceEditing = null;
   const shown = JSON.stringify(codeDevices);
   if (shown === codeDevicesShown) return;
   showCodeDevices(shown);
 }
 
-function showCodeDevices(shown: string) {
+/** `focus`: what gets the focus (a selector). */
+function showCodeDevices(shown: string, focus?: string) {
   codeDevicesShown = shown;
-  codeDevicesList.replaceChildren(...codeDevices.map(codeDeviceRow));
+  const wasEmpty = codeDevicesList.childElementCount === 0;
+  keepFocus(() => {
+    patchChildren(codeDevicesList, codeDevices.map(codeDeviceRow));
+    if (focus) focusAfterRender(codeDevicesList.querySelector<HTMLElement>(focus));
+  });
   codeDevicesList.style.display = codeDevices.length ? "" : "none";
-  codeDevicesList.querySelector<HTMLElement>("[data-autofocus]")?.focus();
+  // The Paired section's empty text comes and goes with the list
+  if (page === "tvs" && wasEmpty !== !codeDevices.length) render();
 }
 
-function setCodeDeviceEditing(uuid: string | null) {
+const redrawCodeDevices = (focus?: string) => showCodeDevices(JSON.stringify(codeDevices), focus);
+
+function setCodeDeviceEditing(uuid: string | null, focus?: string) {
   codeDeviceEditing = uuid;
-  showCodeDevices(JSON.stringify(codeDevices));
+  redrawCodeDevices(focus);
 }
 
 function codeDeviceRow(d: CodeDevice): HTMLElement {
-  return h("div", { class: "list-item" },
+  const key = `code:${d.uuid}`;
+  const off = rowBusy.has(key);
+  return h("div", { class: "list-item", "data-key": key, "aria-busy": String(off) },
     h("div", { class: "grow" },
       codeDeviceEditing === d.uuid
         ? h("input", {
-            class: "pv-input", value: d.name, maxlength: 64, "aria-label": "Device name", "data-autofocus": "true",
+            class: "pv-input", value: d.name, maxlength: 64, "aria-label": "Device name",
             // Only Enter saves; leaving the field keeps it open, and Escape or Rename closes it
             onkeydown: (e: KeyboardEvent) => {
-              if (e.key === "Escape") setCodeDeviceEditing(null);
-              if (e.key !== "Enter") return;
+              if (e.key !== "Enter" && e.key !== "Escape") return;
+              e.preventDefault(); // else the same Enter presses Rename
               const v = (e.target as HTMLInputElement).value.trim();
-              setCodeDeviceEditing(null);
-              if (v && v !== d.name) void act(() => api.renameCodeDevice(d.uuid, v)).then(askCodeDevices);
+              setCodeDeviceEditing(null, inRow(key, '[data-act="rename"]'));
+              if (e.key === "Enter" && v && v !== d.name) void act(() => api.renameCodeDevice(d.uuid, v)).then(askCodeDevices);
             },
           })
-        : h("h3", null, d.name)),
-    h("button", { class: "pv-btn small", onclick: () => setCodeDeviceEditing(codeDeviceEditing === d.uuid ? null : d.uuid) }, "Rename"),
-    h("button", { class: "pv-btn small danger", "data-press": `unpair:${d.uuid}`, onclick: async () => {
+        : h("h3", null, d.name),
+      rowErrorLine(key)),
+    h("button", { class: "pv-btn small", disabled: off, "data-act": "rename", onclick: () => {
+      if (codeDeviceEditing === d.uuid) setCodeDeviceEditing(null);
+      else setCodeDeviceEditing(d.uuid, inRow(key, ".pv-input"));
+    } }, "Rename"),
+    h("button", { class: "pv-btn small danger", disabled: off, "data-press": `unpair:${d.uuid}`, onclick: async () => {
       if (await confirmed(`Unpair ${d.name}?`, "It needs a new code to stream again.", "Unpair", { danger: true })) {
-        void act(() => api.unpairCodeDevice(d.uuid), "Unpaired").then(askCodeDevices);
+        void rowAct(key, () => api.unpairCodeDevice(d.uuid).finally(askCodeDevices), "Unpaired", redrawCodeDevices);
       }
     } }, "Unpair"));
 }
@@ -1074,7 +1232,7 @@ function codeDeviceRow(d: CodeDevice): HTMLElement {
 function moonlightBanner(): HTMLElement | null {
   const m = moonlight.waiting[moonlight.waiting.length - 1];
   if (!m) return null;
-  return h("div", { class: "card pad" },
+  return h("div", { class: "card pad", "data-key": "moonlight-banner" },
     h("div", { class: "row" },
       h("div", { style: "display:flex;flex-direction:column;gap:4px;flex:1 1 320px;min-width:0" },
         h("h3", null, "A device needs a code"),
@@ -1092,8 +1250,8 @@ function networkLine(t: NetworkTest | null | undefined): HTMLElement | null {
     ? "Slower than expected. Plug the USB-C hub into the device before the monitor."
     : t.verdict === "slow_100" ? "100 Mbps adapter. Fine for HEVC, too slow for PyroWave." : null;
   return h("span", { class: "small muted net-test" },
-    `${transportWord[t.transport] ?? "Network"} · ${rate} · tested ${ago(t.tested_at)}`,
-    hint ? h("span", { class: "state warn", style: "margin-left:8px", title: hint }, t.verdict === "slow_100" ? "100 Mbps" : "Slow link") : null,
+    h("span", { style: "padding-right:8px" }, `${transportWord[t.transport] ?? "Network"} · ${rate} · tested ${ago(t.tested_at)}`),
+    hint ? h("span", { class: "state warn", title: hint }, t.verdict === "slow_100" ? "100 Mbps" : "Slow link") : null,
     hint ? h("span", { class: "small muted", style: "display:block" }, hint) : null);
 }
 
@@ -1102,20 +1260,100 @@ function networkLine(t: NetworkTest | null | undefined): HTMLElement | null {
 /** Health is running (its button shows it), and when it last finished (ms). */
 let healthRunning = false;
 let healthCheckedAt: number | null = null;
+/** The checks are from before the engine's last start. */
+let healthStale = false;
+/** Counts those starts, so a run that began before one isn't taken for its result. */
+let healthRound = 0;
+/** The waits between runs while the engine has no result yet. The last one repeats. */
+const HEALTH_RETRY_MS = [2000, 4000, 8000, 16000, 30000];
+let healthTries = 0;
+let healthTimer = 0;
+/** When the engine's service and its API were last seen coming up (performance.now()). */
+const NOT_SEEN = { active: -Infinity, running: -Infinity };
+let cameUpAt = { ...NOT_SEEN };
+/** Another start this soon after the last one may be a crash loop. */
+const CRASH_LOOP_MS = 60000;
+
+/** The engine's service runs and its API doesn't answer yet. */
+function engineStarting(): boolean {
+  if (!ui || ui.status.engine.running) return false;
+  return ui.status.engine.state === "restarting"
+    || (ui.engine.active && (healthStale || ui.health.some((c) => c.id === "engine" && c.pending)));
+}
+
+/** Whether another run can change the result soon. A failed encoder probe may have been a passing
+ *  failure (graphics memory full): the engine probes again when a stream starts. */
+function healthUnsettled(): boolean {
+  if (!ui) return false;
+  const running = ui.status.engine.running;
+  return healthStale || ui.health.some((c) => (c.pending && (running || c.id === "engine"))
+    || (running && c.state === "fail" && c.blocks_all && (c.id === "encoders" || c.id === "engine_build")));
+}
 
 async function runHealth() {
   if (healthRunning) return;
+  clearTimeout(healthTimer);
+  healthTimer = 0;
   healthRunning = true;
+  const round = healthRound;
   render();
   try {
-    if (ui) ui.health = await api.runHealth();
+    const checks = await api.runHealth();
+    // Read after the wait: a refresh meanwhile replaced `ui`
+    if (ui) ui.health = checks;
     healthCheckedAt = Date.now();
   } catch (e) {
     toast(errorText(e), true);
   } finally {
     healthRunning = false;
   }
+  if (round === healthRound) healthStale = false;
+  followHealth();
   render();
+}
+
+/** Run Health again, ever later and then every 30 s, while its result isn't settled. */
+function followHealth() {
+  if (!healthUnsettled()) {
+    if (performance.now() - Math.max(cameUpAt.active, cameUpAt.running) >= CRASH_LOOP_MS) healthTries = 0;
+    clearTimeout(healthTimer);
+    healthTimer = 0;
+    return;
+  }
+  if (healthTimer || healthRunning || document.hidden) return;
+  healthTimer = window.setTimeout(() => {
+    healthTimer = 0;
+    // Hidden meanwhile: the window coming back goes on
+    if (document.hidden) return;
+    healthTries++;
+    void runHealth();
+  }, HEALTH_RETRY_MS[Math.min(healthTries, HEALTH_RETRY_MS.length - 1)]);
+}
+document.addEventListener("visibilitychange", followHealth);
+
+/** The engine started: its checks run again, and the old ones no longer count. */
+function recheckHealth() {
+  healthStale = true;
+  healthRound++;
+  healthTries = 0;
+  void runHealth();
+}
+
+/** The engine's service or API came up. In a crash loop the waits go on instead of starting over. */
+function engineCameUp(what: keyof typeof NOT_SEEN) {
+  const last = cameUpAt[what];
+  cameUpAt[what] = performance.now();
+  if (cameUpAt[what] - last >= CRASH_LOOP_MS) return recheckHealth();
+  healthStale = true;
+  healthRound++;
+  followHealth();
+}
+
+/** The engine's start or restart, then Health. A failed one leaves the checks as they are. */
+async function thenHealth(start: Promise<unknown>) {
+  await start;
+  cameUpAt = { ...NOT_SEEN };
+  recheckHealth();
 }
 
 /** Failing checks first, then warnings; otherwise the backend's order. */
@@ -1201,13 +1439,13 @@ async function runUndo(c: Check) {
 /** A check's fix button: busy while its fix runs, off while any fix runs. */
 function fixButton(c: Check, primary: boolean): HTMLElement {
   const mine = fixRunning === c.id;
-  return h("button", { class: "pv-btn" + (primary ? " primary" : ""), disabled: busy || fixRunning !== null, "aria-busy": String(mine), onclick: () => runFix(c) },
+  return h("button", { class: "pv-btn" + (primary ? " primary" : ""), "data-key": `fix:${c.id}`, disabled: busy || fixRunning !== null, "aria-busy": String(mine), onclick: () => runFix(c) },
     mine ? "Fixing…" : c.fix!.label);
 }
 
 function checkItem(c: Check): HTMLElement {
   const word = { ok: "OK", warn: "Check", fail: "Failing", unknown: "Unknown" }[c.state];
-  return h("div", { class: `list-item ${c.state}`, style: "align-items:flex-start" },
+  return h("div", { class: `list-item ${c.state}`, "data-key": `check:${c.id}`, style: "align-items:flex-start" },
     h("span", { class: `state ${c.state}` }, word),
     h("div", { class: "grow" },
       h("h3", null, c.title),
@@ -1223,7 +1461,7 @@ function healthBanner(): HTMLElement | null {
   const fails = bySeverity(ui!.health).filter((c) => c.state === "fail");
   if (!fails.length) return null;
   const first = fails[0];
-  return h("div", { class: "card pad alert", role: "alert" },
+  return h("div", { class: "card pad alert", "data-key": "health-banner", role: "alert" },
     h("div", { class: "row", style: "align-items:flex-start" },
       h("div", { style: "display:flex;flex-direction:column;gap:4px;flex:1 1 320px;min-width:0" },
         h("h3", null, checksNeedAttention(fails.length)),
@@ -1278,7 +1516,7 @@ function healthPage(): HTMLElement[] {
         healthCheckedAt && !healthRunning
           ? h("span", { class: "small muted", style: "align-self:center" }, `Checked ${new Date(healthCheckedAt).toLocaleTimeString()}`)
           : null,
-        h("button", { class: "pv-btn", disabled: healthRunning, "aria-busy": String(healthRunning), onclick: () => void runHealth() }, healthRunning ? "Checking…" : "Check again"))),
+        h("button", { class: "pv-btn", "data-key": "run-health", disabled: healthRunning, "aria-busy": String(healthRunning), onclick: () => { healthTries = 0; void runHealth(); } }, healthRunning ? "Checking…" : "Check again"))),
     checks.length ? h("div", { class: "list" }, checks.map(checkItem)) : h("div", { class: "empty" }, "Checking…"),
   ];
 }
@@ -1290,10 +1528,10 @@ function healthPage(): HTMLElement[] {
 function sessionCard(): HTMLElement | null {
   const changed = ui!.health.filter((c) => c.undo);
   if (!changed.length) return null;
-  return h("div", { class: "card pad" },
+  return h("div", { class: "card pad", "data-key": "session" },
     h("h3", null, "Lock and sleep"),
     h("span", { class: "small muted" }, "Pyrovision Host turned these off so devices can connect any time."),
-    changed.map((c) => h("div", { class: "row", style: "align-items:center" },
+    changed.map((c) => h("div", { class: "row", "data-key": `undo:${c.id}`, style: "align-items:center" },
       h("span", { class: "grow" }, c.title),
       h("button", { class: "pv-btn", disabled: busy || fixRunning !== null, "aria-busy": String(fixRunning === c.id), onclick: () => void runUndo(c) },
         c.undo!.label))));
@@ -1315,7 +1553,7 @@ function engineCard(): HTMLElement {
   const streaming = ui!.status.streaming;
   const state = !e.installed ? "Not installed as a service" : e.active ? "Running" : "Stopped";
   const version = ui!.status.engine.version;
-  return h("div", { class: "card pad" },
+  return h("div", { class: "card pad", "data-key": "engine" },
     h("div", { class: "row", style: "align-items:flex-start" },
       h("div", { style: "display:flex;flex-direction:column;gap:4px;flex:1 1 320px;min-width:0" },
         h("h3", null, "Pyrovision Engine ",
@@ -1326,23 +1564,25 @@ function engineCard(): HTMLElement {
           e.installed && (e.enabled ? "starts at login" : "doesn't start at login"),
         ].filter(Boolean).join(" · ")),
         h("span", { class: "small muted" }, "Pyrovision Host starts the engine when it starts. Stopping or restarting it ends a running stream.")),
-      h("div", { style: "display:flex;gap:8px;flex-wrap:wrap" },
-        e.active
-          ? h("button", { class: "pv-btn", disabled: busy || !e.installed, onclick: () => void stopEngineAsked() }, "Stop")
-          : h("button", { class: "pv-btn primary", disabled: busy || !e.installed, onclick: () => act(() => api.startEngine(), "Engine started") }, "Start"),
-        h("button", { class: "pv-btn", disabled: busy || streaming, onclick: () => act(() => api.restartEngine(), "Engine restarting") }, "Restart"))));
+      h("div", { style: "display:flex;flex-direction:column;margin-left:auto;align-items:flex-end;gap:8px" },
+        h("div", { style: "display:flex;gap:8px;flex-wrap:wrap" },
+          e.active
+            ? h("button", { class: "pv-btn", disabled: busy || !e.installed, onclick: () => void stopEngineAsked() }, "Stop")
+            : h("button", { class: "pv-btn primary", disabled: busy || !e.installed, onclick: () => act(() => thenHealth(api.startEngine()), "Engine started") }, "Start"),
+          h("button", { class: "pv-btn", disabled: busy || streaming, "aria-describedby": streaming ? "restart-why-engine" : null, onclick: () => act(() => thenHealth(api.restartEngine()), "Engine restarting") }, "Restart")),
+        restartWhy("restart-why-engine"))));
 }
 
 /** Settings › Stop. During a stream: Windows asks for approval, on the device (approveAtThePc
  * says so); elsewhere the stream's end is confirmed. */
 async function stopEngineAsked() {
-  const stop = () => act(() => api.stopEngine(), "Streaming service stopped");
+  const stop = () => act(() => api.stopEngine(), "Pyrovision service stopped");
   const to = ui!.status.streaming ? streamingTo(ui!.status) : null;
   if (ui!.settings.platform === "windows") {
-    await approveAtThePc("Stopping the streaming service needs administrator approval.", stop);
+    await approveAtThePc("Stopping the Pyrovision service needs administrator approval.", stop);
     return;
   }
-  if (to && !(await confirmed("Stop the streaming service?",
+  if (to && !(await confirmed("Stop the Pyrovision service?",
     fill("The stream to {device} ends, and devices can't connect until you start it again.", { device: named(to) }), "Stop"))) return;
   void stop();
 }
@@ -1401,6 +1641,103 @@ const componentWord: Record<string, string> = {
 /** The package a .deb or .rpm install came as, by its package manager. */
 const packageKind: Record<string, string> = { dpkg: ".deb", rpm: ".rpm" };
 
+/** The driver rows' texts: the display each device gets, and the controllers. */
+const DRIVER_TEXT: Record<DriverId, { name: string; on: { help: string }; off: { help: string } }> = {
+  display: {
+    name: "Device displays",
+    on: { help: "Each device gets a display at its own size." },
+    off: { help: "Turn it on to give each device a display at its own size. Off, devices show one of this PC's monitors." },
+  },
+  gamepad: {
+    name: "Controllers",
+    on: { help: "Games on this PC see the device's controllers." },
+    off: { help: "Turn it on to play with a controller. Keyboard and mouse work without it." },
+  },
+};
+type DriverStateText = { word: string; tone: Check["state"]; help?: string };
+const DRIVER_STATE: Record<Exclude<DriverRowState, "asking" | "working">, DriverStateText> = {
+  off: { word: "Off", tone: "unknown" },
+  on: { word: "On", tone: "ok" },
+  update: { word: "On", tone: "ok", help: "This version of Pyrovision Host has a newer driver. The one you have stays until you update it." },
+  other: { word: "On", tone: "ok", help: "Another driver on this PC does this." },
+  not_started: { word: "Check", tone: "warn", help: "The driver isn't running. Turn it on again, or restart Windows." },
+  restart: { word: "Restart needed", tone: "warn", help: "Restart Windows to finish." },
+  unknown: { word: "Unknown", tone: "unknown", help: "Windows didn't say whether this is on. Check again in Health." },
+};
+
+function driverStateText(d: DriverView): DriverStateText {
+  if (d.state !== "asking" && d.state !== "working") return DRIVER_STATE[d.state];
+  const word = d.updating ? "Updating…" : d.turning_on ? "Turning on…" : "Turning off…";
+  const asking = { help: "Windows is asking for permission. Choose Yes to go on." };
+  const installing = { help: "Devices can't stream until this is done. If Windows asks about device software from Pyrovision Inc., choose Install." };
+  const removing = { help: "Devices can't stream until this is done." };
+  return { word, tone: "unknown", ...(d.state === "asking" ? asking : d.turning_on ? installing : removing) };
+}
+
+/** One driver: its state, what it does or waits for, how the last change ended, its buttons. */
+function driverRow(d: DriverView, held: boolean): HTMLElement {
+  const id = `driver-${d.driver}`;
+  const ids = (...parts: string[]) => parts.map((p) => id + "-" + p).join(" ");
+  const changing = d.state === "asking" || d.state === "working";
+  const text = driverStateText(d);
+  const help = text.help ?? DRIVER_TEXT[d.driver][d.state === "off" ? "off" : "on"].help;
+  const on = changing ? d.turning_on : d.state !== "on";
+  // A driver that was here before Pyrovision has no "Turn off": it would only be refused
+  const main = changing || (d.state === "on" ? d.ours : ["off", "update", "not_started"].includes(d.state));
+  const button = (part: string, label: string, held: boolean, onclick: () => void) =>
+    h("button", { class: "pv-btn", id: ids(part), "data-key": part, "aria-disabled": held ? "true" : null, "aria-busy": String(changing),
+      "aria-labelledby": ids(part, "name"), "aria-describedby": ["drivers-note", ids("line", "message")].join(" "),
+      onclick: () => { if (!held) onclick(); } }, label);
+  // This one is gone while the change runs: the row takes the focus
+  const toRow = () => document.getElementById(id)?.focus({ preventScroll: true });
+  // Off by aria-disabled, not disabled: a disabled button would drop the keyboard's focus
+  return h("div", { class: "row", id, "data-key": id, tabindex: -1, role: "group", "aria-labelledby": ids("name") },
+    h("div", { style: "display:flex;flex-direction:column;gap:4px;flex:1 1 320px;min-width:0" },
+      h("div", { style: "display:flex;align-items:center;gap:10px" },
+        h("span", { id: `${id}-name` }, DRIVER_TEXT[d.driver].name), h("span", { class: `state ${text.tone}` }, text.word)),
+      h("span", { class: "small muted", id: `${id}-line` }, help),
+      d.message ? h("span", { class: "small", id: `${id}-message` }, d.message) : null),
+    h("div", { style: "display:flex;flex-wrap:wrap;gap:8px" },
+      d.engine_down && !changing
+        ? button("engine", "Restart engine", busy, () => { toRow(); void act(() => api.restartEngine(), "Engine restarting"); })
+        : null,
+      main
+        ? button("button", d.state === "update" || d.updating ? "Update driver" : on ? "Turn on" : "Turn off", held || changing, () => void switchDriver(d.driver, on))
+        : null,
+      d.ours && ["update", "not_started"].includes(d.state) ? button("off", "Turn off", held, () => { toRow(); void switchDriver(d.driver, false); }) : null));
+}
+
+/** The Windows drivers: in Settings, and on Sources until a device is paired. */
+function driversCard(title: string): HTMLElement | null {
+  const rows = ui!.drivers;
+  if (!rows.length) return null;
+  const streaming = ui!.status.streaming;
+  const held = streaming || rows.some((d) => d.state === "asking" || d.state === "working");
+  return h("section", { class: "card pad", "data-key": "drivers", "aria-labelledby": "drivers-title" },
+    h("div", { style: "display:flex;flex-direction:column;gap:4px" },
+      h("h3", { id: "drivers-title" }, title),
+      h("span", { class: "small muted", id: "drivers-note" }, streaming
+        ? "End the stream to turn these on or off."
+        : "Windows asks for permission, then maybe about device software from Pyrovision Inc. Devices can't stream until the change is done.")),
+    rows.map((d) => driverRow(d, held)));
+}
+
+async function switchDriver(driver: DriverId, on: boolean) {
+  const updates = on && ui!.drivers.some((d) => d.driver === driver && d.state === "update");
+  try {
+    const d = await api.switchDriver(driver, on);
+    // Said too for who left the page, or can't see the row
+    toast(d.message ?? (d.state === "restart" ? DRIVER_STATE.restart.help! : updates ? "Updated" : on ? "Turned on" : "Turned off"), !d.made);
+  } catch (e) {
+    toast(errorText(e), true);
+  }
+  await refresh();
+  // The button is gone when the driver turned out not to be ours
+  if (document.activeElement === document.body) document.getElementById(`driver-${driver}`)?.focus({ preventScroll: true });
+  // Health has a line for each driver
+  void runHealth();
+}
+
 /** An update file by its kind: GitHub renames release files (a space becomes a dot), so the
  * name the release list gives isn't always the name of the download. */
 function fileKind(name: string): string {
@@ -1417,11 +1754,11 @@ function installSection(i: UpdateInstallView | null): HTMLElement | null {
   if (!i) return null;
   const code = i.version_code;
   const button = code !== null && i.state !== "waiting" && i.state !== "done";
-  return h("div", { class: "card pad", role: "status" },
+  return h("div", { class: "card pad", "data-key": "install", role: "status" },
     i.version ? h("h3", null, `Version ${i.version} is ready`) : null,
     i.message ? h("span", { class: i.state === "failed" ? "small" : "small muted" }, i.message) : null,
     button
-      ? h("div", null, h("button", { class: "pv-btn primary", disabled: busy, onclick: () => act(() => api.installUpdate(code)) },
+      ? h("div", null, h("button", { class: "pv-btn primary", "data-act": "install", disabled: busy, onclick: () => act(() => api.installUpdate(code)) },
           i.state === "failed" ? "Try again" : "Install"))
       : null);
 }
@@ -1448,7 +1785,7 @@ function updateCheckSection(): HTMLElement {
       "with no identifiers. Like any website, GitHub (and any proxy on the way) sees your network's public IP address and the time. " +
       "Nothing is collected by us or sent to us."),
     a
-      ? h("div", { class: "card pad", role: "status" },
+      ? h("div", { class: "card pad", "data-key": "available", role: "status" },
           h("h3", null, `Version ${a.version} is available`, h("span", { class: "state ok", style: "margin-left:10px" }, "New")),
           a.notes ? h("span", null, a.notes) : null,
           h("span", { class: "small muted" }, a.components.map((x) => `${componentWord[x.component] ?? x.component} ${x.installed} → ${x.available}`).join(" · ")),
@@ -1463,7 +1800,7 @@ function updateCheckSection(): HTMLElement {
                 : "Download the installer from the release page and run it. Pyrovision Host updates in place, but doesn't check the installer file itself.")
               : "Download the package from the release page, then pick it below. A file the signed release list names is checked against its sha256 while it is copied."),
           // The expected sha256 from the signed release list, to copy and compare
-          a.files.map((f) => h("div", { style: "display:flex;flex-direction:column;gap:4px" },
+          a.files.map((f) => h("div", { "data-key": `file:${f.name}`, style: "display:flex;flex-direction:column;gap:4px" },
             h("span", { class: "small muted", style: "overflow-wrap:anywhere" }, `Expected sha256 of ${fileKind(f.name)}`),
             commandBlock([f.sha256]))),
           h("div", null, h("button", { class: "pv-btn primary", onclick: () => act(() => api.openUpdatePage()) }, "Download")))
@@ -1487,7 +1824,7 @@ function updatesCard(): HTMLElement {
   // A .deb or .rpm install: its package manager installs the new one, the auto-installer (pacman) can't
   const sys = e.system_package;
   if (sys) {
-    return h("div", { class: "card pad" },
+    return h("div", { class: "card pad", "data-key": "updates" },
       h("h3", null, "Updates"),
       h("span", { class: "small muted" }, `${componentWord[sys.name] ?? sys.name} ${sys.version} (${packageKind[sys.manager] ?? sys.manager} package) · Pyrovision Host ${e.host_version} running`),
       updateCheckSection());
@@ -1499,20 +1836,22 @@ function updatesCard(): HTMLElement {
   });
   const sets = updateScan?.sets ?? [];
   const last = updateScan?.last ?? null;
-  return h("div", { class: "card pad" },
+  return h("div", { class: "card pad", "data-key": "updates" },
     h("h3", null, "Updates"),
     h("span", { class: "small muted" }, installed),
     updateCheckSection(),
     h("span", { class: "small muted" }, "Installs a Pyrovision package from this PC (a release folder or a package file) through the auto-installer. Pyrovision downloads nothing itself."),
     h("div", { class: "row", style: "align-items:flex-end;gap:8px" },
       h("label", { class: "field", style: "flex:1 1 320px;min-width:0" }, "Folder or package file", path),
-      h("button", { class: "pv-btn", disabled: busy, onclick: () => void scanUpdates(path.value) }, "Find packages")),
+      h("button", { class: "pv-btn", disabled: busy, onclick: (ev: Event) => {
+        void scanUpdates((ev.currentTarget as HTMLElement).closest(".row")!.querySelector<HTMLInputElement>('input[name="update-path"]')!.value);
+      } }, "Find packages")),
     updateScan && !updateScan.installer_ready
       ? h("span", { class: "small muted" }, "The auto-installer isn't set up for this version: run sudo /usr/share/pyrovision/installer/setup-installer.sh once, or install with sudo pacman -U.")
       : null,
     sets.length
       ? h("div", { class: "list" }, sets.map((s) =>
-          h("div", { class: "list-item" },
+          h("div", { class: "list-item", "data-key": `set:${s.version}` },
             h("div", { class: "grow" },
               h("h3", null, `Pyrovision ${s.version}`,
                 h("span", { class: `state ${s.newer ? "ok" : "unknown"}`, style: "margin-left:10px" }, s.newer ? "Newer" : "Installed or older")),
@@ -1520,7 +1859,7 @@ function updatesCard(): HTMLElement {
             h("button", { class: "pv-btn" + (s.newer ? " primary" : ""), disabled: busy || running, onclick: () => void installSet(s) }, "Install"))))
       : null,
     u.state && u.state !== "idle"
-      ? h("div", { class: "card pad" + (u.state === "rejected" || u.state === "failed" ? " alert" : ""), role: "status" },
+      ? h("div", { class: "card pad" + (u.state === "rejected" || u.state === "failed" ? " alert" : ""), "data-key": "update", role: "status" },
           h("h3", null, running ? `Installing Pyrovision ${u.version ?? ""}…` : `Pyrovision ${u.version ?? ""}`,
             h("span", { class: `state ${running ? "warn" : u.state === "installed" ? "ok" : "fail"}`, style: "margin-left:10px" },
               running ? (u.state === "copying" ? "Copying" : "Waiting") : resultWord[u.state] ?? u.state)),
@@ -1531,7 +1870,7 @@ function updatesCard(): HTMLElement {
             : null)
       : last
         ? h("details", null,
-            h("summary", { class: "small muted" }, `${lastResultLine[last.result] ?? `Last update: ${last.result}`} (${last.time})`),
+            h("summary", { class: "small muted" }, `${lastResultLine[last.result] ?? `Last update: ${last.result}`} (${when(last.time)})`),
             resultList(last.results))
         : null);
 }
@@ -1546,9 +1885,20 @@ function settingsPage(): (HTMLElement | null)[] {
     class: "settings",
     onsubmit: (e: Event) => {
       e.preventDefault();
-      void act(() => api.saveSettings({
-        link_port: Number(port.value), host_name: name.value,
-      }), "Saved");
+      // The live form: the fields built here may never have been on the page
+      const live = e.currentTarget as HTMLFormElement;
+      const value = (n: string) => (live.elements.namedItem(n) as HTMLInputElement).value;
+      const showStored = formSent(live);
+      let saved = false;
+      void act(async () => {
+        await api.saveSettings({ link_port: Number(value("port")), host_name: value("name") });
+        saved = true;
+      }, "Saved").then(() => {
+        // Only after act's refresh: until then a status tick draws the old values
+        if (!saved) return;
+        showStored();
+        render();
+      });
     },
   },
     field("Pyrovision link port", port, "The TV connects here. Takes effect after a restart of the app."),
@@ -1557,14 +1907,17 @@ function settingsPage(): (HTMLElement | null)[] {
   return [
     header("Settings", "The engine and how the TV finds this PC."),
     streamingCard(),
-    h("div", { class: "card pad" }, form,
+    h("div", { class: "card pad", "data-key": "link" }, h("h3", null, "Connection"), form),
+    h("div", { class: "card pad", "data-key": "link-key" },
       fold("link",
         h("div", { class: "field" }, "Encryption key",
           h("div", null, h("button", { class: "pv-btn small danger", "aria-label": "Reset the encryption key", onclick: () => void resetLinkIdentity() }, "Reset")),
           h("span", { class: "small muted" }, "Makes a new key for this PC. Every encrypted device has to be paired again.")))),
     engineCard(),
+    driversCard("Displays and controllers"),
     sessionCard(),
-    h("div", { class: "card pad" },
+    h("div", { class: "card pad", "data-key": "startup" },
+      h("h3", null, "Startup"),
       h("label", { class: "check", style: "font-size:15px" },
         h("input", { type: "checkbox", checked: ui!.autostart, onchange: (e: Event) => act(() => api.setAutostart((e.target as HTMLInputElement).checked)) }),
         "Start Pyrovision at login"),
@@ -1590,7 +1943,7 @@ function settingsPage(): (HTMLElement | null)[] {
 
 /** Settings › Licence: the app's licence (host/app/LICENSE), as the packages ship it. */
 function licenceCard(): HTMLElement {
-  return h("div", { class: "card pad" },
+  return h("div", { class: "card pad", "data-key": "licence" },
     h("div", { class: "row", style: "align-items:flex-start" },
       h("div", { style: "display:flex;flex-direction:column;gap:4px;flex:1 1 320px;min-width:0" },
         h("h3", null, "Licence"),
@@ -1615,7 +1968,7 @@ const isLinux = () => ui!.settings.platform.startsWith("linux");
 
 function removeCard(): HTMLElement | null {
   if (!isLinux()) return null;
-  return h("div", { class: "card pad" },
+  return h("div", { class: "card pad", "data-key": "remove" },
     h("div", { class: "row", style: "align-items:flex-start" },
       h("div", { style: "display:flex;flex-direction:column;gap:4px;flex:1 1 320px;min-width:0" },
         h("h3", null, "Remove Pyrovision"),
@@ -1631,7 +1984,7 @@ interface RemoveModal {
   pick: Set<string>;
   rootPick: Set<string>;
   working: boolean;
-  /** Why Remove stopped short, shown above the list: the streaming service didn't stop
+  /** Why Remove stopped short, shown above the list: the Pyrovision service didn't stop
    *  (nothing removed), or the removal failed part way (the list is read again). */
   failed: { title: string; text: string } | null;
   /** After Remove: each item's result. Only Quit is left then. */
@@ -1671,7 +2024,7 @@ async function copyBlock(pre: HTMLElement) {
 function commandBlock(lines: string[]): HTMLElement {
   const pre = h("pre", { class: "cmd copyable", tabindex: "0" }, lines.join("\n"));
   return h("div", { class: "cmd-block" }, pre,
-    h("button", { class: "pv-btn small", onclick: () => void copyBlock(pre) }, "Copy"));
+    h("button", { class: "pv-btn small", onclick: (e: Event) => void copyBlock((e.currentTarget as HTMLElement).previousElementSibling as HTMLElement) }, "Copy"));
 }
 
 /** The root items' commands that are picked, then the package's. */
@@ -1721,7 +2074,7 @@ function removeChoose(m: RemoveModal, d: Leftovers): (HTMLElement | null)[] {
       anyRoot && roots.length ? commandBlock(roots) : null),
     h("section", { style: "gap:10px" },
       h("h3", null, "Then remove the app"),
-      h("span", { class: "small muted" }, "In a terminal, after this. It removes Pyrovision Host and the streaming service."),
+      h("span", { class: "small muted" }, "In a terminal, after this. It removes Pyrovision Host and its service."),
       commandBlock([d.remove_app]),
       h("span", { class: "small muted" }, "Firewall rules you added stay: sudo ufw status numbered lists them.")),
   ];
@@ -1753,7 +2106,7 @@ function removeDone(m: RemoveModal, d: Leftovers, done: Removed[]): (HTMLElement
                   : r.reason ? h("span", { class: "small muted mono" }, r.reason) : null)))))
       : h("div", { class: "card pad", role: "status", style: "gap:6px" },
           h("h3", null, "Removed"),
-          h("span", { class: "muted" }, "The streaming service is stopped. Quit Pyrovision Host, then run the commands below.")),
+          h("span", { class: "muted" }, "The Pyrovision service is stopped. Quit Pyrovision Host, then run the commands below.")),
     h("section", { style: "gap:10px" },
       h("h3", null, "In a terminal"),
       again.length ? h("span", { class: "small muted" }, "The rm lines remove the chosen items again, in case any came back after Quit.") : null,
@@ -1768,8 +2121,8 @@ async function runRemove(m: RemoveModal) {
   const title = plural.select(n) === "one" ? "Remove 1 item?" : `Remove ${n} items?`;
   if (!(await confirmed(title,
     m.pick.has("config")
-      ? "Pyrovision Host stops the streaming service and removes them. Every device has to pair again."
-      : "Pyrovision Host stops the streaming service and removes them. Pairings and settings stay.",
+      ? "Pyrovision Host stops its service and removes them. Every device has to pair again."
+      : "Pyrovision Host stops its service and removes them. Pairings and settings stay.",
     "Remove", { danger: true }))) return;
   m.working = true;
   m.failed = null;
@@ -1818,7 +2171,7 @@ function removeModal(m: RemoveModal): HTMLElement {
 
 /** Settings › Report a problem. */
 function reportCard(): HTMLElement {
-  return h("div", { class: "card pad" },
+  return h("div", { class: "card pad", "data-key": "report" },
     h("div", { class: "row", style: "align-items:flex-start" },
       h("div", { style: "display:flex;flex-direction:column;gap:4px;flex:1 1 320px;min-width:0" },
         h("h3", null, "Report a problem"),
@@ -1988,7 +2341,15 @@ function reportModal(m: ReportModal): HTMLElement {
 type PickerTab = "installed" | "steam" | "custom";
 /** The open dialog: the picker, or the editor for a new (`id` "") or saved app. */
 interface LogModal { kind: "log"; text: string | null; problem: string | null }
-interface EditorModal { kind: "editor"; draft: AppEntry; iconPath: string | null; iconData: string | null; test: AppTest | "running" | null }
+interface EditorModal {
+  kind: "editor"; draft: AppEntry; iconPath: string | null; iconData: string | null; test: AppTest | "running" | null;
+  /** Why the last save failed, and the field it is about (null: no single one). */
+  error: string | null; invalid: "name" | "command" | null;
+  /** Advanced is open. */
+  advanced: boolean;
+  /** Its save is running. */
+  saving: boolean;
+}
 
 let modal:
   | LogModal
@@ -2037,13 +2398,17 @@ function launchCard(): HTMLElement | null {
   const l = ui!.status.launch;
   if (!l || l.state === "ready") return null;
   const failed = l.state === "failed";
-  return h("div", { class: "card pad" + (failed ? " alert" : ""), role: "status" },
+  // It may have been deleted since
+  const editable = failed && ui!.sources.apps.some((a) => a.id === l.app_id);
+  return h("div", { class: "card pad" + (failed ? " alert" : ""), "data-key": "launch" },
     h("div", { class: "row", style: "align-items:flex-start" },
       h("div", { style: "display:flex;flex-direction:column;gap:4px;flex:1 1 320px;min-width:0" },
-        h("h3", null, failed ? `${l.name} didn't start` : `Starting ${l.name}…`),
+        // Only the title is said: the seconds below it change all the time
+        h("h3", { role: "status" }, failed ? `${l.name} didn't start` : `Starting ${l.name}…`),
         h("span", { class: "muted" }, failed ? (l.window_message ?? l.message ?? "Pyrovision Host couldn't start it.") :
           `Waiting for its window (${l.elapsed_s} s). It moves to the TV or phone as soon as it opens.`)),
-      h("span", { class: `state ${failed ? "fail" : "warn"}` }, failed ? "Didn't start" : "Starting")));
+      h("span", { class: `state ${failed ? "fail" : "warn"}` }, failed ? "Didn't start" : "Starting"),
+      editable ? h("button", { class: "pv-btn small", onclick: () => editLaunched(l.app_id) }, "Edit app") : null));
 }
 
 function appTile(a: AppDetail, i: number, all: AppDetail[]): HTMLElement {
@@ -2055,13 +2420,13 @@ function appTile(a: AppDetail, i: number, all: AppDetail[]): HTMLElement {
     void act(() => api.reorderApps(ids));
   };
   const rule = [a.entry.window.class && `class ${a.entry.window.class}`, a.entry.window.title && `title ${a.entry.window.title}`].filter(Boolean).join(" · ");
-  return h("div", { class: "pv-tile static app-tile", "data-hidden": String(a.entry.hidden), "data-selected": String(a.state === "running" && ui!.status.source?.id === a.program) },
+  return h("div", { class: "pv-tile static app-tile", "data-key": a.id, "data-hidden": String(a.entry.hidden), "data-selected": String(a.state === "running" && ui!.status.source?.id === a.program) },
     h("div", { class: "app-head" },
       iconBox(iconOf(a), a.name, true),
       h("div", { class: "tile-text" },
         h("span", { class: "tile-name", title: a.name }, a.name),
         h("span", { class: `state ${appStateClass[a.state]}`, style: "align-self:flex-start" }, appStateWord[a.state])),
-      h("button", { class: "pv-icon", "aria-label": `Edit ${a.name}`, title: "Edit", onclick: () => openEditor(a.entry) }, icon(ICONS.pencil, 18))),
+      h("button", { class: "pv-icon", "data-act": "edit", "aria-label": `Edit ${a.name}`, title: "Edit", onclick: () => openEditor(a.entry) }, icon(ICONS.pencil, 18))),
     h("code", { class: "app-cmd", title: a.entry.command }, a.entry.command),
     rule ? h("span", { class: "tile-meta" }, `Window: ${rule}`) : null,
     h("div", { class: "app-actions" },
@@ -2069,9 +2434,9 @@ function appTile(a: AppDetail, i: number, all: AppDetail[]): HTMLElement {
         h("input", { type: "checkbox", checked: !a.entry.hidden, onchange: (e: Event) => act(() => api.updateApp({ ...a.entry, hidden: !(e.target as HTMLInputElement).checked })) }),
         "Show on TV"),
       h("span", { class: "grow-space" }),
-      h("button", { class: "pv-icon", "aria-label": `Move ${a.name} left`, title: "Move left", disabled: i === 0, onclick: () => move(-1) }, icon(ICONS.left, 18)),
-      h("button", { class: "pv-icon", "aria-label": `Move ${a.name} right`, title: "Move right", disabled: i === all.length - 1, onclick: () => move(1) }, icon(ICONS.right, 18)),
-      h("button", { class: "pv-icon danger", "aria-label": `Delete ${a.name}`, title: "Delete", onclick: () => void deleteApp(a) }, icon(ICONS.trash, 18))));
+      h("button", { class: "pv-icon", "data-act": "left", "aria-label": `Move ${a.name} left`, title: "Move left", disabled: i === 0, onclick: () => move(-1) }, icon(ICONS.left, 18)),
+      h("button", { class: "pv-icon", "data-act": "right", "aria-label": `Move ${a.name} right`, title: "Move right", disabled: i === all.length - 1, onclick: () => move(1) }, icon(ICONS.right, 18)),
+      h("button", { class: "pv-icon danger", "data-act": "delete", "aria-label": `Delete ${a.name}`, title: "Delete", onclick: () => void deleteApp(a) }, icon(ICONS.trash, 18))));
 }
 
 /** Apps › Delete. */
@@ -2090,7 +2455,7 @@ function appsPage(): (HTMLElement | null)[] {
     launchCard(),
     apps.length
       ? h("div", { class: "tiles apps" }, apps.map((a, i) => appTile(a, i, apps)))
-      : h("div", { class: "empty" }, "No apps yet. Add Steam Big Picture, a Steam game or any program, then pick it on the TV."),
+      : h("div", { class: "empty" }, "No apps yet. Add any program, Steam Big Picture or a Steam game, then pick it on the TV."),
     h("span", { class: "small muted" }, "The TV only ever sees an app's name, state and icon. Commands stay on this PC."),
   ];
 }
@@ -2118,12 +2483,12 @@ function pickerIcon(path: string | null): string | null {
   return pickerIcons.get(path) ?? null;
 }
 
-function pickerItem(p: PickerApp, sub?: string): HTMLElement {
+function pickerItem(p: PickerApp, sub?: string, mono = sub === undefined): HTMLElement {
   return h("button", { class: "picker-item", onclick: () => openEditor(newEntry(p), p.icon) },
     iconBox(pickerIcon(p.icon), p.name),
     h("span", { class: "grow" },
       h("span", { class: "picker-name" }, p.name, p.terminal ? h("span", { class: "state unknown", style: "margin-left:8px" }, "Terminal") : null),
-      h("span", { class: "small muted mono" }, sub ?? p.command)));
+      h("span", { class: "small muted" + (mono ? " mono" : "") }, sub ?? p.command)));
 }
 
 function pickerBody(m: { tab: PickerTab; query: string }): (HTMLElement | null)[] {
@@ -2141,7 +2506,7 @@ function pickerBody(m: { tab: PickerTab; query: string }): (HTMLElement | null)[
     return [
       lib.big_picture && match(lib.big_picture) ? h("div", { class: "picker-group" }, h("span", { class: "overline" }, "Steam"), pickerItem(lib.big_picture, "Steam's TV mode: the controller-friendly library")) : null,
       h("div", { class: "picker-group" }, h("span", { class: "overline" }, `Games${lib.flatpak ? " (Flatpak Steam)" : ""}`),
-        games.length ? games.map((g) => pickerItem(g, `Steam game · window steam_app_${g.key.split(":")[1]}`)) : h("div", { class: "small muted", style: "padding:8px 4px" }, q ? "No game matches." : "No installed games found.")),
+        games.length ? games.map((g) => pickerItem(g, `Steam game · window steam_app_${g.key.split(":")[1]}`, true)) : h("div", { class: "small muted", style: "padding:8px 4px" }, q ? "No game matches." : "No installed games found.")),
     ];
   }
   const list = pickerInstalled;
@@ -2174,7 +2539,10 @@ function renderModalBody() {
 // ---- Editor
 
 function openEditor(e: AppEntry, iconPath: string | null = null) {
-  modal = { kind: "editor", draft: structuredClone(e), iconPath, iconData: null, test: null };
+  modal = {
+    kind: "editor", draft: structuredClone(e), iconPath, iconData: null, test: null,
+    error: null, invalid: null, advanced: !!(e.window.class || e.window.title), saving: false,
+  };
   renderModal();
 }
 
@@ -2188,31 +2556,54 @@ function closeModal() {
   renderModal();
 }
 
+/** What had focus when the dialog opened. */
+let modalOpener: Element | null = null;
+
 /** The dialog lives outside <main>, so background refreshes never rebuild it under the user. */
 function renderModal() {
   const root = document.getElementById("modal-root")!;
+  if (!root.hasChildNodes()) modalOpener = document.activeElement;
   const layer = modalLayer();
   root.replaceChildren(...(layer ? [layer] : []));
   document.body.classList.toggle("modal-open", !!layer);
   const f = root.querySelector<HTMLElement>("[data-autofocus]");
   if (f) f.focus();
+  if (!layer) focusBack(modalOpener);
 }
 
 async function saveEditor() {
-  if (modal?.kind !== "editor") return;
+  if (modal?.kind !== "editor" || modal.saving) return;
   const m = modal;
   const d = { ...m.draft, name: m.draft.name.trim(), command: m.draft.command.trim() };
   d.window = { class: d.window.class?.trim() || null, title: d.window.title?.trim() || null };
+  m.error = m.invalid = null;
+  m.saving = true;
   try {
     busy = true;
     const saved = d.id ? await api.updateApp(d) : await api.addApp(d);
+    // If its icon fails now, the next Save must not add the app again
+    m.draft.id = saved.id;
     if (m.iconData) await api.setAppIcon(saved.id, m.iconData);
     else if (m.iconPath && !d.id) await api.setAppIconFile(saved.id, m.iconPath);
     toast(d.id ? `${saved.name} saved` : `${saved.name} added to the TV's Apps`);
-    modal = null;
-    renderModal();
+    // Closed or set aside meanwhile: another dialog may be open
+    if (modal === m) {
+      modal = null;
+      renderModal();
+    } else if (parkedEditor === m) {
+      parkedEditor = null;
+    }
   } catch (e) {
-    toast(errorText(e), true);
+    m.error = errorText(e);
+    m.invalid = !d.name ? "name" : !d.command ? "command" : null;
+    // Before the dialog is drawn: saving turns its Save off
+    m.saving = false;
+    if (modal === m) {
+      renderModal();
+      document.getElementById("editor-error")?.scrollIntoView({ block: "nearest" });
+    } else {
+      toast(m.error, true);
+    }
   } finally {
     busy = false;
     await refresh();
@@ -2233,14 +2624,21 @@ async function runTest() {
   if (modal === m) renderModal();
 }
 
-function editorModal(m: { kind: "editor"; draft: AppEntry; iconPath: string | null; iconData: string | null; test: AppTest | "running" | null }): HTMLElement {
+function editorModal(m: EditorModal): HTMLElement {
   const d = m.draft;
   const saved = ui!.sources.apps.find((a) => a.id === d.id);
   const iconSrc = m.iconData ?? (m.iconPath ? pickerIcon(m.iconPath) : saved ? iconOf(saved) : null);
-  const text = (label: string, value: string, set: (v: string) => void, hint?: string, attrs: Record<string, unknown> = {}) =>
-    h("label", { class: "field" }, label,
-      h("input", { class: "pv-field", value, oninput: (e: Event) => set((e.target as HTMLInputElement).value), ...attrs }),
-      hint ? h("span", { class: "small muted" }, hint) : null);
+  const error = m.error ? h("span", { class: "small", id: "editor-error", role: "alert", style: "color:var(--red)" }, m.error) : null;
+  const text = (label: string, value: string, set: (v: string) => void, hint?: string, attrs: Record<string, unknown> = {}, id?: EditorModal["invalid"]) => {
+    const bad = !!id && m.invalid === id;
+    return h("label", { class: "field" }, label,
+      h("input", {
+        class: "pv-field", value, oninput: (e: Event) => set((e.target as HTMLInputElement).value), ...attrs,
+        ...(bad ? { "aria-invalid": "true", "aria-describedby": "editor-error", "data-autofocus": "true" } : {}),
+      }),
+      hint ? h("span", { class: "small muted" }, hint) : null,
+      bad ? error : null);
+  };
   const fileInput = h("input", {
     type: "file", accept: "image/png,image/jpeg", style: "display:none",
     onchange: (e: Event) => {
@@ -2276,9 +2674,9 @@ function editorModal(m: { kind: "editor"; draft: AppEntry; iconPath: string | nu
           h("button", { class: "pv-btn small", onclick: () => fileInput.click() }, "Choose image…"), fileInput,
           h("span", { class: "small muted" }, "PNG or JPEG, 1 MB max")),
         h("div", { class: "editor-fields" },
-          text("Name on the TV", d.name, (v) => (d.name = v), undefined, { maxlength: 60, "data-autofocus": "true" }),
-          text("Command", d.command, (v) => (d.command = v), "Runs as you, without a shell. Quote words with spaces.", { class: "pv-field mono", spellcheck: "false" }))),
-      h("details", { class: "advanced", open: !!(d.window.class || d.window.title) || undefined },
+          text("Name on the TV", d.name, (v) => (d.name = v), undefined, { maxlength: 60, "data-autofocus": error ? undefined : "true" }, "name"),
+          text("Command", d.command, (v) => (d.command = v), "Runs as you, without a shell. Quote words with spaces.", { class: "pv-field mono", spellcheck: "false" }, "command"))),
+      h("details", { class: "advanced", open: m.advanced, ontoggle: (e: Event) => { m.advanced = (e.currentTarget as HTMLDetailsElement).open; } },
         h("summary", null, "Advanced"),
         h("div", { class: "fields-grid" },
           text("Window class", d.window.class ?? "", (v) => (d.window.class = v), "Glob, any case: steam, steam_app_*. Blank: found by the program name, else its first new window.", { class: "pv-field mono", spellcheck: "false" }),
@@ -2294,10 +2692,11 @@ function editorModal(m: { kind: "editor"; draft: AppEntry; iconPath: string | nu
             h("h3", null, "Test"),
             h("span", { class: "small muted" }, "Starts the saved app on this PC and shows the window Pyrovision Host would stream, without sending it to the TV. Save changes first.")),
           h("button", { class: "pv-btn", disabled: t === "running", onclick: () => void runTest() }, "Run test")),
-        testResult) : null),
+        testResult) : null,
+      m.invalid ? null : error),
     h("div", { class: "modal-foot" },
       h("button", { class: "pv-btn", onclick: closeModal }, "Cancel"),
-      h("button", { class: "pv-btn primary", disabled: busy, onclick: () => void saveEditor() }, d.id ? "Save" : "Add app")));
+      h("button", { class: "pv-btn primary", disabled: m.saving, "data-autofocus": error && !m.invalid ? "true" : undefined, onclick: () => void saveEditor() }, d.id ? "Save" : "Add app")));
 }
 
 function modalLayer(): HTMLElement | null {
@@ -2314,9 +2713,8 @@ document.addEventListener("keydown", (e) => {
 
 // ------------------------------------------------------------ render
 
-// Don't replace the page between a press and its release: the click would land on a
-// node that is gone (2026-11-01: the screen notice's buttons couldn't be clicked while
-// updates kept re-rendering). Rendering waits for the release.
+// Don't change the page between a press and its release: a row that comes or goes moves the
+// button from under the pointer, and the click is lost. Rendering waits for the release.
 let pointerDown = false;
 let renderAfterPointer = false;
 let pointerTimer = 0;
@@ -2325,41 +2723,89 @@ const pointerReleased = () => {
   pointerDown = false;
   if (renderAfterPointer) { renderAfterPointer = false; setTimeout(render, 0); }
 };
-document.addEventListener("pointerdown", () => {
+const pressed = () => {
   pointerDown = true;
   // A press whose release never reaches the page (context menu, drag, focus change)
   // must not hold rendering for good
   clearTimeout(pointerTimer);
   pointerTimer = window.setTimeout(pointerReleased, 2000);
-}, true);
+};
+document.addEventListener("pointerdown", pressed, true);
+// Space clicks a button when it's released, as a pointer does
+document.addEventListener("keydown", (e) => { if (e.key === " " && e.target instanceof HTMLButtonElement) pressed(); }, true);
+document.addEventListener("keyup", (e) => { if (e.key === " ") pointerReleased(); }, true);
 for (const t of ["pointerup", "pointercancel", "lostpointercapture", "dragend", "contextmenu"]) {
   document.addEventListener(t, pointerReleased, true);
 }
 window.addEventListener("blur", pointerReleased);
 
+// Holding Enter clicks a button again and again. The button outlives the refresh its action
+// causes, so only the first press counts.
+// A second Enter just after the one that closed a rename would open it again.
+const SECOND_ENTER_MS = 600;
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || !(e.target instanceof HTMLButtonElement)) return;
+  if (e.repeat || (e.target === renameClosed?.button && performance.now() - renameClosed.at < SECOND_ENTER_MS)) e.preventDefault();
+}, true);
+
+/** The focused control a change turned off: the browser drops its focus, so it gets it back. */
+let turnedOff: Element | null = null;
+
+/** Focus for `lost`, which had it, or for the page's title when it is gone. Nothing when the
+ *  user has moved on; later when it is turned off. */
+function focusBack(lost: Element | null, row?: Element | null) {
+  turnedOff = lost?.isConnected && lost.matches(":disabled") ? lost : null;
+  if (turnedOff || dialogOpen() || modal || document.activeElement !== document.body) return;
+  const to = lost instanceof HTMLElement && lost !== document.body && lost.isConnected ? lost
+    : row instanceof HTMLElement && row.isConnected ? row : app.querySelector<HTMLElement>("#app main h1");
+  to?.focus({ preventScroll: true });
+}
+
+/** Run a change to the page. When what had focus is gone after it, its row gets it if that takes
+ *  focus, else the page's title. */
+function keepFocus(change: () => void) {
+  const had = app.contains(document.activeElement) ? document.activeElement : null;
+  const row = had?.closest('[role="group"][tabindex]');
+  change();
+  const lost = had ?? turnedOff;
+  if (lost) focusBack(lost, row);
+}
+
+/** An answer that never comes is no error: offer Try again all the same. */
+function awaitStart(): void {
+  clearTimeout(startTimer);
+  startOverdue = false;
+  startTimer = window.setTimeout(() => {
+    if (ui) return;
+    startOverdue = startFailed = true;
+    render();
+  }, START_WAIT_MS);
+}
+
+/** The window until the first state is here. */
+function startPart(): HTMLElement {
+  const again = () => { startError = null; awaitStart(); render(); void refresh(); };
+  return h("div", { class: "empty" },
+    startError === null ? "Starting…" : h("span", { role: "alert" }, startError), " ",
+    // Turned off rather than taken away, so the keyboard's focus comes back to it (focusBack)
+    startFailed ? h("button", { class: "pv-btn small", disabled: startError === null && !startOverdue, onclick: again }, "Try again") : null);
+}
+
 function render() {
   if (pointerDown) { renderAfterPointer = true; return; }
-  if (!ui) {
-    app.replaceChildren(h("main", null, h("div", { class: "empty" }, "Starting…")));
-    return;
-  }
-  // Don't rebuild under the user's fingers.
-  const active = document.activeElement;
-  const typing = active instanceof HTMLInputElement && active.type !== "checkbox" && app.contains(active);
-  const newNav = nav();
-  const oldNav = app.querySelector("nav");
-  if (oldNav) oldNav.replaceWith(newNav);
-  else app.prepend(newNav);
-  if (typing) return;
   const pages: Record<Page, () => (HTMLElement | null)[]> = {
     sources: sourcesPage, apps: appsPage, profiles: profilesPage, tvs: tvsPage, health: healthPage, settings: settingsPage,
   };
-  const main = h("main", null, ...pages[page]());
-  const oldMain = app.querySelector("main");
-  if (oldMain) oldMain.replaceWith(main);
-  else app.append(main);
-  const input = main.querySelector<HTMLInputElement>(".pv-input");
-  if (input) { input.focus(); input.select(); }
+  const to = refocus?.from === document.activeElement ? refocus?.to : null;
+  refocus = null;
+  keepFocus(() => {
+    const main = ui ? h("main", { "data-key": page }, ...pages[page]())
+      : h("main", { "data-key": "starting" }, startPart());
+    patchChildren(app, ui ? [nav(), main] : [main]);
+    const field = to ? app.querySelector<HTMLElement>(to) : null;
+    focusAfterRender(field);
+    if (field instanceof HTMLInputElement) field.select();
+  });
 }
 
 /**
@@ -2444,6 +2890,13 @@ api.onEvent((e) => {
 /** The Apps editor set aside, with its draft, while another page is open (see `openPage`). */
 let parkedEditor: EditorModal | null = null;
 
+/** The editor of an app that didn't start, on Apps. An edit set aside there comes back instead. */
+function editLaunched(appId: string): void {
+  openPage("apps");
+  const app = ui?.sources.apps.find((a) => a.id === appId);
+  if (app && !modal) openEditor(app.entry);
+}
+
 /** The tray's "Version X is available" made this window: show Settings › Updates. */
 function openPage(p: Page) {
   // A dialog belongs to the page it was opened on (VM 0021 #7: the pairing toast opened Devices
@@ -2466,10 +2919,17 @@ function openPage(p: Page) {
   page = p;
   editing = null;
   moonlightNote = null;
+  if (rowError.size) {
+    rowError.clear();
+    redrawCodeDevices();
+  }
   render();
   if (p === "settings") void refreshEngineInfo();
   if (p === "tvs") void askMoonlight();
 }
+// "Starting…", while the answers below are on their way
+awaitStart();
+render();
 const pendingPage = await api.takePendingPage().catch(() => null);
 if (pendingPage && PAGES.includes(pendingPage as Page)) page = pendingPage as Page;
 // Said by the tray before this window existed (a Quit that stopped short)

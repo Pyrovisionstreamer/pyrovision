@@ -1,7 +1,10 @@
 package ca.pyrovision.tv.ui;
 
+import android.app.Activity;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.view.View;
+import android.widget.TextView;
 
 import ca.pyrovision.tv.BuildConfig;
 import ca.pyrovision.tv.R;
@@ -21,6 +24,22 @@ public final class TouchUi {
         return touchOnly(pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN),
                 pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
                         || pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK));
+    }
+
+    /** Gives a view tapped with a finger at least the touch target's size. */
+    public static void fingerSize(TextView t, boolean touch) {
+        if (!touch) return;
+        int px = t.getResources().getDimensionPixelSize(R.dimen.pyro_touch_target);
+        t.setMinHeight(px);
+        t.setMinWidth(px);
+    }
+
+    public static void backButton(Activity a) {
+        if (!touchOnly(a)) return;
+        View back = a.findViewById(R.id.back);
+        back.setVisibility(View.VISIBLE);
+        back.setContentDescription(a.getString(R.string.pyro_back));
+        back.setOnClickListener(v -> a.onBackPressed());
     }
 
     public static boolean debugTvStandIn() {

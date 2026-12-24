@@ -167,11 +167,15 @@ public final class SettingsLogic {
         Prefs p = store(s);
         if (s.intChoice) p.putInt(s.key, Integer.parseInt(value));
         else p.putString(s.key, value);
-        if (RESOLUTION_PREF_STRING.equals(s.key) || FPS_PREF_STRING.equals(s.key)) {
-            main.putInt(BITRATE_PREF_STRING, defaultBitrate());
-            if (!ca.pyrovision.tv.stream.LinkModes.AUTO.equals(value)) {
-                main.putBoolean(ca.pyrovision.tv.stream.LinkModes.USER_CHOSE_PREF, true);
-            }
+        if (RESOLUTION_PREF_STRING.equals(s.key) || FPS_PREF_STRING.equals(s.key)) setMode(s.key, value);
+    }
+
+    /** Resolution or frame rate, from Settings or the stream menu. */
+    public void setMode(String key, String value) {
+        main.putString(key, value);
+        main.putInt(BITRATE_PREF_STRING, defaultBitrate());
+        if (!ca.pyrovision.tv.stream.LinkModes.AUTO.equals(value)) {
+            main.putBoolean(ca.pyrovision.tv.stream.LinkModes.USER_CHOSE_PREF, true);
         }
     }
 

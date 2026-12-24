@@ -27,6 +27,7 @@ public final class Caps {
             ca.pyrovision.tv.pyrowave.PyroModes.DecodeTimes.NONE;
     public int displayLong, displayShort;
     public String storedVideoFormat;
+    public int storedBitrateKbps = ca.pyrovision.tv.link.LinkStore.BITRATE_AUTO;
 
     public int maxResolutionWidth;
     public float maxFps;

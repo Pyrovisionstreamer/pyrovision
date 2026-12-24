@@ -52,6 +52,10 @@ typedef enum pyrowave_result
 	PYROWAVE_ERROR_NOT_IMPLEMENTED = -6,
 	PYROWAVE_ERROR_UNSUPPORTED_EXTERNAL_HANDLE = -7,
 	PYROWAVE_ERROR_FAILED_EXTERNAL_HANDLE = -8,
+	// Pyrovision (patch 0019): the device stopped answering (patch 0018: a failed submit, or a
+	// GPU wait past its bound). It never comes back: destroy the codecs and the device and make
+	// new ones (pyrowave_device_is_lost() says the same).
+	PYROWAVE_ERROR_DEVICE_LOST = -9,
 	PYROWAVE_ERROR_INT_MAX = 0x7fffffff
 } pyrowave_result;
 
@@ -582,6 +586,61 @@ pyrowave_decoder_device_prefers_fragment_path(pyrowave_device device);
 
 PYROWAVE_PUBLIC_API pyrowave_result
 pyrowave_decoder_create(const pyrowave_decoder_create_info *info, pyrowave_decoder *decoder);
+
+// Pyrovision (patch 0016): which of patch 0015's decode fixes this decoder was asked for
+// (PYROWAVE_PV_OPT, default F0 only) and which the decodes actually use. A fix asked for but
+// not active fell back to upstream's path (or doesn't apply: F0 and F3 are fragment-path only).
+typedef struct pyrowave_pv_decode_fixes
+{
+	bool requested_f0, requested_f2, requested_f3;
+	bool active_f0, active_f2, active_f3;
+	bool fragment_path;
+	int payload_storage_mode; // 0 storage buffers, 1 texel buffers, 2 linear images
+} pyrowave_pv_decode_fixes;
+
+PYROWAVE_PUBLIC_API void
+pyrowave_decoder_get_pv_decode_fixes(pyrowave_decoder decoder, pyrowave_pv_decode_fixes *fixes);
+
+// Pyrovision (patch 0017): the decoder's init-time self-test of F2 and F3 (patch 0015). When
+// either is asked for, decoder creation decodes a small test frame with and without each and
+// keeps a fix only if its planes are identical; a failed fix is off (active_f2/active_f3 false
+// above). Results: "not run", "passed", "OUTPUT DIFFERS (off)", "TEST DECODE FAILED (off)",
+// "REFERENCE DECODE FAILED (off)" (static strings).
+typedef struct pyrowave_pv_selftest
+{
+	bool ran;
+	bool reference_ok;
+	float reference_psnr_y; // dB, the decode without the fixes against the test picture
+	float ms;               // the whole self-test (CPU wall time, includes pipeline creation)
+	const char *f2;
+	const char *f3;
+} pyrowave_pv_selftest;
+
+PYROWAVE_PUBLIC_API void
+pyrowave_decoder_get_pv_selftest(pyrowave_decoder decoder, pyrowave_pv_selftest *result);
+
+// Pyrovision (patch 0017): the device's Vulkan pipeline cache, which the client keeps as a file
+// per GPU and driver version so a stream's start doesn't compile the decoder's pipelines again
+// (patch 0015's pv_pipeline_cache.hpp has the format).
+// Call pyrowave_device_load_pipeline_cache() once, right after creating the device and before
+// creating any codec on it, with the file's contents (or NULL, 0 when there is none). It returns
+// true when the file was used; otherwise the device gets an empty cache and *reason (when
+// non-null) a static string saying why (no file, truncated, corrupt, another GPU or driver...).
+PYROWAVE_PUBLIC_API bool
+pyrowave_device_load_pipeline_cache(pyrowave_device device, const void *data, size_t size, const char **reason);
+
+// The device's pipeline cache as a file. With data NULL, returns the size needed; otherwise
+// writes up to size bytes and returns the bytes written (0: nothing to save, or size too small).
+// Call it when the codecs are destroyed (no decode in flight), before destroying the device.
+PYROWAVE_PUBLIC_API size_t
+pyrowave_device_get_pipeline_cache(pyrowave_device device, void *data, size_t size);
+
+// Pyrovision (patch 0019): true once the device is lost (patch 0018's Device::is_lost(): a
+// failed submit, or a GPU wait that ran out of its 5 s bound). Every decode on it then returns
+// PYROWAVE_ERROR_DEVICE_LOST without touching the GPU. Destroy its codecs and the device and
+// create new ones; destroying doesn't wait on a lost device.
+PYROWAVE_PUBLIC_API bool
+pyrowave_device_is_lost(pyrowave_device device);
 
 // Throws away all queued packets.
 PYROWAVE_PUBLIC_API void pyrowave_decoder_clear(pyrowave_decoder decoder);

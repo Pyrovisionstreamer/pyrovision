@@ -40,6 +40,12 @@ android {
         versionCode = 17
         if (pyroVersionCode) {
             versionCode = pyroVersionCode.toInteger()
+            // A tester drop's code (0.2.5-e02 is 20502) also names it; a public release ends in 99
+            def (major, minor, patch) = versionName.tokenize('.')*.toInteger()
+            def drop = versionCode - ((major * 100 + minor) * 100 + patch) * 100
+            if (drop in 1..98) {
+                versionName = String.format('%s-e%02d', versionName, drop)
+            }
         }
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
@@ -180,8 +186,7 @@ android {
                         'src/main/jni/moonlight-core/callbacks.c',
                         'src/main/jni/moonlight-core/simplejni.c',
                         'src/main/jni/pyrowave-renderer/pyrowave_renderer.cpp')
-                inputs.dir('src/main/res/layout')
-                inputs.dir('src/main/res/xml')
+                inputs.dir('src/main/res')
                 systemProperty 'pyro.store', pyroStore
                 systemProperty 'pyro.ac3Libraries', pyroAc3Libraries
                 def linkSchema = rootProject.file('../link-schema')

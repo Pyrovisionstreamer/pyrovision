@@ -32,6 +32,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Process;
 import android.os.SystemClock;
+import android.os.Trace;
 import android.util.Range;
 import android.view.Choreographer;
 import android.view.SurfaceHolder;
@@ -155,6 +156,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     public ca.pyrovision.tv.stream.FrameTrace getFrameTrace() {
         return frameTrace;
+    }
+
+    private static void countRelease(int frame) {
+        if (frame >= 0) Trace.setCounter("pv.release", frame);
     }
 
     private boolean isUnshownOutput(long ptsUs) {
@@ -1047,7 +1052,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     videoDecoder.releaseOutputBuffer(nextOutputBuffer, frameTimeNanos);
                     ca.pyrovision.tv.stream.FrameTrace trace = frameTrace;
                     if (trace != null && nextOutputBuffer < outputPts.length) {
-                        trace.onRelease(outputPts[nextOutputBuffer], System.nanoTime(), frameTimeNanos, true);
+                        countRelease(trace.onRelease(outputPts[nextOutputBuffer], System.nanoTime(), frameTimeNanos, true));
                     }
 
                     lastRenderedFrameTimeNanos = frameTimeNanos;
@@ -1128,12 +1133,12 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                 if (prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
                                         prefs.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS) {
                                     videoDecoder.releaseOutputBuffer(lastIndex, 0);
-                                    if (trace != null) trace.onRelease(presentationTimeUs, System.nanoTime(), 0, true);
+                                    if (trace != null) countRelease(trace.onRelease(presentationTimeUs, System.nanoTime(), 0, true));
                                 }
                                 else {
                                     long releaseNs = System.nanoTime();
                                     videoDecoder.releaseOutputBuffer(lastIndex, releaseNs);
-                                    if (trace != null) trace.onRelease(presentationTimeUs, releaseNs, releaseNs, true);
+                                    if (trace != null) countRelease(trace.onRelease(presentationTimeUs, releaseNs, releaseNs, true));
                                 }
 
                                 activeWindowVideoStats.totalFramesRendered++;
@@ -1335,12 +1340,19 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     }
 
     private boolean queueNextInputBuffer(long timestampUs, int codecFlags) {
+        return queueNextInputBuffer(timestampUs, codecFlags, -1);
+    }
+
+    /** countedFrame: the frame to count as pv.submit, or -1. */
+    private boolean queueNextInputBuffer(long timestampUs, int codecFlags, int countedFrame) {
         boolean codecRecovered;
 
         try {
             videoDecoder.queueInputBuffer(nextInputBufferIndex,
                     0, nextInputBuffer.position(),
                     timestampUs, codecFlags);
+            // Here, not after the return: the wait for the next buffer can outlast the decode
+            if (countedFrame >= 0) Trace.setCounter("pv.submit", countedFrame);
 
             nextInputBufferIndex = -1;
             nextInputBuffer = null;
@@ -1749,7 +1761,16 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             }
         }
 
-        if (!queueNextInputBuffer(timestampUs, codecFlags)) {
+        final boolean traced = trace != null && decodeUnitType == MoonBridge.BUFFER_TYPE_PICDATA;
+        if (traced) {
+            // First: the output can be released while this thread waits for the next buffer
+            trace.onSubmit(frameNumber, rtpTimestamp, frameHostProcessingLatency, receiveTimeUs, enqueueTimeUs,
+                    traceSubmitNs, 0, timestampUs);
+            if (nudge) {
+                trace.onNudge(timestampUs);
+            }
+        }
+        if (!queueNextInputBuffer(timestampUs, codecFlags, traced && !nudge ? frameNumber : -1)) {
             return MoonBridge.DR_NEED_IDR;
         }
         if ((picPush != null || picPushDup) && decodeUnitType == MoonBridge.BUFFER_TYPE_PICDATA) {
@@ -1769,12 +1790,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 return MoonBridge.DR_NEED_IDR;
             }
         }
-        if (trace != null && decodeUnitType == MoonBridge.BUFFER_TYPE_PICDATA) {
-            trace.onSubmit(frameNumber, rtpTimestamp, frameHostProcessingLatency, receiveTimeUs, enqueueTimeUs,
-                    traceSubmitNs, System.nanoTime(), timestampUs);
-            if (nudge) {
-                trace.onNudge(timestampUs);
-            }
+        if (traced) {
+            trace.onQueued(timestampUs, System.nanoTime());
         }
 
         return MoonBridge.DR_OK;

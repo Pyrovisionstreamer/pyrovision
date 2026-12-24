@@ -1,0 +1,282 @@
+From 873fd09709b812330ac7c14d703b2254f983fa4e Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:55:28 +0000
+Subject: [PATCH] nvhttp: a resume creates the virtual display it finds missing
+
+With dd_config_revert_on_disconnect off (the default), /resume passes
+allow_display_changes = false. When the client asks for a virtual display
+and none is left to reuse, the preparation logs "recreating one on demand"
+and sets virtual_display_recreated_on_demand, but the step that creates it
+looked at allow_display_changes only. Nothing was created, the display
+helper got a request without a device id, and the stream stayed on the
+monitor. A TV that streams a monitor and then picks a program takes this
+path.
+
+The step now runs for that flag too. The flag is set only when no usable
+virtual display was found (none, or one on another adapter, which is
+replaced), so other resumes still change nothing. An input-only resume can
+set it but never gets to the step. The guards that undo an aborted resume
+are those of a launch. The WebRTC path already creates the display here.
+
+The running app takes over the display of an admitted resume
+(proc_t::adopt_resumed_display), as it does a launch's. Only execute() gave
+proc_t the client's display identity, so for an app launched on a monitor
+terminate() did not release the one the resume had reserved. While an
+identity is held, the display cleanup and the restore wait: after a Quit, or
+when the app ended by itself, the display would have stayed and the monitors
+would not have been restored. The identity is handed over even when the
+display could not be created.
+
+A resume that joins an active output (joining_existing_game_output) doesn't
+get here and is unchanged. So is a WebRTC resume, whose display the app does
+not take over.
+
+Not fixed: a later resume with virtualDisplay=0 still starts on the virtual
+display, as it does for an app launched on one.
+
+Tests: test_component_display_helper_request_policy
+(AResumeWithDisplayChangesOffCreatesOnlyAMissingVirtualDisplay,
+TheRunningAppTakesOverTheDisplayOfAResume, NoRunningAppTakesOverNoDisplay,
+AResumeThatJoinsLeavesTheAppItsDisplay, AFailedDisplayHandsOverItsIdentityOnly);
+regression_windows_per_client_followups reads the Windows-only sources.
+Not built or run on Windows.
+---
+ src/nvhttp.cpp                                |  6 ++-
+ .../windows/display_helper_request_policy.cpp | 20 ++++++++++
+ .../windows/display_helper_request_policy.h   | 16 ++++++++
+ src/process.cpp                               | 15 ++++++++
+ src/process.h                                 |  4 ++
+ .../test_display_helper_request_policy.cpp    | 32 ++++++++++++++++
+ .../unit/test_windows_per_client_followups.py | 37 +++++++++++++++++++
+ 7 files changed, 129 insertions(+), 1 deletion(-)
+
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 5eeaef7..af9da8f 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -1867,7 +1867,10 @@ namespace nvhttp {
+             }
+           }
+         }
+-        if (allow_display_changes) {
++        if (display_helper_integration::request_policy::prepares_session_display(
++              allow_display_changes,
++              launch_session->virtual_display_recreated_on_demand
++            )) {
+           apply_framegen_refresh_policy(request_virtual_display);
+ 
+           if (request_virtual_display) {
+@@ -6354,6 +6357,7 @@ namespace nvhttp {
+       pyrovision_reconnect_guard::registry().user_started(request_client_identity.uuid, std::chrono::steady_clock::now());
+     }
+ #ifdef _WIN32
++    proc::proc.adopt_resumed_display(*launch_session);
+     if (retained_recovery_pending) {
+       // The handler owns stream_lifecycle_mutex() from before the old capture
+       // finishes through pending RTSP publication and this recovery handoff.
+diff --git a/src/platform/windows/display_helper_request_policy.cpp b/src/platform/windows/display_helper_request_policy.cpp
+index 18202fa..48a867d 100644
+--- a/src/platform/windows/display_helper_request_policy.cpp
++++ b/src/platform/windows/display_helper_request_policy.cpp
+@@ -34,6 +34,26 @@ namespace display_helper_integration::request_policy {
+     return virtual_display_mutation_allowed(restore_in_progress());
+   }
+ 
++  bool prepares_session_display(const bool allow_display_changes, const bool virtual_display_recreated_on_demand) {
++    return allow_display_changes || virtual_display_recreated_on_demand;
++  }
++
++  app_display_t adopt_resumed_display(const int app_id, app_display_t held, const app_display_t &resumed) {
++    if (app_id <= 0) {
++      return held;
++    }
++    // Reserved even when the display could not be created. An identity nobody releases makes
++    // every later cleanup and restore wait.
++    if (resumed.identity_token != 0) {
++      held.client_uuid = resumed.client_uuid;
++      held.identity_token = resumed.identity_token;
++    }
++    if (resumed.virtual_display) {
++      held.virtual_display = true;
++    }
++    return held;
++  }
++
+   std::vector<std::vector<std::string>> merge_extended_topology(
+     std::vector<std::vector<std::string>> current,
+     const std::vector<std::vector<std::string>> &baseline,
+diff --git a/src/platform/windows/display_helper_request_policy.h b/src/platform/windows/display_helper_request_policy.h
+index 0e0119f..225557f 100644
+--- a/src/platform/windows/display_helper_request_policy.h
++++ b/src/platform/windows/display_helper_request_policy.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <cstdint>
+ #include <functional>
+ #include <optional>
+ #include <string>
+@@ -62,6 +63,21 @@ namespace display_helper_integration::request_policy {
+     const std::function<void()> &disarm_restore,
+     const std::function<bool()> &restore_in_progress
+   );
++  // A resume with display changes off still creates the virtual display it asked for when it found
++  // none it can use.
++  [[nodiscard]] bool prepares_session_display(bool allow_display_changes, bool virtual_display_recreated_on_demand);
++
++  // The display identity and the virtual display the running app releases at its end.
++  struct app_display_t {
++    std::string client_uuid;
++    std::uint64_t identity_token {};
++    bool virtual_display {};
++    bool operator==(const app_display_t &) const = default;
++  };
++
++  // What the app holds after an admitted resume. A resume that joins the app's output has no
++  // identity (token 0) and no display: the app keeps its own.
++  [[nodiscard]] app_display_t adopt_resumed_display(int app_id, app_display_t held, const app_display_t &resumed);
+   // Retain live peer outputs while restoring missing physical baseline members.
+   [[nodiscard]] std::vector<std::vector<std::string>> merge_extended_topology(
+     std::vector<std::vector<std::string>> current,
+diff --git a/src/process.cpp b/src/process.cpp
+index 48d243d..7a5f74b 100644
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -71,6 +71,7 @@
+   #include "platform/windows/misc.h"
+   #include "platform/windows/playnite_integration.h"
+   #include "platform/windows/display_helper_request_helpers.h"
++  #include "platform/windows/display_helper_request_policy.h"
+   #include "platform/windows/virtual_display_cleanup.h"
+   #include "tools/playnite_launcher/focus_utils.h"
+   #include "tools/playnite_launcher/lossless_scaling.h"
+@@ -3471,6 +3472,20 @@ namespace proc {
+     return guard;
+   }
+ 
++#ifdef _WIN32
++  void proc_t::adopt_resumed_display(const rtsp_stream::launch_session_t &session) {
++    std::scoped_lock lk(_apps_mutex);
++    auto adopted = display_helper_integration::request_policy::adopt_resumed_display(
++      _app_id,
++      {_active_client_uuid, _active_client_vdd_identity_token, _virtual_display_active},
++      {session.client_uuid, session.normal_vdd_identity_token, session.virtual_display}
++    );
++    _active_client_uuid = std::move(adopted.client_uuid);
++    _active_client_vdd_identity_token = adopted.identity_token;
++    _virtual_display_active = adopted.virtual_display;
++  }
++#endif
++
+   std::vector<ctx_t> proc_t::get_apps() const {
+     std::scoped_lock lk(_apps_mutex);
+     return _apps;
+diff --git a/src/process.h b/src/process.h
+index 7f186ce..0c1e5fc 100644
+--- a/src/process.h
++++ b/src/process.h
+@@ -128,6 +128,10 @@ namespace proc {
+ 
+     // Return a snapshot copy to avoid concurrent access races
+     active_session_guard_t active_session_guard() const;
++#ifdef _WIN32
++    // Pyrovision (0280): terminate() releases the display of an admitted resume as it does a launch's
++    void adopt_resumed_display(const rtsp_stream::launch_session_t &session);
++#endif
+     std::vector<ctx_t> get_apps() const;
+     std::string get_app_image(int app_id);
+     std::optional<ctx_t> resolve_app(const std::string &appid, const std::string &appuuid = "") const;
+diff --git a/tests/unit/test_display_helper_request_policy.cpp b/tests/unit/test_display_helper_request_policy.cpp
+index ed8324c..3dcee51 100644
+--- a/tests/unit/test_display_helper_request_policy.cpp
++++ b/tests/unit/test_display_helper_request_policy.cpp
+@@ -19,6 +19,38 @@ TEST(DisplayHelperRequestPolicy, VerifyOnlyExtendedTargetsNeverPrepareTopologyOr
+   }
+ }
+ 
++TEST(DisplayHelperRequestPolicy, AResumeWithDisplayChangesOffCreatesOnlyAMissingVirtualDisplay) {
++  EXPECT_TRUE(policy::prepares_session_display(false, true));
++  EXPECT_FALSE(policy::prepares_session_display(false, false));
++  EXPECT_TRUE(policy::prepares_session_display(true, false));
++  EXPECT_TRUE(policy::prepares_session_display(true, true));
++}
++
++TEST(DisplayHelperRequestPolicy, TheRunningAppTakesOverTheDisplayOfAResume) {
++  const policy::app_display_t none {};
++  const policy::app_display_t made {"tv", 7, true};
++  EXPECT_EQ(policy::adopt_resumed_display(1, none, made), made);
++  // A new token replaces the held one
++  EXPECT_EQ(policy::adopt_resumed_display(1, {"tv", 3, true}, made), made);
++}
++
++TEST(DisplayHelperRequestPolicy, NoRunningAppTakesOverNoDisplay) {
++  const policy::app_display_t made {"tv", 7, true};
++  EXPECT_EQ(policy::adopt_resumed_display(0, {}, made), policy::app_display_t {});
++  EXPECT_EQ(policy::adopt_resumed_display(-1, {}, made), policy::app_display_t {});
++}
++
++TEST(DisplayHelperRequestPolicy, AResumeThatJoinsLeavesTheAppItsDisplay) {
++  const policy::app_display_t held {"tv", 7, true};
++  EXPECT_EQ(policy::adopt_resumed_display(1, held, {"phone", 0, false}), held);
++  EXPECT_EQ(policy::adopt_resumed_display(1, held, {"tv", 0, false}), held);
++}
++
++TEST(DisplayHelperRequestPolicy, AFailedDisplayHandsOverItsIdentityOnly) {
++  const policy::app_display_t failed {"tv", 7, false};
++  EXPECT_EQ(policy::adopt_resumed_display(1, {}, failed), failed);
++}
++
+ TEST(DisplayHelperRequestPolicy, ExplicitExclusiveAndAutomaticExtendedKeepTheirPolicies) {
+   const auto exclusive = policy::evaluate({
+     .configuration_option = policy::ConfigurationOption::VerifyOnly,
+diff --git a/tests/unit/test_windows_per_client_followups.py b/tests/unit/test_windows_per_client_followups.py
+index b53329e..0a1cadf 100644
+--- a/tests/unit/test_windows_per_client_followups.py
++++ b/tests/unit/test_windows_per_client_followups.py
+@@ -138,6 +138,43 @@ for rel, reason in (("src/nvhttp.cpp", "cancel"), ("src/nvhttp.cpp", "launch_abo
+         re.search(r'"' + reason + r'",.*?\);\s*display_helper_integration::restore_owed_after_aborted_stream\(\);', code(read(rel)), re.DOTALL),
+         f"{rel}: {reason} sends the owed restore",
+     )
++# 0280: a resume creates the display it finds missing, and the app's end releases it
++nvhttp = code(read("src/nvhttp.cpp"))
++expect(
++    re.search(
++        r"if \(is_input_only\) \{\s*disable_virtual_display_request\(\);\s*\} else \{.*?"
++        r"prepares_session_display\(\s*allow_display_changes,\s*launch_session->virtual_display_recreated_on_demand\s*\)\) \{"
++        r".*?apply_virtual_display_request\(request_virtual_display\);",
++        nvhttp,
++        re.DOTALL,
++    ),
++    "nvhttp.cpp: the display is also created for the resume that found none, never for input only",
++)
++resume = nvhttp[nvhttp.index("retained_resume_recovery_rearm.admit_and_commit("):]
++resume = resume[:resume.index("void cancel(")]
++expect(
++    re.search(r"if \(!session_admitted\) \{.*?return;\s*\}.*?proc::proc\.adopt_resumed_display\(\*launch_session\);", resume, re.DOTALL),
++    "nvhttp.cpp: the running app takes over an admitted resume's display",
++)
++adopt = re.search(r"void proc_t::adopt_resumed_display\(.*?\n  \}\n", code(read("src/process.cpp")), re.DOTALL)
++expect(adopt, "process.cpp: adopt_resumed_display")
++for taken in (
++    "{session.client_uuid, session.normal_vdd_identity_token, session.virtual_display}",
++    "_active_client_uuid = std::move(adopted.client_uuid);",
++    "_active_client_vdd_identity_token = adopted.identity_token;",
++    "_virtual_display_active = adopted.virtual_display;",
++):
++    expect(adopt and taken in adopt.group(0), f"process.cpp: a resume's display sets what terminate() reads: {taken}")
++expect(
++    re.search(
++        r"if \(!allow_display_changes\) \{\s*if \(request_virtual_display\) \{(?:(?!\} else \{).)*?"
++        r"virtual_display_needs_resume_apply = true;.*?return;.*?"
++        r"launch_session->virtual_display_recreated_on_demand = true;\s*\} else \{",
++        nvhttp,
++        re.DOTALL,
++    ),
++    "nvhttp.cpp: a resume that asks for a virtual display and finds none to reuse asks for a new one",
++)
+ expect("process.cpp" and "clear_display_restore_owed" not in code(read("src/process.cpp")), "process.cpp: a quit clears only through its REVERT")
+ expect("refresh_display_restore_owed_time();" in integration, "the watchdog refreshes the file's time while a stream runs")
+ # This stream's snapshot or nothing
+-- 
+2.56.1
+

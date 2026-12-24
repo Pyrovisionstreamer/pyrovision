@@ -10,6 +10,7 @@ import java.util.List;
 import ca.pyrovision.tv.link.LinkStore;
 import ca.pyrovision.tv.pyrowave.PyroModes;
 import ca.pyrovision.tv.stream.Bitrates;
+import ca.pyrovision.tv.stream.SessionSettings;
 
 public final class SettingsCatalog {
     private SettingsCatalog() {}
@@ -66,11 +67,15 @@ public final class SettingsCatalog {
         Setting.Builder bitrate = Setting.choice(BITRATE_MODE_KEY, R.string.pyro_set_bitrate,
                 R.string.pyro_set_bitrate_help, String.valueOf(LinkStore.BITRATE_AUTO))
                 .store(Setting.Store.LINK).intChoice();
-        for (int kbps : Bitrates.PRESETS_KBPS) {
+        boolean pyroWave = caps.pyrowave && "pyrowave".equals(caps.storedVideoFormat);
+        int[] rates = pyroWave
+                ? Bitrates.pyroWave(PyroModes.FLOOR_1080P_KBPS, PyroModes.ENGINE_MAX_KBPS, caps.storedBitrateKbps)
+                : Bitrates.normal(caps.storedBitrateKbps);
+        for (int kbps : rates) {
             if (Bitrates.isAuto(kbps)) {
                 bitrate.add(Setting.Choice.of("0", R.string.pyro_bitrate_auto, R.string.pyro_bitrate_note_auto));
             } else {
-                bitrate.add(new Setting.Choice(String.valueOf(kbps), 0, null, bitrateNote(kbps), 0, 0));
+                bitrate.add(new Setting.Choice(String.valueOf(kbps), 0, null, bitrateNote(kbps, pyroWave), 0, 0));
             }
         }
         rows.add(bitrate.build());
@@ -133,7 +138,10 @@ public final class SettingsCatalog {
                 : R.string.pyro_codec_pyrowave_unavailable;
     }
 
-    static int bitrateNote(int kbps) {
+    static int bitrateNote(int kbps, boolean pyroWave) {
+        if (pyroWave && kbps < PyroModes.FLOOR_1080P_KBPS) return R.string.pyro_bitrate_note_low;
+        if (pyroWave && kbps <= PyroModes.START_1080P_KBPS) return R.string.pyro_bitrate_note_pw_1080;
+        if (!pyroWave && kbps > SessionSettings.MAX_ASK_KBPS) return R.string.pyro_bitrate_note_high;
         switch (kbps) {
             case 20000: return R.string.pyro_bitrate_note_20;
             case 30000: return R.string.pyro_bitrate_note_30;
@@ -142,6 +150,11 @@ public final class SettingsCatalog {
             case 60000: return R.string.pyro_bitrate_note_60;
             case 80000: return R.string.pyro_bitrate_note_80;
             case 100000: return R.string.pyro_bitrate_note_100;
+            case 150000: return R.string.pyro_bitrate_note_150;
+            case 200000: return R.string.pyro_bitrate_note_200;
+            case 300000:
+            case 400000:
+            case 500000: return R.string.pyro_bitrate_note_300;
             default: return 0;
         }
     }
@@ -187,20 +200,12 @@ public final class SettingsCatalog {
         b.add(caps.autoFpsText != null
                 ? Setting.Choice.literal(ca.pyrovision.tv.stream.LinkModes.AUTO, caps.autoFpsText)
                 : Setting.Choice.of(ca.pyrovision.tv.stream.LinkModes.AUTO, R.string.pyro_mode_auto));
-        b.add(Setting.Choice.of("30", R.string.fps_30));
-        b.add(Setting.Choice.of("60", R.string.fps_60));
-        boolean unknown = caps.maxFps <= 0;
-        if (caps.unlockFps || unknown || caps.maxFps >= 88) b.add(Setting.Choice.of("90", R.string.fps_90));
-        if (caps.unlockFps || unknown || caps.maxFps >= 118) b.add(Setting.Choice.of("120", R.string.fps_120));
-        int nativeFps = Math.round(caps.maxFps);
-        if (nativeFps > 0) {
-            String v = String.valueOf(nativeFps);
-            boolean present = v.equals("30") || v.equals("60")
-                    || ((v.equals("90") || v.equals("120")) && (caps.unlockFps || caps.maxFps >= (v.equals("90") ? 88 : 118)));
-            if (!present) {
-                b.add(new Setting.Choice(v, R.string.pyro_native_res, v + " fps", 0,
-                        R.string.pyro_native_warn_title, R.string.pyro_native_warn_msg));
-            }
+        for (int fps : ca.pyrovision.tv.stream.LinkModes.frameRates(caps.maxFps, caps.unlockFps)) {
+            int label = fps == 30 ? R.string.fps_30 : fps == 60 ? R.string.fps_60 : fps == 90 ? R.string.fps_90
+                    : fps == 120 ? R.string.fps_120 : 0;
+            b.add(label != 0 ? Setting.Choice.of(String.valueOf(fps), label)
+                    : new Setting.Choice(String.valueOf(fps), R.string.pyro_native_res, fps + " fps", 0,
+                    R.string.pyro_native_warn_title, R.string.pyro_native_warn_msg));
         }
         return b.build();
     }

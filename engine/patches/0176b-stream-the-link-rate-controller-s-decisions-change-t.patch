@@ -33,23 +33,22 @@ slot) and pinned.
  src/stream.cpp                                |  73 +-
  src/stream.h                                  |   3 +
  src/video.cpp                                 |  19 +-
- .../assets/web/public/assets/locale/en.json   |   2 +-
  tests/CMakeLists.txt                          |   3 +
  tests/unit/pyrovision_n6_lines.py             |  35 +-
  tests/unit/test_pyrovision_latch_pace.cpp     |   5 +
  .../test_pyrovision_link_rate_actuator.cpp    | 755 ++++++++++++++++++
- ...est_pyrovision_link_rate_session_wiring.py | 120 ++-
+ ...est_pyrovision_link_rate_session_wiring.py | 114 ++-
  .../test_pyrovision_link_rate_signals.cpp     |   5 +-
  ...est_pyrovision_link_rate_signals_wiring.py | 112 ++-
  tests/unit/test_pyrovision_link_rate_sim.cpp  |  40 +-
- 18 files changed, 1479 insertions(+), 136 deletions(-)
+ 17 files changed, 1473 insertions(+), 134 deletions(-)
  create mode 100644 tests/unit/test_pyrovision_link_rate_actuator.cpp
 
 diff --git a/docs/configuration.md b/docs/configuration.md
-index 6456f50..7bc8780 100644
+index f7fe0e3..09a4fc3 100644
 --- a/docs/configuration.md
 +++ b/docs/configuration.md
-@@ -2836,9 +2836,6 @@ back to a physical output, the virtual-only promotion is not applied.
+@@ -2800,9 +2800,6 @@ back to a physical output, the virtual-only promotion is not applied.
      <tr>
          <td>Description</td>
          <td colspan="2">
@@ -60,10 +59,10 @@ index 6456f50..7bc8780 100644
              and AV1 video is lowered while the network loses frames that error correction can't repair, then
              raised step by step back to the client's bitrate while the link stays clean; never above it. Only
 diff --git a/src/confighttp_pyrovision.cpp b/src/confighttp_pyrovision.cpp
-index a716c35..96f6cca 100644
+index ad2c380..11473a6 100644
 --- a/src/confighttp_pyrovision.cpp
 +++ b/src/confighttp_pyrovision.cpp
-@@ -341,6 +341,7 @@ namespace confighttp {
+@@ -350,6 +350,7 @@ namespace confighttp {
          {"height", info.height},
          {"fps", info.fps},
          {"encoder_bitrate_kbps", info.encoder_bitrate_kbps},
@@ -521,8 +520,8 @@ index 8400c8d..f8aa7ee 100644
 +    std::uint64_t report_seen_ = 0;  ///< the encoder's change report seen last
 +    std::optional<time_point> restore_since_;  ///< a restore pending since
 +    bool restore_not_live_ = false;  ///< the restore pending is a change's that wasn't live
-   };
- 
++  };
++
 +  // --- The actuator (0176, design §4.3-§4.4, README row 0176) ---
 +
 +  /// What N6's tick hands the actuator (stream.cpp, under the session's fec_status_mutex)
@@ -536,8 +535,8 @@ index 8400c8d..f8aa7ee 100644
 +  struct actuation_t {
 +    std::optional<std::uint32_t> kbps;
 +    bool restore = false;  ///< kbps is a restore (the controller no longer acts on the bitrate)
-+  };
-+
+   };
+ 
 +  /**
 +   * N6's tick with the actuator, in order: the encoder's report of the last change (N6's, by its
 +   * kbps: live, its frame stamps the fence; not live, observe from now on and one restore pending:
@@ -969,24 +968,11 @@ index da2da17..1031149 100644
                  ec = platf::capture_e::reinit;
                  return false;
                }
-diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
-index 2bc5c63..c64c42b 100644
---- a/src_assets/common/assets/web/public/assets/locale/en.json
-+++ b/src_assets/common/assets/web/public/assets/locale/en.json
-@@ -835,7 +835,7 @@
-     "wifi_pacing": "Wi-Fi Pacing",
-     "wifi_pacing_desc": "Adaptive (default): a client on Wi-Fi gets each H.264, HEVC or AV1 frame spread at a pace that starts at its own estimate of its link (or twice the video's rate), slows down at once on loss and speeds up slowly while the link stays clean; keyframes go no faster than that start. The radio's rate and a link the client announces bound it, but it never goes under 1.25 times the video's rate. Fixed: twice the video's rate from the first frame, at most the pace for a link the client announces (never under 1.25 times the video), for comparisons. A client that announces nothing and loses a keyframe or several frames in a burst is paced the same way: every frame until ten seconds stay clean, then keyframes and other large frames for the rest of the stream; if it loses video again after that, every frame for the rest of the stream. Off: as before, each frame leaves in one burst unless the client announces a link. A client that announces a wired link keeps its fixed pace, and PyroWave is not affected. Off also turns this off.",
-     "link_rate": "Link Rate",
--    "link_rate_desc": "Not active in this release yet: the host reads the choice and records which streams it would apply to, but it doesn't change any bitrate. Once active: Adaptive (default): for a client that doesn't set its own bitrate, H.264, HEVC and AV1 video would be lowered while the network loses frames that error correction can't repair, then raised step by step back to the client's bitrate while the link stays clean; never above it. Only encoders that change rate without a keyframe would be adjusted; if one ever couldn't, the host would stop adjusting that stream and put the client's bitrate back once, with a keyframe. A client that sets its own bitrate keeps it. Observe: the first decision of each episode would be logged and shown in the stats, the bitrate unchanged. Off: the host never changes the bitrate. Pyrovision TV (a stream that announces a Pyrovision attribute: version 0.2.2 always, older versions sometimes) and PyroWave are not affected.",
-+    "link_rate_desc": "Adaptive (default): for a client that doesn't set its own bitrate, H.264, HEVC and AV1 video is lowered while the network loses frames that error correction can't repair, then raised step by step back to the client's bitrate while the link stays clean; never above it. Only encoders that change rate without a keyframe are adjusted; if one ever can't, the host stops adjusting that stream and puts the client's bitrate back once, with a keyframe. A client that sets its own bitrate keeps it. Observe: the first decision of each episode is logged and shown in the stats; the bitrate isn't changed. Off: the host never changes the bitrate. Pyrovision TV and PyroWave are not affected.",
-     "wlr_capture_mode": "wlr Capture Mode",
-     "wlr_capture_mode_desc": "Auto (default): on an output that refreshes at least 1.5 times as fast as the stream, wlr capture takes each frame when the compositor has a new one, which avoids repeated and missed frames; on a still picture the encoder repeats the last frame at the minimum FPS target. Paced: always ask for a frame on the engine's own clock at the stream's rate, as before. Linux only.",
-     "rtx_hdr_title": "RTX HDR (AI SDR → HDR)",
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index ac5df23..88a5373 100644
+index 96586c1..218a38b 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -979,6 +979,9 @@ sunshine_register_component(NAME test_component_pyrovision_link_rate_signals TES
+@@ -981,6 +981,9 @@ sunshine_register_component(NAME test_component_pyrovision_link_rate_signals TES
  # restored fence, the keyframe cap field)
  sunshine_register_component(NAME test_component_pyrovision_latch_pace TEST_SOURCE unit/test_pyrovision_latch_pace.cpp
      PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_avcodec_rate.cpp")
@@ -1823,7 +1809,7 @@ index 0000000..6d9cb8d
 +  }
 +}  // namespace
 diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
-index 8ca2442..d6ad449 100644
+index ab228f6..519d82d 100644
 --- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
 +++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
 @@ -68,6 +68,8 @@ STREAM_0175_REPLACED = N6_LINES["STREAM_0175_REPLACED"]  # 0175's one changed re
@@ -1992,22 +1978,16 @@ index 8ca2442..d6ad449 100644
  check("const int packed = pyrovision_link_rate::encoder_slot_t::pack(mode, seamless);" in publish and
        publish.count("config.pyrovision_rate_control->packed.exchange(packed, std::memory_order_acq_rel)") == 1 and
        publish.count(".exchange(") == 1 and
-@@ -396,9 +454,15 @@ check("adaptive" in section and "link_rate = off" in section and "adaptive, obse
+@@ -394,8 +452,10 @@ docs = read("docs/configuration.md")
+ section = body(docs, "### link_rate", "</table>")
+ check("adaptive" in section and "link_rate = off" in section and "adaptive, observe, off" in section and "never above" in section,
        "docs/configuration.md: link_rate documented, default adaptive, the three choices, never above the client's rate")
- locale = read("src_assets/common/assets/web/public/assets/locale/en.json")
- check('"link_rate":' in locale and '"link_rate_desc":' in locale, "en.json: link_rate named and described")
 -# Until 0176 makes the switch act (0176 removes both notes and this check)
 -check("**Inactive until a later release:**" in section, "docs/configuration.md: link_rate marked inactive until a later release")
--check('"link_rate_desc": "Not active in this release yet:' in locale, "en.json: link_rate_desc says it isn't active in this release yet")
 +# 0176 makes the switch act: the "inactive until a later release" notes are gone, the text in the
-+# present tense, link_rate_desc the design's (§2)
++# present tense
 +check("Inactive until" not in section and "inactive" not in section.lower() and "is lowered" in section,
 +      "docs/configuration.md: link_rate no longer marked inactive, in the present tense")
-+desc = body(locale, '"link_rate_desc": "', '",\n')[len('"link_rate_desc": "'):]
-+check(desc.startswith("Adaptive (default): for a client that doesn't set its own bitrate, H.264, HEVC and AV1 video is lowered") and
-+      "Not active" not in desc and "would" not in desc and "Once active" not in desc and
-+      desc.endswith("Off: the host never changes the bitrate. Pyrovision TV and PyroWave are not affected."),
-+      "en.json: link_rate_desc is the design's, in the present tense")
  
  for failure in failures:
      print("FAIL:", failure)

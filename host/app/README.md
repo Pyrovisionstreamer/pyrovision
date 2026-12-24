@@ -36,9 +36,9 @@ bindings. The package replaces an AppImage install.
 **Windows.** Since 0.2.0 the app is part of the engine's MSI, driven by its setup EXE
 (`PyrovisionSetup.exe`, engine patch 0077). It installs as `pyrovision.exe` in
 `C:\Program Files\Pyrovision`, with one Apps entry and one Start entry, both "Pyrovision". Build
-it with `npx tauri build --no-bundle` (`tauri.windows.conf.json` names the program Pyrovision
-and turns bundling off), then pass the folder of `pyrovision-host.exe` to the engine's
-configure as `PYROVISION_HOST_DIR`. The installer checks for WebView2 and makes the firewall
+it with `scripts/build-windows.sh --out <folder>` (`tauri.windows.conf.json` names the program
+Pyrovision and turns bundling off), then pass that folder to the engine's `build-windows.sh
+--host-dir`. The installer checks for WebView2 and makes the firewall
 rules with `pyrovision --admin firewall`; a full uninstall removes them again. Elevated work on
 Windows is the installed app relaunched with `--admin <verb>` (`core/src/platform/admin.rs`),
 which checks the verb and its arguments strictly; no verb installs a given file.

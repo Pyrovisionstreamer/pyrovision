@@ -81,6 +81,14 @@ public final class LinkTls {
         return failure(PLAIN_PAIRING_REFUSED, R.string.pyro_link_error_plain_pairing_refused);
     }
 
+    /** The PC showed another key than the pinned one. False for a broken pin: no key was seen. */
+    public static boolean isOtherKey(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof PinMismatch) return true;
+        }
+        return false;
+    }
+
     /** The pinned-link failures that mean the PC can't be reached safely, as opposed to an HTTP error. */
     static boolean isLinkTlsFailure(LinkException e) {
         return e.httpStatus == 0 && (PIN_MISMATCH.equals(e.code) || TLS_UNAVAILABLE.equals(e.code)
@@ -305,12 +313,10 @@ public final class LinkTls {
      */
     static IOException classify(IOException e, String where) {
         if (e instanceof LinkException || !(e instanceof SSLException)) return e;
-        for (Throwable t = e; t != null; t = t.getCause()) {
-            if (t instanceof PinMismatch) {
-                LinkException out = pinMismatch();
-                out.initCause(e);
-                return out;
-            }
+        if (isOtherKey(e)) {
+            LinkException out = pinMismatch();
+            out.initCause(e);
+            return out;
         }
         int n;
         synchronized (tlsFailures) {

@@ -65,6 +65,7 @@ public class PersistedNamesTest {
             {"K_STRIKE_REASON", "renderer_strike_reason"}, {"K_ATTEMPTS", "attempts"}, {"K_RETRYABLE", "retryable"},
             {"K_DECODE", "decode_p95_us_"}, {"K_HINT", "hint"}, {"K_PATH", "path_"}, {"K_SKIP", "skip_path"},
             {"K_SKIP_KEY", "skip_path_key"}, {"K_SKIP_REASON", "skip_path_reason"}, {"K_HANGS", "hangs"},
+            {"K_OPEN", "open_"}, {"K_REMEASURED", "remeasured"},
             {"K_CHOSEN", "decode_path"}, {"K_SIZES_RUNNING", "sizes_running"}, {"K_STRIKE_PATH", "renderer_strike_path"},
         };
         for (String[] k : keys) assertEquals(k[0], k[1], staticField(store, k[0]));

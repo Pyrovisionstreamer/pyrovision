@@ -73,10 +73,17 @@ public class Dialog implements Runnable {
 
         alert.setTitle(title);
         alert.setMessage(message);
-        alert.setCancelable(false);
+        // Back does what OK does; closeDialogs() dismisses and so never comes here
+        alert.setCancelable(true);
         alert.setCanceledOnTouchOutside(false);
+        alert.setOnCancelListener(dialog -> {
+            synchronized (rundownDialogs) {
+                rundownDialogs.remove(Dialog.this);
+            }
+            runOnDismiss.run();
+        });
  
-        alert.setButton(AlertDialog.BUTTON_POSITIVE, activity.getResources().getText(android.R.string.ok), new DialogInterface.OnClickListener() {
+        alert.setButton(AlertDialog.BUTTON_POSITIVE, activity.getResources().getText(R.string.pyro_ok), new DialogInterface.OnClickListener() {
               public void onClick(DialogInterface dialog, int which) {
                   synchronized (rundownDialogs) {
                       rundownDialogs.remove(Dialog.this);

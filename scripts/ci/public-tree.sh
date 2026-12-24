@@ -40,7 +40,8 @@ engine_bundle_files() {
     ':(exclude,glob)engine/packaging/container/sitting-*.sh' \
     ':(exclude)scripts/ci/gitleaks.sh' ':(exclude)scripts/ci/test-gitleaks.py' \
     ':(exclude)scripts/ci/check-windows-secrets.py' ':(exclude)scripts/ci/test-windows-secrets.py' \
-    ':(exclude)scripts/ci/test-ci-win.py' ':(exclude)scripts/ci/test-headless-host.py'
+    ':(exclude)scripts/ci/test-ci-win.py' ':(exclude)scripts/ci/test-headless-host.py' \
+    ':(exclude)scripts/ci/check-source-text-tests.py' ':(exclude)scripts/ci/test-check-source-text-tests.py'
 }
 
 # skipped_scrub <what>: the line every script prints in this mode

@@ -4,6 +4,7 @@
 mod common;
 
 use common::*;
+use pyrovision_host_core::error::Code;
 use pyrovision_host_core::model::{Event, SourceKind, SourceRef};
 use pyrovision_host_core::store::ScreenSettings;
 use serde_json::{json, Value};
@@ -505,6 +506,7 @@ async fn health_checks_and_fixes() {
         fw.detail
     );
     assert!(fw.detail.contains("UDP 47998-48000"), "{}", fw.detail);
+    assert!(fw.blocks_all, "the stream ports are closed: {fw:?}");
 
     // A failing check with nothing its fix may change (Windows: only the user's own
     // blocking rules) offers no fix
@@ -523,6 +525,7 @@ async fn health_checks_and_fixes() {
         let fw = checks.iter().find(|c| c.id == "firewall").unwrap();
         assert_eq!(serde_json::to_value(fw.state).unwrap(), "warn");
         assert_eq!(fw.detail, "Fake firewall hides its rules");
+        assert!(!fw.blocks_all, "{fw:?}");
         assert!(fw.fix.as_ref().unwrap().command.is_some(), "{fw:?}");
         h.host.run_fix("firewall").await.unwrap();
     }
@@ -943,6 +946,641 @@ fn own_window(h: &Harness, id: &str) {
         height: 720,
         ..Default::default()
     });
+}
+
+/// Windows before a stream: the engine has not made the device's display yet.
+fn windows_without_screen(h: &Harness) {
+    let mut st = h.fake.state.lock().unwrap();
+    st.engine_makes_virtual = true;
+    st.create_error = Some("no display before the stream".into());
+}
+
+/// The engine makes the display before it reports the stream.
+fn windows_stream_starts(h: &Harness) {
+    h.fake.state.lock().unwrap().create_error = None;
+    h.engine.set_streaming(true);
+}
+
+/// The TV picks a program, then starts the stream, and doesn't pick again.
+#[tokio::test]
+async fn on_windows_a_program_picked_before_the_stream_is_shown_at_its_start() {
+    let h = Harness::new().await;
+    windows_without_screen(&h);
+    h.host.select(program("win:0x1002")).await.unwrap();
+    assert!(
+        !h.fake.log().iter().any(|l| l.starts_with("move ")),
+        "{:?}",
+        h.fake.log()
+    );
+    assert!(h.engine.state.lock().unwrap().switches.is_empty());
+
+    windows_stream_starts(&h);
+    h.host.poll_status().await;
+    let log = h.fake.log();
+    assert!(
+        log.contains(&"move win:0x1002 PYRO-1".to_string()),
+        "{log:?}"
+    );
+    assert_eq!(h.engine.state.lock().unwrap().switches, vec!["PYRO-1"]);
+    assert_eq!(h.host.status().await.source, Some(program("win:0x1002")));
+}
+
+/// The stream starts while the pick is being staged, and its start found nothing staged: the
+/// pick shows the program itself.
+#[tokio::test]
+async fn on_windows_a_stream_starting_during_the_pick_shows_the_program() {
+    let h = Harness::new().await;
+    h.fake.state.lock().unwrap().engine_makes_virtual = true;
+    // The pick's first session read says no stream, its second one says streaming
+    h.engine.state.lock().unwrap().stream_after_reads = Some(1);
+    h.host.select(program("win:0x1002")).await.unwrap();
+    let log = h.fake.log();
+    assert!(
+        log.contains(&"move win:0x1002 PYRO-1".to_string()),
+        "{log:?}"
+    );
+    assert_eq!(h.engine.state.lock().unwrap().switches, vec!["PYRO-1"]);
+}
+
+/// A stream on a monitor has no display for a program: the pick fails, and what the stream
+/// shows stays selected.
+#[tokio::test]
+async fn on_windows_a_pick_on_a_monitor_stream_still_fails() {
+    let h = Harness::new().await;
+    windows_without_screen(&h);
+    h.engine.set_streaming(true);
+    h.host.poll_status().await;
+    let before = h.host.status().await.source;
+    h.host.select(program("win:0x1002")).await.unwrap_err();
+    assert_eq!(h.host.status().await.source, before);
+}
+
+fn on_screen(h: &Harness, id: &str) -> bool {
+    h.fake.log().contains(&format!("move {id} PYRO-1"))
+}
+
+/// The stream of the device whose engine client is `uuid` starts.
+fn windows_stream_of(h: &Harness, uuid: &str) {
+    windows_streams(h, &[(uuid, "192.0.2.60")]);
+}
+
+/// These engine clients stream, each from its address.
+fn windows_streams(h: &Harness, clients: &[(&str, &str)]) {
+    h.fake.state.lock().unwrap().create_error = None;
+    h.engine.set_sessions(
+        clients
+            .iter()
+            .map(|(uuid, ip)| MockSession::new(uuid, "TV", ip, "hevc", 1080, 3.0))
+            .collect(),
+    );
+}
+
+/// A PC whose engine makes the screen, with a TV that has an engine client; its uuid.
+async fn windows_with_tv() -> (Harness, String) {
+    let h = Harness::new().await;
+    windows_without_screen(&h);
+    h.pair_with("tv", Some(TV_CERT)).await;
+    let uuid = h.engine.state.lock().unwrap().clients[0].uuid.clone();
+    (h, uuid)
+}
+
+async fn picked_by_tv(h: &Harness, id: &str) {
+    h.host
+        .select_for_device(program(id), None, Some("tv".into()))
+        .await
+        .unwrap();
+}
+
+/// A monitor stream ends and a program is picked before a tick saw the end: the end the tick
+/// then sees leaves the pick alone.
+#[tokio::test]
+async fn on_windows_a_pick_before_the_tick_saw_the_end_is_kept() {
+    let h = Harness::new().await;
+    windows_without_screen(&h);
+    h.engine.set_streaming(true);
+    h.host.poll_status().await;
+    h.engine.set_streaming(false);
+    h.host.select(program("win:0x1002")).await.unwrap();
+    h.host.poll_status().await;
+    windows_stream_starts(&h);
+    h.host.poll_status().await;
+    assert!(on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+    assert_eq!(h.host.status().await.source, Some(program("win:0x1002")));
+}
+
+/// The old stream ends and the next one starts between two ticks (0.33 s apart in the e21 log):
+/// no start is seen, the program is shown all the same, once.
+#[tokio::test]
+async fn on_windows_a_gap_between_two_ticks_shows_the_picked_program() {
+    let h = Harness::new().await;
+    windows_without_screen(&h);
+    h.engine.set_streaming(true);
+    h.host.poll_status().await;
+    h.engine.set_streaming(false);
+    h.host.select(program("win:0x1002")).await.unwrap();
+    windows_stream_starts(&h);
+    h.host.poll_status().await;
+    h.host.poll_status().await;
+    let moves = h.fake.log();
+    let moves = moves.iter().filter(|l| l.starts_with("move ")).count();
+    assert_eq!(moves, 1, "{:?}", h.fake.log());
+    assert_eq!(h.engine.state.lock().unwrap().switches, vec!["PYRO-1"]);
+    assert_eq!(h.host.status().await.source, Some(program("win:0x1002")));
+}
+
+/// Another device's stream never shows the program; the picking device's own stream after it
+/// does.
+#[tokio::test]
+async fn on_windows_a_staged_program_waits_for_its_own_device() {
+    let (h, uuid) = windows_with_tv().await;
+    picked_by_tv(&h, "win:0x1002").await;
+    windows_stream_of(&h, "someone-else");
+    h.host.poll_status().await;
+    h.host.poll_status().await;
+    assert!(!on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+    assert_ne!(h.host.status().await.source, Some(program("win:0x1002")));
+
+    h.engine.set_sessions(vec![]);
+    h.host.poll_status().await;
+    windows_stream_of(&h, &uuid);
+    h.host.poll_status().await;
+    assert!(on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+}
+
+/// Its device joins the other one's stream: no start is seen then either.
+#[tokio::test]
+async fn on_windows_a_staged_program_is_shown_when_its_device_joins() {
+    let (h, uuid) = windows_with_tv().await;
+    picked_by_tv(&h, "win:0x1002").await;
+    windows_stream_of(&h, "someone-else");
+    h.host.poll_status().await;
+    let tv = |uuid: &str, ip: &str| MockSession::new(uuid, "TV", ip, "hevc", 1080, 3.0);
+    h.engine.set_sessions(vec![
+        tv("someone-else", "192.0.2.60"),
+        tv(&uuid, "192.0.2.61"),
+    ]);
+    h.host.poll_status().await;
+    assert!(on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+    assert_eq!(h.host.status().await.source, Some(program("win:0x1002")));
+}
+
+/// Another client behind the TV's address (a Moonlight client on the same NAT) streams first:
+/// the TV's engine client is known, so the address says nothing.
+#[tokio::test]
+async fn on_windows_a_staged_program_ignores_another_client_at_its_address() {
+    let (h, uuid) = windows_with_tv().await;
+    picked_by_tv(&h, "win:0x1002").await;
+    windows_streams(&h, &[("someone-else", "127.0.0.1")]);
+    h.host.poll_status().await;
+    assert!(!on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+
+    windows_streams(&h, &[("someone-else", "127.0.0.1"), (&uuid, "127.0.0.1")]);
+    h.host.poll_status().await;
+    assert!(on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+}
+
+/// A TV without a known engine client can't be told from another device when a stream starts:
+/// its pick is refused with `no_session`, so its app picks again in its own stream.
+#[tokio::test]
+async fn on_windows_a_tv_without_an_engine_client_picks_in_its_stream() {
+    let h = Harness::new().await;
+    windows_without_screen(&h);
+    let token = h.pair_tv("tv").await;
+    let pick = || {
+        let body = json!({"kind": "program", "id": "win:0x1002"});
+        h.post(&token, "/v1/sources/select", body)
+    };
+    let r = pick().send().await.unwrap();
+    assert_eq!(r.status(), 409);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"], "no_session", "{v}");
+    windows_streams(&h, &[("stranger", "192.0.2.63")]);
+    h.host.poll_status().await;
+    assert!(!on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+
+    h.engine.set_sessions(vec![]);
+    h.host.poll_status().await;
+    windows_streams(&h, &[("tvs-client", "127.0.0.1")]);
+    h.host.poll_status().await;
+    assert_eq!(pick().send().await.unwrap().status(), 200);
+    assert!(on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+}
+
+/// The same with the engine's display kept by an app: nothing moves there either.
+#[tokio::test]
+async fn on_windows_a_kept_display_takes_no_pick_without_an_engine_client() {
+    let (h, _) = windows_kept_display(60_000).await;
+    let r = h
+        .host
+        .select_for_device(program("win:0x1002"), None, Some("unknown".into()))
+        .await;
+    assert_eq!(r.unwrap_err().code, Code::NoSession);
+    assert!(!on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+}
+
+/// Another device's stream starts while the pick is being staged: the pick waits for its own.
+#[tokio::test]
+async fn on_windows_another_stream_starting_during_the_pick_doesnt_get_it() {
+    let (h, uuid) = windows_with_tv().await;
+    windows_streams(&h, &[("someone-else", "192.0.2.60")]);
+    {
+        let mut s = h.engine.state.lock().unwrap();
+        s.streaming = false;
+        s.stream_after_reads = Some(1);
+    }
+    picked_by_tv(&h, "win:0x1002").await;
+    assert!(h.engine.state.lock().unwrap().streaming);
+    h.host.poll_status().await;
+    assert!(!on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+    assert_ne!(h.host.status().await.source, Some(program("win:0x1002")));
+
+    windows_streams(&h, &[(&uuid, "192.0.2.61")]);
+    h.host.poll_status().await;
+    assert!(on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+}
+
+/// The TV picks another program and its stream starts meanwhile, before the display is listed:
+/// the last pick waits for the display, and the one before it doesn't come up in its place.
+#[tokio::test]
+async fn on_windows_a_second_pick_as_the_stream_starts_replaces_the_first() {
+    let (h, uuid) = windows_with_tv().await;
+    picked_by_tv(&h, "win:0x1002").await;
+    h.engine.set_sessions(vec![MockSession::new(
+        &uuid,
+        "TV",
+        "192.0.2.60",
+        "hevc",
+        1080,
+        3.0,
+    )]);
+    {
+        let mut s = h.engine.state.lock().unwrap();
+        s.streaming = false;
+        s.stream_after_reads = Some(1);
+    }
+    h.host
+        .select_for_device(program("win:0x1001"), None, Some("tv".into()))
+        .await
+        .unwrap();
+    h.fake.state.lock().unwrap().create_error = None;
+    h.host.poll_status().await;
+    assert!(on_screen(&h, "win:0x1001"), "{:?}", h.fake.log());
+    assert!(!on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+}
+
+/// What another device picks on its own stream leaves the TV's waiting program alone.
+#[tokio::test]
+async fn on_windows_another_devices_pick_keeps_the_staged_program() {
+    let display = SourceRef {
+        kind: SourceKind::Display,
+        id: LG_ID.into(),
+    };
+    let screen = SourceRef {
+        kind: SourceKind::Screen,
+        id: "screen".into(),
+    };
+    for other in [display, screen, program("win:0x1001")] {
+        let (h, uuid) = windows_with_tv().await;
+        picked_by_tv(&h, "win:0x1002").await;
+        windows_streams(&h, &[("someone-else", "192.0.2.60")]);
+        h.host.poll_status().await;
+        let r = h
+            .host
+            .select_for_device(other.clone(), None, Some("phone".into()))
+            .await;
+        assert_eq!(r.is_ok(), other.kind != SourceKind::Screen, "{r:?}");
+        h.engine.set_sessions(vec![]);
+        h.host.poll_status().await;
+        windows_streams(&h, &[(&uuid, "192.0.2.61")]);
+        h.host.poll_status().await;
+        assert!(on_screen(&h, "win:0x1002"), "{other:?}: {:?}", h.fake.log());
+    }
+}
+
+/// The TV's own pick in its stream, or one at the PC, does replace it.
+#[tokio::test]
+async fn on_windows_a_later_pick_replaces_the_staged_program() {
+    for by in [Some("tv".to_string()), None] {
+        let (h, uuid) = windows_with_tv().await;
+        picked_by_tv(&h, "win:0x1002").await;
+        windows_streams(&h, &[("someone-else", "192.0.2.60")]);
+        h.host.poll_status().await;
+        h.host
+            .select_for_device(program("win:0x1001"), None, by.clone())
+            .await
+            .unwrap();
+        windows_streams(&h, &[(&uuid, "192.0.2.61")]);
+        h.host.poll_status().await;
+        assert!(!on_screen(&h, "win:0x1002"), "{by:?}: {:?}", h.fake.log());
+    }
+}
+
+/// A TV's stream showed win:0x1001 and ended; a running app keeps the engine's display.
+async fn windows_kept_display(ttl_ms: u64) -> (Harness, String) {
+    let h = Harness::with(|o| o.stage_ttl = Duration::from_millis(ttl_ms)).await;
+    windows_without_screen(&h);
+    h.pair_with("tv", Some(TV_CERT)).await;
+    let uuid = h.engine.state.lock().unwrap().clients[0].uuid.clone();
+    windows_stream_of(&h, &uuid);
+    h.host.poll_status().await;
+    picked_by_tv(&h, "win:0x1001").await;
+    h.engine.set_sessions(vec![]);
+    h.engine.state.lock().unwrap().app_without_stream = Some("Some Game".into());
+    h.host.poll_status().await;
+    (h, uuid)
+}
+
+/// The stream before it is shown again when its device reconnects, and another device's waiting
+/// program still waits.
+#[tokio::test]
+async fn on_windows_a_reconnect_keeps_another_devices_staged_program() {
+    let (h, uuid) = windows_kept_display(60_000).await;
+    h.pair_with("tv2", Some(&TV_CERT.replace("VFYg", "VFYh")))
+        .await;
+    let tv2 = h
+        .engine
+        .state
+        .lock()
+        .unwrap()
+        .clients
+        .last()
+        .unwrap()
+        .uuid
+        .clone();
+    assert_ne!(tv2, uuid);
+    h.host
+        .select_for_device(program("win:0x1002"), None, Some("tv2".into()))
+        .await
+        .unwrap();
+    windows_streams(&h, &[(&uuid, "192.0.2.60")]);
+    h.host.poll_status().await;
+    assert_eq!(h.host.status().await.source, Some(program("win:0x1001")));
+    assert!(!on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+
+    windows_streams(&h, &[(&uuid, "192.0.2.60"), (&tv2, "192.0.2.61")]);
+    h.host.poll_status().await;
+    assert_eq!(h.host.status().await.source, Some(program("win:0x1002")));
+}
+
+/// The display is there without a stream (an app keeps it): the program goes to it only with
+/// its stream, so one whose stream never comes isn't left where nobody sees it.
+#[tokio::test]
+async fn on_windows_a_program_whose_stream_never_comes_stays_off_the_kept_display() {
+    let (h, uuid) = windows_kept_display(100).await;
+    picked_by_tv(&h, "win:0x1002").await;
+    let picked = h.fake.log();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    h.host.poll_status().await;
+    assert_eq!(h.fake.log(), picked, "the expiry touches no window");
+    let left_there = |h: &Harness| {
+        let ws = h.fake.state.lock().unwrap().windows.clone();
+        ws.iter()
+            .any(|w| w.id == "win:0x1002" && w.monitor == "PYRO-1")
+    };
+    assert!(!left_there(&h), "{:?}", h.fake.log());
+
+    // In time, it is shown
+    picked_by_tv(&h, "win:0x1002").await;
+    windows_stream_of(&h, &uuid);
+    h.host.poll_status().await;
+    assert!(left_there(&h), "{:?}", h.fake.log());
+}
+
+/// Only the gap between two ticks separates the device's stream from another one's.
+#[tokio::test]
+async fn on_windows_a_gap_before_another_devices_stream_shows_nothing() {
+    let (h, uuid) = windows_with_tv().await;
+    windows_stream_of(&h, &uuid);
+    h.host.poll_status().await;
+    h.engine.set_sessions(vec![]);
+    picked_by_tv(&h, "win:0x1002").await;
+    windows_stream_of(&h, "someone-else");
+    h.host.poll_status().await;
+    assert!(!on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+    assert_ne!(h.host.status().await.source, Some(program("win:0x1002")));
+}
+
+/// The stream a program was picked for never came: a much later one doesn't show it.
+#[tokio::test]
+async fn on_windows_a_staged_program_expires() {
+    let h = Harness::with(|o| o.stage_ttl = Duration::from_millis(100)).await;
+    windows_without_screen(&h);
+    h.host.select(program("win:0x1002")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    windows_stream_starts(&h);
+    h.host.poll_status().await;
+    assert!(!on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+    assert_ne!(h.host.status().await.source, Some(program("win:0x1002")));
+}
+
+/// Picking the TV's screen or a monitor instead drops the staged program, though the pick
+/// itself is refused without a stream.
+#[tokio::test]
+async fn on_windows_another_pick_drops_the_staged_program() {
+    for (kind, id) in [(SourceKind::Screen, "screen"), (SourceKind::Display, LG_ID)] {
+        let h = Harness::new().await;
+        windows_without_screen(&h);
+        h.host.select(program("win:0x1002")).await.unwrap();
+        let other = SourceRef {
+            kind,
+            id: id.into(),
+        };
+        h.host.select(other).await.unwrap_err();
+        windows_stream_starts(&h);
+        h.host.poll_status().await;
+        assert!(!on_screen(&h, "win:0x1002"), "{id}: {:?}", h.fake.log());
+    }
+}
+
+/// The same through the Host's link API, as a TV asks.
+#[tokio::test]
+async fn on_windows_a_screen_pick_over_the_link_drops_the_staged_program() {
+    let h = Harness::new().await;
+    windows_without_screen(&h);
+    let p = h.pair_with("tv", Some(TV_CERT)).await;
+    let token = p["token"].as_str().unwrap().to_string();
+    for (body, status) in [
+        (json!({"kind": "program", "id": "win:0x1002"}), 200),
+        (json!({"kind": "screen"}), 400),
+    ] {
+        let r = h.post(&token, "/v1/sources/select", body);
+        assert_eq!(r.send().await.unwrap().status(), status);
+    }
+    windows_stream_starts(&h);
+    h.host.poll_status().await;
+    assert!(!on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+}
+
+/// A staged program that can't be shown is given up, not tried again at every tick or at the
+/// next stream.
+#[tokio::test]
+async fn on_windows_a_staged_program_that_fails_is_given_up() {
+    let h = Harness::with(|o| o.stage_display_wait = Duration::from_millis(100)).await;
+    windows_without_screen(&h);
+    h.host.select(program("win:0x1002")).await.unwrap();
+    // A stream on a monitor: no display for the program
+    h.engine.set_streaming(true);
+    h.host.poll_status().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    h.host.poll_status().await;
+    h.fake.state.lock().unwrap().create_error = None;
+    h.host.poll_status().await;
+    h.engine.set_streaming(false);
+    h.host.poll_status().await;
+    windows_stream_starts(&h);
+    h.host.poll_status().await;
+    assert!(!on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+}
+
+/// The TV's stream runs and the engine's display isn't listed yet.
+async fn windows_waits_for_the_display() -> (Harness, String) {
+    let (h, uuid) = windows_with_tv().await;
+    picked_by_tv(&h, "win:0x1002").await;
+    windows_streams(&h, &[(&uuid, "192.0.2.60")]);
+    h.fake.state.lock().unwrap().create_error = Some("not listed yet".into());
+    let before = h.fake.log().len();
+    for _ in 0..3 {
+        h.host.poll_status().await;
+    }
+    let tried = h.fake.log()[before..].to_vec();
+    assert!(
+        !tried.iter().any(|l| l.starts_with("create_virtual")),
+        "only looked for: {tried:?}"
+    );
+    (h, uuid)
+}
+
+/// A device whose stream has just started picks before the display is listed: it is asked to
+/// pick again (`no_session`, which the TV app retries) until `stage_display_wait` is over.
+#[tokio::test]
+async fn on_windows_an_early_pick_in_its_own_stream_is_asked_again() {
+    let h = Harness::with(|o| o.stage_display_wait = Duration::from_millis(300)).await;
+    windows_without_screen(&h);
+    let token = h.pair_tv("tv").await;
+    h.host.poll_status().await;
+    let pick = || async {
+        let body = json!({"kind": "program", "id": "win:0x1002"});
+        let r = h.post(&token, "/v1/sources/select", body).send().await;
+        let r = r.unwrap();
+        let status = r.status().as_u16();
+        (status, r.json::<Value>().await.unwrap())
+    };
+    windows_streams(&h, &[("tvs-client", "127.0.0.1")]);
+    h.fake.state.lock().unwrap().create_error = Some("not listed yet".into());
+    // Before the Host's first look at the stream, and after it
+    for _ in 0..2 {
+        let (status, v) = pick().await;
+        assert_eq!((status, &v["error"]), (409, &json!("no_session")), "{v}");
+        h.host.poll_status().await;
+    }
+
+    // No display by then (a stream on a monitor): the error at once, as before
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let (status, v) = pick().await;
+    assert_eq!((status, &v["error"]), (404, &json!("not_found")), "{v}");
+
+    h.fake.state.lock().unwrap().create_error = None;
+    assert_eq!(pick().await.0, 200);
+    assert!(on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+}
+
+/// Only for the picking device's own new stream: not for another device, the PC, or a stream
+/// that ran before the Host did.
+#[tokio::test]
+async fn on_windows_an_early_pick_for_another_stream_fails_at_once() {
+    let code = |h: &Harness, by: Option<&str>| {
+        let (host, by) = (h.host.clone(), by.map(String::from));
+        async move {
+            host.select_for_device(program("win:0x1002"), None, by)
+                .await
+                .unwrap_err()
+                .code
+        }
+    };
+    let (h, uuid) = windows_with_tv().await;
+    h.pair_with("tv2", Some(&TV_CERT.replace("VFYg", "VFYh")))
+        .await;
+    h.host.poll_status().await;
+    windows_stream_of(&h, &uuid);
+    h.fake.state.lock().unwrap().create_error = Some("not listed yet".into());
+    h.host.poll_status().await;
+    assert_eq!(code(&h, Some("tv")).await, Code::NoSession);
+    assert_eq!(code(&h, Some("tv2")).await, Code::NotFound);
+    assert_eq!(code(&h, Some("unknown")).await, Code::NotFound);
+    assert_eq!(code(&h, None).await, Code::NotFound);
+
+    let (h, uuid) = windows_with_tv().await;
+    windows_stream_of(&h, &uuid);
+    h.fake.state.lock().unwrap().create_error = Some("no display".into());
+    assert_eq!(code(&h, Some("tv")).await, Code::NotFound);
+    h.host.poll_status().await;
+    assert_eq!(code(&h, Some("tv")).await, Code::NotFound);
+}
+
+/// Windows lists the display some ticks after the stream starts: the program still comes up.
+#[tokio::test]
+async fn on_windows_a_display_listed_late_still_gets_the_program() {
+    let log = host_log();
+    let (h, uuid) = windows_with_tv().await;
+    own_window(&h, "win:0x7a21");
+    picked_by_tv(&h, "win:0x7a21").await;
+    windows_stream_of(&h, &uuid);
+    h.fake.state.lock().unwrap().create_error = Some("not listed yet".into());
+    for _ in 0..3 {
+        h.host.poll_status().await;
+    }
+    assert_eq!(
+        log_lines(&log, "win:0x7a21 waits for the engine's display"),
+        1
+    );
+    h.fake.state.lock().unwrap().create_error = None;
+    h.host.poll_status().await;
+    assert!(on_screen(&h, "win:0x7a21"), "{:?}", h.fake.log());
+}
+
+/// What is picked while the program waits for the display counts, from any device and also when
+/// it fails; so does the stream's end.
+#[tokio::test]
+async fn on_windows_a_pick_or_the_streams_end_stops_the_wait_for_the_display() {
+    let display = SourceRef {
+        kind: SourceKind::Display,
+        id: LG_ID.into(),
+    };
+    let screen = SourceRef {
+        kind: SourceKind::Screen,
+        id: "screen".into(),
+    };
+    for by in ["tv", "tv2"] {
+        for source in [display.clone(), screen.clone(), program("win:0x1001")] {
+            let (h, _) = windows_waits_for_the_display().await;
+            let _ = h
+                .host
+                .select_for_device(source.clone(), None, Some(by.into()))
+                .await;
+            h.fake.state.lock().unwrap().create_error = None;
+            h.host.poll_status().await;
+            assert!(
+                !on_screen(&h, "win:0x1002"),
+                "{by} {source:?}: {:?}",
+                h.fake.log()
+            );
+        }
+    }
+
+    let (h, uuid) = windows_waits_for_the_display().await;
+    h.engine.set_sessions(vec![]);
+    h.host.poll_status().await;
+    windows_stream_of(&h, &uuid);
+    h.host.poll_status().await;
+    assert!(!on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
+
+    // Its stream ends and another device's goes on
+    let (h, uuid) = windows_waits_for_the_display().await;
+    windows_stream_of(&h, "someone-else");
+    h.host.poll_status().await;
+    windows_stream_of(&h, &uuid);
+    h.host.poll_status().await;
+    assert!(!on_screen(&h, "win:0x1002"), "{:?}", h.fake.log());
 }
 
 /// The TV picks the staged program again as its stream starts: the pick and the stream

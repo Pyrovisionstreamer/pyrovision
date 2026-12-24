@@ -32,7 +32,8 @@ WORKFLOWS = os.path.join(REPO, ".gitea", "workflows")
 # (workflow file, job): the jobs the hand-off names
 JOBS = [("engine.yml", "build"), ("engine.yml", "host"), ("engine.yml", "package"), ("engine.yml", "test"),
         ("release.yml", "engine"), ("host-app.yml", "build"), ("host-app.yml", "bundle"),
-        ("host-app.yml", "headless")]
+        ("host-app.yml", "headless"), ("fuzz.yml", "native"), ("fuzz.yml", "engine-asan"), ("fuzz.yml", "rust"),
+        ("fuzz.yml", "jvm")]
 START_STEP = """\
       - name: Memory sampler
         run: bash "$GITHUB_WORKSPACE/scripts/ci/job-memory.sh" start || true
@@ -383,7 +384,7 @@ def job_text(workflow, job):
 
 
 def test_workflows():
-    print("the seven jobs: the sampler after their checkout, the same last step")
+    print("the jobs: the sampler after their checkout, the same last step")
     for workflow, job in JOBS:
         body = job_text(workflow, job)
         steps = re.split(r"(?m)^(?=      - )", body.split("    steps:\n", 1)[-1])

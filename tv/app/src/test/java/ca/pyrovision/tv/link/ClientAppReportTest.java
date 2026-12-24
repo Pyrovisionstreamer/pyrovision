@@ -45,7 +45,7 @@ public class ClientAppReportTest {
     @Test
     public void sendsTheVersionWithTheToken() throws Exception {
         server.enqueue(json(200, "{}"));
-        ClientAppReport r = new ClientAppReport(4, "0.1.0", DIRECT);
+        ClientAppReport r = new ClientAppReport(4, "0.1.0", () -> null, DIRECT);
         assertTrue(r.onLinkUp(client, null, null));
         RecordedRequest req = server.takeRequest();
         assertEquals("POST", req.getMethod());
@@ -61,7 +61,7 @@ public class ClientAppReportTest {
     @Test
     public void oncePerLinkUp() {
         for (int i = 0; i < 3; i++) server.enqueue(json(200, "{}"));
-        ClientAppReport r = new ClientAppReport(2, "0.1.1", DIRECT);
+        ClientAppReport r = new ClientAppReport(2, "0.1.1", () -> null, DIRECT);
         for (int i = 0; i < 3; i++) {
             assertTrue(r.onLinkUp(client, null, null));
             assertEquals("one request for link-up " + (i + 1), i + 1, server.getRequestCount());
@@ -72,7 +72,7 @@ public class ClientAppReportTest {
     @Test
     public void aLinkUpWhileOneIsOnItsWaySendsNothing() {
         Queue<Runnable> queued = new ArrayDeque<>();
-        ClientAppReport r = new ClientAppReport(2, "0.1.1", queued::add);
+        ClientAppReport r = new ClientAppReport(2, "0.1.1", () -> null, queued::add);
         assertTrue(r.onLinkUp(client, null, null));
         assertFalse(r.onLinkUp(client, null, null));
         assertFalse(r.onLinkUp(client, null, null));
@@ -87,7 +87,7 @@ public class ClientAppReportTest {
     @Test
     public void stopsAfter404UntilANewPairing() {
         server.enqueue(json(404, "{\"error\": {\"code\": \"not_found\", \"message\": \"Not found\"}}"));
-        ClientAppReport r = new ClientAppReport(2, "0.1.1", DIRECT);
+        ClientAppReport r = new ClientAppReport(2, "0.1.1", () -> null, DIRECT);
         assertTrue(r.onLinkUp(client, null, null));
         assertTrue(r.unsupported());
         for (int i = 0; i < 5; i++) assertFalse(r.onLinkUp(client, null, null));
@@ -105,7 +105,7 @@ public class ClientAppReportTest {
         server.enqueue(json(500, "{\"error\": {\"code\": \"internal\", \"message\": \"Busy\"}}"));
         server.enqueue(json(400, "{\"error\": {\"code\": \"bad_request\", \"message\": \"versionCode\"}}"));
         server.enqueue(json(200, "{}"));
-        ClientAppReport r = new ClientAppReport(2, "0.1.1", DIRECT);
+        ClientAppReport r = new ClientAppReport(2, "0.1.1", () -> null, DIRECT);
         assertTrue(r.onLinkUp(client, null, null));
         assertEquals("no retry", 1, server.getRequestCount());
         assertFalse(r.unsupported());
@@ -118,7 +118,7 @@ public class ClientAppReportTest {
     @Test
     public void aLate404FromTheOldPairingDoesNotStopTheNewOne() throws Exception {
         Queue<Runnable> queued = new ArrayDeque<>();
-        ClientAppReport r = new ClientAppReport(2, "0.1.1", queued::add);
+        ClientAppReport r = new ClientAppReport(2, "0.1.1", () -> null, queued::add);
         assertTrue(r.onLinkUp(client, null, null));
         server.enqueue(json(404, "{\"error\": {\"code\": \"not_found\", \"message\": \"Not found\"}}")
                 .setHeadersDelay(300, java.util.concurrent.TimeUnit.MILLISECONDS));
@@ -145,7 +145,7 @@ public class ClientAppReportTest {
     @Test
     public void aResetWhileAReportIsQueuedDropsItAndTheNewHostStillGetsOne() throws Exception {
         Queue<Runnable> queued = new ArrayDeque<>();
-        ClientAppReport r = new ClientAppReport(2, "0.1.1", queued::add);
+        ClientAppReport r = new ClientAppReport(2, "0.1.1", () -> null, queued::add);
         assertTrue(r.onLinkUp(client, null, null));
         server.enqueue(json(404, "{\"error\": {\"code\": \"not_found\", \"message\": \"Not found\"}}")
                 .setHeadersDelay(300, java.util.concurrent.TimeUnit.MILLISECONDS));
@@ -172,7 +172,7 @@ public class ClientAppReportTest {
     @Test
     public void aReportHandedToTheExecutorBeforeAResetIsNotSent() throws Exception {
         Queue<Runnable> queued = new ArrayDeque<>();
-        ClientAppReport r = new ClientAppReport(2, "0.1.1", queued::add);
+        ClientAppReport r = new ClientAppReport(2, "0.1.1", () -> null, queued::add);
         assertTrue(r.onLinkUp(client, null, null));
         LinkClient moved = client.withToken("1" + TOKEN.substring(1));
         AtomicInteger sent = new AtomicInteger();
@@ -193,7 +193,7 @@ public class ClientAppReportTest {
     @Test
     public void forgettingTheHostDropsTheQueuedReport() throws Exception {
         Queue<Runnable> queued = new ArrayDeque<>();
-        ClientAppReport r = new ClientAppReport(2, "0.1.1", queued::add);
+        ClientAppReport r = new ClientAppReport(2, "0.1.1", () -> null, queued::add);
         assertTrue(r.onLinkUp(client, null, null));
         server.enqueue(json(200, "{}").setHeadersDelay(300, java.util.concurrent.TimeUnit.MILLISECONDS));
         Thread a = onTheWire(queued);
@@ -209,7 +209,7 @@ public class ClientAppReportTest {
     @Test
     public void aReportNotYetRunAtAResetIsNotSent() {
         Queue<Runnable> queued = new ArrayDeque<>();
-        ClientAppReport r = new ClientAppReport(2, "0.1.1", queued::add);
+        ClientAppReport r = new ClientAppReport(2, "0.1.1", () -> null, queued::add);
         assertTrue(r.onLinkUp(client, null, null));
         r.reset();
         queued.poll().run();
@@ -227,7 +227,7 @@ public class ClientAppReportTest {
     @Test
     public void aLinkUpForANewClientWhileTheOldOneIsOnItsWayIsSentAfter() {
         Queue<Runnable> queued = new ArrayDeque<>();
-        ClientAppReport r = new ClientAppReport(2, "0.1.1", queued::add);
+        ClientAppReport r = new ClientAppReport(2, "0.1.1", () -> null, queued::add);
         assertTrue(r.onLinkUp(client, null, null));
         LinkClient moved = new LinkClient(LinkClient.defaultHttpClient(), server.url("/").toString(), TOKEN);
         AtomicInteger sent = new AtomicInteger();
@@ -255,7 +255,7 @@ public class ClientAppReportTest {
         server.enqueue(json(500, "{\"error\": {\"code\": \"internal\", \"message\": \"Busy\"}}"));
         server.enqueue(json(404, "{\"error\": {\"code\": \"not_found\", \"message\": \"Not found\"}}"));
         AtomicInteger sent = new AtomicInteger();
-        ClientAppReport r = new ClientAppReport(2, "0.1.1", DIRECT);
+        ClientAppReport r = new ClientAppReport(2, "0.1.1", () -> null, DIRECT);
         for (int i = 0; i < 3; i++) r.onLinkUp(client, sent::incrementAndGet, null);
         assertEquals(1, sent.get());
         assertTrue(r.unsupported());
@@ -265,7 +265,7 @@ public class ClientAppReportTest {
     public void unauthorizedTellsTheCaller() {
         server.enqueue(json(401, "{\"error\": {\"code\": \"unauthorized\", \"message\": \"Not paired\"}}"));
         AtomicInteger unpaired = new AtomicInteger();
-        ClientAppReport r = new ClientAppReport(2, "0.1.1", DIRECT);
+        ClientAppReport r = new ClientAppReport(2, "0.1.1", () -> null, DIRECT);
         r.onLinkUp(client, null, unpaired::incrementAndGet);
         assertEquals(1, unpaired.get());
         assertFalse(r.unsupported());
@@ -278,7 +278,7 @@ public class ClientAppReportTest {
         String url = gone.url("/").toString();
         gone.shutdown();
         LinkClient dead = new LinkClient(LinkClient.defaultHttpClient(), url, TOKEN);
-        ClientAppReport r = new ClientAppReport(2, "0.1.1", DIRECT);
+        ClientAppReport r = new ClientAppReport(2, "0.1.1", () -> null, DIRECT);
         assertTrue(r.onLinkUp(dead, null, null));
         assertFalse(r.unsupported());
         assertTrue("not stuck in flight", r.onLinkUp(dead, null, null));
@@ -286,22 +286,36 @@ public class ClientAppReportTest {
 
     @Test
     public void noClientNoReport() {
-        ClientAppReport r = new ClientAppReport(2, "0.1.1", DIRECT);
+        ClientAppReport r = new ClientAppReport(2, "0.1.1", () -> null, DIRECT);
         assertFalse(r.onLinkUp(null, null, null));
     }
 
     @Test
     public void bodyLeavesOutAnEmptyNameAndCutsALongOne() throws Exception {
-        assertEquals("{\"versionCode\":7}", LinkJson.clientAppBody(7, null));
-        assertEquals("{\"versionCode\":7}", LinkJson.clientAppBody(7, " "));
+        assertEquals("{\"versionCode\":7}", LinkJson.clientAppBody(7, null, null));
+        assertEquals("{\"versionCode\":7}", LinkJson.clientAppBody(7, " ", null));
         StringBuilder longName = new StringBuilder();
         for (int i = 0; i < 100; i++) longName.append('9');
-        JSONObject o = new JSONObject(LinkJson.clientAppBody(7, longName + "\n"));
+        JSONObject o = new JSONObject(LinkJson.clientAppBody(7, longName + "\n", null));
         assertEquals(64, o.getString("versionName").length());
-        assertEquals("0.1.2", new JSONObject(LinkJson.clientAppBody(7, "0.1\u0085.\u009B2\u007F")).getString("versionName"));
+        assertEquals("0.1.2", new JSONObject(LinkJson.clientAppBody(7, "0.1\u0085.\u009B2\u007F", null)).getString("versionName"));
         StringBuilder rockets = new StringBuilder();
         for (int i = 0; i < 70; i++) rockets.append("🚀");
-        String cut = new JSONObject(LinkJson.clientAppBody(7, rockets.toString())).getString("versionName");
+        String cut = new JSONObject(LinkJson.clientAppBody(7, rockets.toString(), null)).getString("versionName");
         assertEquals(64, cut.codePointCount(0, cut.length()));
+    }
+
+    @Test
+    public void theKindIsReadForEachReport() throws Exception {
+        String[] kind = {"phone"};
+        ClientAppReport r = new ClientAppReport(7, "0.3.0", () -> kind[0], DIRECT);
+        for (String k : new String[] {"phone", "tablet", null}) {
+            kind[0] = k;
+            server.enqueue(json(200, "{}"));
+            assertTrue(r.onLinkUp(client, null, null));
+            JSONObject body = new JSONObject(server.takeRequest().getBody().readUtf8());
+            assertEquals(k, body.opt("kind"));
+            assertEquals(7, body.getInt("versionCode"));
+        }
     }
 }

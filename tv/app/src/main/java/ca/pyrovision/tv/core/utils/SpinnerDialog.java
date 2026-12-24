@@ -13,24 +13,31 @@ public class SpinnerDialog implements Runnable,OnCancelListener {
     private final String message;
     private final Activity activity;
     private ProgressDialog progress;
-    private final boolean finish;
+    private final boolean cancelable;
+    private final Runnable onCancel;
 
     private static final ArrayList<SpinnerDialog> rundownDialogs = new ArrayList<>();
 
-    private SpinnerDialog(Activity activity, String title, String message, boolean finish)
+    private SpinnerDialog(Activity activity, String title, String message, boolean cancelable, Runnable onCancel)
     {
         this.activity = activity;
         this.title = title;
         this.message = message;
         this.progress = null;
-        this.finish = finish;
+        this.cancelable = cancelable;
+        this.onCancel = onCancel;
     }
 
     public static SpinnerDialog displayDialog(Activity activity, String title, String message, boolean finish)
     {
-        SpinnerDialog spinner = new SpinnerDialog(activity, title, message, finish);
+        SpinnerDialog spinner = new SpinnerDialog(activity, title, message, finish, activity::finish);
         activity.runOnUiThread(spinner);
         return spinner;
+    }
+
+    public static void displayDialog(Activity activity, String title, String message, Runnable onCancel)
+    {
+        activity.runOnUiThread(new SpinnerDialog(activity, title, message, true, onCancel));
     }
 
     public static void closeDialogs(Activity activity)
@@ -80,7 +87,7 @@ public class SpinnerDialog implements Runnable,OnCancelListener {
             progress.setProgressStyle(ProgressDialog.STYLE_SPINNER);
             progress.setOnCancelListener(this);
 
-            if (finish)
+            if (cancelable)
             {
                 progress.setCancelable(true);
                 progress.setCanceledOnTouchOutside(false);
@@ -93,6 +100,7 @@ public class SpinnerDialog implements Runnable,OnCancelListener {
             synchronized (rundownDialogs) {
                 rundownDialogs.add(this);
                 progress.show();
+                ca.pyrovision.tv.ui.PyroDialogs.style(progress);
             }
         }
         else
@@ -111,6 +119,6 @@ public class SpinnerDialog implements Runnable,OnCancelListener {
             rundownDialogs.remove(this);
         }
 
-        activity.finish();
+        onCancel.run();
     }
 }

@@ -64,6 +64,11 @@ public class AnalogStick extends VirtualControllerElement {
     private List<AnalogStickListener> listeners = new ArrayList<>();
     private long timeLastClick = 0;
 
+    /** A touch that starts farther from the centre isn't the stick's. */
+    static float touchRadius(int size, int stroke) {
+        return size / 2 - 2 * stroke;
+    }
+
     private static double getMovementRadius(float x, float y) {
         return Math.sqrt(x * x + y * y);
     }
@@ -133,7 +138,7 @@ public class AnalogStick extends VirtualControllerElement {
 
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
-        radius_complete = getPercent(getCorrectWidth() / 2, 100) - 2 * getDefaultStrokeWidth();
+        radius_complete = touchRadius(getCorrectWidth(), getDefaultStrokeWidth());
         radius_dead_zone = getPercent(getCorrectWidth() / 2, 30);
         radius_analog_stick = getPercent(getCorrectWidth() / 2, 20);
 

@@ -29,6 +29,10 @@ public final class PyroStream {
     public static final String EXTRA_WIDTH = "ca.pyrovision.tv.Width";
     public static final String EXTRA_HEIGHT = "ca.pyrovision.tv.Height";
     public static final String EXTRA_FPS = "ca.pyrovision.tv.Fps";
+    // The saved size and frame rate this stream was planned with: a later edit beats a card's
+    public static final String EXTRA_SAVED_MODE = "ca.pyrovision.tv.SavedMode";
+    public static final String EXTRA_SIZE_PICK = "ca.pyrovision.tv.SizePick";
+    public static final String EXTRA_PYROWAVE_WIDTH = "ca.pyrovision.tv.PyroWaveWidth";
     public static final String EXTRA_START_HINT_KBPS = "ca.pyrovision.tv.StartHint";
     public static final String EXTRA_AUTO_STEPPED = "ca.pyrovision.tv.AutoStepped";
     public static final String EXTRA_CODEC = "ca.pyrovision.tv.Codec";
@@ -52,7 +56,45 @@ public final class PyroStream {
     private PyroStream() {}
 
     public interface StartCallback {
-        void onDone(String error);
+        /** error is null for a start that was called off. */
+        void onDone(boolean started, String error);
+    }
+
+    /** A start until Game opens; main thread only. */
+    public static final class Start {
+        private final StartCallback cb;
+        private final Runnable closeWait;
+        private boolean over;
+
+        Start(StartCallback cb, Runnable closeWait) {
+            this.cb = cb;
+            this.closeWait = closeWait;
+        }
+
+        public boolean pending() {
+            return !over;
+        }
+
+        public void callOff() {
+            end(false, null);
+        }
+
+        void open(Runnable game) {
+            if (over) return;
+            game.run();
+            end(true, null);
+        }
+
+        void fail(String error) {
+            end(false, error);
+        }
+
+        private void end(boolean started, String error) {
+            if (over) return;
+            over = true;
+            closeWait.run();
+            cb.onDone(started, error);
+        }
     }
 
     public static List<String> addressesOf(ComputerDetails d) {
@@ -170,14 +212,24 @@ public final class PyroStream {
         return plain;
     }
 
-    public static void start(Activity activity, ComputerDetails computer,
-                             ComputerManagerService.ComputerManagerBinder binder,
-                             SourceRef pending, String pendingName, String startKind,
-                             StartCallback cb) {
+    static int quitFailure(Exception e) {
+        if (e instanceof ca.pyrovision.tv.link.LinkException) {
+            ca.pyrovision.tv.link.LinkException link = (ca.pyrovision.tv.link.LinkException) e;
+            if (link.isNoSession()) return ca.pyrovision.tv.R.string.pyro_quit_none;
+            if (link.httpStatus == 409 && "conflict".equals(link.code)) return ca.pyrovision.tv.R.string.pyro_quit_not_own;
+        }
+        return ca.pyrovision.tv.R.string.pyro_quit_failed;
+    }
+
+    public static Start start(Activity activity, ComputerDetails computer,
+                              ComputerManagerService.ComputerManagerBinder binder,
+                              SourceRef pending, String pendingName, String startKind,
+                              StartCallback cb) {
+        Start start = new Start(cb, () -> ca.pyrovision.tv.core.utils.SpinnerDialog.closeDialogs(activity));
         if (computer.state != ComputerDetails.State.ONLINE || computer.activeAddress == null) {
             ca.pyrovision.tv.link.LinkManager link = ca.pyrovision.tv.link.LinkManager.get(activity);
-            cb.onDone(activity.getString(offlineMessage(link.state(), link.lastStatus())));
-            return;
+            start.fail(activity.getString(offlineMessage(link.state(), link.lastStatus())));
+            return start;
         }
         new Thread(() -> {
             NvApp app = null;
@@ -208,9 +260,10 @@ public final class PyroStream {
             final NvApp chosen = app;
             final Exception failed = failure;
             activity.runOnUiThread(() -> {
+                if (!start.pending()) return;
                 if (chosen == null) {
                     ca.pyrovision.tv.link.LinkManager link = ca.pyrovision.tv.link.LinkManager.get(activity);
-                    cb.onDone(failed != null
+                    start.fail(failed != null
                             ? startFailure(failed, activity.getString(offlineMessage(link.state(), link.lastStatus())))
                             : activity.getString(ca.pyrovision.tv.R.string.pyro_no_desktop_app));
                     return;
@@ -223,10 +276,21 @@ public final class PyroStream {
                     i.putExtra(EXTRA_SOURCE_ID, pending.id);
                     i.putExtra(EXTRA_SOURCE_NAME, pendingName);
                 }
-                activity.startActivity(i);
-                cb.onDone(null);
+                Runnable open = () -> {
+                    if (activity.isFinishing()) start.callOff();
+                    else start.open(() -> activity.startActivity(i));
+                };
+                if (!ca.pyrovision.tv.pyrowave.PyroProbe.launchWaits(activity, i.getLongExtra(EXTRA_SERVER_CODECS, -1))) {
+                    open.run();
+                    return;
+                }
+                ca.pyrovision.tv.core.utils.SpinnerDialog.displayDialog(activity,
+                        activity.getString(ca.pyrovision.tv.R.string.conn_establishing_title),
+                        activity.getString(ca.pyrovision.tv.R.string.conn_establishing_msg), start::callOff);
+                ca.pyrovision.tv.pyrowave.PyroProbe.beforeLaunch(activity, start::pending, open);
             });
         }).start();
+        return start;
     }
 
     public static Intent keepShownSource(Intent i, SourceRef shown) {
@@ -241,9 +305,7 @@ public final class PyroStream {
             LimeLog.info("Pyrovision: the stream switched from " + startKind + " to " + shown.kind
                     + "; the reconnect plans its codec, bitrate and size afresh");
             i.removeExtra(EXTRA_BITRATE_KBPS);
-            i.removeExtra(EXTRA_WIDTH);
-            i.removeExtra(EXTRA_HEIGHT);
-            i.removeExtra(EXTRA_FPS);
+            dropMode(i);
         }
         return i;
     }
@@ -258,6 +320,7 @@ public final class PyroStream {
             i.putExtra(EXTRA_WIDTH, width);
             i.putExtra(EXTRA_HEIGHT, height);
         }
+        i.putExtra(EXTRA_SIZE_PICK, sizePick(i).afterRestart().name());
         i.putExtra(EXTRA_AUTO_STEPPED, autoStepped);
         i.removeExtra(EXTRA_START_HINT_KBPS);
         if (noLive) i.putExtra(EXTRA_NO_LIVE, true);
@@ -270,6 +333,31 @@ public final class PyroStream {
         i.removeExtra(EXTRA_RECOVERY_RESTARTS);
         i.removeExtra(EXTRA_RECOVERY_CODE);
         return i;
+    }
+
+    private static void dropMode(Intent i) {
+        i.removeExtra(EXTRA_WIDTH);
+        i.removeExtra(EXTRA_HEIGHT);
+        i.removeExtra(EXTRA_FPS);
+        i.removeExtra(EXTRA_SIZE_PICK);
+    }
+
+    /** The menu has just saved a size or frame rate: it runs instead of what a card lowered. */
+    public static Intent pickedMode(Intent i) {
+        dropMode(i);
+        i.removeExtra(EXTRA_SAVED_MODE);
+        i.putExtra(EXTRA_SIZE_PICK, ca.pyrovision.tv.pyrowave.CodecPlanner.SizePick.NEW.name());
+        return i;
+    }
+
+    public static void savedMode(Intent i, String saved) {
+        String then = i.getStringExtra(EXTRA_SAVED_MODE);
+        if (then != null && !then.equals(saved)) dropMode(i);
+        i.putExtra(EXTRA_SAVED_MODE, saved);
+    }
+
+    public static ca.pyrovision.tv.pyrowave.CodecPlanner.SizePick sizePick(Intent i) {
+        return ca.pyrovision.tv.pyrowave.CodecPlanner.SizePick.of(i.getStringExtra(EXTRA_SIZE_PICK));
     }
 
     public static Intent putRecovery(Intent i, ca.pyrovision.tv.stream.StreamRecovery.Series s, int code) {

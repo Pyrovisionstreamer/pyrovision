@@ -4,8 +4,10 @@ import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Bundle;
+import android.util.DisplayMetrics;
 import android.view.View;
 import android.widget.ImageView;
 import android.widget.TextView;
@@ -43,6 +45,7 @@ public class UpdateActivity extends Activity {
     private static final String EXTRA_NOTES = "ca.pyrovision.tv.update.Notes";
     private static final String EXTRA_URL = "ca.pyrovision.tv.update.Url";
     private static final int QR_DP = 240;
+    public static final float QR_MAX_SCREEN = 240 / 540f;
 
     public static Intent intent(Context c, TvUpdate u) {
         return new Intent(c, UpdateActivity.class)
@@ -60,6 +63,12 @@ public class UpdateActivity extends Activity {
 
     static String shortUrl(String url) {
         return url.startsWith("https://") ? url.substring("https://".length()) : url;
+    }
+
+    @Override
+    protected void attachBaseContext(Context base) {
+        UiHelper.applyTvScale(this, base);
+        super.attachBaseContext(base);
     }
 
     @Override
@@ -81,6 +90,7 @@ public class UpdateActivity extends Activity {
                 in.getStringExtra(EXTRA_NOTES) != null ? in.getStringExtra(EXTRA_NOTES) : "", url);
         boolean touch = TouchUi.touchOnly(this);
         setContentView(R.layout.pyro_activity_update);
+        TouchUi.backButton(this);
 
         ((TextView) findViewById(R.id.updateTitle)).setText(getString(R.string.pyro_update_title, update.versionName));
         ((TextView) findViewById(R.id.updateHave)).setText(getString(R.string.pyro_update_have, BuildConfig.VERSION_NAME));
@@ -103,15 +113,20 @@ public class UpdateActivity extends Activity {
             first.setOnClickListener(v -> openPage(update.pageUrl));
         } else {
             try {
-                int px = Math.round(QR_DP * getResources().getDisplayMetrics().density);
-                qr.setImageBitmap(QrImage.bitmap(QrImage.encode(update.pageUrl), px));
+                DisplayMetrics m = getResources().getDisplayMetrics();
+                int px = Math.round(Math.min(QR_DP * m.density, m.heightPixels * QR_MAX_SCREEN));
+                Bitmap code = QrImage.bitmap(QrImage.encode(update.pageUrl), px);
+                code.setDensity(m.densityDpi);
+                qr.setImageBitmap(code);
             } catch (RuntimeException e) {
                 LimeLog.warning("Pyrovision: no QR code for the release page: " + e);
                 qr.setVisibility(View.GONE);
             }
             first.setOnClickListener(v -> finish());
         }
-        View hide = findViewById(R.id.updateHide);
+        TextView hide = findViewById(R.id.updateHide);
+        TouchUi.fingerSize(first, touch);
+        TouchUi.fingerSize(hide, touch);
         hide.setOnClickListener(v -> {
             notice(this).hide(update);
             finish();

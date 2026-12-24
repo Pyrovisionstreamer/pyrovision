@@ -57,10 +57,17 @@ public class LicencesActivity extends Activity {
     private int selected = -1;
 
     @Override
+    protected void attachBaseContext(android.content.Context base) {
+        UiHelper.applyTvScale(this, base);
+        super.attachBaseContext(base);
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         UiHelper.setLocale(this);
         setContentView(R.layout.pyro_activity_licences);
+        TouchUi.backButton(this);
         ((TextView) findViewById(R.id.licencesHint)).setText(TouchUi.touchOnly(this)
                 ? R.string.pyro_licences_hint_touch : R.string.pyro_licences_hint);
         textScroll = findViewById(R.id.licencesTextScroll);

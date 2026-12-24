@@ -2,8 +2,8 @@
 
 The client is Nonary/moonlight-qt `v6.2.0-daily.196` plus the patches in
 `client/windows/moonlight-patches/`, built with the fork's own `scripts\build-arch.bat` and
-packaged by `client/windows/post-package.ps1`. Apply all the patches (0001-0012) and give
-`post-package.ps1` the build string `6.2.0-daily.196+pv.12`: it requires `+pv.N` for N patches,
+packaged by `client/windows/post-package.ps1`. Apply all the patches (0001-0013) and give
+`post-package.ps1` the build string `6.2.0-daily.196+pv.13`: it requires `+pv.N` for N patches,
 and it rejects a build without the decode-fixes log line that 0007 adds.
 
 The toolchain and steps below are the ones recorded for the test zips built on a Windows test VM
@@ -18,7 +18,7 @@ them. Two later changes haven't run on Windows yet:
 
 - `post-package.ps1` checks that the source tree's commit as many commits back from `HEAD` as
   there are patches is the pinned one, adds `LICENSE-PyroWave-Granite.txt` (now with the volk
-  and LZ4 notices too) and describes patches 0008-0012 in `CHANGES-PYROVISION.txt`;
+  and LZ4 notices too) and describes patches 0008-0013 in `CHANGES-PYROVISION.txt`;
 - `7z-standin.c` bounds its command line, doubles a `'` in a path and refuses a path with `"`,
   `%` or a non-ASCII character.
 
@@ -64,7 +64,7 @@ set CI_VERSION=6.2.0-daily.196                       (the wrappers default to it
 <pyrovision>\client\windows\build-x64.cmd         -> build\deploy-x64-release
 powershell -NoProfile -ExecutionPolicy Bypass -File <pyrovision>\client\windows\post-package.ps1 ^
   -DeployFolder build\deploy-arm64-release -Arch arm64 -SourceTree . ^
-  -PatchDir <pyrovision>\client\windows\moonlight-patches -BuildString 6.2.0-daily.196+pv.12 -OutDir <out>
+  -PatchDir <pyrovision>\client\windows\moonlight-patches -BuildString 6.2.0-daily.196+pv.13 -OutDir <out>
 ```
 
 `<pyrovision>` is a checkout of this repository and `<out>` any output folder. Edit the paths at

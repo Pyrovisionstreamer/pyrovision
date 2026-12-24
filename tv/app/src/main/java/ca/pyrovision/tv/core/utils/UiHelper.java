@@ -6,10 +6,14 @@ import android.app.GameState;
 import android.app.LocaleManager;
 import android.app.UiModeManager;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Insets;
+import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.LocaleList;
+import android.util.DisplayMetrics;
+import android.view.Display;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
@@ -17,6 +21,7 @@ import android.view.WindowManager;
 import ca.pyrovision.tv.core.LimeLog;
 import ca.pyrovision.tv.R;
 import ca.pyrovision.tv.core.preferences.PreferenceConfiguration;
+import ca.pyrovision.tv.ui.TvScale;
 
 import java.util.Locale;
 
@@ -24,6 +29,8 @@ public class UiHelper {
 
     private static final int TV_VERTICAL_PADDING_DP = 15;
     private static final int TV_HORIZONTAL_PADDING_DP = 15;
+
+    private static double tvInches;
 
     private static void setGameModeStatus(Context context, boolean streaming, boolean interruptible) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -61,6 +68,50 @@ public class UiHelper {
 
     public static void notifyStreamEnded(Context context) {
         setGameModeStatus(context, false, false);
+    }
+
+    // Before super.attachBaseContext: Fire OS reads the activity's resources in there, and after
+    // that an override throws
+    public static void applyTvScale(Activity activity, Context base) {
+        PackageManager pm = base.getPackageManager();
+        if (!pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+                && !pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)) {
+            return;
+        }
+        Configuration system = base.getResources().getConfiguration();
+        if (tvInches == 0) tvInches = readTvInches(base, system.densityDpi);
+        float scale = TvScale.forSize(tvInches, system.fontScale);
+        if (scale == 1f) return;
+        Configuration scaled = new Configuration();
+        scaled.densityDpi = Math.round(system.densityDpi * scale);
+        try {
+            activity.applyOverrideConfiguration(scaled);
+        } catch (IllegalStateException e) {
+            LimeLog.warning("Pyrovision: drawn at the normal size: " + e);
+            return;
+        }
+        LimeLog.info("Pyrovision: " + activity.getClass().getSimpleName() + " drawn at " + scale
+                + ", density " + system.densityDpi + " -> " + scaled.densityDpi);
+    }
+
+    private static double readTvInches(Context base, int densityDpi) {
+        try {
+            // Through base this would ask the activity, which has no context yet
+            DisplayManager dm = base.getApplicationContext().getSystemService(DisplayManager.class);
+            Display d = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+            if (d == null) return 0;
+            DisplayMetrics m = new DisplayMetrics();
+            d.getRealMetrics(m);
+            Display.Mode mode = d.getMode();
+            double inches = TvScale.inches(mode.getPhysicalWidth(), mode.getPhysicalHeight(), m.xdpi, m.ydpi, densityDpi);
+            LimeLog.info("Pyrovision: TV " + mode.getPhysicalWidth() + "x" + mode.getPhysicalHeight()
+                    + ", dpi " + m.xdpi + " x " + m.ydpi + ", density " + densityDpi
+                    + (inches > 0 ? ": " + inches + " inches" : ": size unknown"));
+            return inches;
+        } catch (RuntimeException e) {
+            LimeLog.warning("Pyrovision: no TV size: " + e);
+            return 0;
+        }
     }
 
     public static void setLocale(Activity activity)

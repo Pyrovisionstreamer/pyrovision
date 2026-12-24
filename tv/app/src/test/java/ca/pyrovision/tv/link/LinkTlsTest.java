@@ -3,6 +3,7 @@ package ca.pyrovision.tv.link;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -46,6 +47,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.X509KeyManager;
 
+import ca.pyrovision.tv.stream.HomePick;
+import ca.pyrovision.tv.stream.SourcePick;
 import okhttp3.OkHttpClient;
 import okhttp3.Response;
 import okhttp3.WebSocket;
@@ -53,6 +56,7 @@ import okhttp3.WebSocketListener;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
+import okhttp3.mockwebserver.SocketPolicy;
 
 public class LinkTlsTest {
     private static final String TOKEN = "tok-123";
@@ -276,6 +280,57 @@ public class LinkTlsTest {
         IOException e = LinkTls.classify(other, "192.0.2.79:47970");
         assertEquals(LinkTls.PIN_MISMATCH, ((LinkException) e).code);
         LinkTls.handshakeOk(where);
+    }
+
+    private static Exception failure(LinkClient c) {
+        try {
+            c.status();
+        } catch (IOException e) {
+            return e;
+        }
+        throw new AssertionError("expected no status");
+    }
+
+    private static HomePick.Answer home(Exception e) {
+        return new HomePick(new LinkModels.SourceRef("program", "p1"), "Discord", true).failed(e, false);
+    }
+
+    @Test
+    public void onlyAnotherKeyMeansAChangedIdentity() throws Exception {
+        assertEquals(ca.pyrovision.tv.R.string.pyro_link_error_identity_changed, SourcePick.Miss.OTHER_KEY.text);
+        Exception e = failure(new LinkClient(pinnedTo(host), httpsBase(server(impostor)), TOKEN, true));
+        assertEquals(SourcePick.Miss.OTHER_KEY, SourcePick.miss(e, true));
+        assertEquals(SourcePick.Miss.OTHER_KEY, SourcePick.miss(e, false));
+        assertEquals(HomePick.Answer.OTHER_KEY, home(e));
+
+        MockWebServer brokenOff = server(host);
+        MockWebServer silent = server(host);
+        for (int i = 0; i < 4; i++) {
+            brokenOff.enqueue(new MockResponse().setSocketPolicy(SocketPolicy.FAIL_HANDSHAKE));
+            silent.enqueue(new MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE));
+        }
+        MockWebServer off = server(host);
+        String offBase = httpsBase(off);
+        off.shutdown();
+        MockWebServer plain = server(null);
+        MockWebServer unpaired = server(host);
+        unpaired.enqueue(new MockResponse().setResponseCode(401).setBody("{\"error\": \"unauthorized\"}"));
+        OkHttpClient hasty = pinnedTo(host).newBuilder().readTimeout(500, TimeUnit.MILLISECONDS).build();
+        LinkClient[] others = {
+                new LinkClient(pinnedTo(host), httpsBase(brokenOff), TOKEN, true),
+                new LinkClient(hasty, httpsBase(silent), TOKEN, true),
+                new LinkClient(pinnedTo(host), offBase, TOKEN, true),
+                new LinkClient(pinnedTo(host), LinkClient.baseUrlFor("127.0.0.1", plain.getPort(), true), TOKEN, true),
+                new LinkClient(pinnedTo(host), httpsBase(unpaired), TOKEN, true),
+                new LinkClient(LinkTls.pinnedOrRefusing(LinkClient.defaultHttpClient(), null, tvKey()),
+                        httpsBase(server(host)), TOKEN, true)};
+        String[] what = {"broken off", "silent", "refused", "plain", "401", "no stored pin"};
+        for (int i = 0; i < others.length; i++) {
+            e = failure(others[i]);
+            assertFalse(what[i] + ": " + e, LinkTls.isOtherKey(e));
+            assertNotEquals(what[i] + ": " + e, SourcePick.Miss.OTHER_KEY, SourcePick.miss(e, true));
+            assertNotEquals(what[i] + ": " + e, HomePick.Answer.OTHER_KEY, home(e));
+        }
     }
 
     @Test

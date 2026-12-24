@@ -27,12 +27,16 @@ public final class LinkModes {
             return (long) width * height * fps;
         }
 
+        public String size() {
+            return height == 2160 ? "4K" : height + "p";
+        }
+
         public String label() {
-            return (height == 2160 ? "4K" : height + "p") + " · " + fps + " fps";
+            return size() + " · " + fps + " fps";
         }
 
         public String shortLabel() {
-            return (height == 2160 ? "4K" : height + "p") + fps;
+            return size() + fps;
         }
 
         public String wire() {
@@ -199,6 +203,8 @@ public final class LinkModes {
         public Mode configured = DEFAULT;
         public boolean autoSize, autoFps;
         public Mode deviceTop;
+        /** An automatic frame rate at a chosen size, which the decoder decides; 0 without one. */
+        public int fpsAtSize;
         public int linkMbps = -1;
         public Mode lowered;
         public Mode requested;
@@ -222,7 +228,7 @@ public final class LinkModes {
         if (in.linkMbps < 0) device = min(device, DEFAULT);
         Mode top = new Mode(in.autoSize ? device.width : in.configured.width,
                 in.autoSize ? device.height : in.configured.height,
-                in.autoFps ? device.fps : in.configured.fps);
+                !in.autoFps ? in.configured.fps : in.fpsAtSize > 0 ? in.fpsAtSize : device.fps);
         Mode ceiling = in.linkMbps >= 0 ? recommend(top, in.linkMbps, in.autoFps, in.autoSize) : top;
         if (in.requested != null) {
             Mode requested = in.requestedFpsFree && in.linkMbps >= 0
@@ -241,6 +247,58 @@ public final class LinkModes {
             mode = new Mode(w, h, f);
         }
         return new Choice(mode, ceiling, mode.pixelRate() < ceiling.pixelRate());
+    }
+
+    /** What an automatic size gives beside the saved frame rate. Sets the rows of {@code in}. */
+    public static Mode automaticSize(Inputs in, String savedFps) {
+        in.autoSize = true;
+        in.autoFps = AUTO.equals(savedFps);
+        if (!in.autoFps) in.configured = new Mode(DEFAULT.width, DEFAULT.height, Integer.parseInt(savedFps));
+        return choose(in).mode;
+    }
+
+    /** What an automatic frame rate gives beside the saved size. Sets the rows of {@code in}. */
+    public static Mode automaticFps(Inputs in, String savedSize) {
+        in.autoFps = true;
+        in.autoSize = AUTO.equals(savedSize);
+        if (!in.autoSize) {
+            String[] wh = savedSize.split("x");
+            in.configured = new Mode(Integer.parseInt(wh[0]), Integer.parseInt(wh[1]), DEFAULT.fps);
+        }
+        return choose(in).mode;
+    }
+
+    /** Whether the measured link or an earlier step-down gives a smaller mode than without them. */
+    static boolean linkLimits(Inputs in) {
+        Inputs free = new Inputs();
+        free.configured = in.configured;
+        free.autoSize = in.autoSize;
+        free.autoFps = in.autoFps;
+        free.deviceTop = in.deviceTop;
+        free.fpsAtSize = in.fpsAtSize;
+        free.linkMbps = Math.min(in.linkMbps, 0);
+        free.requested = in.requested;
+        free.requestedFpsFree = in.requestedFpsFree;
+        return choose(in).mode.pixelRate() < choose(free).mode.pixelRate();
+    }
+
+    public static Mode atFps(Mode m, java.util.function.Predicate<Mode> decodes) {
+        if (decodes.test(m)) return m;
+        for (int fps : new int[]{90, 60, 30}) {
+            Mode slower = new Mode(m.width, m.height, fps);
+            if (fps < m.fps && decodes.test(slower)) return slower;
+        }
+        return m;
+    }
+
+    /** The frame rates to choose from on a screen; 0 Hz is an unknown one. */
+    public static java.util.Set<Integer> frameRates(float maxHz, boolean unlocked) {
+        java.util.Set<Integer> rates = new java.util.LinkedHashSet<>(java.util.Arrays.asList(30, 60));
+        boolean all = unlocked || maxHz <= 0;
+        if (all || maxHz >= 88) rates.add(90);
+        if (all || maxHz >= 118) rates.add(120);
+        if (maxHz > 0) rates.add(Math.round(maxHz));
+        return rates;
     }
 
     public static Mode deviceTop(int panelLong, int panelShort, float maxHz) {

@@ -1,7 +1,5 @@
 package ca.pyrovision.tv.ui;
 
-import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.text.TextUtils;
@@ -118,12 +116,5 @@ public final class PyroRows {
         lp.bottomMargin = dp(c, 4);
         parent.addView(r, lp);
         return r;
-    }
-
-    public static AlertDialog actions(Activity a, CharSequence title, CharSequence[] labels, Runnable[] actions) {
-        return PyroDialogs.show(new AlertDialog.Builder(a)
-                .setTitle(title)
-                .setItems(labels, (d, which) -> actions[which].run())
-                .setNegativeButton(R.string.pyro_pair_cancel, null));
     }
 }

@@ -15,6 +15,8 @@ use crate::vdisplay::{self, MovedWorkspace, PrepareRequest, StandIn, VdState};
 
 /// Windows: how often a kept Desktop whose windows couldn't be read is looked at again.
 const RECHECK_EVERY: Duration = Duration::from_secs(5);
+/// While the engine that answers isn't our service: how often that is asked again.
+const ENGINE_SYNC_RETRY: Duration = Duration::from_secs(30);
 
 /// Windows: the Desktop stream's start time, across Host restarts.
 pub(crate) const DESKTOP_SINCE_FILE: &str = "desktop-since.json";
@@ -1764,13 +1766,17 @@ impl Host {
     /// (§4 h: a layout or scale change then is a modeset under the game): it waits for the
     /// app to quit (`tick_engine_screen`). Only for our own engine service, running on this
     /// PC: an engine started by hand, with its own config, is left alone (written to and
-    /// restarted by nobody but its user). Errors are logged.
+    /// restarted by nobody but its user). Until that service answers the setting stays owed
+    /// (it may be installed or started later). Errors are logged.
     pub async fn sync_engine_screen(&self) {
         if !self.0.platform.outputs.engine_makes_virtual() {
             return;
         }
         if let Some(why) = self.not_our_engine_service().await {
-            crate::hlog!("pyrovision: the engine's screen setting isn't written: {why}");
+            self.owe_engine_sync(
+                format!("the engine's screen setting isn't written: {why}"),
+                Some(ENGINE_SYNC_RETRY),
+            );
             return;
         }
         if let Err(e) = self.sync_engine_screen_inner().await {
@@ -1778,6 +1784,22 @@ impl Host {
                 "pyrovision: couldn't configure the engine's screen: {}",
                 e.full()
             );
+        }
+    }
+
+    /// `tick_engine_screen` writes the screen setting later: not before `after`, unless the
+    /// engine stops answering in between. A reason is logged once, not at every try.
+    fn owe_engine_sync(&self, why: String, after: Option<Duration>) {
+        let new = {
+            let mut rt = self.0.rt.lock().unwrap();
+            rt.engine_sync_pending = !self.0.platform.engine.managed_outside();
+            rt.engine_sync_retry_at = after.map(|d| Instant::now() + d);
+            let new = rt.engine_sync_why.as_ref() != Some(&why);
+            rt.engine_sync_why = Some(why.clone());
+            new
+        };
+        if new {
+            crate::hlog!("pyrovision: {why}");
         }
     }
 
@@ -1809,6 +1831,32 @@ impl Host {
         matches!(self.engine().session().await, Ok(s) if !s.streaming())
     }
 
+    /// What a write of the engine's screen setting and its restart wait for now, and when to
+    /// look again (`None`: at the next tick).
+    async fn engine_sync_waits_for(&self) -> Option<(String, Option<Duration>)> {
+        let engine = self.engine();
+        let busy = |what: &str| {
+            let why = format!("the engine's screen setting waits for {what}");
+            Some((why, None))
+        };
+        let unknown = |e: Error| {
+            let why = format!("couldn't configure the engine's screen: {}", e.full());
+            Some((why, Some(ENGINE_SYNC_RETRY)))
+        };
+        match engine.session().await {
+            Ok(s) if s.streaming() || s.app.is_some() => return busy("the app to quit"),
+            Ok(_) => {}
+            Err(e) => return unknown(e),
+        }
+        // The engine keeps them in memory: a restart loses them. It drops one nobody finishes
+        match engine.pending_pairings().await {
+            Ok(p) if !p.is_empty() => busy("a pairing to finish"),
+            Ok(_) => None,
+            Err(e) if crate::engine::is_no_route(&e) => None,
+            Err(e) => unknown(e),
+        }
+    }
+
     async fn sync_engine_screen_inner(&self) -> Result<()> {
         let _sync = self.0.engine_sync.lock().await;
         let engine = self.engine();
@@ -1818,12 +1866,12 @@ impl Host {
             Err(_) => false,
         };
         if busy {
-            if !std::mem::replace(&mut self.0.rt.lock().unwrap().engine_sync_pending, true) {
-                crate::hlog!("pyrovision: the engine's screen setting waits for the app to quit");
-            }
+            self.owe_engine_sync(
+                "the engine's screen setting waits for the app to quit".into(),
+                None,
+            );
             return Ok(());
         }
-        self.0.rt.lock().unwrap().engine_sync_pending = false;
         let (setting, fixed, devices) = self
             .0
             .store
@@ -1839,10 +1887,36 @@ impl Host {
             _ => None,
         };
         let want = Self::engine_screen_config(&setting, &fixed, monitor_name.as_deref());
-        let cfg = engine.config().await?;
+        let cfg = match engine.config().await {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                self.owe_engine_sync(
+                    format!("couldn't configure the engine's screen: {}", e.full()),
+                    Some(ENGINE_SYNC_RETRY),
+                );
+                return Ok(());
+            }
+        };
         // (An adapter the user chose in the engine's own settings stays: never written.)
         let changes = config_changes(want, &cfg);
+        let restart_owed = self.0.rt.lock().unwrap().engine_sync_restart;
+        if !changes.is_empty() || restart_owed {
+            if let Some((why, after)) = self.engine_sync_waits_for().await {
+                self.owe_engine_sync(why, after);
+                return Ok(());
+            }
+        }
+        // Owed no more, also when a step after the write fails: trying again then could
+        // restart the engine over and over
+        self.0.rt.lock().unwrap().engine_sync_pending = false;
         if !changes.is_empty() {
+            if let Err(e) = engine.update_config(&changes).await {
+                self.owe_engine_sync(
+                    format!("couldn't configure the engine's screen: {}", e.full()),
+                    Some(ENGINE_SYNC_RETRY),
+                );
+                return Ok(());
+            }
             crate::hlog!(
                 "pyrovision: engine screen config: {}",
                 changes
@@ -1851,17 +1925,24 @@ impl Host {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            engine.update_config(&changes).await?;
-            if self.engine_idle().await {
-                crate::hlog!("pyrovision: restarting the engine service for its screen setting");
-                if let Err(e) = self.restart_engine().await {
-                    crate::hlog!(
-                        "pyrovision: the engine takes the screen setting at its next start: {}",
-                        e.full()
-                    );
-                }
+        }
+        if !changes.is_empty() || restart_owed {
+            // Asked again: an app or a pairing may have started since
+            if let Some((why, after)) = self.engine_sync_waits_for().await {
+                self.0.rt.lock().unwrap().engine_sync_restart = true;
+                self.owe_engine_sync(why, after);
+                return Ok(());
+            }
+            self.0.rt.lock().unwrap().engine_sync_restart = false;
+            crate::hlog!("pyrovision: restarting the engine service for its screen setting");
+            if let Err(e) = self.restart_engine().await {
+                crate::hlog!(
+                    "pyrovision: the engine takes the screen setting at its next start: {}",
+                    e.full()
+                );
             }
         }
+        self.0.rt.lock().unwrap().engine_sync_why = None;
         for d in devices {
             let Some(uuid) = d.engine_client_uuid.clone() else {
                 continue;
@@ -2050,6 +2131,13 @@ impl Host {
             self.emit(Event::Config);
             self.emit(Event::Sources);
         }
+        if !status.engine.running {
+            // What answers next may be our service, just installed or started
+            let mut rt = self.0.rt.lock().unwrap();
+            rt.engine_sync_retry_at = None;
+            // Its next start takes what is written
+            rt.engine_sync_restart = false;
+        }
         if status.streaming || !status.engine.running || app.is_some() {
             return;
         }
@@ -2058,7 +2146,8 @@ impl Host {
             let rt = self.0.rt.lock().unwrap();
             (
                 !rt.moved.is_empty() || rt.vd.is_some(),
-                rt.engine_sync_pending,
+                rt.engine_sync_pending
+                    && rt.engine_sync_retry_at.is_none_or(|t| Instant::now() >= t),
             )
         };
         if has_state {

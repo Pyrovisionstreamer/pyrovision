@@ -286,6 +286,62 @@ pub fn powershell_encoded(script: &str) -> String {
     crate::util::base64(&utf16)
 }
 
+/// The environment of every program an elevated run starts, from `windows` (Windows' folder) and
+/// HKLM (`hklm`: a string value of a key, unexpanded). The user's own could name a DLL for .NET to
+/// load into an elevated PowerShell (`COR_PROFILER_PATH`), or point `%SystemRoot%` and the
+/// temporary folder elsewhere. It has what the driver scripts, `Get-WindowsDriver` and `csc.exe`
+/// read; `Temp` in Windows' folder is what they get from the installer, too.
+pub fn system_env(
+    windows: &str,
+    hklm: impl Fn(&str, &str) -> Option<String>,
+) -> Vec<(&'static str, String)> {
+    const FOLDERS: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion";
+    const PROFILES: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+    const MACHINE: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+    let drive = windows.split('\\').next().unwrap_or("C:");
+    let folder = |key, value, default: &str| {
+        hklm(key, value)
+            .map(|v| match v.get(..13) {
+                Some(d) if d.eq_ignore_ascii_case("%SystemDrive%") => {
+                    format!("{drive}{}", &v[13..])
+                }
+                _ => v,
+            })
+            .filter(|v| !v.is_empty() && !v.contains('%'))
+            .unwrap_or_else(|| format!(r"{drive}\{default}"))
+    };
+    let programs = folder(FOLDERS, "ProgramFilesDir", "Program Files");
+    let programs_x86 = folder(FOLDERS, "ProgramFilesDir (x86)", "Program Files (x86)");
+    let common = folder(FOLDERS, "CommonFilesDir", r"Program Files\Common Files");
+    let common_x86 = folder(
+        FOLDERS,
+        "CommonFilesDir (x86)",
+        r"Program Files (x86)\Common Files",
+    );
+    let data = folder(PROFILES, "ProgramData", "ProgramData");
+    let arch = hklm(MACHINE, "PROCESSOR_ARCHITECTURE").unwrap_or_else(|| "AMD64".into());
+    let temp = format!(r"{windows}\Temp");
+    vec![
+        ("SystemRoot", windows.to_string()),
+        ("windir", windows.to_string()),
+        ("SystemDrive", drive.to_string()),
+        ("ComSpec", format!(r"{windows}\System32\cmd.exe")),
+        ("Path", format!(r"{windows}\System32")),
+        ("PATHEXT", ".COM;.EXE;.BAT;.CMD".into()),
+        ("TEMP", temp.clone()),
+        ("TMP", temp),
+        ("PROCESSOR_ARCHITECTURE", arch),
+        ("ProgramFiles", programs.clone()),
+        ("ProgramW6432", programs),
+        ("ProgramFiles(x86)", programs_x86),
+        ("CommonProgramFiles", common.clone()),
+        ("CommonProgramW6432", common),
+        ("CommonProgramFiles(x86)", common_x86),
+        ("ProgramData", data.clone()),
+        ("ALLUSERSPROFILE", data),
+    ]
+}
+
 /// What PowerShell runs for `script` in an elevated copy of the Host (`admin.rs`): any
 /// error stops it with exit code 1 (a cmdlet's error doesn't stop a script on its own), so
 /// a failure isn't lost.
@@ -293,6 +349,24 @@ pub fn elevated_script(script: &str) -> String {
     format!(
         "$ErrorActionPreference = 'Stop'\ntry {{\n{script}\n}} catch {{\n[Console]::Error.WriteLine($_)\nexit 1\n}}\nexit 0"
     )
+}
+
+/// What an elevated copy runs for a script file of the install folder with `args` (this
+/// program's own words): its exit code, or 1 when it throws. The module path is Windows' own,
+/// as in [`clean_powershell`].
+pub fn script_file(path: &str, args: &[&str]) -> String {
+    let args: String = args
+        .iter()
+        .map(|a| match a.strip_prefix('-') {
+            // A parameter's name, which quotes would turn into a value
+            Some(name) if name.bytes().all(|b| b.is_ascii_alphanumeric()) => format!(" {a}"),
+            _ => format!(" {}", ps_quote(a)),
+        })
+        .collect();
+    elevated_script(&format!(
+        "$global:LASTEXITCODE = 0\n& {}{args}\nexit $LASTEXITCODE",
+        ps_quote(path)
+    ))
 }
 
 /// The PowerShell parameters starting with `-P` that the Host's own scripts use
@@ -329,4 +403,77 @@ pub fn ps_escape(v: &str) -> String {
 /// `v` as a PowerShell single-quoted string ([`ps_escape`]).
 pub fn ps_quote(v: &str) -> String {
     format!("'{}'", ps_escape(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_elevated_program_gets_windows_own_environment() {
+        let env = system_env(r"D:\Windows", |key, value| match value {
+            "ProgramFilesDir" => Some(r"E:\Programs".into()),
+            "ProgramData" if key.ends_with("ProfileList") => {
+                Some(r"%SystemDrive%\ProgramData".into())
+            }
+            // One it can't expand: the default
+            "CommonFilesDir" => Some(r"%ProgramFiles%\Common Files".into()),
+            _ => None,
+        });
+        let get = |name: &str| {
+            let mut found = env.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name));
+            let value = found.next().map(|(_, v)| v.as_str());
+            assert!(found.next().is_none(), "{name} twice");
+            value
+        };
+        for (name, value) in [
+            ("SystemRoot", r"D:\Windows"),
+            ("windir", r"D:\Windows"),
+            ("SystemDrive", "D:"),
+            ("TEMP", r"D:\Windows\Temp"),
+            ("Path", r"D:\Windows\System32"),
+            ("ProgramFiles", r"E:\Programs"),
+            ("ProgramFiles(x86)", r"D:\Program Files (x86)"),
+            ("CommonProgramFiles", r"D:\Program Files\Common Files"),
+            ("ProgramData", r"D:\ProgramData"),
+            ("PROCESSOR_ARCHITECTURE", "AMD64"),
+        ] {
+            assert_eq!(get(name), Some(value), "{name}");
+        }
+        assert!(!env.iter().any(|(n, _)| n.starts_with("COR")));
+    }
+
+    /// `windows.rs` isn't compiled here, so its text is read: Windows' programs start in one
+    /// place, which clears the user's environment in an elevated run. So does the drivers' guard.
+    #[test]
+    fn windows_programs_start_in_one_place() {
+        let source = include_str!("windows.rs");
+        let start = "Command::new(system_program(";
+        assert_eq!(source.matches(start).count(), 1);
+        let body = |from: &str, end: &str| {
+            let after = &source[source.find(from).unwrap()..];
+            &after[..after.find(end).unwrap()]
+        };
+        assert!(body(start, "\n}").contains("clean(&mut c);"));
+        assert!(body("fn guard(&self)", "\n    }").contains("clean(&mut c);"));
+        let body = body("fn clean(", "\n}");
+        assert!(body.contains("if elevated()"), "{body}");
+        assert!(body.contains(".env_clear()"), "{body}");
+        assert!(body.contains("system_env("), "{body}");
+    }
+
+    #[test]
+    fn a_script_file_keeps_its_exit_code() {
+        let s = script_file(
+            r"C:\Program Files\It's\install.ps1",
+            &["-Names", "A,B", "-Uninstall"],
+        );
+        assert!(
+            s.contains("& 'C:\\Program Files\\It''s\\install.ps1' -Names 'A,B' -Uninstall\n"),
+            "{s}"
+        );
+        assert!(s.contains("exit $LASTEXITCODE\n} catch"), "{s}");
+        // Never a bare word with anything else in it
+        assert!(script_file("x", &["-a;b"]).contains("& 'x' '-a;b'"));
+    }
 }

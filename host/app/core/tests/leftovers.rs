@@ -6,7 +6,9 @@
 mod common;
 
 use common::Harness;
+use pyrovision_host_core::host::{DriverSwitch, SwitchEnd};
 use pyrovision_host_core::leftovers::{self, Found, Outcome, UserEnv};
+use pyrovision_host_core::platform::admin::Driver;
 use pyrovision_host_core::platform::{ServicePhase, ServiceRunState};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -493,6 +495,37 @@ async fn the_session_settings_go_back_before_anything_is_removed() {
         .unwrap()
         .iter()
         .all(|r| r.id == "config"));
+}
+
+#[derive(Debug)]
+struct ReadySwitch;
+
+impl DriverSwitch for ReadySwitch {
+    fn ready(&self, _: Driver) -> bool {
+        true
+    }
+    fn switch(&self, _: Driver, _: bool, _: &dyn Fn()) -> pyrovision_host_core::Result<SwitchEnd> {
+        Ok(SwitchEnd::Done)
+    }
+}
+
+/// A driver change starts the engine again when it ends, so neither runs beside the other.
+#[tokio::test]
+async fn a_removal_and_a_driver_change_exclude_each_other() {
+    let h = Harness::with(|o| o.driver_switch = Some(std::sync::Arc::new(ReadySwitch))).await;
+    let (_home, env) = populated("driver-change");
+    h.fake.state.lock().unwrap().driver_change = true;
+    let why = not_stopped(remove_listed(&h, &env, ids(&["state"])).await.unwrap());
+    assert!(why.contains("driver change is still running"), "{why}");
+    assert!(!h.fake.log().iter().any(|l| l.starts_with("engine ")));
+    // Given up: nothing is held back
+    h.fake.state.lock().unwrap().driver_change = false;
+    h.host.switch_driver(Driver::Display, true).await.unwrap();
+    h.host.start_engine().await.unwrap();
+    h.engine.stop().await;
+    removed(remove_listed(&h, &env, ids(&["state"])).await.unwrap());
+    let e = h.host.switch_driver(Driver::Display, true).await;
+    assert!(e.unwrap_err().message.contains("being removed"));
 }
 
 /// After a removal that may have taken the settings folder, a device still talking doesn't

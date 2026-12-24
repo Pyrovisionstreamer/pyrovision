@@ -1,0 +1,44 @@
+From: Pyrovision
+Subject: [PATCH] Decoder: pad the payload with zero bytes
+
+On top of 0015. Applies to the TV's tree and the Windows client's.
+
+upload_payload() pads the payload of every frame with 2560 zero bytes, the longest block's size
+rounded up. The buffer always has room for them.
+
+The longest block:
+
+  header 8, control words 16 * 2, quantiser bytes 16 * 1        56
+  planes: 16 blocks of 8x8, 8 bytes per plane, 15 + 3 planes  2304
+  signs: 32 * 32 bits                                          128
+                                                              2488
+
+New code (c) 2026 Pyrovision Inc., MIT.
+
+diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
+index bf6f1ea..0854838 100644
+--- a/pyrowave_decoder.cpp
++++ b/pyrowave_decoder.cpp
+@@ -106,7 +106,9 @@ void Decoder::Impl::upload_payload(CommandBuffer &cmd)
+ 	VkDeviceSize required_size = payload_data_cpu.size() * sizeof(uint32_t);
+ 
+ 	// Avoid edge case OOB access without robustness on the payload buffer during dequant.
+-	VkDeviceSize required_size_padded = required_size + 16;
++	// Pyrovision (patch 0022): zero bytes, the longest block's size (2488) rounded up.
++	constexpr VkDeviceSize PayloadTailSize = 2560;
++	VkDeviceSize required_size_padded = required_size + PayloadTailSize;
+ 
+ 	if (!payload_data || required_size_padded > payload_data->get_create_info().size)
+ 	{
+@@ -156,8 +158,10 @@ void Decoder::Impl::upload_payload(CommandBuffer &cmd)
+ 		need_image_transition = false;
+ 	}
+ 
++	auto *mapped = static_cast<uint8_t *>(cmd.update_buffer(*payload_data, 0, required_size_padded));
+ 	if (!payload_data_cpu.empty())
+-		memcpy(cmd.update_buffer(*payload_data, 0, required_size), payload_data_cpu.data(), required_size);
++		memcpy(mapped, payload_data_cpu.data(), required_size);
++	memset(mapped + required_size, 0, PayloadTailSize);
+ }
+ 
+ bool Decoder::Impl::decode_packet(const BitstreamHeader *header)

@@ -325,6 +325,8 @@ class FetchCache(unittest.TestCase):
             f.write(b"\x7fELF lib")
         with open(os.path.join(patches, "0001-a.patch"), "w") as f:
             f.write("patch\n")
+        with open(os.path.join(patches, "series"), "w") as f:
+            f.write("# applied\n0001-a.patch\n")
         url = "https://example.invalid/"
         pins = {"PYROWAVE_COMMIT": "1" * 40, "PYROWAVE_IDWT_FIX_COMMIT": "2" * 40,
                 "PYROWAVE_DEQUANT_FIX_COMMIT": "3" * 40, "GRANITE_COMMIT": "4" * 40, "VOLK_COMMIT": "5" * 40,
@@ -345,7 +347,9 @@ class FetchCache(unittest.TestCase):
                 lines.append(f"{name} {url}{folder} {change.get(name, pins[key])}")
             lines.append(f"patch 0001-a.patch {change.get('patch', hashlib.sha256(b'patch' + bytes([10])).hexdigest())}")
             lines.append(f"slangmosh.hpp {pins['SPLICED_SLANGMOSH_SHA256']}")
-            lines += ["[arm64-v8a]", f"sha256={change.get('so', self.sha(os.path.join(pre, 'arm64-v8a', 'libpyrowave-shared.so')))}"]
+            lines += change.get("top", [])
+            lines += ["[arm64-v8a]", f"compile c++ -ffile-prefix-map=<ndk>=/ndk{change.get('flags', '')} -O3 -DNDEBUG -c",
+                      f"sha256={change.get('so', self.sha(os.path.join(pre, 'arm64-v8a', 'libpyrowave-shared.so')))}"]
             with open(os.path.join(pre, "PROVENANCE"), "w") as f:
                 f.write("\n".join(lines) + "\n")
 
@@ -356,13 +360,33 @@ class FetchCache(unittest.TestCase):
         provenance()
         r = run()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with self.subTest("a patch that is not in the series"):
+            with open(os.path.join(patches, "0015-c.patch"), "w") as f:
+                f.write("patch c\n")
+            r = run()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("warning: not in series, so not applied: 0015-c.patch", r.stderr)
         for change, message in ((dict(granite="8" * 40), "PROVENANCE granite"), (dict(patch="0" * 64), "patches"),
-                                (dict(so="0" * 64), "arm64-v8a/libpyrowave-shared.so has sha256")):
+                                (dict(so="0" * 64), "arm64-v8a/libpyrowave-shared.so has sha256"),
+                                (dict(top=["extra_cflags -g"]), "extra compiler flags: -g"),
+                                (dict(flags=" -DPV_FLAG_PROBE=1"), "arm64-v8a's compile line")):
             with self.subTest(change=change):
                 provenance(**change)
                 r = run()
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertIn(message, r.stderr)
+        c = hashlib.sha256(b"patch c\n").hexdigest()
+        for series, listed, code in (("0001-a.patch\n0015-c.patch\n", [f"patch 0015-c.patch {c}"], 0),
+                                     ("0015-c.patch\n0001-a.patch\n", [f"patch 0015-c.patch {c}"], 1),
+                                     ("0001-a.patch\n0015-c.patch\n", [], 1),
+                                     ("0001-a.patch\n", [f"patch 0015-c.patch {c}"], 1)):
+            with self.subTest(series=series, listed=listed):
+                with open(os.path.join(patches, "series"), "w") as f:
+                    f.write(series)
+                provenance(top=listed)
+                r = run()
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertIn("PROVENANCE's patches" if code else "OK: ", r.stdout + r.stderr)
 
     def members(self, bundle):
         raw = subprocess.run(["zstd", "-d", "-q", "--long=27", "-c", bundle], capture_output=True, check=True).stdout

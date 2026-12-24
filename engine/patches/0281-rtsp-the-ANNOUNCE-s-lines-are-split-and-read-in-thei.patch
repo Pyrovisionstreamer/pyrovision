@@ -1,0 +1,426 @@
+From 9d5cfba4499c2f7f3f2289fb5811b0c96f7a1a3d Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:59:38 +0000
+Subject: [PATCH] rtsp: the ANNOUNCE's lines are split and read in their own
+ file
+
+cmd_announce split the SDP lines, read the s= and a= lines and filled in the
+defaults itself, so neither a unit test nor a fuzzer could call that code. It
+is in src/rtsp_announce.cpp now, word for word. What is accepted, refused and
+logged doesn't change.
+
+The split's rules are now tested: a last line without a line end is dropped,
+the first of two equal names wins, one trailing space is taken off a value,
+and an a= line without a colon stays in the list of lines only.
+
+The pin on cmd_announce in the link-rate wiring check keeps its digest: the
+check puts the moved text back from rtsp_announce.cpp before it compares. It
+also holds the rest of that file and the header, where an added line would
+otherwise change what cmd_announce reads and pass.
+
+Tests: test_component_rtsp_announce, regression_link_rate_session_wiring.
+---
+ cmake/compile_definitions/common.cmake        |  2 +
+ src/rtsp.cpp                                  | 66 ++------------
+ src/rtsp_announce.cpp                         | 73 +++++++++++++++
+ src/rtsp_announce.h                           | 32 +++++++
+ tests/CMakeLists.txt                          |  3 +
+ ...est_pyrovision_link_rate_session_wiring.py | 56 ++++++++++++
+ tests/unit/test_rtsp_announce.cpp             | 88 +++++++++++++++++++
+ 7 files changed, 260 insertions(+), 60 deletions(-)
+ create mode 100644 src/rtsp_announce.cpp
+ create mode 100644 src/rtsp_announce.h
+ create mode 100644 tests/unit/test_rtsp_announce.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 3bcffd3..cb41efa 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -102,6 +102,8 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/remote_session.h"
+         "${CMAKE_SOURCE_DIR}/src/rtsp_pending_policy.cpp"
+         "${CMAKE_SOURCE_DIR}/src/rtsp_pending_policy.h"
++        "${CMAKE_SOURCE_DIR}/src/rtsp_announce.cpp"
++        "${CMAKE_SOURCE_DIR}/src/rtsp_announce.h"
+         "${CMAKE_SOURCE_DIR}/src/stream_params_policy.cpp"
+         "${CMAKE_SOURCE_DIR}/src/stream_params_policy.h"
+         "${CMAKE_SOURCE_DIR}/src/remote_display_topology.cpp"
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index e379ac7..c9241c5 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -56,6 +56,7 @@ extern "C" {
+   #include "platform/linux/routed_link.h"
+ #endif
+ #include "rtsp.h"
++#include "rtsp_announce.h"
+ #include "rtsp_pending_policy.h"
+ #include "stream.h"
+ #include "stream_params_policy.h"
+@@ -2224,66 +2225,11 @@ namespace rtsp_stream {
+ 
+     std::string_view payload {req->payload, (size_t) req->payloadLength};
+ 
+-    std::vector<std::string_view> lines;
+-
+-    auto whitespace = [](char ch) {
+-      return ch == '\n' || ch == '\r';
+-    };
+-
+-    {
+-      auto pos = std::begin(payload);
+-      auto begin = pos;
+-      while (pos != std::end(payload)) {
+-        if (whitespace(*pos++)) {
+-          lines.emplace_back(begin, pos - begin - 1);
+-
+-          while (pos != std::end(payload) && whitespace(*pos)) {
+-            ++pos;
+-          }
+-          begin = pos;
+-        }
+-      }
+-    }
+-
+-    std::string_view client;
+-    std::unordered_map<std::string_view, std::string_view> args;
+-
+-    for (auto line : lines) {
+-      auto type = line.substr(0, 2);
+-      if (type == "s="sv) {
+-        client = line.substr(2);
+-      } else if (type == "a=") {
+-        auto pos = line.find(':');
+-        if (pos == std::string_view::npos) {
+-          continue;  // Pyrovision: an attribute without a value isn't one cmd_announce reads
+-        }
+-
+-        auto name = line.substr(2, pos - 2);
+-        auto val = line.substr(pos + 1);
+-
+-        if (!val.empty() && val.back() == ' ') {
+-          val = val.substr(0, val.size() - 1);
+-        }
+-        args.emplace(name, val);
+-      }
+-    }
+-
+-    // Initialize any omitted parameters to defaults
+-    args.try_emplace("x-nv-video[0].encoderCscMode"sv, "0"sv);
+-    args.try_emplace("x-nv-vqos[0].bitStreamFormat"sv, "0"sv);
+-    args.try_emplace("x-nv-video[0].dynamicRangeMode"sv, "0"sv);
+-    args.try_emplace("x-nv-aqos.packetDuration"sv, "5"sv);
+-    args.try_emplace("x-nv-general.useReliableUdp"sv, "1"sv);
+-    args.try_emplace("x-nv-vqos[0].fec.minRequiredFecPackets"sv, "0"sv);
+-    args.try_emplace("x-nv-general.featureFlags"sv, "135"sv);
+-    args.try_emplace("x-ml-general.featureFlags"sv, "0"sv);
+-    args.try_emplace("x-nv-vqos[0].qosTrafficType"sv, "5"sv);
+-    args.try_emplace("x-nv-aqos.qosTrafficType"sv, "4"sv);
+-    args.try_emplace("x-ml-video.configuredBitrateKbps"sv, "0"sv);
+-    args.try_emplace("x-ss-general.encryptionEnabled"sv, "0"sv);
+-    args.try_emplace("x-ss-video[0].chromaSamplingType"sv, "0"sv);
+-    args.try_emplace("x-ss-video[0].intraRefresh"sv, "0"sv);
+-    args.try_emplace("x-nv-video[0].clientRefreshRateX100"sv, "0"sv);
++    // Pyrovision (0281): split and read in rtsp_announce.cpp
++    auto announce = rtsp_announce::parse(payload);
++    rtsp_announce::apply_defaults(announce);
++    auto &lines = announce.lines;
++    auto &args = announce.args;
+ 
+     // Pyrovision (0277): a bitrate above the engine's ceiling starts at the ceiling, not a 400. In
+     // args, so everything below (max_bitrate, the encoder, PyroWave's budget, pacing) reads it held
+diff --git a/src/rtsp_announce.cpp b/src/rtsp_announce.cpp
+new file mode 100644
+index 0000000..cb1fb87
+--- /dev/null
++++ b/src/rtsp_announce.cpp
+@@ -0,0 +1,73 @@
++/**
++ * @file src/rtsp_announce.cpp
++ * @brief Pyrovision: the SDP lines of a client's RTSP ANNOUNCE, split and read as attributes.
++ */
++#include "rtsp_announce.h"
++
++using namespace std::literals;
++
++namespace rtsp_announce {
++  parsed_t parse(const std::string_view payload) {
++    parsed_t announce;
++    auto &[client, lines, args] = announce;
++
++    auto whitespace = [](char ch) {
++      return ch == '\n' || ch == '\r';
++    };
++
++    {
++      auto pos = std::begin(payload);
++      auto begin = pos;
++      while (pos != std::end(payload)) {
++        if (whitespace(*pos++)) {
++          lines.emplace_back(begin, pos - begin - 1);
++
++          while (pos != std::end(payload) && whitespace(*pos)) {
++            ++pos;
++          }
++          begin = pos;
++        }
++      }
++    }
++
++    for (auto line : lines) {
++      auto type = line.substr(0, 2);
++      if (type == "s="sv) {
++        client = line.substr(2);
++      } else if (type == "a=") {
++        auto pos = line.find(':');
++        if (pos == std::string_view::npos) {
++          continue;  // Pyrovision: an attribute without a value isn't one cmd_announce reads
++        }
++
++        auto name = line.substr(2, pos - 2);
++        auto val = line.substr(pos + 1);
++
++        if (!val.empty() && val.back() == ' ') {
++          val = val.substr(0, val.size() - 1);
++        }
++        args.emplace(name, val);
++      }
++    }
++
++    return announce;
++  }
++
++  void apply_defaults(parsed_t &announce) {
++    announce.args.try_emplace("x-nv-video[0].encoderCscMode"sv, "0"sv);
++    announce.args.try_emplace("x-nv-vqos[0].bitStreamFormat"sv, "0"sv);
++    announce.args.try_emplace("x-nv-video[0].dynamicRangeMode"sv, "0"sv);
++    announce.args.try_emplace("x-nv-aqos.packetDuration"sv, "5"sv);
++    announce.args.try_emplace("x-nv-general.useReliableUdp"sv, "1"sv);
++    announce.args.try_emplace("x-nv-vqos[0].fec.minRequiredFecPackets"sv, "0"sv);
++    announce.args.try_emplace("x-nv-general.featureFlags"sv, "135"sv);
++    announce.args.try_emplace("x-ml-general.featureFlags"sv, "0"sv);
++    announce.args.try_emplace("x-nv-vqos[0].qosTrafficType"sv, "5"sv);
++    announce.args.try_emplace("x-nv-aqos.qosTrafficType"sv, "4"sv);
++    announce.args.try_emplace("x-ml-video.configuredBitrateKbps"sv, "0"sv);
++    announce.args.try_emplace("x-ss-general.encryptionEnabled"sv, "0"sv);
++    announce.args.try_emplace("x-ss-video[0].chromaSamplingType"sv, "0"sv);
++    announce.args.try_emplace("x-ss-video[0].intraRefresh"sv, "0"sv);
++    announce.args.try_emplace("x-nv-video[0].clientRefreshRateX100"sv, "0"sv);
++  }
++}  // namespace rtsp_announce
+diff --git a/src/rtsp_announce.h b/src/rtsp_announce.h
+new file mode 100644
+index 0000000..bf7ed32
+--- /dev/null
++++ b/src/rtsp_announce.h
+@@ -0,0 +1,32 @@
++/**
++ * @file src/rtsp_announce.h
++ * @brief Pyrovision: the SDP lines of a client's RTSP ANNOUNCE, split and read as attributes.
++ *
++ * Apart from rtsp.cpp's cmd_announce so that a test and a fuzzer can call it. The values are
++ * checked by stream_params_policy::check_announce, not here.
++ */
++#pragma once
++
++#include "stream_params_policy.h"
++
++#include <string_view>
++#include <vector>
++
++namespace rtsp_announce {
++  /// What an ANNOUNCE says. Every view points into the payload given to parse, or at a literal.
++  struct parsed_t {
++    std::string_view client;  ///< the last `s=` line
++    std::vector<std::string_view> lines;  ///< every line, those without a value included
++    stream_params_policy::announce_args_t args;  ///< the `a=<name>:<value>` lines
++  };
++
++  /**
++   * @brief Split an ANNOUNCE payload into lines and read its `s=` and `a=` lines.
++   * A last line without `\n` or `\r` is dropped, an `a=` line without a colon is skipped, the first
++   * of two equal names wins, and one trailing space is taken off a value.
++   */
++  parsed_t parse(std::string_view payload);
++
++  /// Add the attributes cmd_announce reads that the client left out
++  void apply_defaults(parsed_t &announce);
++}  // namespace rtsp_announce
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1c828ff..bc47f4a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -482,6 +482,9 @@ if(SUNSHINE_TEST_ENABLE_COMPONENT)
+             DEFINITIONS SUNSHINE_TESTS LINK_LIBRARIES GTest::gtest)
+     endif()
+ endif()
++# Pyrovision (0281): the ANNOUNCE's lines, attributes and defaults
++sunshine_register_component(NAME test_component_rtsp_announce TEST_SOURCE unit/test_rtsp_announce.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/rtsp_announce.cpp")
+ sunshine_register_component(NAME test_component_remote_session TEST_SOURCE unit/test_remote_session.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/remote_session.cpp")
+ sunshine_register_component(NAME test_component_rtsp_pending_policy TEST_SOURCE unit/test_rtsp_pending_policy.cpp
+diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+index a5d0956..9eff517 100644
+--- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+@@ -184,6 +184,62 @@ else:
+ 
+ rtsp = read("src/rtsp.cpp")
+ announce = body(rtsp, "bool cmd_announce(", "bool cmd_play(")
++# 0281 moved the split, the attributes and the defaults to rtsp_announce.cpp: put back from there, so
++# the pins below still hold their text and place. The rest of that file and the header's code are held
++# here: a line beside the moved ones would change what cmd_announce reads
++rtsp_announce = read("src/rtsp_announce.cpp")
++announce_split = body(rtsp_announce, "    auto whitespace = ", "    for (auto line : lines) {")
++announce_attributes = body(rtsp_announce, "    for (auto line : lines) {", "    return announce;")
++announce_defaults = body(rtsp_announce, "    announce.args.try_emplace(", "  }\n}  // namespace")
++announce = put_back(announce, [(
++    "    // Pyrovision (0281): split and read in rtsp_announce.cpp\n"
++    "    auto announce = rtsp_announce::parse(payload);\n"
++    "    rtsp_announce::apply_defaults(announce);\n"
++    "    auto &lines = announce.lines;\n"
++    "    auto &args = announce.args;\n",
++    "    std::vector<std::string_view> lines;\n\n"
++    + announce_split
++    + "    std::string_view client;\n    std::unordered_map<std::string_view, std::string_view> args;\n\n"
++    + announce_attributes
++    + "    // Initialize any omitted parameters to defaults\n"
++    + announce_defaults.replace("    announce.args.", "    args.")
++)], "rtsp.cpp cmd_announce (0281)")
++check(without(rtsp_announce, [announce_split, announce_attributes, announce_defaults], "rtsp_announce.cpp") == """/**
++ * @file src/rtsp_announce.cpp
++ * @brief Pyrovision: the SDP lines of a client's RTSP ANNOUNCE, split and read as attributes.
++ */
++#include "rtsp_announce.h"
++
++using namespace std::literals;
++
++namespace rtsp_announce {
++  parsed_t parse(const std::string_view payload) {
++    parsed_t announce;
++    auto &[client, lines, args] = announce;
++
++    return announce;
++  }
++
++  void apply_defaults(parsed_t &announce) {
++  }
++}  // namespace rtsp_announce
++""", "rtsp_announce.cpp: nothing beside the lines 0281 moved out of cmd_announce")
++announce_header = re.sub(r"/\*.*?\*/|//[^\n]*", "", read("src/rtsp_announce.h"), flags=re.S)
++check([line.strip() for line in announce_header.splitlines() if line.strip()] == [
++    "#pragma once",
++    '#include "stream_params_policy.h"',
++    "#include <string_view>",
++    "#include <vector>",
++    "namespace rtsp_announce {",
++    "struct parsed_t {",
++    "std::string_view client;",
++    "std::vector<std::string_view> lines;",
++    "stream_params_policy::announce_args_t args;",
++    "};",
++    "parsed_t parse(std::string_view payload);",
++    "void apply_defaults(parsed_t &announce);",
++    "}",
++], "rtsp_announce.h: parsed_t's members and the two functions, nothing else")
+ KEY_READ = """    // Pyrovision (N6, pyrovision_link_rate_session.h): a Pyrovision client (any pyrovision... key,
+     // parsed or not, with a value or without) gets neither the link-rate controller nor the pace
+     // latch. Read first, from every a= line, before anything below
+diff --git a/tests/unit/test_rtsp_announce.cpp b/tests/unit/test_rtsp_announce.cpp
+new file mode 100644
+index 0000000..bed0ff1
+--- /dev/null
++++ b/tests/unit/test_rtsp_announce.cpp
+@@ -0,0 +1,88 @@
++/**
++ * @file tests/unit/test_rtsp_announce.cpp
++ * @brief How an ANNOUNCE payload is split into lines and attributes, and the defaults.
++ */
++#include "../tests_common.h"
++
++#include "src/rtsp_announce.h"
++
++#include <string_view>
++#include <vector>
++
++namespace {
++  using lines_t = std::vector<std::string_view>;
++}  // namespace
++
++TEST(RtspAnnounce, ALastLineWithoutANewlineIsDropped) {
++  const auto p = rtsp_announce::parse("a=x-nv-video[0].clientViewportWd:1920\r\na=x-nv-video[0].clientViewportHt:1080");
++  EXPECT_EQ(p.args.at("x-nv-video[0].clientViewportWd"), "1920");
++  EXPECT_FALSE(p.args.contains("x-nv-video[0].clientViewportHt"));
++  EXPECT_EQ(p.lines.size(), 1u);
++}
++
++TEST(RtspAnnounce, AnEmptyPayloadHasNoLines) {
++  const auto p = rtsp_announce::parse({});
++  EXPECT_TRUE(p.lines.empty());
++  EXPECT_TRUE(p.args.empty());
++  EXPECT_EQ(p.client, "");
++}
++
++TEST(RtspAnnounce, EmptyLinesAreSkippedExceptTheFirst) {
++  EXPECT_EQ(rtsp_announce::parse("\r\n\r\nv=0\n\n\rt=0 0\r").lines, (lines_t {"", "v=0", "t=0 0"}));
++}
++
++TEST(RtspAnnounce, TheFirstDuplicateWins) {
++  const auto p = rtsp_announce::parse("a=k:1\na=k:2\n");
++  EXPECT_EQ(p.args.at("k"), "1");
++}
++
++TEST(RtspAnnounce, TheLastClientNameWins) {
++  EXPECT_EQ(rtsp_announce::parse("s=one\ns=two \n").client, "two ");
++}
++
++TEST(RtspAnnounce, OneTrailingSpaceIsTrimmedAndAttributesWithoutAColonAreSkipped) {
++  const auto p = rtsp_announce::parse("s=Moonlight\na=k:v  \na=nocolon\n");
++  EXPECT_EQ(p.client, "Moonlight");
++  EXPECT_EQ(p.args.at("k"), "v ");
++  EXPECT_EQ(p.args.size(), 1u);
++  EXPECT_EQ(p.lines, (lines_t {"s=Moonlight", "a=k:v  ", "a=nocolon"}));
++}
++
++TEST(RtspAnnounce, TheValueStartsAfterTheFirstColonAndMayBeEmpty) {
++  const auto p = rtsp_announce::parse("a=addr:rtsp://h:1\na=none:\na=space: \na=:x\n");
++  EXPECT_EQ(p.args.at("addr"), "rtsp://h:1");
++  EXPECT_EQ(p.args.at("none"), "");
++  EXPECT_EQ(p.args.at("space"), "");
++  EXPECT_EQ(p.args.at(""), "x");
++}
++
++TEST(RtspAnnounce, DefaultsFillOnlyMissingKeys) {
++  auto p = rtsp_announce::parse("a=x-nv-general.featureFlags:7\na=x-nv-aqos.qosTrafficType:\n");
++  rtsp_announce::apply_defaults(p);
++  EXPECT_EQ(p.args.at("x-nv-general.featureFlags"), "7");
++  EXPECT_EQ(p.args.at("x-nv-aqos.qosTrafficType"), "");
++  EXPECT_EQ(p.args.size(), 15u);
++}
++
++TEST(RtspAnnounce, TheDefaults) {
++  rtsp_announce::parsed_t p;
++  rtsp_announce::apply_defaults(p);
++  const stream_params_policy::announce_args_t defaults {
++    {"x-nv-video[0].encoderCscMode", "0"},
++    {"x-nv-vqos[0].bitStreamFormat", "0"},
++    {"x-nv-video[0].dynamicRangeMode", "0"},
++    {"x-nv-aqos.packetDuration", "5"},
++    {"x-nv-general.useReliableUdp", "1"},
++    {"x-nv-vqos[0].fec.minRequiredFecPackets", "0"},
++    {"x-nv-general.featureFlags", "135"},
++    {"x-ml-general.featureFlags", "0"},
++    {"x-nv-vqos[0].qosTrafficType", "5"},
++    {"x-nv-aqos.qosTrafficType", "4"},
++    {"x-ml-video.configuredBitrateKbps", "0"},
++    {"x-ss-general.encryptionEnabled", "0"},
++    {"x-ss-video[0].chromaSamplingType", "0"},
++    {"x-ss-video[0].intraRefresh", "0"},
++    {"x-nv-video[0].clientRefreshRateX100", "0"},
++  };
++  EXPECT_EQ(p.args, defaults);
++}
+-- 
+2.56.1
+

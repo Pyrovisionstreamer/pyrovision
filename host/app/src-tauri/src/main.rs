@@ -208,6 +208,7 @@ fn main() {
             commands::restart_host,
             commands::check_updates_now,
             commands::install_update,
+            commands::switch_driver,
             commands::set_update_auto,
             commands::open_update_page,
             commands::take_pending_page,
@@ -394,8 +395,8 @@ fn main() {
             // Fan events out to the UI and keep the tray current.
             let ev_host = host.clone();
             tauri::async_runtime::spawn(async move {
-                let mut tray_sig = String::new();
-                // The tray's menu is rebuilt a moment after the events that may change it, once
+                let mut tray_shown = None;
+                // The tray is refreshed a moment after the events that may change it, once
                 // for a burst (a status tick and a sources tick often come together), from the
                 // last snapshot rather than new compositor queries; a status event counts only
                 // when what the tray shows of it changed, and at least every 30 s as a backstop
@@ -415,8 +416,9 @@ fn main() {
                 ));
                 // Looks again when the cap held a waiting TV back (review 3 L-A)
                 let mut retry_timer: Option<tauri::async_runtime::JoinHandle<()>> = None;
-                // Refreshes the tooltip at each code's expiry until none is pending (L3, L-B)
-                let mut expiry_timer: Option<tauri::async_runtime::JoinHandle<()>> = None;
+                // When a code expires or a refused PIN is dropped, which emit nothing: refreshes the
+                // tooltip (L3, L-B), and takes the notifications away once nothing waits
+                let mut toasts_due: Option<tokio::time::Instant> = None;
                 // A failed mDNS start is tried again at most every 30 s
                 let mut mdns_tried = advertised.is_none().then(std::time::Instant::now);
                 loop {
@@ -425,6 +427,19 @@ fn main() {
                         _ = tokio::time::sleep_until(
                             tray_due.unwrap_or_else(tokio::time::Instant::now)
                         ), if tray_due.is_some() => None,
+                        _ = tokio::time::sleep_until(
+                            toasts_due.unwrap_or_else(tokio::time::Instant::now)
+                        ), if toasts_due.is_some() => {
+                            tray_due = Some(tokio::time::Instant::now());
+                            toasts_due = tray::pairing_toasts_due(&ev_host);
+                            if tray::pairing_toasts_done(
+                                ev_host.pending_pairings().len(),
+                                ev_host.pin_refusals().len(),
+                            ) {
+                                tray::withdraw_pairing_toasts(&handle);
+                            }
+                            continue;
+                        }
                         changed = ui_watch.changed(), if ui_watch_alive => {
                             match changed {
                                 // Watched again: one refresh for what it missed
@@ -445,11 +460,7 @@ fn main() {
                         // Also after a failure: the backstop doesn't retry every second
                         tray_built = std::time::Instant::now();
                         if let Ok(ui) = ev_host.tray_state().await {
-                            let sig = tray::signature(&ui);
-                            if sig != tray_sig {
-                                tray_sig = sig;
-                                tray::update(&handle, &ui);
-                            }
+                            tray::update(&handle, &ui, &mut tray_shown);
                         }
                         continue;
                     };
@@ -518,7 +529,8 @@ fn main() {
                         // Nothing waits any more (approved, denied, expired): a Devices page
                         // asked for by a request that nobody opened goes too (review 5 L-c). A
                         // refused relayed PIN still waits for its code there.
-                        if pending.is_empty() && ev_host.pin_refusals().is_empty() {
+                        if tray::pairing_toasts_done(pending.len(), ev_host.pin_refusals().len()) {
+                            tray::withdraw_pairing_toasts(&handle);
                             let pending_page = handle.state::<commands::PendingPage>();
                             let mut page = pending_page.0.lock().unwrap();
                             if page.as_deref() == Some("tvs") {
@@ -556,20 +568,7 @@ fn main() {
                                 }
                             }));
                         }
-                        if let Some(t) = expiry_timer.take() {
-                            t.abort();
-                        }
-                        let (handle, host) = (handle.clone(), ev_host.clone());
-                        expiry_timer = Some(tauri::async_runtime::spawn(async move {
-                            while let Some(first) =
-                                host.pending_pairings().iter().map(|r| r.expires_in).min()
-                            {
-                                tokio::time::sleep(std::time::Duration::from_secs(first + 1)).await;
-                                if let Ok(ui) = host.tray_state().await {
-                                    tray::update(&handle, &ui);
-                                }
-                            }
-                        }));
+                        toasts_due = tray::pairing_toasts_due(&ev_host);
                     }
                     let tray_stale = match &ev {
                         Event::Status(s) => {

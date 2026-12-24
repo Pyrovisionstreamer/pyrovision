@@ -17,17 +17,11 @@ Speakers device already on the PC is still used: the flag only decided the
 install. The web UIs no longer show the toggle (their defaults and
 docs/configuration.md say disabled).
 ---
- docs/configuration.md                         |  4 +++-
- src/config.cpp                                | 14 ++++++++++++--
- src/pyrovision_quiet_host.h                   | 13 +++++++++++++
- .../common/assets/web-legacy/config.html      |  2 +-
- .../web-legacy/configs/tabs/AudioVideo.vue    |  7 +------
- .../common/assets/web-legacy/stores/config.ts |  2 +-
- src_assets/common/assets/web/config.html      |  2 +-
- .../assets/web/configs/settingsSchema.ts      |  4 ++--
- .../assets/web/scripts/v2-parity.test.ts      |  1 -
- tests/unit/test_pyrovision_quiet_host.cpp     | 19 +++++++++++++++++++
- 10 files changed, 53 insertions(+), 15 deletions(-)
+ docs/configuration.md                     |  4 +++-
+ src/config.cpp                            | 14 ++++++++++++--
+ src/pyrovision_quiet_host.h               | 13 +++++++++++++
+ tests/unit/test_pyrovision_quiet_host.cpp | 19 +++++++++++++++++++
+ 4 files changed, 47 insertions(+), 3 deletions(-)
 
 diff --git a/docs/configuration.md b/docs/configuration.md
 index 71c509d..e857463 100644
@@ -103,97 +97,6 @@ index 3d5c9fc..f811abc 100644
 +    return false;
 +  }
  }  // namespace pyrovision_quiet_host
-diff --git a/src_assets/common/assets/web-legacy/config.html b/src_assets/common/assets/web-legacy/config.html
-index ac8ac53..05ee9b3 100644
---- a/src_assets/common/assets/web-legacy/config.html
-+++ b/src_assets/common/assets/web-legacy/config.html
-@@ -178,7 +178,7 @@
-                 audio_sink: '',
-                 virtual_sink: '',
-                 stream_audio: 'enabled',
--                install_steam_audio_drivers: 'enabled',
-+                install_steam_audio_drivers: 'disabled',
-                 keep_sink_default: 'enabled',
-                 auto_capture_sink: 'enabled',
-                 stream_audio: 'enabled',
-diff --git a/src_assets/common/assets/web-legacy/configs/tabs/AudioVideo.vue b/src_assets/common/assets/web-legacy/configs/tabs/AudioVideo.vue
-index 658a985..aa489d9 100644
---- a/src_assets/common/assets/web-legacy/configs/tabs/AudioVideo.vue
-+++ b/src_assets/common/assets/web-legacy/configs/tabs/AudioVideo.vue
-@@ -282,12 +282,7 @@ function selectVirtualDisplayLayout(v: unknown) {
-           class="mb-6"
-           :placeholder="$t('config.virtual_sink_placeholder')"
-         />
--
--        <ConfigFieldRenderer
--          setting-key="install_steam_audio_drivers"
--          v-model="config.install_steam_audio_drivers"
--          class="mb-3"
--        />
-+        <!-- Pyrovision (0245): no install_steam_audio_drivers toggle: the engine ignores the key -->
-       </template>
-     </PlatformLayout>
- 
-diff --git a/src_assets/common/assets/web-legacy/stores/config.ts b/src_assets/common/assets/web-legacy/stores/config.ts
-index 1b5ca8a..a4cb442 100644
---- a/src_assets/common/assets/web-legacy/stores/config.ts
-+++ b/src_assets/common/assets/web-legacy/stores/config.ts
-@@ -131,7 +131,7 @@ const defaultGroups = [
-       audio_sink: '',
-       audio_sink_capture_only: 'disabled',
-       virtual_sink: '',
--      install_steam_audio_drivers: 'enabled',
-+      install_steam_audio_drivers: 'disabled',
-       stream_audio: 'enabled',
-       keep_sink_default: 'enabled',
-       auto_capture_sink: 'enabled',
-diff --git a/src_assets/common/assets/web/config.html b/src_assets/common/assets/web/config.html
-index ac8ac53..05ee9b3 100644
---- a/src_assets/common/assets/web/config.html
-+++ b/src_assets/common/assets/web/config.html
-@@ -178,7 +178,7 @@
-                 audio_sink: '',
-                 virtual_sink: '',
-                 stream_audio: 'enabled',
--                install_steam_audio_drivers: 'enabled',
-+                install_steam_audio_drivers: 'disabled',
-                 keep_sink_default: 'enabled',
-                 auto_capture_sink: 'enabled',
-                 stream_audio: 'enabled',
-diff --git a/src_assets/common/assets/web/configs/settingsSchema.ts b/src_assets/common/assets/web/configs/settingsSchema.ts
-index a0b19d5..ae60439 100644
---- a/src_assets/common/assets/web/configs/settingsSchema.ts
-+++ b/src_assets/common/assets/web/configs/settingsSchema.ts
-@@ -914,7 +914,7 @@ export const settingsCategories: SettingsCategory[] = [
-           text('audio_sink', { monospace: true, stacked: true }),
-           boolean('audio_sink_capture_only', { platform: 'windows' }),
-           text('virtual_sink', { monospace: true, stacked: true }),
--          boolean('install_steam_audio_drivers', { platform: 'windows' }),
-+          // Pyrovision (0245): no install_steam_audio_drivers toggle: the engine ignores the key
-         ],
-       },
-     ],
-@@ -1203,7 +1203,7 @@ export const settingsDefaults: Record<string, unknown> = {
-   native_pen_touch: true,
-   key_repeat_delay: 500,
-   key_repeat_frequency: 24.9,
--  install_steam_audio_drivers: true,
-+  install_steam_audio_drivers: false,
-   audio_sink: '',
-   audio_sink_capture_only: false,
-   virtual_sink: '',
-diff --git a/src_assets/common/assets/web/scripts/v2-parity.test.ts b/src_assets/common/assets/web/scripts/v2-parity.test.ts
-index 968621e..ce1e030 100644
---- a/src_assets/common/assets/web/scripts/v2-parity.test.ts
-+++ b/src_assets/common/assets/web/scripts/v2-parity.test.ts
-@@ -164,7 +164,6 @@ test('Linux keeps common virtual-display policy and hides Windows display intern
-     'wgc_pacing_smoothing',
-     'always_send_scancodes',
-     'native_pen_touch',
--    'install_steam_audio_drivers',
-   ]);
- 
-   for (const field of fields.filter((candidate) => commonKeys.has(candidate.key))) {
 diff --git a/tests/unit/test_pyrovision_quiet_host.cpp b/tests/unit/test_pyrovision_quiet_host.cpp
 index dea87d1..4c4a7bb 100644
 --- a/tests/unit/test_pyrovision_quiet_host.cpp

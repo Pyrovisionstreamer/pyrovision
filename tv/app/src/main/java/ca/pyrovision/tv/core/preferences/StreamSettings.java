@@ -76,6 +76,10 @@ public class StreamSettings extends Activity implements SettingsLogic.Text {
         }
     }
     private static final String STATE_SECTION = "section";
+    public static final int RAIL_FULL_HEIGHT_DP = 516;
+    public static final int RAIL_LOW_ITEM_DP = 36;
+    public static final int RAIL_LOW_PAD_DP = 8;
+    public static final int RAIL_LOW_GAP_DP = 2;
     public static final String EXTRA_SHOW_HELP = "ca.pyrovision.tv.ShowHelp";
 
     private PreferenceConfiguration previousPrefs;
@@ -92,6 +96,9 @@ public class StreamSettings extends Activity implements SettingsLogic.Text {
     private final List<View> railItems = new ArrayList<>();
     private final Map<String, RowHolder> holders = new LinkedHashMap<>();
 
+    /** An unavailable setting's title and control. Its reason isn't dimmed. */
+    static final float DIMMED_ALPHA = 0.5f;
+
     private static final class RowHolder {
         Setting setting;
         View root;
@@ -102,11 +109,18 @@ public class StreamSettings extends Activity implements SettingsLogic.Text {
     }
 
     @Override
+    protected void attachBaseContext(Context base) {
+        UiHelper.applyTvScale(this, base);
+        super.attachBaseContext(base);
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         previousPrefs = PreferenceConfiguration.readPreferences(this);
         UiHelper.setLocale(this);
         setContentView(R.layout.pyro_activity_settings);
+        TouchUi.backButton(this);
         UiHelper.notifyNewRootView(this);
 
         SharedPreferences main = PreferenceManager.getDefaultSharedPreferences(this);
@@ -153,6 +167,12 @@ public class StreamSettings extends Activity implements SettingsLogic.Text {
         if (readPyroWave(caps, ca.pyrovision.tv.pyrowave.PyroProbe.verdict(this))) rebuildVideo();
     }
 
+    @Override
+    protected void onPause() {
+        super.onPause();
+        ca.pyrovision.tv.pyrowave.PyroProbe.disturb();
+    }
+
     private void rebuildVideo() {
         sections = SettingsCatalog.build(caps);
         if (!SettingsCatalog.SEC_VIDEO.equals(sections.get(currentSection).id)) {
@@ -190,9 +210,16 @@ public class StreamSettings extends Activity implements SettingsLogic.Text {
         LayoutInflater inf = getLayoutInflater();
         rail.removeAllViews();
         railItems.clear();
+        DisplayMetrics m = getResources().getDisplayMetrics();
+        boolean low = !caps.touchOnly() && m.heightPixels / m.density < RAIL_FULL_HEIGHT_DP;
         for (int i = 0; i < sections.size(); i++) {
             Section s = sections.get(i);
             View item = inf.inflate(R.layout.pyro_settings_rail_item, rail, false);
+            if (low) {
+                item.setMinimumHeight(dp(RAIL_LOW_ITEM_DP));
+                item.setPadding(item.getPaddingLeft(), dp(RAIL_LOW_PAD_DP), item.getPaddingRight(), dp(RAIL_LOW_PAD_DP));
+                ((LinearLayout.LayoutParams) item.getLayoutParams()).bottomMargin = dp(RAIL_LOW_GAP_DP);
+            }
             ((ImageView) item.findViewById(R.id.railIcon)).setImageResource(s.icon);
             TextView label = item.findViewById(R.id.railLabel);
             label.setText(s.title);
@@ -317,7 +344,14 @@ public class StreamSettings extends Activity implements SettingsLogic.Text {
         Setting s = h.setting;
         boolean enabled = logic.enabled(s);
         String value = logic.valueLabel(s, this, caps);
-        h.root.setAlpha(enabled ? 1f : 0.5f);
+        float dim = enabled ? 1f : DIMMED_ALPHA;
+        // No press on a row that does nothing; it still takes focus
+        h.root.setClickable(enabled);
+        h.title.setAlpha(dim);
+        h.toggle.setAlpha(dim);
+        h.sliderBox.setAlpha(dim);
+        // The layout already sets the chevron's view alpha
+        h.chevron.setImageAlpha(Math.round(255 * dim));
         h.toggle.setVisibility(View.GONE);
         h.chevron.setVisibility(View.GONE);
         h.sliderBox.setVisibility(View.GONE);
@@ -407,7 +441,10 @@ public class StreamSettings extends Activity implements SettingsLogic.Text {
         for (TextView t : new TextView[]{minus, plus}) {
             t.setPadding(pad, pad / 2, pad, pad / 2);
             t.setFocusable(false);
+            t.setGravity(android.view.Gravity.CENTER);
         }
+        TouchUi.fingerSize(minus, true);
+        TouchUi.fingerSize(plus, true);
         minus.setOnClickListener(v -> nudgeByTouch(h, -1));
         plus.setOnClickListener(v -> nudgeByTouch(h, +1));
         int slop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
@@ -484,6 +521,8 @@ public class StreamSettings extends Activity implements SettingsLogic.Text {
             caps.unlockFps = on;
             sections = SettingsCatalog.build(caps);
             logic.applyFixups(sections);
+            recommendMode(caps);
+            sections = SettingsCatalog.build(caps);
         }
         bindAll();
     }
@@ -526,7 +565,8 @@ public class StreamSettings extends Activity implements SettingsLogic.Text {
                 opt.setOnClickListener(v -> Toast.makeText(this, c.disabledReason, Toast.LENGTH_SHORT).show());
                 opt.setFocusable(false);
                 opt.setFocusableInTouchMode(false);
-                opt.setAlpha(0.45f);
+                opt.findViewById(R.id.optLabel).setAlpha(DIMMED_ALPHA);
+                opt.findViewById(R.id.optCheck).setAlpha(DIMMED_ALPHA);
                 list.addView(opt);
                 continue;
             }
@@ -557,9 +597,15 @@ public class StreamSettings extends Activity implements SettingsLogic.Text {
             caps.storedVideoFormat = value;
             sections = SettingsCatalog.build(caps);
         }
+        if (SettingsCatalog.BITRATE_MODE_KEY.equals(h.setting.key)) {
+            caps.storedBitrateKbps = Integer.parseInt(value);
+            sections = SettingsCatalog.build(caps);
+        }
         if (PreferenceConfiguration.RESOLUTION_PREF_STRING.equals(h.setting.key)
                 || PreferenceConfiguration.FPS_PREF_STRING.equals(h.setting.key)) {
             linkModes().clearAll();
+            recommendMode(caps);
+            sections = SettingsCatalog.build(caps);
         }
         bindAll();
     }
@@ -629,7 +675,9 @@ public class StreamSettings extends Activity implements SettingsLogic.Text {
                 confirm(s.warnTitle, s.warnText, R.string.pyro_reset, true, () -> {
                     logic.resetToRecommended(sections);
                     linkModes().clearAll();
+                    recommendMode(caps);
                     caps.unlockFps = false;
+                    readPyroWave(caps, ca.pyrovision.tv.pyrowave.PyroProbe.verdict(this));
                     sections = SettingsCatalog.build(caps);
                     bindAll();
                     Toast.makeText(this, R.string.pyro_reset_done, Toast.LENGTH_SHORT).show();
@@ -765,15 +813,17 @@ public class StreamSettings extends Activity implements SettingsLogic.Text {
                     : ca.pyrovision.tv.stream.NetworkKey.forPc(this, net, link.moonlightUuid(), link.hostAddress());
             ca.pyrovision.tv.stream.LinkModes.Store store = linkModes();
             ca.pyrovision.tv.stream.LinkModes.Inputs in = new ca.pyrovision.tv.stream.LinkModes.Inputs();
-            in.autoSize = true;
-            in.autoFps = true;
             in.deviceTop = ca.pyrovision.tv.stream.SessionSettings.decoderTop(
                     ca.pyrovision.tv.stream.LinkModes.deviceTop(c.displayLong, c.displayShort, c.maxFps), null, null);
             in.linkMbps = store.recommendationMbps(key);
             in.lowered = store.lowered(key);
-            ca.pyrovision.tv.stream.LinkModes.Mode m = ca.pyrovision.tv.stream.LinkModes.choose(in).mode;
-            c.autoResolutionText = getString(R.string.pyro_mode_auto_for, m.label());
-            c.autoFpsText = c.autoResolutionText;
+            SharedPreferences saved = PreferenceManager.getDefaultSharedPreferences(this);
+            String size = saved.getString(PreferenceConfiguration.RESOLUTION_PREF_STRING, ca.pyrovision.tv.stream.LinkModes.AUTO);
+            String fps = saved.getString(PreferenceConfiguration.FPS_PREF_STRING, ca.pyrovision.tv.stream.LinkModes.AUTO);
+            c.autoResolutionText = getString(R.string.pyro_mode_auto_for,
+                    ca.pyrovision.tv.stream.LinkModes.automaticSize(in, fps).size());
+            c.autoFpsText = getString(R.string.pyro_mode_auto_for, getString(R.string.pyro_menu_fps,
+                    ca.pyrovision.tv.stream.LinkModes.automaticFps(in, size).fps));
         } catch (RuntimeException e) {
             LimeLog.warning("Pyrovision: no Automatic mode to show: " + e);
         }
@@ -814,10 +864,12 @@ public class StreamSettings extends Activity implements SettingsLogic.Text {
     private boolean readPyroWave(Caps c, ca.pyrovision.tv.pyrowave.ProbeStore.Verdict v) {
         boolean unchecked = v.state == ca.pyrovision.tv.pyrowave.ProbeStore.State.UNKNOWN;
         boolean checking = unchecked && ca.pyrovision.tv.pyrowave.PyroProbe.running();
-        boolean changed = c.pyrowave != v.capable() || c.pyrowaveRecheck != v.recheck || c.pyrowaveSlow != v.slow
+        boolean recheck = v.recheck
+                || ca.pyrovision.tv.pyrowave.PyroProbe.slowSizeClosed(this, Math.round(c.maxFps));
+        boolean changed = c.pyrowave != v.capable() || c.pyrowaveRecheck != recheck || c.pyrowaveSlow != v.slow
                 || c.pyrowaveUnchecked != unchecked || c.pyrowaveChecking != checking;
         c.pyrowave = v.capable();
-        c.pyrowaveRecheck = v.recheck;
+        c.pyrowaveRecheck = recheck;
         c.pyrowaveSlow = v.slow;
         c.pyrowaveUnchecked = unchecked;
         c.pyrowaveChecking = checking;
@@ -826,6 +878,9 @@ public class StreamSettings extends Activity implements SettingsLogic.Text {
                 .getString(PreferenceConfiguration.VIDEO_FORMAT_PREF_STRING, null);
         changed |= !java.util.Objects.equals(c.storedVideoFormat, stored);
         c.storedVideoFormat = stored;
+        int bitrate = new LinkStore(this).bitrateMode();
+        changed |= c.storedBitrateKbps != bitrate;
+        c.storedBitrateKbps = bitrate;
         return changed;
     }
 

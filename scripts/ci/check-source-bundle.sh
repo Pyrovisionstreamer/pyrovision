@@ -58,6 +58,8 @@ done
 if [[ -n $windows_build ]]; then
   [[ -f $windows_build ]] || { echo "no Windows build record $windows_build" >&2; exit 2; }
   windows_build=$(realpath "$windows_build")
+  ! grep -q '^signatures test' "$windows_build" \
+    || { echo "$windows_build is of a build signed with a test certificate" >&2; exit 1; }
 fi
 bundle=$(realpath "$bundle")
 here=$(cd "$(dirname "$0")/../.." && pwd)

@@ -236,6 +236,17 @@ class SfLatencyScriptTest(unittest.TestCase):
             self.assertIn("# sample ", text)
             self.assertEqual(jt.parse_sf(text.splitlines()), {1000: 1500, 2000: 2600})
 
+    def test_whole_name_only_when_asked(self):
+        # Android 11 lists a layer's container, which has no frames, first
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "fake-adb")
+            write(fake, ["#!/bin/sh", 'if [ "$4" = "--list" ]; then printf "ab12 Launcher#0\\r\\nLauncher#0\\r\\n"; fi'])
+            os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+            for whole, layer in (("1", "Launcher#0"), ("", "ab12 Launcher#0")):
+                p = subprocess.run(["bash", os.path.join(HERE, "sf_latency.sh"), os.path.join(d, "o"), "1", "Launcher#0"],
+                                   env=dict(os.environ, ADB=fake, SF_INTERVAL="0.2", SF_WHOLE_NAME=whole), capture_output=True, text=True)
+                self.assertIn(f"layer [{layer}]", p.stderr)
+
     def test_no_layer_fails_clearly(self):
         with tempfile.TemporaryDirectory() as d:
             fake = os.path.join(d, "fake-adb")

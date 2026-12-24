@@ -84,6 +84,13 @@ pub struct EngineState {
     /// A device that connects just before the next `POST /api/apps/close` is decided.
     pub arrives_before_close: Option<MockSession>,
     pub config: Map<String, Value>,
+    /// `PATCH /api/config` answers, but nothing is kept.
+    pub config_not_kept: bool,
+    /// `PATCH /api/config` answers 500, and nothing is kept.
+    pub config_write_fails: bool,
+    /// The next `PATCH /api/config` is followed at once by a client that waits for its PIN
+    /// (true) or an app that starts (false).
+    pub busy_after_config_write: Option<bool>,
     pub log: String,
     pub restarts: u32,
     /// Moonlight clients waiting for a PIN (`GET /api/pin`), oldest first.
@@ -547,6 +554,22 @@ async fn patch_config(State(st): S, h: HeaderMap, body: Bytes) -> Response {
     }
     let mut s = st.lock().unwrap();
     let v: Value = serde_json::from_slice(&body).unwrap();
+    if s.config_write_fails {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if s.config_not_kept {
+        return Json(json!({"status": true})).into_response();
+    }
+    match s.busy_after_config_write.take() {
+        Some(true) => s.pairings.push(MockPairing {
+            id: "p1".into(),
+            name: "Phone".into(),
+            address: "192.0.2.70".into(),
+            client_cert_sha256: String::new(),
+        }),
+        Some(false) => s.app_without_stream = Some("Game".into()),
+        None => {}
+    }
     // A merge, as the engine's PATCH: null or empty removes a setting
     for (k, val) in v.as_object().cloned().unwrap_or_default() {
         if val.is_null() || val.as_str() == Some("") {
@@ -1127,6 +1150,8 @@ impl Harness {
             screen_watch: Duration::from_millis(400),
             screen_watch_poll: Duration::from_millis(20),
             screen_grace: Duration::from_millis(300),
+            stage_ttl: Duration::from_secs(60),
+            stage_display_wait: Duration::from_secs(60),
             screen_remove_delay: Duration::from_millis(30),
             shortcut_check: Duration::ZERO,
             // Never the real URL in tests; with the placeholder key nothing is fetched anyway
@@ -1146,6 +1171,7 @@ impl Harness {
             allow_unlisted_packages: false,
             // Never the real Windows button (UAC, the network): tests give a fake
             update_button: None,
+            driver_switch: None,
         };
         let mut opts = opts;
         tweak(&mut opts);

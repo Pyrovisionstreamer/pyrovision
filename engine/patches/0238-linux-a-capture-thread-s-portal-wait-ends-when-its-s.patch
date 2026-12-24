@@ -59,10 +59,10 @@ index 447db81..c7be2bb 100644
     * @brief Name the current thread for use with development tools.
     * @note On Linux this will be truncated after 15 characters.
 diff --git a/src/platform/linux/portalgrab.cpp b/src/platform/linux/portalgrab.cpp
-index 34d9c31..2641c40 100644
+index d11b59e..967626c 100644
 --- a/src/platform/linux/portalgrab.cpp
 +++ b/src/platform/linux/portalgrab.cpp
-@@ -212,10 +212,19 @@ namespace portal {
+@@ -259,10 +259,19 @@ namespace portal {
        return 0;
      }
  
@@ -82,7 +82,7 @@ index 34d9c31..2641c40 100644
        const guint dialog_timeout = allow_start_timeout ? DBUS_RESPONSE_TIMEOUT_SECONDS : 0;
        // A context of its own: a background request for permission and a stream's request
        // may wait at the same time, and must not wait on each other's loop
-@@ -228,6 +237,11 @@ namespace portal {
+@@ -277,6 +286,11 @@ namespace portal {
        // Try combined RemoteDesktop + ScreenCast session first
        bool use_screencast_only = !try_remote_desktop_session(loop, &session_path, session_token, dialog_timeout);
  
@@ -94,7 +94,7 @@ index 34d9c31..2641c40 100644
        // Fall back to ScreenCast-only if RemoteDesktop failed
        if (use_screencast_only && try_screencast_only_session(loop, &session_path, dialog_timeout) < 0) {
          return -1;
-@@ -676,12 +690,20 @@ namespace portal {
+@@ -840,12 +854,20 @@ namespace portal {
        GMainLoop *loop;
        std::shared_ptr<safe::event_t<bool>> shutdown_event;
        const std::stop_token *stop_token;
@@ -116,7 +116,7 @@ index 34d9c31..2641c40 100644
      static gboolean response_wait_check_stop_cb(gpointer user_data) {
        auto *ctx = static_cast<response_wait_stop_t *>(user_data);
        if (response_wait_stop_requested(ctx)) {
-@@ -711,7 +733,12 @@ namespace portal {
+@@ -902,7 +924,12 @@ namespace portal {
          g_source_attach(timeout_source, context);
        }
  
@@ -130,7 +130,7 @@ index 34d9c31..2641c40 100644
        // Pyrovision 0232: checked every 100 ms, and the wait is not entered once the engine is
        // stopping: a stop while main waited here (platf::init, the encoder probe) left it blocked
        // until the shutdown watchdog raised SIGTRAP and dumped core.
-@@ -738,7 +765,7 @@ namespace portal {
+@@ -938,7 +965,7 @@ namespace portal {
        if (!response->response && response_wait_stop_requested(&stop)) {
          // Pyrovision 0232: close the dropped request so the portal takes its dialog down; no
          // reply is awaited
@@ -140,7 +140,7 @@ index 34d9c31..2641c40 100644
        } else if (!response->response) {
          BOOST_LOG(warning) << "[portalgrab] No answer from the portal for "sv << response->request_path
 diff --git a/src/video.cpp b/src/video.cpp
-index b8a9084..16718e0 100644
+index b0d621e..1f609ef 100644
 --- a/src/video.cpp
 +++ b/src/video.cpp
 @@ -3457,6 +3457,15 @@ namespace video {
@@ -160,10 +160,10 @@ index b8a9084..16718e0 100644
      std::uint64_t switch_display_generation {switch_display_event->generation()};
      std::optional<std::string> pending_switch_output;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index cdde3ee..bbcec3b 100644
+index 3438d75..5ee2d53 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -1530,6 +1530,9 @@ if(Python3_Interpreter_FOUND)
+@@ -1543,6 +1543,9 @@ if(Python3_Interpreter_FOUND)
      # Pyrovision (0210): a pad's first rumble reaches the log at the default level
      add_test(NAME regression_rumble_log
          COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_rumble_log.py")

@@ -11,7 +11,8 @@
 # The layer is the first one in `dumpsys SurfaceFlinger --list` that contains the match and
 # "ca.pyrovision.tv" (else the first that contains the match). Needs the TV free and on adb
 # (ANDROID_SERIAL picks the device). ADB=<command> replaces adb (the tests use a fake one);
-# SF_INTERVAL=<s> changes the 1 s spacing.
+# SF_INTERVAL=<s> changes the 1 s spacing. With SF_WHOLE_NAME=1 the match is the layer's whole name:
+# Android 11 lists its container, which has no frames, first.
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
@@ -25,9 +26,13 @@ adb_cmd=${ADB:-adb}
 interval=${SF_INTERVAL:-1}
 
 layers=$($adb_cmd shell dumpsys SurfaceFlinger --list | tr -d '\r')
-layer=$(grep -F -- "$match" <<< "$layers" | grep -F ca.pyrovision.tv | head -n 1 || true)
-if [[ -z $layer ]]; then
-  layer=$(grep -F -- "$match" <<< "$layers" | head -n 1 || true)
+if [[ -n ${SF_WHOLE_NAME:-} ]]; then
+  layer=$(grep -xF -m 1 -- "$match" <<< "$layers" || true)
+else
+  layer=$(grep -F -- "$match" <<< "$layers" | grep -F ca.pyrovision.tv | head -n 1 || true)
+  if [[ -z $layer ]]; then
+    layer=$(grep -F -- "$match" <<< "$layers" | head -n 1 || true)
+  fi
 fi
 if [[ -z $layer ]]; then
   echo "sf_latency: no layer matching '$match' (is a stream playing?); layers:" >&2

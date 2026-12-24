@@ -7,7 +7,7 @@ black/white; this script finds each flip on both screens, pairs them and reports
 
     g2g_analyze.py VIDEO [--capture-fps 240] [--csv out.csv] [--check out.png]
                    [--roi-ref x,y,w,h --roi-dut x,y,w,h] [--rs-readout-ms R]
-                   [--press presses.txt] [--json out.json]
+                   [--press presses.txt] [--json out.json] [--samples-out samples.csv]
 
 How it works (pure Python + ffmpeg, no packages):
   1. Timestamps: per-frame pts from the container (ffprobe packets). A slow-motion file
@@ -42,6 +42,7 @@ import subprocess
 import sys
 import tempfile
 
+import pvlat
 from g2g_core import centred_lag, edges_timed, fmt_stats, hysteresis, pair_rows, percentile, stats
 
 
@@ -271,8 +272,11 @@ def main():
     ap.add_argument("--press", help="file of press frame numbers (or t=<s>) for input-to-photon")
     ap.add_argument("--csv", help="per-event CSV")
     ap.add_argument("--json", help="summary JSON")
+    ap.add_argument("--samples-out", help="both brightness traces as a pvlat samples file, for g2g_samples.py")
     ap.add_argument("--check", help="PNG of a frame with the detected regions drawn (green = reference, red = TV)")
     a = ap.parse_args()
+    if a.samples_out and a.rs_readout_ms:
+        die("--samples-out can't hold the --rs-readout-ms correction: both channels share one time column")
 
     fw, fh, gw, gh = frame_geometry(a.video, a.grid)
     if a.roi_ref or a.roi_dut:
@@ -337,7 +341,7 @@ def main():
         chosen.reverse()
         ev.reverse()
         lag = -lag
-    (ref_roi, _), (dut_roi, _) = chosen
+    (ref_roi, ref_trace), (dut_roi, dut_trace) = chosen
     rs = 0.0
     if a.rs_readout_ms:
         ycen = lambda r: (r[1] + r[3]) / 2.0 / gh
@@ -408,6 +412,12 @@ def main():
     if a.check:
         write_check(a.video, a.check, times[n // 2] * (capture_fps / container_fps if container_fps else 1),
                     [(ref_roi, "green"), (dut_roi, "red")], fw, fh, gw, gh)
+    if a.samples_out:
+        try:
+            pvlat.write_samples(a.samples_out, {"source": "camera", "domain.ref": "camera", "domain.dut": "camera"},
+                                times, {"ref": ref_trace, "dut": dut_trace})
+        except (ValueError, OSError) as e:
+            die(str(e))
 
 
 if __name__ == "__main__":

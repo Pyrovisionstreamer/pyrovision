@@ -1,9 +1,9 @@
 package ca.pyrovision.tv.core.binding.input.virtual_controller;
 
 import android.content.Context;
+import android.graphics.drawable.InsetDrawable;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.DisplayMetrics;
 import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -64,7 +64,10 @@ public class VirtualController {
         buttonConfigure = new Button(context);
         buttonConfigure.setAlpha(0.25f);
         buttonConfigure.setFocusable(false);
-        buttonConfigure.setBackgroundResource(R.drawable.ic_settings);
+        // The target starts in the corner to stay off the left stick; only the picture has a margin
+        int margin = context.getResources().getDimensionPixelSize(R.dimen.pyro_space_3);
+        buttonConfigure.setBackground(new InsetDrawable(
+                context.getDrawable(R.drawable.pyro_ic_settings), margin, margin, 0, 0));
         buttonConfigure.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -72,14 +75,14 @@ public class VirtualController {
 
                 if (currentMode == ControllerMode.Active){
                     currentMode = ControllerMode.MoveButtons;
-                    message = "Entering configuration mode (Move buttons)";
+                    message = context.getString(R.string.pyro_vc_move);
                 } else if (currentMode == ControllerMode.MoveButtons) {
                     currentMode = ControllerMode.ResizeButtons;
-                    message = "Entering configuration mode (Resize buttons)";
+                    message = context.getString(R.string.pyro_vc_resize);
                 } else {
                     currentMode = ControllerMode.Active;
                     VirtualControllerConfigurationLoader.saveProfile(VirtualController.this, context);
-                    message = "Exiting configuration mode";
+                    message = context.getString(R.string.pyro_vc_saved);
                 }
 
                 if (context instanceof android.app.Activity) {
@@ -155,13 +158,8 @@ public class VirtualController {
     public void refreshLayout() {
         removeElements();
 
-        DisplayMetrics screen = context.getResources().getDisplayMetrics();
-
-        int buttonSize = (int)(screen.heightPixels*0.06f);
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(buttonSize, buttonSize);
-        params.leftMargin = 15;
-        params.topMargin = 15;
-        frame_layout.addView(buttonConfigure, params);
+        int buttonSize = context.getResources().getDimensionPixelSize(R.dimen.pyro_touch_target);
+        frame_layout.addView(buttonConfigure, new FrameLayout.LayoutParams(buttonSize, buttonSize));
 
         VirtualControllerConfigurationLoader.createDefaultLayout(this, context);
 

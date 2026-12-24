@@ -380,12 +380,11 @@ class ExpectationTest(unittest.TestCase):
         self.assertEqual(verdict([make_run(arm='E', calls=calls, samples=stuck, env=env)])[0], 'FAIL')
         bad = [dict(c, status='200') if c['call'] == 'fail0' else c for c in calls]
         self.assertEqual(verdict([make_run(arm='E', calls=bad, samples=samples, env=env)])[0], 'FAIL')
-        # 0176's loopback: the engine's number parser takes /bitrate?bitrate=abc as 5451 (200),
-        # so 5451 is the client's value and the final bitrate
-        lenient = calls[:3] + [{'t_ms': 40000, 'call': 'failbad', 'status': '200', 'applied': '5451'}]
-        after = samples[:4] + [sample(50000, lr(cuts=1), bitrate=5451)]
-        self.assertEqual(verdict([make_run(arm='E', calls=lenient, samples=after, env=env)])[0], 'PASS')
-        self.assertEqual(verdict([make_run(arm='E', calls=lenient, samples=samples, env=env)])[0], 'FAIL')
+        # /bitrate?bitrate=abc is refused (0279) and changes nothing
+        refused = calls[:3] + [{'t_ms': 40000, 'call': 'failbad', 'status': '400', 'applied': '0'}]
+        self.assertEqual(verdict([make_run(arm='E', calls=refused, samples=samples, env=env)])[0], 'PASS')
+        taken = calls[:3] + [{'t_ms': 40000, 'call': 'failbad', 'status': '200', 'applied': '5451'}]
+        self.assertEqual(verdict([make_run(arm='E', calls=taken, samples=samples, env=env)])[0], 'FAIL')
 
     def test_g_and_h(self):
         self.assertEqual(verdict([make_run(arm='G')])[0], 'PASS')

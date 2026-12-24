@@ -48,14 +48,14 @@ the client's count matches and the code holds it).
  src/stream.cpp                               |  31 +++-
  src/stream_protocol.cpp                      |  21 +++
  src/stream_protocol.h                        |  23 +++
- src/thread_safe.h                            | 143 +++++++++++-----
+ src/thread_safe.h                            | 137 ++++++++++-----
  src/video.cpp                                |  32 ++--
  src/video_policy.h                           |  17 ++
  tests/CMakeLists.txt                         |   7 +
  tests/unit/test_pyrovision_control_polls.cpp | 167 +++++++++++++++++++
  tests/unit/test_pyrovision_fec_parity.cpp    | 100 +++++++++++
  tests/unit/test_pyrovision_input_values.cpp  |  44 +++++
- 13 files changed, 585 insertions(+), 91 deletions(-)
+ 13 files changed, 582 insertions(+), 88 deletions(-)
  create mode 100644 tests/unit/test_pyrovision_control_polls.cpp
  create mode 100644 tests/unit/test_pyrovision_fec_parity.cpp
  create mode 100644 tests/unit/test_pyrovision_input_values.cpp
@@ -415,13 +415,21 @@ index 8a04ace..18fe7f9 100644
  
      template<class... Args>
      void raise(Args &&...args) {
+-      std::lock_guard lg {_lock};
+-      if (!_poll_state.running()) {
+-        return;
+-      }
 +      raise_listener_t listener;
 +      {
 +        std::lock_guard lg {_lock};
 +        if (!_poll_state.running()) {
 +          return;
 +        }
-+
+ 
+-      if constexpr (std::is_same_v<std::optional<T>, status_t>) {
+-        _status = std::make_optional<T>(std::forward<Args>(args)...);
+-      } else {
+-        _status = status_t {std::forward<Args>(args)...};
 +        if constexpr (std::is_same_v<std::optional<T>, status_t>) {
 +          _status = std::make_optional<T>(std::forward<Args>(args)...);
 +        } else {
@@ -435,28 +443,18 @@ index 8a04ace..18fe7f9 100644
 +      }
 +      if (listener) {
 +        (*listener)();
-+      }
+       }
+-      _poll_state.set_ready((bool) _status);
+-      _generation.fetch_add(1, std::memory_order_release);
 +    }
-+
+ 
+-      _cv.notify_all();
 +    /**
 +     * @brief Pyrovision: run @p listener after every raise, for a consumer that waits somewhere
 +     * other than this event (the stream's control loop waits in ENet's poll). Empty: none.
 +     */
 +    void set_raise_listener(std::function<void()> listener) {
-       std::lock_guard lg {_lock};
--      if (!_poll_state.running()) {
--        return;
--      }
--
--      if constexpr (std::is_same_v<std::optional<T>, status_t>) {
--        _status = std::make_optional<T>(std::forward<Args>(args)...);
--      } else {
--        _status = status_t {std::forward<Args>(args)...};
--      }
--      _poll_state.set_ready((bool) _status);
--      _generation.fetch_add(1, std::memory_order_release);
--
--      _cv.notify_all();
++      std::lock_guard lg {_lock};
 +      _raise_listener = listener ? std::make_shared<const std::function<void()>>(std::move(listener)) : nullptr;
      }
  
@@ -486,7 +484,7 @@ index 8a04ace..18fe7f9 100644
 +        std::lock_guard ul {_lock};
 +        if (!_poll_state.running()) {
 +          return false;
-         }
++        }
 +        bool replaced = false;
 +        for (auto &pending : _queue) {
 +          if (matches(pending)) {
@@ -502,7 +500,7 @@ index 8a04ace..18fe7f9 100644
 +          _queue.emplace_back(std::move(value));
 +          _poll_state.set_ready(true);
 +          _cv.notify_all();
-+        }
+         }
 +        listener = _raise_listener;
        }
 -      if (_queue.size() >= _max_elements) {
@@ -525,33 +523,32 @@ index 8a04ace..18fe7f9 100644
  
 -      if (!_poll_state.running()) {
 -        return;
+-      }
 +        if (!_poll_state.running()) {
 +          return;
 +        }
-+
+ 
+-      if (_queue.size() == _max_elements) {
+-        _queue.clear();
+-        _poll_state.set_ready(false);
+-      }
 +        if (_queue.size() == _max_elements) {
 +          _queue.clear();
 +          _poll_state.set_ready(false);
 +        }
-+
-+        _queue.emplace_back(std::forward<Args>(args)...);
-+        _poll_state.set_ready(true);
-+
-+        _cv.notify_all();
-+        listener = _raise_listener;
-       }
--
--      if (_queue.size() == _max_elements) {
--        _queue.clear();
--        _poll_state.set_ready(false);
-+      if (listener) {
-+        (*listener)();
-       }
--
+ 
 -      _queue.emplace_back(std::forward<Args>(args)...);
 -      _poll_state.set_ready(true);
--
++        _queue.emplace_back(std::forward<Args>(args)...);
++        _poll_state.set_ready(true);
+ 
 -      _cv.notify_all();
++        _cv.notify_all();
++        listener = _raise_listener;
++      }
++      if (listener) {
++        (*listener)();
++      }
      }
  
      template<class... Args>
@@ -563,10 +560,14 @@ index 8a04ace..18fe7f9 100644
  
 -      if (!_poll_state.running() || _queue.size() >= _max_elements) {
 -        return false;
+-      }
 +        if (!_poll_state.running() || _queue.size() >= _max_elements) {
 +          return false;
 +        }
-+
+ 
+-      _queue.emplace_back(std::forward<Args>(args)...);
+-      _poll_state.set_ready(true);
+-      _cv.notify_all();
 +        _queue.emplace_back(std::forward<Args>(args)...);
 +        _poll_state.set_ready(true);
 +        _cv.notify_all();
@@ -574,11 +575,7 @@ index 8a04ace..18fe7f9 100644
 +      }
 +      if (listener) {
 +        (*listener)();
-       }
--
--      _queue.emplace_back(std::forward<Args>(args)...);
--      _poll_state.set_ready(true);
--      _cv.notify_all();
++      }
        return true;
      }
  
@@ -692,7 +689,7 @@ index 0bdb9b4..52b56df 100644
    bool try_admit_capture_session(
      Queue &queue,
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 1993bf0..f3c279e 100644
+index 0010b51..c99c672 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -451,6 +451,8 @@ endif()

@@ -7,14 +7,12 @@
 # e.g. scripts/ci/with-xvfb.sh runuser -u builder -- scripts/ci/engine-ctest.sh "$ENGINE_SRC" 1 1
 # (runuser -u keeps DISPLAY: it sets only HOME, SHELL, USER and LOGNAME).
 #
-# Why not a fixed display: a runner's jobs share its network namespace, and so its abstract Unix
-# sockets. A second job's Xvfb :1 finds @/tmp/.X11-unix/X1 in use and exits unnoticed in the
-# background ("server already running", "Cannot establish any listening sockets"), while its
-# clients (libxcb tries the abstract socket first) talk to the first job's server, which goes
-# away when that job ends. With -displayfd the server tries successively higher display numbers
-# and writes the first free one to the fd (Xserver(1)); a number whose socket another job holds
-# is not free, so each job gets its own. The number is written once the server listens; no
-# number means it didn't come up.
+# Why the number is picked here: with -displayfd Xvfb ignores the /tmp/.X<n>-lock files and
+# deletes the socket file of the server that has the number, and left to choose it starts at :0,
+# a desktop's display. So the script takes a random number whose lock file it can create and
+# whose socket nobody has, by file or in /proc/net/unix: a runner's jobs may share a network
+# namespace, and so abstract sockets, but not /tmp. If another job is still faster, Xvfb exits
+# and the script tries another number.
 set -euo pipefail
 
 (($#)) || { echo "usage: $0 <command> [args...]" >&2; exit 2; }
@@ -23,22 +21,50 @@ screen=${XVFB_SCREEN:-1024x768x24}
 
 dir=$(mktemp -d)
 pid=
+lock=
 stop() {
   if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   fi
   rm -rf "$dir"
+  [[ -z $lock ]] || rm -f "$lock"
 }
 trap stop EXIT
+
+# Sets number and lock
+claim() {
+  local try
+  for ((try = 0; try < 200; try++)); do
+    number=$((100 + RANDOM % 900))
+    # noclobber: fails when the file exists. The lock first, then the socket, as X servers do
+    (set -o noclobber; printf '%10d\n' $$ >"/tmp/.X$number-lock") 2>/dev/null || continue
+    lock=/tmp/.X$number-lock
+    [[ -e /tmp/.X11-unix/X$number ]] || grep -q "/tmp/\.X11-unix/X$number\$" /proc/net/unix || return 0
+    rm -f "$lock"
+    lock=
+  done
+  echo "::error::with-xvfb.sh: no free X display number"
+  exit 1
+}
 
 # A FIFO, not a file: read returns as soon as the server writes the line, and at once (EOF)
 # when it exits without writing one
 mkfifo "$dir/displayfd"
-Xvfb -displayfd 3 -screen 0 "$screen" 3>"$dir/displayfd" >"$dir/xvfb.log" 2>&1 &
-pid=$!
 display=
-read -r -t 30 display <"$dir/displayfd" || true
+for _ in 1 2 3 4 5; do
+  claim
+  # pdeathsig: a killed script must not leave its server behind
+  setpriv --pdeathsig TERM Xvfb ":$number" -displayfd 3 -screen 0 "$screen" 3>"$dir/displayfd" >"$dir/xvfb.log" 2>&1 &
+  pid=$!
+  got=0
+  read -r -t 30 display <"$dir/displayfd" || got=$?
+  # Over 128 is the timeout, else it exited
+  [[ -z $display ]] && ((got <= 128)) || break
+  wait "$pid" || true
+  rm -f "$lock"
+  lock=
+done
 if [[ ! $display =~ ^[0-9]+$ ]] || ! kill -0 "$pid" 2>/dev/null; then
   echo "::error::Xvfb didn't come up (no display number within 30 s, or it exited). Its log:"
   cat "$dir/xvfb.log" || true

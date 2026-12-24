@@ -25,11 +25,11 @@ of each length).
 
 ---
  cmake/compile_definitions/common.cmake        |   1 +
- .../linux/input/inputtino_keyboard.cpp        |  65 ++++++-----
+ .../linux/input/inputtino_keyboard.cpp        |  61 +++++-----
  src/pyrovision_text_input.h                   |  71 ++++++++++++
  tests/CMakeLists.txt                          |   1 +
  tests/unit/test_pyrovision_text_input.cpp     | 105 ++++++++++++++++++
- 5 files changed, 214 insertions(+), 29 deletions(-)
+ 5 files changed, 212 insertions(+), 27 deletions(-)
  create mode 100644 src/pyrovision_text_input.h
  create mode 100644 tests/unit/test_pyrovision_text_input.cpp
 
@@ -69,13 +69,31 @@ index 1fb4d0c..4761544 100644
 -      /* To HEX string */
 -      auto hex_unicode = to_hex(utf32_str);
 -      BOOST_LOG(verbose) << "Unicode, typing U+"sv << hex_unicode;
--
++    if (raw->keyboard && utf8 && size > 0) {
++      /* Pyrovision: a packet holds up to 32 bytes of UTF-8, often several characters: each one is
++       * typed as its own Ctrl+Shift+U sequence (pyrovision_text_input.h), and text that isn't
++       * UTF-8 is not typed */
++      const auto code_points = pyrovision_text_input::decode_utf8({utf8, static_cast<std::size_t>(size)});
++      if (!code_points) {
++        BOOST_LOG(debug) << "Unicode, ignoring a text packet that isn't UTF-8"sv;
++        return;
++      }
++      for (const auto code_point : *code_points) {
++        /* To HEX string */
++        auto hex_unicode = to_hex(std::basic_string<char32_t>(1, code_point));
++        BOOST_LOG(verbose) << "Unicode, typing U+"sv << hex_unicode;
+ 
 -      /* pressing <CTRL> + <SHIFT> + U */
 -      (*raw->keyboard).press(0xA2);  // LEFTCTRL
 -      (*raw->keyboard).press(0xA0);  // LEFTSHIFT
 -      (*raw->keyboard).press(0x55);  // U
 -      (*raw->keyboard).release(0x55);  // U
--
++        /* pressing <CTRL> + <SHIFT> + U */
++        (*raw->keyboard).press(0xA2);  // LEFTCTRL
++        (*raw->keyboard).press(0xA0);  // LEFTSHIFT
++        (*raw->keyboard).press(0x55);  // U
++        (*raw->keyboard).release(0x55);  // U
+ 
 -      /* input each HEX character */
 -      for (auto &ch : hex_unicode) {
 -        auto key_str = "KEY_"s + ch;
@@ -86,30 +104,6 @@ index 1fb4d0c..4761544 100644
 -        } else {
 -          (*raw->keyboard).press(wincode->second);
 -          (*raw->keyboard).release(wincode->second);
--        }
-+    if (raw->keyboard && utf8 && size > 0) {
-+      /* Pyrovision: a packet holds up to 32 bytes of UTF-8, often several characters: each one is
-+       * typed as its own Ctrl+Shift+U sequence (pyrovision_text_input.h), and text that isn't
-+       * UTF-8 is not typed */
-+      const auto code_points = pyrovision_text_input::decode_utf8({utf8, static_cast<std::size_t>(size)});
-+      if (!code_points) {
-+        BOOST_LOG(debug) << "Unicode, ignoring a text packet that isn't UTF-8"sv;
-+        return;
-       }
-+      for (const auto code_point : *code_points) {
-+        /* To HEX string */
-+        auto hex_unicode = to_hex(std::basic_string<char32_t>(1, code_point));
-+        BOOST_LOG(verbose) << "Unicode, typing U+"sv << hex_unicode;
- 
--      /* releasing <SHIFT> and <CTRL> */
--      (*raw->keyboard).release(0xA0);  // LEFTSHIFT
--      (*raw->keyboard).release(0xA2);  // LEFTCTRL
-+        /* pressing <CTRL> + <SHIFT> + U */
-+        (*raw->keyboard).press(0xA2);  // LEFTCTRL
-+        (*raw->keyboard).press(0xA0);  // LEFTSHIFT
-+        (*raw->keyboard).press(0x55);  // U
-+        (*raw->keyboard).release(0x55);  // U
-+
 +        /* input each HEX character */
 +        for (auto &ch : hex_unicode) {
 +          auto key_str = "KEY_"s + ch;
@@ -121,8 +115,12 @@ index 1fb4d0c..4761544 100644
 +            (*raw->keyboard).press(wincode->second);
 +            (*raw->keyboard).release(wincode->second);
 +          }
-+        }
-+
+         }
+-      }
+ 
+-      /* releasing <SHIFT> and <CTRL> */
+-      (*raw->keyboard).release(0xA0);  // LEFTSHIFT
+-      (*raw->keyboard).release(0xA2);  // LEFTCTRL
 +        /* releasing <SHIFT> and <CTRL> */
 +        (*raw->keyboard).release(0xA0);  // LEFTSHIFT
 +        (*raw->keyboard).release(0xA2);  // LEFTCTRL
@@ -208,7 +206,7 @@ index 0000000..f85f257
 +  }
 +}  // namespace pyrovision_text_input
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 66a1ce0..6a1b6f7 100644
+index 86e46c2..e8dce28 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -952,6 +952,7 @@ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOUR

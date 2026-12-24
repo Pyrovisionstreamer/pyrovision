@@ -545,6 +545,15 @@ impl EngineClient {
         k.control.as_ref().map(|c| c.key.clone())
     }
 
+    /// Differs from one start of the engine to the next: each has a key of its own, and this
+    /// stands for it. `None` before the control file was read.
+    pub(crate) fn start_mark(&self) -> Option<u64> {
+        use std::hash::{BuildHasher, RandomState};
+        static SEED: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+        let key = self.current_key()?;
+        Some(SEED.get_or_init(RandomState::new).hash_one(key))
+    }
+
     /// After a 401 to a call with `used`: the key rotates when the engine restarts, so read
     /// the file again. True when it says something else, and the call may go again. Another
     /// port hasn't been asked about, so it is asked before the key goes there.

@@ -17,7 +17,7 @@ if [[ ! -d $src/.git ]]; then
   git -C "$src" init -q
   git -C "$src" remote add origin "$repo"
 fi
-# The driver licence texts (patch 0259) go into the MSI byte for byte: no line-end conversion,
+# The driver licence texts (patch 0265) go into the MSI byte for byte: no line-end conversion,
 # whatever core.autocrlf says (Git for Windows' default is true). A .gitattributes line in the
 # patch would come too late (git am writes the files before it reads it), and this rule leaves
 # every other file of an existing tree as it is

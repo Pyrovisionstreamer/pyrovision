@@ -2,6 +2,7 @@ package ca.pyrovision.tv.pyrowave;
 
 import android.app.Service;
 import android.content.Intent;
+import android.os.Binder;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Parcel;
@@ -19,6 +20,9 @@ import java.util.concurrent.TimeUnit;
 
 public final class PyroProbeService extends Service {
     static final String EXTRA_RECEIVER = "ca.pyrovision.tv.pyrowave.Receiver";
+    static final String EXTRA_SIZES_PATH = "ca.pyrovision.tv.pyrowave.SizesPath";
+    static final String EXTRA_SIZES = "ca.pyrovision.tv.pyrowave.Sizes";
+    static final String RESULT_SIZES_ONLY = "sizesOnly";
     static final String EXTRA_SKIP_PATH = "ca.pyrovision.tv.pyrowave.SkipPath";
     static final String RESULT_PASS = "pass";
     static final String RESULT_REASON = "reason";
@@ -31,12 +35,14 @@ public final class PyroProbeService extends Service {
     static final String RESULT_HINT = "hint";
     static final String RESULT_PATH_RESULT = "pathResult";
     static final String RESULT_ACK = "ack";
+    static final String RESULT_ALIVE = "alive";
     static final String RESULT_PATH_CODE = "pathCode";
-    static final int CODE_VERDICT = 0, CODE_SIZE = 1, CODE_PATH = 3, CODE_PATH_START = 4, CODE_FLUSH = 5, CODE_HANG = 6;
+    static final int CODE_VERDICT = 0, CODE_SIZE = 1, CODE_PATH = 3, CODE_PATH_START = 4, CODE_FLUSH = 5, CODE_HANG = 6, CODE_ALIVE = 7, CODE_JOINED = 8;
     static final long STEP_TIMEOUT_MS = 30_000;
     static final long FLUSH_TIMEOUT_MS = 10_000;
 
     private static final Object LOCK = new Object();
+    private static final IBinder ALIVE = new Binder();
     private static boolean active;
     private static int lastStartId;
     private static final List<ResultReceiver> receivers = new ArrayList<>();
@@ -54,11 +60,15 @@ public final class PyroProbeService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         final ResultReceiver receiver = intent != null ? intent.getParcelableExtra(EXTRA_RECEIVER) : null;
         final DecodePath skip = intent != null ? DecodePath.of(intent.getStringExtra(EXTRA_SKIP_PATH)) : null;
+        final DecodePath sizesPath = intent != null ? DecodePath.of(intent.getStringExtra(EXTRA_SIZES_PATH)) : null;
+        final String[] sizes = intent != null ? intent.getStringArrayExtra(EXTRA_SIZES) : null;
         synchronized (LOCK) {
             lastStartId = startId;
             if (active) {
                 Log.i(TAG, "Pyrovision: PyroWave check already running: joined");
                 if (receiver != null) {
+                    // whoever started this check is gone, and with it what ran beside it
+                    receiver.send(CODE_JOINED, new Bundle());
                     for (Object[] m : sent) receiver.send((Integer) m[0], (Bundle) m[1]);
                     receivers.add(receiver);
                 }
@@ -69,9 +79,13 @@ public final class PyroProbeService extends Service {
             sent.clear();
             if (receiver != null) receivers.add(receiver);
         }
+        Bundle alive = new Bundle();
+        alive.putBinder(RESULT_ALIVE, ALIVE);
+        broadcast(CODE_ALIVE, alive);
         new Thread(() -> {
-            Bundle result = run(skip);
-            Log.i(TAG, "Pyrovision: PyroWave check: " + (result.getBoolean(RESULT_FROM_PATHS) ? "done"
+            Bundle result = run(skip, sizesPath, sizes);
+            Log.i(TAG, "Pyrovision: PyroWave check: " + (result.getBoolean(RESULT_FROM_PATHS) || result.getBoolean(RESULT_SIZES_ONLY)
+                    ? "done"
                     : "failed: " + result.getString(RESULT_REASON) + " [" + result.getString(RESULT_DETAIL) + "]"));
             int stopId;
             synchronized (LOCK) {
@@ -86,7 +100,7 @@ public final class PyroProbeService extends Service {
         return START_NOT_STICKY;
     }
 
-    private static Bundle run(DecodePath skip) {
+    private static Bundle run(DecodePath skip, DecodePath sizesPath, String[] sizes) {
         Bundle b = new Bundle();
         if (!PyroWaveNative.load()) {
             return fail(b, "the PyroWave library does not load here", null);
@@ -154,6 +168,11 @@ public final class PyroProbeService extends Service {
                     Log.i(TAG, line);
                 }
             });
+            if (sizesPath != null && sizes != null) {
+                for (String tier : sizes) probe.sizes(sizesPath, PyroModes.Tier.valueOf(tier));
+                b.putBoolean(RESULT_SIZES_ONLY, true);
+                return b;
+            }
             PathProbe.Outcome out = probe.run(skip);
             if (out.failure != null) {
                 return fail(b, out.failure, identity);

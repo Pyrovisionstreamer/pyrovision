@@ -97,6 +97,11 @@ class Provenance(unittest.TestCase):
                                "patch 0002-b.patch 2222222222222222222222222222222222222222222222222222222222222222\npatch 0001-a.patch 1111111111111111111111111111111111111111111111111111111111111111")
         self.assertTrue(cp.compare_sources(self.base, cp.parse_provenance(swapped)))
 
+    def test_extra_compiler_flags_fail_on_either_side(self):
+        extra = self.other("cmake 4.4.4", "cmake 4.4.4\nextra_cflags -g")
+        for pre, fresh in ((extra, self.base), (self.base, extra), (extra, extra)):
+            self.assertIn("extra compiler flags", " ".join(cp.compare_sources(pre, fresh)))
+
     def test_every_source_record_is_compared(self):
         for old, new in (("186f0393b77f7755953b5ecde994bb1cec2e4155", "0" * 40),
                          ("a0d2e71e98b85f6a23f62407df21a39e9745b875", "0" * 40),
@@ -251,6 +256,14 @@ class Main(unittest.TestCase):
     def test_tampered_library_fails(self):
         self.write(self.pre, "arm64-v8a/libpyrowave-shared.so", elf([(".text", b"evil"), (".rodata", BANK)]))
         self.assertEqual(self.run_main({"PYROWAVE_REQUIRE_IDENTICAL": "0"}), 1)
+
+    def test_the_fault_hook_fails(self):
+        # Both sides alike, as a build from a series that lists 0020 would leave them
+        lib = dict(self.lib, x86_64=elf([(".text", b"x86_64"), (".rodata", BANK + b"PYROWAVE_PV_TEST_LOSE_DEVICE\0")]))
+        for root in (self.pre, self.fresh):
+            self.write(root, "x86_64/libpyrowave-shared.so", lib["x86_64"])
+            self.write(root, "PROVENANCE", self.provenance(lib).encode())
+        self.assertEqual(self.run_main(), 1)
 
     def test_bad_switch_value(self):
         self.assertEqual(self.run_main({"PYROWAVE_REQUIRE_IDENTICAL": ""}), 1)

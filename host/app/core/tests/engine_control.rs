@@ -194,6 +194,7 @@ async fn another_streaming_host_on_the_port_is_left_alone() {
     let checks = h.host.health().await;
     let engine = check(&checks, "engine");
     assert_eq!(state(engine), "fail");
+    assert!(engine.blocks_all, "{engine:?}");
     assert!(engine.detail.starts_with(NOT_OURS_START), "{engine:?}");
 
     let e = h

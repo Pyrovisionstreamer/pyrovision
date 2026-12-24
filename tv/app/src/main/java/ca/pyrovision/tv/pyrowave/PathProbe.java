@@ -62,7 +62,7 @@ public final class PathProbe {
         out.hint = first.hint;
         out.hinted = finish(first.path, first);
         sink.pathResult(out.hint, out.hinted);
-        if (out.hinted.usable()) sizes(out.hinted.path);
+        if (out.hinted.usable()) sizes(out.hinted.path, PyroCapability.SIZE_TESTS);
 
         DecodePath other = first.path.other();
         if (other == skip) {
@@ -84,7 +84,7 @@ public final class PathProbe {
             second.error = "the decoder refused the reference bitstream";
         }
         out.other = finish(other, second);
-        if (out.other.usable()) sizes(out.other.path);
+        if (out.other.usable()) sizes(out.other.path, PyroCapability.SIZE_TESTS);
         sink.pathResult(out.hint, out.other);
         return out;
     }
@@ -139,8 +139,8 @@ public final class PathProbe {
                 + (t.capped ? "; the time budget cut the timed decodes short" : "");
     }
 
-    private void sizes(DecodePath path) {
-        for (PyroModes.Tier tier : PyroCapability.SIZE_TESTS) {
+    void sizes(DecodePath path, PyroModes.Tier... tiers) {
+        for (PyroModes.Tier tier : tiers) {
             PyroCapability.SelfTest last = PyroCapability.parseSelfTest(gpu.selfTest(tier.width, tier.height,
                     PyroCapability.SELF_TEST_ITERATIONS, path.code));
             long best = PyroCapability.sizeResult(last);

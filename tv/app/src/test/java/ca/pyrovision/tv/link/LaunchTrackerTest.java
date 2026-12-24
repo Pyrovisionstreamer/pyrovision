@@ -140,4 +140,15 @@ public class LaunchTrackerTest {
         assertEquals(Miss.NONE, t.miss());
         assertNull("the TV has its own words for a closed app", t.message());
     }
+
+    @Test
+    public void anotherKeyIsToldApart() {
+        LaunchTracker t = new LaunchTracker();
+        t.begin("a1", "Balatro");
+        javax.net.ssl.SSLHandshakeException e = new javax.net.ssl.SSLHandshakeException("bad key");
+        e.initCause(new LinkTls.PinMismatch("not pinned"));
+        t.onSelectFailed("a1", LinkTls.classify(e, "192.0.2.80:47970"), true);
+        assertEquals(Miss.OTHER_KEY, t.miss());
+        assertNull(t.message());
+    }
 }

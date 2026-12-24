@@ -10,6 +10,7 @@ use pyrovision_host_core::host::{AppSelect, QuitStop};
 use pyrovision_host_core::model::{
     AppEntry, AppState, Event, IfRunning, LaunchState, OnEnd, SourceKind, SourceRef, Window,
 };
+use pyrovision_host_core::platform::fake::HeldList;
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::sync::broadcast::Receiver;
@@ -34,17 +35,21 @@ fn game() -> AppEntry {
     a
 }
 
-async fn wait_launch(rx: &mut Receiver<Event>, want: LaunchState) -> Event {
+async fn wait_for(rx: &mut Receiver<Event>, pred: impl Fn(&Event) -> bool) -> Event {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let ev = tokio::time::timeout_at(deadline, rx.recv())
             .await
-            .expect("launch event in time")
+            .expect("event in time")
             .unwrap();
-        if matches!(&ev, Event::Launch(l) if l.state == want) {
+        if pred(&ev) {
             return ev;
         }
     }
+}
+
+async fn wait_launch(rx: &mut Receiver<Event>, want: LaunchState) -> Event {
+    wait_for(rx, |e| matches!(e, Event::Launch(l) if l.state == want)).await
 }
 
 fn spawns(h: &Harness) -> Vec<Vec<String>> {
@@ -990,7 +995,11 @@ fn focus_calls(h: &Harness) -> Vec<String> {
 #[tokio::test]
 async fn on_windows_a_launch_staged_before_the_stream_gets_the_foreground_at_its_start() {
     let h = Harness::new().await;
-    h.fake.state.lock().unwrap().engine_makes_virtual = true;
+    {
+        let mut st = h.fake.state.lock().unwrap();
+        st.engine_makes_virtual = true;
+        st.create_error = Some("no display before the stream".into());
+    }
     let app = h.host.add_app(game()).unwrap();
     let mut rx = h.host.subscribe();
 
@@ -999,6 +1008,7 @@ async fn on_windows_a_launch_staged_before_the_stream_gets_the_foreground_at_its
     wait_launch(&mut rx, LaunchState::Ready).await;
     assert_eq!(h.fake.state.lock().unwrap().focus_window_calls, 0);
 
+    h.fake.state.lock().unwrap().create_error = None;
     h.engine.set_streaming(true);
     h.host.poll_status().await;
     assert_eq!(focus_calls(&h), vec!["focus-window win:0x2001"]);
@@ -1019,6 +1029,168 @@ async fn on_windows_a_launch_staged_before_the_stream_gets_the_foreground_at_its
     h.engine.set_streaming(true);
     h.host.poll_status().await;
     assert_eq!(h.fake.state.lock().unwrap().focus_window_calls, 1);
+}
+
+/// The app is picked again just after its stream ended, before a tick saw the end: that end
+/// neither closes its window nor drops the foreground it is owed.
+#[tokio::test]
+async fn on_windows_an_app_picked_before_the_tick_saw_the_end_is_shown() {
+    let h = Harness::new().await;
+    let a = streaming_close_app(&h).await;
+    assert_eq!(focus_calls(&h).len(), 1);
+
+    h.engine.set_streaming(false);
+    h.host.select_app(&a.id).await.unwrap();
+    h.host.poll_status().await;
+    h.engine.set_streaming(true);
+    h.host.poll_status().await;
+    let log = h.fake.log();
+    assert!(!log.iter().any(|l| l.starts_with("close ")), "{log:?}");
+    assert_eq!(focus_calls(&h).len(), 2, "{log:?}");
+}
+
+/// Another device streams first: the staged app is brought to the front at its own
+/// device's stream.
+#[tokio::test]
+async fn on_windows_a_staged_app_keeps_its_foreground_through_another_devices_stream() {
+    let h = Harness::new().await;
+    h.fake.state.lock().unwrap().engine_makes_virtual = true;
+    h.pair_with("tv", Some(TV_CERT)).await;
+    let uuid = h.engine.state.lock().unwrap().clients[0].uuid.clone();
+    let mut a = AppEntry::new("Steam Big Picture", "steam -gamepadui");
+    a.window.class = Some("steam".into());
+    let a = h.host.add_app(a).unwrap();
+    h.host
+        .select_app_for(&a.id, Some("tv".into()))
+        .await
+        .unwrap();
+
+    let stream_of = |uuid: &str| {
+        vec![MockSession::new(
+            uuid,
+            "TV",
+            "192.0.2.60",
+            "hevc",
+            1080,
+            3.0,
+        )]
+    };
+    h.engine.set_sessions(stream_of("someone-else"));
+    h.host.poll_status().await;
+    assert!(focus_calls(&h).is_empty(), "{:?}", h.fake.log());
+    h.engine.set_sessions(vec![]);
+    h.host.poll_status().await;
+    h.engine.set_sessions(stream_of(&uuid));
+    h.host.poll_status().await;
+    assert_eq!(focus_calls(&h), vec!["focus-window win:0x1001"]);
+}
+
+/// An app launched from a TV without a known engine client waits for the one stream from that
+/// TV's address, never for any other.
+#[tokio::test]
+async fn on_windows_a_launch_without_an_engine_client_goes_by_address() {
+    for (streams, shown) in [
+        (&["192.0.2.63"][..], false),
+        (&["127.0.0.1", "127.0.0.1"][..], false),
+        (&["192.0.2.63", "127.0.0.1"][..], true),
+    ] {
+        let h = Harness::new().await;
+        h.fake.state.lock().unwrap().engine_makes_virtual = true;
+        h.pair_tv("tv").await;
+        let mut a = AppEntry::new("Steam Big Picture", "steam -gamepadui");
+        a.window.class = Some("steam".into());
+        let a = h.host.add_app(a).unwrap();
+        h.host
+            .select_app_for(&a.id, Some("tv".into()))
+            .await
+            .unwrap();
+        let session = |(i, ip): (usize, &&str)| {
+            MockSession::new(&format!("client-{i}"), "TV", ip, "hevc", 1080, 3.0)
+        };
+        h.engine
+            .set_sessions(streams.iter().enumerate().map(session).collect());
+        h.host.poll_status().await;
+        assert_eq!(!focus_calls(&h).is_empty(), shown, "{streams:?}");
+        let moved = h.fake.log().iter().any(|l| l == "move win:0x1001 PYRO-1");
+        assert_eq!(moved, shown, "{streams:?}");
+    }
+}
+
+/// Another device starts streaming while the app a TV launched still opens its window: the app
+/// waits for that TV's stream, and gets the foreground there.
+#[tokio::test]
+async fn on_windows_a_launch_waits_through_a_stream_that_starts_meanwhile() {
+    let h = Harness::new().await;
+    h.fake.state.lock().unwrap().engine_makes_virtual = true;
+    h.pair_with("tv", Some(TV_CERT)).await;
+    let uuid = h.engine.state.lock().unwrap().clients[0].uuid.clone();
+    let app = h.host.add_app(game()).unwrap();
+    let mut rx = h.host.subscribe();
+    h.host
+        .select_app_for(&app.id, Some("tv".into()))
+        .await
+        .unwrap();
+    let stream_of = |uuid: &str| {
+        let ip = "192.0.2.60";
+        vec![MockSession::new(uuid, "TV", ip, "hevc", 1080, 3.0)]
+    };
+    h.engine.set_sessions(stream_of("someone-else"));
+    h.host.poll_status().await;
+    open_later(&h, game_window("win:0x2001", "mygame", "My Game"), 0);
+    wait_launch(&mut rx, LaunchState::Ready).await;
+    h.host.poll_status().await;
+    let moved = |h: &Harness| h.fake.log().iter().any(|l| l == "move win:0x2001 PYRO-1");
+    assert!(!moved(&h), "{:?}", h.fake.log());
+
+    h.engine.set_sessions(stream_of(&uuid));
+    h.host.poll_status().await;
+    assert!(moved(&h), "{:?}", h.fake.log());
+    assert_eq!(focus_calls(&h), vec!["focus-window win:0x2001"]);
+}
+
+/// The window opens while its device streams, before the engine's display is listed.
+#[tokio::test]
+async fn on_windows_a_launch_waits_for_a_display_listed_late() {
+    let h = Harness::new().await;
+    h.fake.state.lock().unwrap().engine_makes_virtual = true;
+    h.pair_with("tv", Some(TV_CERT)).await;
+    let uuid = h.engine.state.lock().unwrap().clients[0].uuid.clone();
+    let app = h.host.add_app(game()).unwrap();
+    let mut rx = h.host.subscribe();
+    h.host
+        .select_app_for(&app.id, Some("tv".into()))
+        .await
+        .unwrap();
+    h.fake.state.lock().unwrap().create_error = Some("not listed yet".into());
+    let ip = "192.0.2.60";
+    h.engine
+        .set_sessions(vec![MockSession::new(&uuid, "TV", ip, "hevc", 1080, 3.0)]);
+    h.host.poll_status().await;
+    open_later(&h, game_window("win:0x2001", "mygame", "My Game"), 0);
+    wait_launch(&mut rx, LaunchState::Ready).await;
+    h.host.poll_status().await;
+    h.fake.state.lock().unwrap().create_error = None;
+    h.host.poll_status().await;
+    let log = h.fake.log();
+    assert!(log.iter().any(|l| l == "move win:0x2001 PYRO-1"), "{log:?}");
+    assert_eq!(focus_calls(&h), vec!["focus-window win:0x2001"]);
+}
+
+/// An app set to close its window, picked again as its stream ended: when no stream comes for
+/// it, its window closes after all.
+#[tokio::test]
+async fn on_windows_an_app_picked_again_for_no_stream_still_closes() {
+    let ttl = Duration::from_secs(1);
+    let h = Harness::with(|o| o.stage_ttl = ttl).await;
+    let a = streaming_close_app(&h).await;
+    h.engine.set_streaming(false);
+    h.engine.state.lock().unwrap().app_without_stream = Some("Game".into());
+    h.host.select_app(&a.id).await.unwrap();
+    h.host.poll_status().await;
+    assert!(!closed(&h));
+    tokio::time::sleep(ttl).await;
+    h.host.poll_status().await;
+    assert!(closed(&h), "{:?}", h.fake.log());
 }
 
 /// Staged, then the user picks another program before the stream starts: the staged app
@@ -1129,4 +1301,132 @@ async fn on_linux_the_launch_itself_does_not_focus() {
         !log.iter().any(|l| l.starts_with("focus-window")),
         "{log:?}"
     );
+}
+
+/// Select the app on the running stream and wait out the status poll that follows a
+/// switch, which would otherwise see what the test does next. The poll takes its turn before
+/// the event can be read here, so ours comes after it.
+async fn select_app_settled(h: &Harness, id: &str) {
+    let mut rx = h.host.subscribe();
+    h.host.select_app(id).await.unwrap();
+    wait_for(&mut rx, |e| matches!(e, Event::SourceChanged { .. })).await;
+    h.host.poll_status().await;
+}
+
+/// An app set to close its window, on the running stream, with the select's own status poll
+/// done: only the test's ticks see what comes next.
+async fn streaming_close_app(h: &Harness) -> AppEntry {
+    h.fake.state.lock().unwrap().engine_makes_virtual = true;
+    let mut a = AppEntry::new("Steam Big Picture", "steam -gamepadui");
+    a.window.class = Some("steam".into());
+    a.on_end = OnEnd::CloseWindow;
+    let a = h.host.add_app(a).unwrap();
+    h.engine.set_streaming(true);
+    h.host.poll_status().await;
+    select_app_settled(h, &a.id).await;
+    a
+}
+
+type Pick = tokio::task::JoinHandle<pyrovision_host_core::error::Result<AppSelect>>;
+
+/// A pick of the app `id`, held after it read its window list number `list` (0: the first
+/// look, 1: the look under the lock, 2: the select's own) until the sender is used.
+async fn held_pick(h: &Harness, id: &str, list: u32) -> (Pick, std::sync::mpsc::Sender<()>) {
+    let (taken_tx, taken) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    h.fake.state.lock().unwrap().held_window_list = Some(HeldList {
+        skip: list,
+        taken: taken_tx,
+        release: release_rx,
+    });
+    let (host, app) = (h.host.clone(), id.to_string());
+    let pick = tokio::spawn(async move { host.select_app(&app).await });
+    tokio::time::timeout(Duration::from_secs(5), taken)
+        .await
+        .expect("the pick reads that list")
+        .unwrap();
+    (pick, release)
+}
+
+/// Pick the app `id` with a status tick, then `meanwhile`, in the middle of it
+/// ([`held_pick`]). The tick must wait for the pick: it gets half a second to show
+/// otherwise.
+async fn pick_across_a_tick(h: &Harness, id: &str, list: u32, meanwhile: impl FnOnce()) {
+    let (pick, release) = held_pick(h, id, list).await;
+    let host = h.host.clone();
+    let mut tick = tokio::spawn(async move { host.poll_status().await });
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut tick).await;
+    meanwhile();
+    release.send(()).unwrap();
+    let picked = pick.await.unwrap();
+    assert!(matches!(picked, Ok(AppSelect::Selected(_))), "{picked:?}");
+    if early.is_err() {
+        tick.await.unwrap();
+    }
+}
+
+fn closed(h: &Harness) -> bool {
+    h.fake.log().iter().any(|l| l.starts_with("close "))
+}
+
+/// A tick sees the older stream's end while the app is being picked again: the pick is
+/// accepted, so its window stays open and the next stream shows it.
+#[tokio::test]
+async fn on_windows_a_stream_end_during_a_pick_leaves_the_picked_app_open() {
+    for list in [1, 2] {
+        let h = Harness::new().await;
+        let a = streaming_close_app(&h).await;
+        h.engine.set_streaming(false);
+        pick_across_a_tick(&h, &a.id, list, || ()).await;
+        assert!(!closed(&h), "list {list}: {:?}", h.fake.log());
+        h.engine.set_streaming(true);
+        h.host.poll_status().await;
+        assert!(!closed(&h), "list {list}: {:?}", h.fake.log());
+        assert_eq!(focus_calls(&h).len(), 2, "list {list}: {:?}", h.fake.log());
+    }
+}
+
+/// The tick closes the window before the pick has the lock: the app starts again.
+#[tokio::test]
+async fn on_windows_an_app_closed_as_it_is_picked_starts_again() {
+    let h = Harness::new().await;
+    let a = streaming_close_app(&h).await;
+    h.engine.set_streaming(false);
+    let (pick, release) = held_pick(&h, &a.id, 0).await;
+    h.host.poll_status().await;
+    assert!(closed(&h), "{:?}", h.fake.log());
+    release.send(()).unwrap();
+    let picked = pick.await.unwrap();
+    assert!(matches!(picked, Ok(AppSelect::Launching(_))), "{picked:?}");
+}
+
+/// The same when the next stream starts before the pick is done: the end that tick saw is
+/// over, and the app is on the new stream.
+#[tokio::test]
+async fn on_windows_an_old_end_leaves_an_app_picked_onto_the_next_stream_open() {
+    let h = Harness::new().await;
+    let a = streaming_close_app(&h).await;
+    h.engine.set_streaming(false);
+    pick_across_a_tick(&h, &a.id, 1, || h.engine.set_streaming(true)).await;
+    h.host.poll_status().await;
+    assert!(!closed(&h), "{:?}", h.fake.log());
+    let log = h.fake.log();
+    assert!(!log.iter().any(|l| l.starts_with("restore ")), "{log:?}");
+    assert_eq!(focus_calls(&h).len(), 2, "{:?}", h.fake.log());
+}
+
+/// The same when the tick forgets an earlier pick whose stream didn't come.
+#[tokio::test]
+async fn on_windows_an_expiry_during_a_pick_leaves_the_picked_app_open() {
+    let ttl = Duration::from_secs(1);
+    let h = Harness::with(|o| o.stage_ttl = ttl).await;
+    let a = streaming_close_app(&h).await;
+    h.engine.set_streaming(false);
+    h.engine.state.lock().unwrap().app_without_stream = Some("Game".into());
+    h.host.select_app(&a.id).await.unwrap();
+    h.host.poll_status().await;
+    assert!(!closed(&h), "{:?}", h.fake.log());
+    tokio::time::sleep(ttl).await;
+    pick_across_a_tick(&h, &a.id, 1, || ()).await;
+    assert!(!closed(&h), "{:?}", h.fake.log());
 }

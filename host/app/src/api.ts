@@ -8,7 +8,8 @@ export interface SourceRef { kind: Kind; id: string }
 
 export interface Status {
   streaming: boolean;
-  engine: { running: boolean; version: string | null };
+  /** `state` (v1.9) says why `running` is false. */
+  engine: { running: boolean; version: string | null; state?: "running" | "restarting" | "stopped" | "unreachable" };
   source: SourceRef | null;
   session: {
     client_name: string; app: string | null; width: number; height: number;
@@ -151,8 +152,8 @@ export interface Device {
   /** Its own screen choice; null follows the PC setting. */
   screen?: DeviceScreen | null;
   display?: ClientDisplay | null;
-  /** Its app version (link v1.12), null before it said. */
-  app?: { versionCode: number; versionName?: string | null } | null;
+  /** Its app version (link v1.12), null before it said. `kind` since v1.19. */
+  app?: { versionCode: number; versionName?: string | null; kind?: "tv" | "phone" | "tablet" } | null;
   /** Its link to this PC is encrypted. */
   encrypted: boolean;
   /** Encrypted with a key this PC no longer has: it can't connect until it pairs again. */
@@ -175,6 +176,10 @@ export interface Check {
   /** Puts back what the fix changed (GNOME and KDE lock and sleep): Settings shows it, and
    *  `runFix(id + "_undo")` runs it. */
   undo?: { label: string; command: string | null; confirm: string | null } | null;
+  /** While this check fails, no device can stream. */
+  blocks_all?: boolean;
+  /** The engine has no result for it yet: Health runs again by itself. */
+  pending?: boolean;
 }
 
 /** The engine as a service of this PC, and the installed Pyrovision packages. */
@@ -241,6 +246,28 @@ export interface UpdateInstallView {
   message: string | null;
 }
 
+/** A Windows driver the user can turn on and off: the devices' own displays, the controllers. */
+export type DriverId = "display" | "gamepad";
+/** update: on, and this version came with a newer driver. not_started: installed, but Windows hasn't started it. other: another driver does its job.
+ *  asking: Windows asks for permission. restart: Windows has to restart to finish. */
+export type DriverRowState = "off" | "on" | "update" | "not_started" | "other" | "unknown" | "asking" | "working" | "restart";
+export interface DriverView {
+  driver: DriverId;
+  state: DriverRowState;
+  /** While asking or working: what it changes to. */
+  turning_on: boolean;
+  /** While asking or working: it replaces an older driver of ours. */
+  updating: boolean;
+  /** Pyrovision put the driver on this PC, so it can turn it off. */
+  ours: boolean;
+  /** What there is to say about the last change, or about a driver that isn't ours. */
+  message: string | null;
+  /** The last change, if any, was made. */
+  made: boolean;
+  /** The last change left the engine stopped. */
+  engine_down: boolean;
+}
+
 export interface UiState {
   status: Status;
   sources: { displays: Display[]; programs: Program[]; apps: AppDetail[]; screen: Screen };
@@ -258,6 +285,8 @@ export interface UiState {
   update: UpdateView;
   update_folder: string;
   update_check: UpdateCheckView;
+  /** Empty where this build can't switch drivers (Linux; Windows until its drivers are signed). */
+  drivers: DriverView[];
   stream_screen: StreamScreen;
   /** The engine makes each device's screen itself (Windows). */
   engine_makes_screen: boolean;
@@ -352,6 +381,7 @@ export const api = {
   restartHost: () => invokeImpl<void>("restart_host"),
   /** "Check now": works with automatic checks off. */
   checkUpdates: () => invokeImpl<UpdateCheckView>("check_updates_now"),
+  switchDriver: (driver: DriverId, on: boolean) => invokeImpl<DriverView>("switch_driver", { driver, on }),
   /** "Install": one UAC prompt, then Windows Installer's own window; resolves when it ends. */
   installUpdate: (versionCode: number) => invokeImpl<UpdateCheckView>("install_update", { versionCode }),
   setUpdateAuto: (on: boolean) => invokeImpl<void>("set_update_auto", { on }),
@@ -436,7 +466,7 @@ export interface Leftovers { user: UserLeftover[]; root: RootLeftover[]; remove_
 /** changed: an older-location item that no longer looks like Pyrovision's, left alone.
  *  command: removes it by hand after Quit; null when it changed or can't be written. */
 export interface Removed { id: string; path: string | null; ok: boolean; reason: string | null; changed: boolean; command: string | null }
-/** not_stopped: the streaming service wasn't confirmed stopped, so nothing was removed. */
+/** not_stopped: the Pyrovision service wasn't confirmed stopped, so nothing was removed. */
 export type RemoveOutcome = { state: "removed"; items: Removed[] } | { state: "not_stopped"; reason: string };
 
 export function errorText(e: unknown): string {

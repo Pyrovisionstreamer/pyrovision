@@ -10,7 +10,7 @@
 //! `netsh`'s translated listing. The fix is one PowerShell script, run elevated, and the
 //! command Health shows is that same script.
 //!
-//! The engine's installer (patch 0057) adds the same stream rules for the default port, and
+//! The engine's installer makes the same stream rules for the default port with this code, and
 //! the fix opens a port the running engine reports it has moved to. With no engine installed the engine's ports aren't asked for at all: a rule for
 //! them would be for any program (there is no `sunshine.exe` to name).
 //!
@@ -643,8 +643,8 @@ pub struct Verdict {
     pub stale: Vec<&'static str>,
 }
 
-/// The check's verdict from the check script's JSON (`state`; unreadable: every rule is
-/// missing).
+/// The check's verdict from the check script's JSON (`state`; unreadable: a warning, as for
+/// rules Windows doesn't list).
 pub fn evaluate(wants: &[WantRule], state: &str) -> Verdict {
     evaluate_with(wants, state, true)
 }
@@ -656,7 +656,10 @@ pub fn evaluate_port_unknown(wants: &[WantRule], state: &str) -> Verdict {
 }
 
 fn evaluate_with(wants: &[WantRule], state: &str, engine_port_known: bool) -> Verdict {
-    let mut state: Value = serde_json::from_str(state.trim()).unwrap_or(Value::Null);
+    let mut state = match serde_json::from_str::<serde_json::Map<String, Value>>(state.trim()) {
+        Ok(state) => Value::Object(state),
+        Err(e) => serde_json::json!({ "unread": e.to_string() }),
+    };
     for key in ["rules", "blocks"] {
         match state.get_mut(key) {
             Some(Value::Array(list)) => list.iter_mut().for_each(from_store),
@@ -694,6 +697,7 @@ fn evaluate_with(wants: &[WantRule], state: &str, engine_port_known: bool) -> Ve
                 missing: vec![],
                 fix_command: None,
                 warning: false,
+                blocks_all: false,
             },
             fix: vec![],
             blocks: vec![],
@@ -703,22 +707,23 @@ fn evaluate_with(wants: &[WantRule], state: &str, engine_port_known: bool) -> Ve
         };
     }
     // Windows refused to list the rules, or which programs they are for (and the registry's
-    // copy couldn't be read either): nothing below would be true, OK least of all. Said as
-    // it is; the fix checks again with administrator rights, where both can be read
+    // copy couldn't be read either): nothing below would be true. Unknown, so a warning that
+    // keeps the fix, which checks again with administrator rights, where both can be read
     let unread = text(&state, "unread");
     if !unread.is_empty() {
         let mut exes: Vec<&str> = wants.iter().filter_map(|w| w.program.as_deref()).collect();
         exes.dedup();
         return Verdict {
             report: FirewallReport {
-                ok: false,
+                ok: true,
                 detail: format!(
                     "Couldn't read the firewall rules (Windows said: {unread}). Select “Open the \
                      ports to the LAN” to check them as administrator."
                 ),
                 missing: vec![],
                 fix_command: Some(fix_script(wants, &exes, !exes.is_empty(), &OLD_RULES)),
-                warning: false,
+                warning: true,
+                blocks_all: false,
             },
             fix: wants.to_vec(),
             blocks: vec![],
@@ -838,6 +843,17 @@ fn evaluate_with(wants: &[WantRule], state: &str, engine_port_known: bool) -> Ve
         && stale.is_empty()
         && prompt_allows.is_empty()
         && !refused;
+    // A block on the Host's program or the link port alone leaves the devices paired with a code
+    let stream: Vec<WantRule> = wants
+        .iter()
+        .filter(|w| matches!(w.name, RULE_TCP | RULE_UDP))
+        .cloned()
+        .collect();
+    let blocks_all = !ok
+        && (refused
+            || blocking
+                .iter()
+                .any(|b| blocks_us(b, &stream) == Blocking::Yes));
     let missing: Vec<PortRule> = fix.iter().flat_map(|w| w.ports.iter().copied()).collect();
     let mut said: Vec<String> = vec![];
     let settings_in_the_way = !block_all.is_empty() || !policy.is_empty();
@@ -990,6 +1006,7 @@ fn evaluate_with(wants: &[WantRule], state: &str, engine_port_known: bool) -> Ve
                     || !partial.is_empty()
                     || !no_search.is_empty()
                     || settings_in_the_way),
+            blocks_all,
         },
         fix,
         blocks: blocking
@@ -1383,25 +1400,21 @@ mod tests {
         assert!(v.report.ok && !v.report.warning, "{v:?}");
     }
 
-    /// The installer makes the rules with this same code (engine patch 0077: the MSI runs
+    /// The installer makes the rules with this same code (`custom_actions.wxs`: the MSI runs
     /// `pyrovision.exe --admin firewall` and, at a full uninstall, `--admin firewall-remove`),
     /// at the defaults the verb and the check share, and no longer has rules of its own.
     #[test]
     fn the_installer_makes_the_rules_with_this_code() {
-        let patch = super::super::engine_patch("0077-");
-        assert!(patch.contains(
-            "+    <CustomAction Id=\"SetPvFirewall\" Property=\"PvFirewall\" Value=\"&quot;[INSTALL_ROOT]pyrovision.exe&quot; --admin firewall\"/>"
+        let wxs = super::super::engine_installer_file("packaging/windows/wix/custom_actions.wxs");
+        assert!(wxs.contains(
+            "    <CustomAction Id=\"SetPvFirewall\" Property=\"PvFirewall\" Value=\"&quot;[INSTALL_ROOT]pyrovision.exe&quot; --admin firewall\"/>"
         ));
-        assert!(patch.contains("&quot;[INSTALL_ROOT]pyrovision.exe&quot; --admin firewall-remove"));
-        // The WiX rules of 0057 are removed
+        assert!(wxs.contains("&quot;[INSTALL_ROOT]pyrovision.exe&quot; --admin firewall-remove"));
+        // No WiX rules beside them
         for name in [RULE_TCP, RULE_UDP] {
-            assert!(
-                patch.contains(&format!(
-                    "-                                    Name=\"{name}\""
-                )),
-                "{name}"
-            );
+            assert!(!wxs.contains(&format!("Name=\"{name}\"")), "{name}");
         }
+        assert!(!wxs.contains("FirewallException"));
         // The installer's defaults are the check's
         assert_eq!(super::super::admin::DEFAULT_ENGINE_PORT, DEFAULT_BASE_PORT);
         assert!(wanted(
@@ -1413,50 +1426,6 @@ mod tests {
         .iter()
         .any(|w| w.name == RULE_LINK
             && w.ports == [PortRule::tcp(super::super::admin::DEFAULT_LINK_PORT)]));
-    }
-
-    #[test]
-    fn the_engine_installer_opens_the_same_ports() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../engine/patches");
-        let patch = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| {
-                p.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("0057-")
-            })
-            .unwrap();
-        let text = std::fs::read_to_string(patch).unwrap();
-        for w in wants()
-            .iter()
-            .filter(|w| w.name == RULE_TCP || w.name == RULE_UDP)
-        {
-            let ports = w.ports.iter().map(port_text).collect::<Vec<_>>().join(",");
-            assert!(
-                text.contains(&format!(
-                    "+                                    Name=\"{}\"",
-                    w.name
-                )),
-                "{}",
-                w.name
-            );
-            assert!(
-                text.contains(&format!(
-                    "+                                    Port=\"{ports}\""
-                )),
-                "{ports}"
-            );
-        }
-        for old in OLD_RULES {
-            assert!(
-                !text.contains(&format!(
-                    "+                                    Name=\"{old}\""
-                )),
-                "{old}"
-            );
-        }
     }
 
     #[test]
@@ -1665,12 +1634,22 @@ $ourRules | Where-Object {{ {} }} | Remove-NetFirewallRule",
             true,
         )]));
         assert!(!v.report.ok && v.query_user_blocks, "{v:?}");
+        assert!(v.report.missing.is_empty() && v.report.blocks_all, "{v:?}");
         let v = eval(&with_blocks(vec![block(
             "Mine", "TCP", "47984", "Any", false,
         )]));
         assert!(!v.report.ok && !v.query_user_blocks, "{v:?}");
+        assert!(v.report.blocks_all, "{v:?}");
         let v = eval(&with_blocks(vec![block("Mine", "UDP", "47999", "", false)]));
-        assert!(!v.report.ok, "{v:?}");
+        assert!(!v.report.ok && v.report.blocks_all, "{v:?}");
+        // The Host's program or the link port alone: devices paired with a code still stream
+        for b in [
+            block("pyrovision-host.exe", "TCP", "Any", HOST, true),
+            block("Mine", "TCP", "47970", "Any", false),
+        ] {
+            let v = eval(&with_blocks(vec![b]));
+            assert!(!v.report.ok && !v.report.blocks_all, "{v:?}");
+        }
         // TCP on a UDP-only stream port: not in the way
         let v = eval(&with_blocks(vec![block(
             "Mine", "TCP", "47999", "Any", false,
@@ -1886,7 +1865,6 @@ $ourRules | Where-Object {{ {} }} | Remove-NetFirewallRule",
         assert!(v.report.detail.starts_with("Windows Firewall is off"));
         // On (or unknown): the rules are needed
         assert!(!eval(&state(vec![], true, &[])).report.ok);
-        assert!(!eval("").report.ok);
         // Off on the network this PC is on, on elsewhere: nothing blocks it here
         let mut s: Value = serde_json::from_str(&state(vec![], true, &["Public"])).unwrap();
         s["profiles"][2]["enabled"] = "False".into();
@@ -1939,6 +1917,7 @@ $ourRules | Where-Object {{ {} }} | Remove-NetFirewallRule",
         ] {
             let v = with(key, &["Public"], 2);
             assert!(!v.report.ok && !v.report.warning, "{v:?}");
+            assert!(v.report.blocks_all, "{v:?}");
             assert!(v.report.detail.contains(says), "{}", v.report.detail);
             assert!(v.report.fix_command.is_none());
             // On a profile no network here uses: nothing wrong
@@ -2023,7 +2002,7 @@ $ourRules | Where-Object {{ {} }} | Remove-NetFirewallRule",
     /// errors are collected (`SilentlyContinue` alone hides "Access denied"), and a rule's
     /// program also comes from the registry's copy, readable unelevated.
     #[test]
-    fn a_check_windows_refuses_is_never_ok() {
+    fn a_check_windows_refuses_is_a_warning() {
         let s = check_script(&[HOST]);
         assert!(s.contains("-ErrorVariable rulesErr") && s.contains("-ErrorVariable appsErr"));
         assert!(s.contains(
@@ -2046,7 +2025,7 @@ $ourRules | Where-Object {{ {} }} | Remove-NetFirewallRule",
         assert!(eval(&st.to_string()).report.ok);
         st["unread"] = "Access is denied.".into();
         let v = eval(&st.to_string());
-        assert!(!v.report.ok && !v.report.warning, "{v:?}");
+        assert!(v.report.ok && v.report.warning, "{v:?}");
         assert!(
             v.report
                 .detail
@@ -2054,8 +2033,18 @@ $ourRules | Where-Object {{ {} }} | Remove-NetFirewallRule",
             "{}",
             v.report.detail
         );
+        assert!(!v.report.blocks_all, "{v:?}");
         let cmd = v.report.fix_command.unwrap();
         assert!(cmd.contains("New-NetFirewallRule") && cmd.contains(query_user_rule_filter()));
+        // The check itself failed or printed no state
+        for state in ["", "null", "[]", "Get-NetFirewallRule: x"] {
+            let v = eval(state);
+            assert!(
+                v.report.ok && v.report.warning && !v.report.blocks_all,
+                "{state}: {v:?}"
+            );
+            assert!(v.report.fix_command.is_some());
+        }
         // An empty message is no refusal
         st["unread"] = "".into();
         assert!(eval(&st.to_string()).report.ok);

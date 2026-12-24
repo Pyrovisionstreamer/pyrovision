@@ -58,6 +58,10 @@ mod screen_input;
 #[path = "host_update_check.rs"]
 mod update_watch;
 pub use update_watch::{InstallView, UpdateCheckView};
+#[path = "host_drivers.rs"]
+mod drivers;
+use drivers::CHANGE_RUNS;
+pub use drivers::{DriverSwitch, DriverView, SwitchEnd};
 // What the Host writes, by name (the Windows uninstaller deletes these: hooks.nsh; the
 // test in platform/win_engine.rs checks it)
 #[cfg(test)]
@@ -69,7 +73,7 @@ pub(crate) use vd_screen::DESKTOP_SINCE_FILE;
 
 /// The link API minor version `/v1/hello` sends (docs/link-api.md "Versions"); it moves with
 /// `x-link-minor` in link-schema/link-api.schema.json (tests/link_contract.rs checks it).
-pub const LINK_MINOR: u32 = 18;
+pub const LINK_MINOR: u32 = 19;
 pub const SCREEN_PRESETS: [[u32; 2]; 4] = [[1280, 720], [1920, 1080], [2560, 1440], [3840, 2160]];
 pub const FPS_CHOICES: [u32; 3] = [30, 60, 120];
 pub const THUMB_MAX_WIDTH: u32 = 480;
@@ -129,7 +133,7 @@ const MOONLIGHT_NAME_MAX: usize = 128;
 /// wasn't pending yet when the PIN arrived, before taking an older one.
 const PIN_FRESH_GRACE: Duration = Duration::from_millis(2000);
 /// A refused relayed PIN is kept as long as the engine keeps the pending pairing.
-const PIN_REFUSAL_KEPT: Duration = Duration::from_secs(600);
+pub const PIN_REFUSAL_KEPT: Duration = Duration::from_secs(600);
 const PIN_REFUSALS_MAX: usize = 8;
 /// A device's refusals raise the window at most once in this time: a token holder can't
 /// flash it every few seconds.
@@ -222,7 +226,7 @@ const STREAM_DIDNT_END: &str = "The stream is still ending. Try again in a momen
 const START_STILL_RUNNING: &str = "A start or fix is still running. Try again in a moment.";
 /// An engine start, restart, fix, update or login switch once Remove Pyrovision began.
 const REMOVING: &str =
-    "Pyrovision is being removed, so the streaming service stays stopped. Quit Pyrovision Host.";
+    "Pyrovision is being removed, so its service stays stopped. Quit Pyrovision Host.";
 /// Quit with "stop the engine" on, when the stream didn't end (Windows).
 const QUIT_STREAM_ON: &str =
     "The stream didn't end, so Pyrovision Engine keeps running. End the stream, then quit again.";
@@ -335,6 +339,15 @@ pub struct HostOptions {
     /// Keep it above the engine's longest hold plus one status poll. Also the Windows
     /// plain-Desktop quit after a disconnect and the retry after a failed restore.
     pub screen_grace: Duration,
+    /// Windows: how long a program picked with no stream waits for the stream of the device
+    /// that picked it. A TV starts its stream within seconds of the answer (it waits 8 s for
+    /// one at most), but its launch request has no time limit; a program picked on the PC
+    /// also waits for its user to start the stream on the TV.
+    pub stage_ttl: Duration,
+    /// Windows: how long a staged program's stream may run before the engine's display is
+    /// listed. The engine gives a driver restart 5 s and a display that isn't active yet
+    /// 10 s; later than that the program would interrupt what the user does by then.
+    pub stage_display_wait: Duration,
     /// At the final stream end, after programs went home: how long to wait before the screen
     /// is removed (game-screen-resize-crash.md §3 item 5: an X11 game still binding the
     /// output when it goes can take Xwayland down, Hyprland #15635).
@@ -378,6 +391,8 @@ pub struct HostOptions {
     /// Settings › Updates' install button (Windows, release plan R2.58): the update client's
     /// check and the elevated install. `None` on Linux; tests give a fake.
     pub update_button: Option<std::sync::Arc<dyn crate::release_update::UpdateButton>>,
+    /// The driver rows' elevated change (Windows). `None` on Linux; tests give a fake.
+    pub driver_switch: Option<std::sync::Arc<dyn DriverSwitch>>,
 }
 
 /// The environment variable that sets [`HostOptions::allow_unlisted_packages`].
@@ -414,6 +429,8 @@ impl Default for HostOptions {
             screen_watch: Duration::from_secs(7),
             screen_watch_poll: Duration::from_millis(500),
             screen_grace: Duration::from_secs(20),
+            stage_ttl: Duration::from_secs(120),
+            stage_display_wait: Duration::from_secs(15),
             screen_remove_delay: Duration::from_secs(1),
             shortcut_check: Duration::from_secs(5),
             update_manifest_url: crate::update_check::manifest_url(),
@@ -430,6 +447,7 @@ impl Default for HostOptions {
             update_clock: None,
             allow_unlisted_packages: std::env::var_os(ALLOW_UNLISTED_ENV).is_some_and(|v| v == "1"),
             update_button: crate::release_update::default_button(Some(crate::store::state_dir())),
+            driver_switch: drivers::default_switch(),
         }
     }
 }
@@ -440,6 +458,42 @@ struct ForegroundOwed {
     window_id: String,
     pid: u32,
     gen: Option<u64>,
+}
+
+/// [`Runtime::stage`].
+struct Stage {
+    source: SourceRef,
+    /// The link device that picked it; `None` when it was picked on the PC.
+    device: Option<String>,
+    at: Instant,
+    /// Since when its stream has run without the engine's display.
+    no_display_since: Option<Instant>,
+}
+
+/// What asks [`Host::select_locked`] for a source.
+#[derive(Clone, Copy, PartialEq)]
+enum Pick {
+    /// The user, at the PC or on a device.
+    User,
+    /// The user, for an app whose window is open now. `idle`: nothing streamed at the press.
+    App { idle: bool },
+    /// The stream a program was staged for.
+    Staged,
+    /// A new stream, for the program the last one showed (Linux: also for the staged one).
+    Resumed,
+}
+
+/// What [`Host::show_stage`] did.
+#[derive(Clone, Copy, PartialEq)]
+enum StageShown {
+    /// Nothing is staged for this stream.
+    NotForIt,
+    /// The staged program is on the stream.
+    Shown,
+    /// Its stream runs, but the engine's display isn't listed yet: the next tick tries again.
+    Waits,
+    /// It couldn't be shown, or a pick or the stream's end got there first.
+    Not,
 }
 
 #[derive(Default)]
@@ -460,6 +514,10 @@ struct Runtime {
     selected: Option<SourceRef>,
     /// True when `selected` was chosen while nothing streamed.
     staged: bool,
+    /// Windows: the program staged and for whom, until its device streams (`show_stage`),
+    /// another pick or `stage_ttl`. While another device streams it stays here alone, and
+    /// `selected` and `staged` are that stream's.
+    stage: Option<Stage>,
     /// Windows we moved onto the Pyrovision screen, with where they came from.
     moved: HashMap<String, Placement>,
     /// The window the Host put on the screen last and hasn't focused yet: the first stream
@@ -554,10 +612,18 @@ struct Runtime {
     /// Windows: when the stream that runs Desktop started (programs started since may be
     /// on its display); `None` when unknown.
     desktop_since: Option<std::time::SystemTime>,
-    /// Windows: an engine screen setting waits for no app to run (never written mid-game).
+    /// Windows: an engine screen setting waits for no app to run (never written mid-game),
+    /// or for our engine service to answer.
     engine_sync_pending: bool,
+    /// Not tried again before this.
+    engine_sync_retry_at: Option<Instant>,
+    /// Why it waits, as last logged.
+    engine_sync_why: Option<String>,
+    /// The setting is written; the restart that takes it waits too.
+    engine_sync_restart: bool,
     /// The automatic update check's last outcome and its verified manifest.
     update_check: update_watch::CheckRt,
+    drivers: drivers::DriversRt,
     /// The firewall check Health showed last: its fix runs the command shown, without
     /// checking again first (Windows: seconds of PowerShell before the UAC prompt, VM report
     /// 2026-11-03-0010), while it is still for the same ports and programs.
@@ -572,6 +638,27 @@ struct Runtime {
 }
 
 impl Runtime {
+    /// Forget the program staged for a stream (Windows), as `by` (the PC when `None`) picks
+    /// something else. One that waits for another device's stream stays; once that stream
+    /// runs, every pick is for the same capture and the last one counts. Returns whether it
+    /// went.
+    fn drop_stage(&mut self, by: Option<&str>) -> bool {
+        let Some(stage) = &self.stage else {
+            return false;
+        };
+        if let (Some(by), Some(d)) = (by, &stage.device) {
+            if by != d && stage.no_display_since.is_none() {
+                return false;
+            }
+        }
+        self.stage = None;
+        if std::mem::take(&mut self.staged) {
+            self.selected = None;
+        }
+        self.foreground_owed = None;
+        true
+    }
+
     /// After windows left `moved`: a focus owed to one of them is dropped.
     fn drop_focus_owed_gone(&mut self) {
         if self
@@ -888,6 +975,8 @@ pub struct UiState {
     pub update_folder: String,
     /// Settings › Updates: the automatic check and what it found.
     pub update_check: UpdateCheckView,
+    /// The Windows drivers the user can turn on and off; empty where this build can't.
+    pub drivers: Vec<DriverView>,
     /// Settings › Streaming: what devices see (and whether the one-time notice shows).
     pub stream_screen: StreamScreen,
     /// The engine makes each device's screen itself (Windows).
@@ -1169,6 +1258,19 @@ pub fn firewall_detail(detail: &str, missing: &[PortRule], link_port: u16) -> St
     }
     out.push_str(detail);
     out
+}
+
+/// Whether these closed ports keep every device out. Without the link port devices paired with
+/// a code still stream, and without device search devices still connect by address.
+pub fn firewall_blocks_all(missing: &[PortRule], link_port: u16) -> bool {
+    missing
+        .iter()
+        .any(|r| *r != PortRule::tcp(link_port) && *r != PortRule::udp(MDNS_PORT, MDNS_PORT))
+}
+
+/// Whether the firewall keeps every device out.
+fn firewall_stops_all(fw: &FirewallReport, link_port: u16) -> bool {
+    !fw.ok && (fw.blocks_all || firewall_blocks_all(&fw.missing, link_port))
 }
 
 fn display_thumb_path(id: &str) -> String {
@@ -1948,7 +2050,35 @@ impl Host {
         device: Option<String>,
     ) -> Result<SourceRef> {
         let _guard = self.0.switch_lock.lock().await;
+        self.select_locked(source, prefer, device, Pick::User).await
+    }
+
+    /// [`Host::select_for_device`] for an app's window (`idle`: [`Pick::App`]). Its device
+    /// doesn't ask again in its stream, so the window is staged where a program pick isn't.
+    pub(super) async fn select_app_window(
+        &self,
+        source: SourceRef,
+        device: Option<String>,
+        idle: bool,
+    ) -> Result<SourceRef> {
+        let _guard = self.0.switch_lock.lock().await;
+        self.select_locked(source, None, device, Pick::App { idle })
+            .await
+    }
+
+    /// [`Host::select_for_device`] with the switch lock held.
+    async fn select_locked(
+        &self,
+        source: SourceRef,
+        prefer: Option<String>,
+        device: Option<String>,
+        pick: Pick,
+    ) -> Result<SourceRef> {
         if source.kind == SourceKind::Screen {
+            // Also when this pick is refused below: the program is no longer wanted
+            if self.drop_stage(device.as_deref()) {
+                self.emit(Event::Sources);
+            }
             let source = SourceRef {
                 kind: SourceKind::Screen,
                 id: SCREEN_SOURCE_ID.to_string(),
@@ -1958,13 +2088,17 @@ impl Host {
             self.spawn_confirm(source.clone(), name, before);
             return Ok(source);
         }
-        let snap = self.snapshot().await?;
+        let mut snap = self.snapshot().await?;
         match source.kind {
             SourceKind::Screen => unreachable!("handled above"),
             SourceKind::Display => {
                 let mon = Self::find_display(&snap, &source.id).ok_or_else(|| {
                     Error::not_found("That monitor isn't available. Pick another, or try again.")
                 })?;
+                // Also when this pick is refused below: the program is no longer wanted
+                if self.drop_stage(device.as_deref()) {
+                    self.emit(Event::Sources);
+                }
                 let engine = self.engine();
                 let session = engine.session().await?;
                 if !session.streaming() {
@@ -1994,7 +2128,9 @@ impl Host {
                     let mut rt = self.0.rt.lock().unwrap();
                     rt.selected = Some(source.clone());
                     rt.staged = false;
-                    rt.foreground_owed = None;
+                    if rt.stage.is_none() {
+                        rt.foreground_owed = None;
+                    }
                 }
                 self.emit(Event::Sources);
                 self.spawn_confirm(source.clone(), name, before);
@@ -2007,7 +2143,95 @@ impl Host {
                     .cloned()
                     .ok_or_else(|| Error::not_found("Unknown program"))?;
                 let engine = self.engine();
-                let session = engine.session().await.ok();
+                let mut session = engine.session().await.ok();
+                let makes_virtual = self.0.platform.outputs.engine_makes_virtual();
+                let stage = || {
+                    makes_virtual.then(|| Stage {
+                        source: source.clone(),
+                        device: device.clone(),
+                        at: Instant::now(),
+                        no_display_since: None,
+                    })
+                };
+                let streaming =
+                    |s: &Option<EngineSession>| s.as_ref().is_some_and(|s| s.streaming());
+                let own = |s: &Option<EngineSession>| {
+                    s.as_ref()
+                        .is_some_and(|s| self.streams_to(s, device.as_deref()))
+                };
+                // Picked with no stream: for the picking device's stream only. Picked while
+                // another device streams, it switches that stream (link v1.7)
+                let waits = match pick {
+                    Pick::User => !streaming(&session),
+                    Pick::App { idle } => idle || !streaming(&session),
+                    Pick::Staged => true,
+                    Pick::Resumed => false,
+                };
+                let is_app = matches!(pick, Pick::App { .. });
+                if makes_virtual
+                    && waits
+                    && (!own(&session) || is_app && !self.virtual_ready().await)
+                {
+                    if pick == Pick::User
+                        && device
+                            .as_deref()
+                            .is_some_and(|d| !self.has_engine_client(d))
+                    {
+                        // Its stream couldn't be told from another device's. On this answer
+                        // the TV app starts its stream and picks again
+                        return Err(Error::no_session());
+                    }
+                    // The engine makes the display when the stream starts: `show_stage`
+                    // puts the program there. Not before, even on a display an app keeps:
+                    // another device's stream would show it, or nobody would see it
+                    let before = {
+                        let mut rt = self.0.rt.lock().unwrap();
+                        let before = (
+                            rt.selected.replace(source.clone()),
+                            rt.staged,
+                            std::mem::replace(&mut rt.stage, stage()),
+                        );
+                        rt.staged = true;
+                        before
+                    };
+                    // Asked again: a stream that started before `staged` was set found
+                    // nothing to show
+                    session = engine.session().await.ok();
+                    let own = own(&session);
+                    if !own || !self.virtual_ready().await {
+                        if streaming(&session) && !own {
+                            // Another device's: `selected` is that stream's
+                            let mut rt = self.0.rt.lock().unwrap();
+                            rt.staged = false;
+                            rt.selected = before.0.filter(|_| !before.1);
+                        }
+                        crate::hlog!(
+                            "pyrovision: program {} staged for the next stream",
+                            source.id
+                        );
+                        self.emit(Event::Sources);
+                        return Ok(source);
+                    }
+                    {
+                        let mut rt = self.0.rt.lock().unwrap();
+                        (rt.selected, rt.staged, rt.stage) = before;
+                    }
+                    snap = self.snapshot().await?;
+                }
+                // Also when this pick can't be shown: the one before it is no longer wanted
+                if matches!(pick, Pick::User | Pick::App { .. })
+                    && self.drop_stage(device.as_deref())
+                {
+                    self.emit(Event::Sources);
+                }
+                if makes_virtual && pick == Pick::User {
+                    if let (Some(s), Some(d)) = (&session, &device) {
+                        if self.display_may_come(s, d) && !self.virtual_ready().await {
+                            // The TV app picks again on this answer
+                            return Err(Error::no_session());
+                        }
+                    }
+                }
                 self.put_on_screen(
                     &snap,
                     &win,
@@ -2032,6 +2256,9 @@ impl Host {
                 );
                 {
                     let mut rt = self.0.rt.lock().unwrap();
+                    if pick != Pick::Resumed && !streaming {
+                        rt.stage = stage();
+                    }
                     rt.selected = Some(source.clone());
                     rt.staged = !streaming;
                 }
@@ -2739,6 +2966,7 @@ impl Host {
                     let mut rt = self.0.rt.lock().unwrap();
                     rt.api_down_since = None;
                     rt.api_unreachable = false;
+                    rt.drivers.engine_is_back(engine.start_mark());
                 }
                 self.host_restart(true, asked);
                 let version = self.engine_version(&engine).await;
@@ -2897,6 +3125,15 @@ impl Host {
         HostRestart::Returned
     }
 
+    /// Whether an answer to a call sent at `asked` may still come from the engine a restart the
+    /// Host asked for is about to end (its own restart returns before it goes down).
+    fn restart_settling(&self, asked: Instant) -> bool {
+        self.0.rt.lock().unwrap().engine_restart.is_some_and(|n| {
+            !n.returned
+                || asked.saturating_duration_since(n.since) < self.0.opts.engine_restart_settle
+        })
+    }
+
     /// One status tick, then the link key to an engine that doesn't hold it yet.
     pub async fn poll_status(&self) {
         if self.tick_status().await {
@@ -2913,11 +3150,37 @@ impl Host {
             let rt = self.0.rt.lock().unwrap();
             (rt.streaming, rt.status.as_ref() != Some(&status))
         };
+        let expired = self.expire_stage() && !status.streaming && !was;
+        let mut guard = None;
+        if self.0.platform.outputs.engine_makes_virtual() && (expired || !status.streaming && was) {
+            // A pick under way finishes first, so what is decided here knows of it
+            guard = Some(self.0.switch_lock.lock().await);
+            if self.engine().session().await.is_ok_and(|s| s.streaming()) {
+                // A stream started meanwhile, and the pick may be on it: left to the next
+                // tick, as an end between two ticks
+                return status.engine.running;
+            }
+        }
+        if expired {
+            // The last stream's end left the window of an app picked again open for it
+            self.apply_on_end().await;
+        }
+        // A pick the last start didn't have: its stream ended and started again between two
+        // ticks, or its device joined another's stream
+        let mut late = false;
         if status.streaming && !was {
             self.on_stream_start().await;
         } else if !status.streaming && was {
             self.on_stream_end().await;
+        } else if status.streaming {
+            let shown = self.show_stage().await;
+            late = matches!(shown, StageShown::Shown | StageShown::Not);
+            if late {
+                self.foreground_at_stream_start(shown == StageShown::Shown)
+                    .await;
+            }
         }
+        drop(guard);
         // Once the engine answers with no stream: what a Host that quit or crashed mid-stream
         // left on (GNOME: its stay-awake holder, bound to the engine, which kept running)
         if !status.streaming
@@ -2930,7 +3193,7 @@ impl Host {
             }
         }
         // The stream start may have changed the source.
-        let status = if status.streaming && !was {
+        let status = if status.streaming && (!was || late) {
             self.status().await
         } else {
             status
@@ -3062,6 +3325,139 @@ impl Host {
             .expect_end(uuid, outcome, now_unix());
     }
 
+    /// [`Runtime::drop_stage`].
+    fn drop_stage(&self, by: Option<&str>) -> bool {
+        self.0.rt.lock().unwrap().drop_stage(by)
+    }
+
+    /// A staged program whose stream didn't come within `stage_ttl` is forgotten. Returns
+    /// whether there was one.
+    fn expire_stage(&self) -> bool {
+        let old = self.0.rt.lock().unwrap().stage.as_ref().is_some_and(|s| {
+            s.no_display_since.is_none() && s.at.elapsed() >= self.0.opts.stage_ttl
+        });
+        let expired = old && self.drop_stage(None);
+        if expired {
+            crate::hlog!("pyrovision: the staged program's stream didn't come; forgetting it");
+            self.emit(Event::Sources);
+        }
+        expired
+    }
+
+    /// Whether `session` has a stream that a program picked by `device` with no stream may
+    /// go to: any for a pick at the PC (`None`), else only the device's own. Stricter than
+    /// [`Status::own_session`]: a known engine client is the only proof, and without one
+    /// (an app launch) a stream counts only as the one from the device's address that no
+    /// other device owns.
+    fn streams_to(&self, session: &EngineSession, device: Option<&str>) -> bool {
+        match device {
+            Some(d) => self.own_stream(session, d).is_some(),
+            None => session.streaming(),
+        }
+    }
+
+    /// The stream of `device` ([`Self::streams_to`]).
+    fn own_stream(&self, session: &EngineSession, device: &str) -> Option<StreamSession> {
+        let sessions = self.stream_sessions(session, None);
+        if self.has_engine_client(device) {
+            return sessions
+                .into_iter()
+                .find(|s| s.device_id.as_deref() == Some(device));
+        }
+        let ip = self.0.store.read(|c| {
+            let d = c.devices.iter().find(|d| d.device_id == device)?;
+            Some(d.last_address?.to_canonical().to_string())
+        });
+        let mut at_its_address = sessions
+            .into_iter()
+            .filter(|s| s.device_id.is_none() && ip.as_deref() == Some(s.address.as_str()));
+        let one = at_its_address.next();
+        one.filter(|_| at_its_address.next().is_none())
+    }
+
+    /// Whether `device`'s own stream is so new that the engine's display may still come.
+    fn display_may_come(&self, session: &EngineSession, device: &str) -> bool {
+        self.own_stream(session, device).is_some_and(|s| {
+            let rt = self.0.rt.lock().unwrap();
+            rt.sessions
+                .started_within(&s, self.0.opts.stage_display_wait)
+        })
+    }
+
+    /// Whether the engine's display can take a program (Windows).
+    async fn virtual_ready(&self) -> bool {
+        let p = self.0.platform.clone();
+        blocking(move || Ok(p.outputs.virtual_ready()))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Windows, while a stream runs: show the program staged for it, once the engine's
+    /// display is listed (`stage_display_wait`). Another device's stream leaves it waiting
+    /// for its own.
+    async fn show_stage(&self) -> StageShown {
+        if self.0.rt.lock().unwrap().stage.is_none() {
+            return StageShown::NotForIt;
+        }
+        // A pick under way stages for a moment, then decides itself
+        let _guard = self.0.switch_lock.lock().await;
+        let device = match &self.0.rt.lock().unwrap().stage {
+            Some(s) => s.device.clone(),
+            None => return StageShown::Not,
+        };
+        // Asked again: the tick may have read the stream that ended just before the pick
+        let Ok(session) = self.engine().session().await else {
+            return StageShown::Not;
+        };
+        if !session.streaming() {
+            return StageShown::Not;
+        }
+        let own = self.streams_to(&session, device.as_deref());
+        let ready = !own || self.virtual_ready().await;
+        let source = {
+            let mut rt = self.0.rt.lock().unwrap();
+            let since = rt.stage.as_ref().and_then(|s| s.no_display_since);
+            if !own {
+                if since.is_some() {
+                    // Its stream ended while another one goes on
+                    rt.drop_stage(None);
+                }
+                if std::mem::take(&mut rt.staged) {
+                    rt.selected = None;
+                }
+                return StageShown::NotForIt;
+            }
+            if !ready && since.is_none_or(|t| t.elapsed() < self.0.opts.stage_display_wait) {
+                if let (None, Some(s)) = (since, rt.stage.as_mut()) {
+                    s.no_display_since = Some(Instant::now());
+                    crate::hlog!(
+                        "pyrovision: program {} waits for the engine's display",
+                        s.source.id
+                    );
+                }
+                // Not on the stream yet
+                if std::mem::take(&mut rt.staged) {
+                    rt.selected = None;
+                }
+                return StageShown::Waits;
+            }
+            match rt.stage.take() {
+                Some(s) => s.source,
+                None => return StageShown::Not,
+            }
+        };
+        match self.select_locked(source, None, device, Pick::Staged).await {
+            Ok(_) => StageShown::Shown,
+            Err(e) => {
+                crate::hlog!("pyrovision: couldn't apply the staged source: {e}");
+                let mut rt = self.0.rt.lock().unwrap();
+                rt.selected = None;
+                rt.staged = false;
+                StageShown::Not
+            }
+        }
+    }
+
     async fn on_stream_start(&self) {
         crate::hlog!("pyrovision: stream started");
         if self.0.platform.outputs.engine_makes_virtual() {
@@ -3092,6 +3488,14 @@ impl Host {
         {
             crate::hlog!("pyrovision: stay-awake for the stream: {}", e.full());
         }
+        self.0.rt.lock().unwrap().streaming = true;
+        let shown = self.show_stage().await;
+        if shown != StageShown::NotForIt {
+            self.0.rt.lock().unwrap().resume = None;
+            self.foreground_at_stream_start(shown == StageShown::Shown)
+                .await;
+            return;
+        }
         let (selected, staged) = {
             let mut rt = self.0.rt.lock().unwrap();
             // A program still on the screen from the stream that just ended: shown again
@@ -3102,7 +3506,6 @@ impl Host {
         };
         {
             let mut rt = self.0.rt.lock().unwrap();
-            rt.streaming = true;
             if !staged {
                 rt.selected = None;
             }
@@ -3110,7 +3513,11 @@ impl Host {
         // A program staged before the stream: point the engine at the screen.
         let mut applied = false;
         if let (true, Some(sel)) = (staged, selected) {
-            if let Err(e) = self.select(sel.clone()).await {
+            let shown = {
+                let _guard = self.0.switch_lock.lock().await;
+                self.select_locked(sel, None, None, Pick::Resumed).await
+            };
+            if let Err(e) = shown {
                 crate::hlog!("pyrovision: couldn't apply the staged source: {e}");
                 self.0.rt.lock().unwrap().selected = None;
             } else {
@@ -3125,18 +3532,33 @@ impl Host {
     /// (desktop or programs) waits for the engine's `display release`, else `screen_grace`
     /// (`reconcile_screen`), so a device coming back at once finds it as it was; idle
     /// control and the apps set to close their window wait with it (`settle_stream_end`).
+    /// Windows: with the switch lock held.
     async fn on_stream_end(&self) {
         crate::hlog!("pyrovision: stream ended");
         let keep = {
             let mut rt = self.0.rt.lock().unwrap();
+            if rt
+                .stage
+                .as_ref()
+                .is_some_and(|s| s.no_display_since.is_some())
+            {
+                rt.drop_stage(None);
+            }
             let selected = rt.selected.take();
+            // Windows: a program picked since the stream ended, before this tick saw the end
+            let picked_since = rt.stage.is_some() && rt.staged;
             // The program the stream showed, still on the screen: a quick reconnect (the
             // TV's automatic step-down) shows it again without moving or resizing it
-            rt.resume =
-                selected.filter(|s| s.kind == SourceKind::Program && rt.moved.contains_key(&s.id));
-            rt.staged = false;
+            rt.resume = selected.filter(|s| {
+                !picked_since && s.kind == SourceKind::Program && rt.moved.contains_key(&s.id)
+            });
+            // What waits for its device's stream is the next one's again
+            rt.selected = rt.stage.as_ref().map(|s| s.source.clone());
+            rt.staged = rt.stage.is_some();
             rt.streaming = false;
-            rt.foreground_owed = None;
+            if rt.stage.is_none() {
+                rt.foreground_owed = None;
+            }
             rt.vd.is_some()
         };
         // An update check that waited for the stream to end may go now
@@ -3810,11 +4232,7 @@ impl Host {
                 }
             }
             // An earlier refusal would keep the PC asking for a device that is paired now
-            self.0
-                .pin_refusals
-                .lock()
-                .unwrap()
-                .retain(|r| r.device_id != device_id);
+            self.settle_pin_refusals(|r| r.device_id == device_id);
             Ok(())
         } else {
             Err(Error::new(
@@ -3829,6 +4247,20 @@ impl Host {
         let mut list = self.0.pin_refusals.lock().unwrap();
         list.retain(|r| r.at.elapsed() < PIN_REFUSAL_KEPT);
         list.clone()
+    }
+
+    /// Drops the refusals nobody has to answer any more. The event lets the tray take their
+    /// notification away.
+    fn settle_pin_refusals(&self, settled: impl Fn(&PinRefusal) -> bool) {
+        let dropped = {
+            let mut list = self.0.pin_refusals.lock().unwrap();
+            let before = list.len();
+            list.retain(|r| !settled(r));
+            list.len() < before
+        };
+        if dropped {
+            self.emit(Event::Pairing);
+        }
     }
 
     /// The newest refusal the card shows for this pending pairing. A device without a
@@ -4192,11 +4624,9 @@ impl Host {
                 }
             }
             // The request is gone, and the device's older refusals are for requests it gave up
-            self.0
-                .pin_refusals
-                .lock()
-                .unwrap()
-                .retain(|r| r.pairing_id != id && Some(r.device_id.as_str()) != asker.as_deref());
+            self.settle_pin_refusals(|r| {
+                r.pairing_id == id || Some(r.device_id.as_str()) == asker.as_deref()
+            });
             Ok(name)
         } else {
             Err(Error::new(
@@ -4210,11 +4640,7 @@ impl Host {
     /// gone is what the person asked for.
     pub async fn cancel_moonlight(&self, id: &str) -> Result<()> {
         self.engine().cancel_pairing(id).await?;
-        self.0
-            .pin_refusals
-            .lock()
-            .unwrap()
-            .retain(|r| r.pairing_id != id);
+        self.settle_pin_refusals(|r| r.pairing_id == id);
         Ok(())
     }
 
@@ -5221,6 +5647,7 @@ impl Host {
     pub async fn restart_engine(&self) -> Result<()> {
         self.refuse_managed_outside()?;
         self.refuse_while_removing()?;
+        self.refuse_during_driver_change()?;
         let p = self.0.platform.clone();
         let svc = {
             let p = p.clone();
@@ -5346,6 +5773,7 @@ impl Host {
         f: impl FnOnce(&Platform) -> Result<()> + Send + 'static,
     ) -> Result<()> {
         let guard = self.engine_op().await?;
+        self.refuse_during_driver_change()?;
         let p = self.0.platform.clone();
         let in_flight = p.engine.restart_without_elevation();
         if in_flight {
@@ -5409,6 +5837,7 @@ impl Host {
 
     pub async fn stop_engine(&self) -> Result<()> {
         self.refuse_managed_outside()?;
+        self.refuse_during_driver_change()?;
         self.refuse_approval_on_stream().await?;
         self.clear_engine_restart();
         let p = self.0.platform.clone();
@@ -5522,7 +5951,11 @@ impl Host {
         // Windows: the streams ended first (end_streams_before_quit), so the stop's approval
         // prompt shows at the PC
         if stop == QuitStop::Stop {
-            if let Err(e) = self.0.platform.engine.stop() {
+            // A driver change has it stopped, and brings it back
+            let stopped = self
+                .refuse_during_driver_change()
+                .and_then(|()| self.0.platform.engine.stop());
+            if let Err(e) = stopped {
                 crate::hlog!("pyrovision: can't stop the engine: {e}");
             }
         }
@@ -5559,6 +5992,12 @@ impl Host {
         let listed = self.0.rt.lock().unwrap().listed.clone();
         leftovers::check_listed(&listed, &ids)?;
         self.0.rt.lock().unwrap().removing = true;
+        // It would start the engine again after the removal's stop; none begins from here on
+        let h = self.clone();
+        if let Err(e) = blocking(move || h.refuse_during_driver_change()).await {
+            self.0.rt.lock().unwrap().removing = false;
+            return Ok(leftovers::Outcome::NotStopped { reason: e.message });
+        }
         // Every engine start, restart or fix already past its check finishes first; one that
         // hangs (the unit has no start timeout) gives up the removal, removing nothing
         let drained =
@@ -5658,6 +6097,15 @@ impl Host {
         Ok(())
     }
 
+    /// Refuses the engine's start, stop and restart while a driver change has it stopped: the
+    /// change brings it back.
+    fn refuse_during_driver_change(&self) -> Result<()> {
+        if self.driver_changes() || self.0.platform.engine.driver_change_running() {
+            return Err(Error::conflict(CHANGE_RUNS));
+        }
+        Ok(())
+    }
+
     /// Streams close as at Quit and the engine stops; then it counts as stopped only on
     /// positive answers: the service manager, asked afresh, says the service is stopped (or
     /// that there is none), and nothing answers at the engine's API. Anything unknown is
@@ -5723,7 +6171,7 @@ impl Host {
         };
         let api = format!("{api}, port {port:?} closed: {port_down}");
         Err(Error::conflict(format!(
-            "The streaming service didn't stop, so nothing was removed. Stop it in a terminal \
+            "The Pyrovision service didn't stop, so nothing was removed. Stop it in a terminal \
              with systemctl --user stop {unit}, then try again."
         ))
         .with_detail(format_args!(
@@ -6078,16 +6526,24 @@ impl Host {
                 "Engine running",
                 CheckState::Unknown,
                 "Pyrovision Engine is starting. Check again in a moment.",
-            ),
-            (Ok(cfg), _) => HealthCheck::new(
-                "engine",
-                "Engine running",
-                CheckState::Ok,
-                format!(
-                    "Version {}",
-                    cfg.get("version").and_then(|v| v.as_str()).unwrap_or("?")
-                ),
-            ),
+            )
+            .with_pending(),
+            (Ok(cfg), _) => {
+                let c = HealthCheck::new(
+                    "engine",
+                    "Engine running",
+                    CheckState::Ok,
+                    format!(
+                        "Version {}",
+                        cfg.get("version").and_then(|v| v.as_str()).unwrap_or("?")
+                    ),
+                );
+                if self.restart_settling(asked) {
+                    c.with_pending()
+                } else {
+                    c
+                }
+            }
             // The fix button says what to do, so the sentence only says what happened
             (Err(e), Some(s)) if s.installed && !s.active && !managed_outside => HealthCheck::new(
                 "engine",
@@ -6099,6 +6555,7 @@ impl Host {
                     e.message.as_str()
                 },
             )
+            .with_blocks_all()
             .with_reason(e.detail.clone())
             .with_fix(&format!("Start {}", s.name), None),
             (Err(e), _) => HealthCheck::new(
@@ -6107,6 +6564,7 @@ impl Host {
                 CheckState::Fail,
                 e.message.clone(),
             )
+            .with_blocks_all()
             .with_reason(e.detail.clone()),
         });
 
@@ -6211,6 +6669,9 @@ impl Host {
             if (!fw.ok || fw.warning) && fw.fix_command.is_some() {
                 c = c.with_fix("Open the ports to the LAN", fw.fix_command.clone());
             }
+            if firewall_stops_all(&fw, link_port) {
+                c = c.with_blocks_all();
+            }
             checks.push(c);
         }
 
@@ -6292,11 +6753,17 @@ impl Host {
         }
         checks.extend(self.shortcut_check());
         if makes_screen {
+            let p = self.0.platform.clone();
+            let installed = blocking(move || Ok(p.engine.screen_driver_installed()))
+                .await
+                .unwrap_or_default();
             checks.push(health::virtual_display_check(
                 engine.metadata().await.ok().as_ref(),
+                installed,
             ));
         }
         checks.push(self.update_check_health());
+        self.refresh_drivers().await;
 
         self.0.rt.lock().unwrap().health = checks.clone();
         self.emit(Event::Config);
@@ -6459,9 +6926,9 @@ impl Host {
     }
 
     /// What of a status event the tray shows (see `tray::signature`), with the state a
-    /// status tick can change without an event of its own: the tray rebuilds only when
+    /// status tick can change without an event of its own: the tray refreshes only when
     /// this changes (or on a sources, source, pairing or settings event). The latency, which
-    /// changes every second of a stream, is left out, as the menu leaves it out.
+    /// changes every second of a stream, is left out: the tray's 30 s refresh is enough for it.
     pub fn tray_status_key(&self, status: &Status) -> String {
         use std::fmt::Write;
         let screens_off_for = self.0.rt.lock().unwrap().screens_off_for.clone();
@@ -6543,6 +7010,7 @@ impl Host {
             update,
             update_folder,
             update_check: self.update_check_view().await,
+            drivers: self.drivers_view().await,
             stream_screen: self.0.store.read(|c| c.stream_screen.clone()),
             engine_makes_screen: self.0.platform.outputs.engine_makes_virtual(),
             makes_screen: self.0.platform.outputs.makes_screen(),
@@ -6893,6 +7361,39 @@ pub fn screen_guard(monitors: &[Monitor]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_firewall_stops_every_device_only_at_a_stream_port() {
+        let link = 47970;
+        let search = PortRule::udp(MDNS_PORT, MDNS_PORT);
+        assert!(!firewall_blocks_all(&[], link));
+        assert!(!firewall_blocks_all(&[PortRule::tcp(link)], link));
+        assert!(!firewall_blocks_all(&[search], link));
+        assert!(!firewall_blocks_all(&[PortRule::tcp(link), search], link));
+        for port in [PortRule::tcp(47984), PortRule::udp(47998, 48000)] {
+            assert!(firewall_blocks_all(&[PortRule::tcp(link), port], link));
+        }
+
+        let fw = |ok, missing: &[PortRule], blocks_all| FirewallReport {
+            ok,
+            detail: String::new(),
+            missing: missing.to_vec(),
+            fix_command: None,
+            warning: false,
+            blocks_all,
+        };
+        assert!(firewall_stops_all(&fw(false, &[], true), link));
+        assert!(!firewall_stops_all(&fw(false, &[], false), link));
+        assert!(firewall_stops_all(
+            &fw(false, &[PortRule::tcp(47984)], false),
+            link
+        ));
+        // Rules nobody could read are listed with `ok`: not known to be closed
+        assert!(!firewall_stops_all(
+            &fw(true, &[PortRule::tcp(47984)], true),
+            link
+        ));
+    }
 
     #[test]
     fn status_checks_back_off_while_the_engine_is_gone() {

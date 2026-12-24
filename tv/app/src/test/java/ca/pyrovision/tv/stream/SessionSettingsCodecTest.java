@@ -13,6 +13,7 @@ import ca.pyrovision.tv.core.nvstream.jni.MoonBridge;
 import ca.pyrovision.tv.core.preferences.PreferenceConfiguration;
 import ca.pyrovision.tv.settings.MapPrefs;
 import ca.pyrovision.tv.pyrowave.CodecPlanner;
+import ca.pyrovision.tv.ui.Res;
 
 public class SessionSettingsCodecTest {
     static CodecPlanner.Plan plan(boolean ethernet, boolean av1, boolean hevc) {
@@ -90,5 +91,26 @@ public class SessionSettingsCodecTest {
         assertEquals(SessionSettings.MAX_ASK_KBPS, SessionSettings.maxAskKbps(false, 0));
         assertEquals(BitrateTuner.Profile.HEVC.floorKbps, BitrateTuner.Profile.AV1.floorKbps);
         assertEquals(BitrateTuner.Profile.HEVC.downFactor, BitrateTuner.Profile.AV1.downFactor, 0);
+    }
+
+    // source-text: Game builds the reconnect's Intent
+    @Test
+    public void onlyTheMenusSavedModeIsAPick() {
+        String game = "java/ca/pyrovision/tv/core/Game.java";
+        assertTrue(Res.body(game, "public void restartWithSavedMode(").contains("PyroStream.pickedMode("));
+        assertEquals(2, Res.text(game).split("PyroStream\\.pickedMode\\(", -1).length);
+        String mode = Res.body(game, "public void restartWithMode(");
+        assertTrue(mode, mode.contains("if (pyroSession.codecPlan.offForSize && i.hasExtra("));
+        assertTrue(mode, mode.contains("SizePick.LOWERED.name()"));
+        String stream = "java/ca/pyrovision/tv/PyroStream.java";
+        assertTrue(Res.body(stream, "public static Intent restartIntent(").contains(".afterRestart()"));
+        String high = Res.body(game, "private void pyroApplyHighFrameRate(");
+        assertTrue("a saved 60 is raised, a card's rate isn't",
+                high.contains("if (getIntent().hasExtra(ca.pyrovision.tv.PyroStream.EXTRA_FPS)) return;"));
+        assertFalse(high, high.contains("autoFps"));
+        String text = Res.text(game);
+        assertTrue("the notice names the raised rate", text.indexOf("pyroApplyHighFrameRate(pyroPlan.pyrowave());")
+                < text.indexOf("pyroNotice(pyroSession.startNotice(this));"));
+        assertTrue("the menu shows 120", high.contains("pyroSession.runsAt(prefConfig.fps)"));
     }
 }

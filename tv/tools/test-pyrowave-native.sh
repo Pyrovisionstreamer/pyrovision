@@ -34,6 +34,9 @@ g++ "${flags[@]}" -o "$out/timing_test" "$jni/pyrowave-renderer/tests/timing_tes
 g++ "${flags[@]}" -o "$out/device_rules_test" "$jni/pyrowave-renderer/tests/device_rules_test.cpp"
 "$out/device_rules_test"
 
+g++ "${flags[@]}" -o "$out/teardown_test" "$jni/pyrowave-renderer/tests/teardown_test.cpp"
+"$out/teardown_test"
+
 g++ "${flags[@]}" -o "$out/framing_test" \
   "$jni/pyrowave-renderer/tests/framing_test.cpp" "$jni/pyrowave-renderer/pyrowave_framing.cpp" "${host[@]}"
 "$out/framing_test"
@@ -84,8 +87,16 @@ gcc -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -fsa
 "$out/termination_codes_test"
 
 python3 -I -B "$tv_dir/tools/pyrowave/test_check_prebuilt.py"
+python3 -I -B "$tv_dir/tools/pyrowave/test_granite_wait_audit.py"
 
 python3 -I -B "$tv_dir/tools/pyrowave/test_fetch_cache.py"
+
+python3 -I -B "$tv_dir/tools/pyrowave/test_series.py"
+
+# The public tree has no TV workflow to check
+if [[ -f $repo_dir/.gitea/workflows/tv-app.yml ]]; then
+  python3 -I -B "$tv_dir/tools/pyrowave/test_tv_workflow.py"
+fi
 
 if [[ ${PYROWAVE_ALLOW_PLACEHOLDER:-} == 1 ]]; then
   echo "!!!!!!!! PYROWAVE_ALLOW_PLACEHOLDER=1: a placeholder reference frame is ALLOWED in this run;"

@@ -1,0 +1,68 @@
+From 08a18b2e676ab5ff213d6a780b3c6a69dca10f44 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:38:48 +0000
+Subject: [PATCH] windows: the display driver needs our signature
+
+The display driver script added the driver's self-signed certificate to the
+machine's Root and TrustedPublisher stores before it staged the package. It
+now installs only a package that we signed, and adds nothing to a store:
+Windows asks the user about the publisher.
+
+- Our signature: valid for Windows, with a timestamp, from the certificate
+  profile and organization the Host pins for its updates. The catalog must
+  still cover the INF and the DLL.
+- The release's own certificate and SignPath count only for a driver that is
+  already installed (its device may need repair) and for -ValidateOnly,
+  which the build runs on the release before we sign it.
+- Update: our package has the same DLL as the release's, so its hash didn't
+  show that the device runs the older one. The script now compares the
+  device's driver version with the INF's too.
+- An update removes nothing before the device runs our driver. A failed one
+  removes only what it added, so the old driver stays.
+- -RemoveReplaced 1: after a working update, the older packages with the
+  release's certificate go, then the certificate, unless another driver
+  package has it. The Host passes it when both are recorded as ours.
+- Exit code 10: a driver that isn't this one stays, because it has the same
+  version or a newer one. It was 0, so an update that did nothing looked
+  done. The setup's best-effort run still exits 0.
+- A device node without a driver no longer blocks an install. A failed clean
+  restage fails when it leaves no driver.
+- -Uninstall exits with 3010, after the restart marker, when Windows needs a
+  restart. It said 0 with no marker. It no longer checks the package files,
+  which it doesn't install. It fails when the device or a package is left.
+- Nothing asks online whether a certificate was revoked.
+- nefconc.exe and virtualdisplay_probe.exe are checked by SHA-256 before
+  the script runs them.
+
+Tests: test_driver_signer.ps1 and test_display_update.ps1 (new, any OS), the
+display script's mock tests, test_windows_installer_policy.py. Nothing was run on Windows.
+---
+ tests/CMakeLists.txt | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 48d707f..6f93b99 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1660,6 +1660,18 @@ if(SUNSHINE_TEST_POWERSHELL)
+             -File "${SUNSHINE_TEST_REPOSITORY_ROOT}/packaging/windows/test_display_reboot_state.ps1"
+             -RepositoryRoot "${SUNSHINE_TEST_REPOSITORY_ROOT}")
+     set_tests_properties(regression_windows_display_reboot_state PROPERTIES LABELS "component" TIMEOUT 120)
++    # Pyrovision (0273): the driver scripts' signer rule
++    add_test(NAME regression_windows_driver_signer
++        COMMAND "${SUNSHINE_TEST_POWERSHELL}" -NoLogo -NonInteractive -NoProfile
++            -File "${SUNSHINE_TEST_REPOSITORY_ROOT}/packaging/windows/test_driver_signer.ps1"
++            -RepositoryRoot "${SUNSHINE_TEST_REPOSITORY_ROOT}")
++    set_tests_properties(regression_windows_driver_signer PROPERTIES LABELS "component" TIMEOUT 120)
++    # Pyrovision (0273): what the display driver script leaves after an update, on a modelled Windows
++    add_test(NAME regression_windows_display_update
++        COMMAND "${SUNSHINE_TEST_POWERSHELL}" -NoLogo -NonInteractive -NoProfile
++            -File "${SUNSHINE_TEST_REPOSITORY_ROOT}/packaging/windows/test_display_update.ps1"
++            -RepositoryRoot "${SUNSHINE_TEST_REPOSITORY_ROOT}")
++    set_tests_properties(regression_windows_display_update PROPERTIES LABELS "component" TIMEOUT 300)
+     add_test(NAME regression_windows_usbip_package
+         COMMAND "${SUNSHINE_TEST_POWERSHELL}" -NoLogo -NonInteractive -NoProfile
+             -File "${SUNSHINE_TEST_REPOSITORY_ROOT}/packaging/windows/usbip_transport/tests/test_package_contract.ps1")
+-- 
+2.56.1
+

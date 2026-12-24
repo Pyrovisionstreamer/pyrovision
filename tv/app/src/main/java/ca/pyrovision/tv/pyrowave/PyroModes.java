@@ -108,9 +108,13 @@ public final class PyroModes {
 
     public static final double LINK_SHARE = 0.8;
 
+    public static int linkShareKbps(int linkMbps) {
+        return (int) (linkMbps * 1000L * LINK_SHARE + 0.5);
+    }
+
     public static boolean linkFits(Tier tier, int fps, int linkMbps) {
         if (linkMbps <= 0) return true;
-        return limits(tier, fps).startKbps <= linkMbps * 1000L * LINK_SHARE + 0.5;
+        return limits(tier, fps).startKbps <= linkShareKbps(linkMbps);
     }
 
     public static int linkNeededMbps(Tier tier, int fps) {
@@ -124,6 +128,7 @@ public final class PyroModes {
         public DecodeTimes decode = DecodeTimes.NONE;
         public Blocks blocks = Blocks.NONE;
         public int linkMbps;
+        public int adapterMbps;
     }
 
     public static final class Choice {
@@ -171,6 +176,9 @@ public final class PyroModes {
         if (!l.feasible()) {
             return "floor " + l.floorKbps / 1000 + " Mbps at " + fps + " fps is above the engine's "
                     + ENGINE_MAX_KBPS / 1000 + " Mbps";
+        }
+        if (in.adapterMbps > 0 && l.floorKbps > linkShareKbps(in.adapterMbps)) {
+            return "floor " + l.floorKbps / 1000 + " Mbps is too much for a " + in.adapterMbps + " Mbps network port";
         }
         long p95 = in.decode.p95Us(tier);
         if (!decodeFits(tier, p95, fps)) {

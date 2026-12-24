@@ -16,6 +16,8 @@ public final class ProbeStore {
     static final String K_ATTEMPTS = "attempts";
     static final String K_RETRYABLE = "retryable";
     static final String K_DECODE = "decode_p95_us_";
+    static final String K_OPEN = "open_";
+    static final String K_REMEASURED = "remeasured";
     static final String K_SIZES_RUNNING = "sizes_running";
     static final String K_HINT = "hint";
     static final String K_PATH = "path_";
@@ -28,7 +30,9 @@ public final class ProbeStore {
     static final String K_HANGS = "hangs";
     static final String K_CHOSEN = "decode_path";
     public static final int MAX_ATTEMPTS = 2;
+    static final int MAX_REMEASURED = 3;
 
+    static final String CHECK_UNFINISHED = "the GPU check did not finish (driver crash?)";
     static final String DIED_IN_RENDERER = "a PyroWave stream ended in the renderer";
     static final String RENDERER_FAILED = "the PyroWave renderer failed during a stream";
     static final String RENDERER_DID_NOT_START = "the PyroWave renderer could not start";
@@ -46,6 +50,16 @@ public final class ProbeStore {
         public final String detail;
         public final boolean recheck;
         public final boolean slow;
+
+        public boolean unfinished() {
+            return state == State.UNKNOWN || CHECK_UNFINISHED.equals(reason);
+        }
+
+        /** The check passed once, then streams failed. */
+        public boolean stoppedStreaming() {
+            return state == State.FAIL && (DIED_IN_RENDERER.equals(reason) || RENDERER_FAILED.equals(reason)
+                    || RENDERER_DID_NOT_START.equals(reason));
+        }
 
         Verdict(State state, String reason, String detail) {
             this(state, reason, detail, false);
@@ -91,7 +105,7 @@ public final class ProbeStore {
             PathChoice.Choice c = storedChoice();
             if (c == null) {
                 if (again) return new Verdict(State.UNKNOWN, null, null);
-                return new Verdict(State.FAIL, "the GPU check did not finish (driver crash?)", detail);
+                return new Verdict(State.FAIL, CHECK_UNFINISHED, detail);
             }
             state = c.path != null ? PASS : FAIL;
             reason = c.reason;
@@ -182,6 +196,7 @@ public final class ProbeStore {
             clearPaths();
             prefs.remove(K_HANGS);
         }
+        if (!key.equals(prefs.getString(K_KEY, null))) prefs.remove(K_REMEASURED);
         prefs.putString(K_KEY, key);
         prefs.remove(K_RETRYABLE);
         prefs.remove(K_REASON);
@@ -384,6 +399,39 @@ public final class ProbeStore {
         prefs.putInt(sizeKey(path, tier), (int) Math.max(-1, Math.min(Integer.MAX_VALUE, p95Us)));
     }
 
+    /** Of a disturbed check only a pass counts: a slow size is measured again later. */
+    void recordDecode(DecodePath path, PyroModes.Tier tier, long p95Us, boolean disturbed) {
+        recordDecode(path, tier, p95Us);
+        String open = K_OPEN + sizeKey(path, tier);
+        if (disturbed && !PyroModes.decodeFits(tier, p95Us, 120)) prefs.putInt(open, 1);
+        else prefs.remove(open);
+    }
+
+    java.util.List<PyroModes.Tier> openSizes(String key) {
+        java.util.List<PyroModes.Tier> open = new java.util.ArrayList<>();
+        DecodePath path = get(key).capable() ? decodePath(key) : null;
+        if (path == null || prefs.getInt(K_REMEASURED, 0) >= MAX_REMEASURED) return open;
+        for (PyroModes.Tier t : PyroCapability.SIZE_TESTS) {
+            if (prefs.contains(K_OPEN + sizeKey(path, t))) open.add(t);
+        }
+        return open;
+    }
+
+    boolean slowSizeClosed(String key, int fps) {
+        if (!get(key).capable()) return false;
+        java.util.List<PyroModes.Tier> open = openSizes(key);
+        PyroModes.DecodeTimes times = decodeTimes(key);
+        for (PyroModes.Tier t : PyroCapability.SIZE_TESTS) {
+            if (!open.contains(t) && !PyroModes.decodeFits(t, times.p95Us(t), fps)) return true;
+        }
+        return false;
+    }
+
+    /** Counted before the run, so one that crashes counts too. */
+    void remeasureStarted() {
+        prefs.putInt(K_REMEASURED, prefs.getInt(K_REMEASURED, 0) + 1);
+    }
+
     public PyroModes.DecodeTimes decodeTimes(String key) {
         return decodeTimes(key, decodePath(key));
     }
@@ -397,7 +445,10 @@ public final class ProbeStore {
         prefs.remove(K_SIZES_RUNNING);
         for (PyroModes.Tier t : PyroModes.Tier.values()) {
             prefs.remove(K_DECODE + t.width + "x" + t.height);
-            for (DecodePath p : DecodePath.values()) prefs.remove(sizeKey(p, t));
+            for (DecodePath p : DecodePath.values()) {
+                prefs.remove(sizeKey(p, t));
+                prefs.remove(K_OPEN + sizeKey(p, t));
+            }
         }
     }
 
@@ -428,6 +479,15 @@ public final class ProbeStore {
         if (detail != null) prefs.putString(K_DETAIL, detail);
         else prefs.remove(K_DETAIL);
         if (resetRenderer) clearRenderer();
+    }
+
+    /** A check that timed the GPU beside a stream doesn't use up its tries. */
+    void slowWhileDisturbed(String key) {
+        if (!key.equals(prefs.getString(K_KEY, null)) || !FAIL.equals(prefs.getString(K_STATE, null))
+                || !prefs.getBoolean(K_RETRYABLE, false)
+                || prefs.getInt(K_REMEASURED, 0) >= MAX_REMEASURED) return;
+        remeasureStarted();
+        prefs.putInt(K_ATTEMPTS, Math.max(0, Math.min(prefs.getInt(K_ATTEMPTS, 0), MAX_ATTEMPTS) - 1));
     }
 
     public void rendererDidNotStart(String key, DecodePath path) {

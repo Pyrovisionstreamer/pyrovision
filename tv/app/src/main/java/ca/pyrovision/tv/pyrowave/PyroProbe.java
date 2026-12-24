@@ -39,6 +39,7 @@ public final class PyroProbe {
 
     private static void callWaiters(Context app, int run) {
         main().removeCallbacks(runningExpired);
+        alive = null;
         java.util.List<java.util.function.Consumer<ProbeStore.Verdict>> list = waiters.end(run);
         if (list.isEmpty()) return;
         ProbeStore.Verdict v = verdict(app);
@@ -142,6 +143,11 @@ public final class PyroProbe {
         return store(context).decodeTimes(cacheKey(context), path);
     }
 
+    /** A size stays off at this rate and no further measurement is due. */
+    public static boolean slowSizeClosed(Context context, int fps) {
+        return !running() && store(context).slowSizeClosed(cacheKey(context), fps);
+    }
+
     public static void ensure(Context context, java.util.function.Consumer<ProbeStore.Verdict> done) {
         final Context app = context.getApplicationContext();
         ProbeStore.Verdict v = store(app).get(cacheKey(app));
@@ -151,6 +157,42 @@ public final class PyroProbe {
         }
         if (waiters.attach(done)) return;
         startCheck(app, done, false);
+    }
+
+    private static final long LAUNCH_WAIT_MS = 15_000;
+
+    /** A chosen PyroWave needs the verdict before the stream starts; every other start doesn't. */
+    public static boolean launchWaits(Context context, long serverCodecModes) {
+        return launchWaits(android.preference.PreferenceManager.getDefaultSharedPreferences(context).getString(
+                ca.pyrovision.tv.core.preferences.PreferenceConfiguration.VIDEO_FORMAT_PREF_STRING, CodecPlanner.PREF_AUTO),
+                serverCodecModes, verdict(context));
+    }
+
+    static boolean launchWaits(String format, long serverCodecModes, ProbeStore.Verdict v) {
+        return CodecPlanner.PREF_PYROWAVE.equals(format) && !CodecPlanner.hostLacksPyroWave(serverCodecModes)
+                && v.state == ProbeStore.State.UNKNOWN;
+    }
+
+    /** Runs then once, at the verdict or when the check runs long, unless wanted ends first. */
+    public static void beforeLaunch(Context context, java.util.function.BooleanSupplier wanted, Runnable then) {
+        firstOf(done -> ensure(context, done), once -> main().postDelayed(once, LAUNCH_WAIT_MS), wanted, then);
+    }
+
+    static void firstOf(java.util.function.Consumer<java.util.function.Consumer<ProbeStore.Verdict>> check,
+                        java.util.function.Consumer<Runnable> limit,
+                        java.util.function.BooleanSupplier wanted, Runnable then) {
+        boolean[] ran = {false};
+        Runnable once = () -> {
+            if (ran[0] || !wanted.getAsBoolean()) return;
+            ran[0] = true;
+            then.run();
+        };
+        check.accept(v -> {
+            // ProbeStore grants a check that died or ran slow one more try
+            if (v.state == ProbeStore.State.UNKNOWN && !ran[0] && wanted.getAsBoolean()) check.accept(w -> once.run());
+            else once.run();
+        });
+        if (!ran[0]) limit.accept(once);
     }
 
     private static void startCheck(final Context app, java.util.function.Consumer<ProbeStore.Verdict> done, boolean fresh) {
@@ -184,12 +226,26 @@ public final class PyroProbe {
                     }
                     return;
                 }
+                if (resultCode == PyroProbeService.CODE_ALIVE) {
+                    onDeath(data != null ? data.getBinder(PyroProbeService.RESULT_ALIVE) : null, () -> {
+                        if (waiters.current(run[0])) callWaiters(app, run[0]);
+                    });
+                    return;
+                }
+                if (resultCode == PyroProbeService.CODE_JOINED) {
+                    disturb();
+                    return;
+                }
                 if (resultCode != PyroProbeService.CODE_VERDICT) {
                     try {
                         progress(store, key, resultCode, data);
                     } catch (RuntimeException e) {
                         LimeLog.warning("Pyrovision: PyroWave check: bad result " + resultCode + ": " + e);
                     }
+                    return;
+                }
+                if (data != null && data.getBoolean(PyroProbeService.RESULT_SIZES_ONLY)) {
+                    callWaiters(app, run[0]);
                     return;
                 }
                 String reason;
@@ -201,6 +257,7 @@ public final class PyroProbe {
                     String detail = data != null ? data.getString(PyroProbeService.RESULT_DETAIL) : null;
                     store.record(key, false, reason, detail, data != null && data.getBoolean(PyroProbeService.RESULT_RETRYABLE));
                 }
+                if (disturbed) store.slowWhileDisturbed(key);
                 ProbeStore.Verdict v = store.get(key);
                 DecodePath path = store.decodePath(key);
                 LimeLog.info("Pyrovision: PyroWave " + (v.capable() ? "available on the " + (path != null ? path.label : "hinted")
@@ -225,11 +282,88 @@ public final class PyroProbe {
             if (done != null) done.accept(store.get(key));
             return;
         }
-        run[0] = waiters.start(done);
+        run[0] = runStarted(app, done);
+    }
+
+    private static int runStarted(Context app, java.util.function.Consumer<ProbeStore.Verdict> done) {
+        disturbed = streams > 0;
         appContext = app;
-        liveRun = run[0];
+        liveRun = waiters.start(done);
         main().removeCallbacks(runningExpired);
         main().postDelayed(runningExpired, RUNNING_MAX_MS);
+        return liveRun;
+    }
+
+    private static int streams;
+    static boolean disturbed;
+
+    /** Main thread: something may slow a check running now, so only its passes count. */
+    public static void disturb() {
+        disturbed = true;
+    }
+
+    public static void streamStarts() {
+        streams++;
+        disturb();
+    }
+
+    public static void streamEnds() {
+        streams = Math.max(0, streams - 1);
+    }
+
+    /** Settles what a disturbed check left open. Call it only while Home is in front. */
+    public static void whenIdle(Context context) {
+        if (streams > 0 || running()) return;
+        final Context app = context.getApplicationContext();
+        final ProbeStore store = store(app);
+        final String key = cacheKey(app);
+        java.util.List<PyroModes.Tier> open = store.openSizes(key);
+        if (open.isEmpty()) {
+            ensure(app, null);
+            return;
+        }
+        final DecodePath path = store.decodePath(key);
+        final int[] run = new int[1];
+        ResultReceiver receiver = new ResultReceiver(new Handler(Looper.getMainLooper())) {
+            @Override
+            protected void onReceiveResult(int resultCode, Bundle data) {
+                if (data == null || !waiters.current(run[0])) return;
+                Runnable end = () -> {
+                    if (waiters.current(run[0])) callWaiters(app, run[0]);
+                };
+                if (resultCode == PyroProbeService.CODE_ALIVE) onDeath(data.getBinder(PyroProbeService.RESULT_ALIVE), end);
+                else if (resultCode == PyroProbeService.CODE_JOINED) disturb();
+                else if (resultCode == PyroProbeService.CODE_SIZE) progress(store, key, resultCode, data);
+                else if (resultCode == PyroProbeService.CODE_VERDICT) end.run();
+            }
+        };
+        Intent i = new Intent(app, PyroProbeService.class);
+        i.putExtra(PyroProbeService.EXTRA_RECEIVER, receiver);
+        i.putExtra(PyroProbeService.EXTRA_SIZES_PATH, path.label);
+        i.putExtra(PyroProbeService.EXTRA_SIZES, open.stream().map(Enum::name).toArray(String[]::new));
+        try {
+            app.startService(i);
+        } catch (RuntimeException e) {
+            LimeLog.warning("Pyrovision: PyroWave sizes not measured again: " + e);
+            return;
+        }
+        LimeLog.info("Pyrovision: measuring PyroWave sizes again undisturbed: " + open);
+        store.remeasureStarted();
+        run[0] = runStarted(app, null);
+    }
+
+    // Android drops a death notice once nothing references its Binder
+    static android.os.IBinder alive;
+
+    /** A check that crashed or hung ends its process without a verdict. */
+    static void onDeath(android.os.IBinder process, Runnable then) {
+        alive = process;
+        if (process == null) return;
+        try {
+            process.linkToDeath(() -> main().post(then), 0);
+        } catch (android.os.RemoteException e) {
+            main().post(then);
+        }
     }
 
     static void progress(ProbeStore store, String key, int code, Bundle data) {
@@ -258,7 +392,7 @@ public final class PyroProbe {
             DecodePath path = DecodePath.of(data.getString(PyroProbeService.RESULT_PATH));
             PyroModes.Tier tier = PyroModes.Tier.valueOf(data.getString(PyroProbeService.RESULT_TIER));
             long p95 = data.getLong(PyroProbeService.RESULT_P95_US, -1);
-            if (path != null) store.recordDecode(path, tier, p95);
+            if (path != null) store.recordDecode(path, tier, p95, disturbed);
             LimeLog.info("Pyrovision: PyroWave " + (path != null ? path.label : "?") + " path " + tier.label + " decode p95 "
                     + (p95 > 0 ? p95 + " us" : "not used") + " [" + data.getString(PyroProbeService.RESULT_DETAIL) + "]");
         }

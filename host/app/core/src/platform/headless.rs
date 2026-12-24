@@ -214,6 +214,7 @@ impl Firewall for NoDesktop {
             missing: vec![],
             fix_command: None,
             warning: true,
+            blocks_all: false,
         }
     }
     fn fix(&self, _report: &FirewallReport) -> Result<()> {

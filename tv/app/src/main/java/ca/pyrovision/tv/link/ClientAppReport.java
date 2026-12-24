@@ -2,12 +2,14 @@ package ca.pyrovision.tv.link;
 
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Supplier;
 
 import ca.pyrovision.tv.core.LimeLog;
 
 public final class ClientAppReport {
     private final int versionCode;
     private final String versionName;
+    private final Supplier<String> kind;
     private final Executor executor;
 
     private final Object lock = new Object();
@@ -30,9 +32,10 @@ public final class ClientAppReport {
         }
     }
 
-    public ClientAppReport(int versionCode, String versionName, Executor executor) {
+    public ClientAppReport(int versionCode, String versionName, Supplier<String> kind, Executor executor) {
         this.versionCode = versionCode;
         this.versionName = versionName;
+        this.kind = kind;
         this.executor = executor;
     }
 
@@ -70,7 +73,7 @@ public final class ClientAppReport {
             synchronized (lock) {
                 if (s.generation != generation) return;
             }
-            s.client.clientApp(versionCode, versionName);
+            s.client.clientApp(versionCode, versionName, kind.get());
             if (s.onSent != null) s.onSent.run();
         } catch (LinkException e) {
             if (e.isNotFound()) {

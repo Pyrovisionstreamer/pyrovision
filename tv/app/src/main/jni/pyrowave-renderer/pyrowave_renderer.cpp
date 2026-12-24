@@ -34,6 +34,7 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -49,6 +50,7 @@
 #include "pyrowave_framing.h"
 #include "pyrowave_reference.h"
 #include "pyrowave_reference_data.h"
+#include "pyrowave_teardown.h"
 #include "pyrowave_timing.h"
 #include "pyrowave_vulkan_device.h"
 #include "../moonlight-core/pyrowave_sink.h"
@@ -241,46 +243,6 @@ namespace {
         return __system_property_get("debug.pyrowave.vk11", value) > 0 && strcmp(value, "1") == 0;
     }
 
-    void appendDump(std::string &out, int index, const DeviceInfo &d) {
-        char line[256];
-        auto add = [&](const char *key, unsigned long long value) {
-            snprintf(line, sizeof(line), "device.%d.%s=%llu\n", index, key, value);
-            out += line;
-        };
-        snprintf(line, sizeof(line), "device.%d.deviceName=%s\n", index, d.name);
-        out += line;
-        const auto &f = d.facts;
-        add("apiVersion", f.apiVersion);
-        add("usedApiVersion", f.usedVersion);
-        add("driverVersion", d.driverVersion);
-        add("vendorID", d.vendorID);
-        add("deviceID", d.deviceID);
-        add("driverID", d.driverID);
-        add("shaderInt16", f.shaderInt16);
-        add("storageBuffer8BitAccess", f.storage8);
-        add("timelineSemaphore", f.timeline);
-        add("synchronization2", f.sync2);
-        add("subgroupSizeControl", f.sizeControl);
-        add("computeFullSubgroups", f.fullSubgroups);
-        add("shaderFloat16", f.float16);
-        add("storageBuffer16BitAccess", f.storage16);
-        add("shaderStorageImageWriteWithoutFormat", f.writeWithoutFormat);
-        add("subgroupSize", f.subgroupSize);
-        add("minSubgroupSize", f.minSubgroupSize);
-        add("maxSubgroupSize", f.maxSubgroupSize);
-        add("requiredSubgroupSizeStages", f.requiredSubgroupSizeStages);
-        add("subgroupSupportedStages", f.subgroupStages);
-        add("subgroupSupportedOperations", f.subgroupOps);
-        add("maxTexelBufferElements", f.maxTexelBufferElements);
-        add("extCreateRenderpass2", f.hasCreateRenderpass2);
-        add("extSubgroupSizeControl", f.hasSizeControl);
-        add("ext8BitStorage", f.has8BitStorage);
-        add("extShaderFloat16Int8", f.hasFloat16Int8);
-        add("extDriverProperties", f.hasDriverProperties);
-        add("extTimelineSemaphore", d.hasTimeline);
-        add("extSynchronization2", d.hasSync2);
-    }
-
     bool apiVersionSupported() {
         uint32_t major = 0, minor = 0, patch = 0;
         pyrowave_get_api_version(&major, &minor, &patch);
@@ -349,6 +311,9 @@ namespace {
             }
             const uint64_t start = nowUs();
             result.status = decodeAndPresent(frame, result);
+            if (PyroTeardown::planTeardown(deviceLost, false).endStream) {
+                result.status = PV_PYRO_ERROR;
+            }
             result.cpuUs = uint32_t(std::min<uint64_t>(nowUs() - start, UINT32_MAX));
             result.gpuDecodeUs = lastGpuDecodeUs;
             if (result.status == PV_PYRO_ERROR || result.status == PV_PYRO_SURFACE_LOST) {
@@ -372,7 +337,7 @@ namespace {
             if (!recordAndSubmitDecode(true)) {
                 return -1;
             }
-            if (!check(vk.WaitForFences(device, 1, &frameFence, VK_TRUE, FENCE_TIMEOUT_NS), "self-test fence")) {
+            if (!waitFrameFence("self-test fence")) {
                 return -1;
             }
             const uint64_t wall = nowUs() - start;
@@ -380,6 +345,11 @@ namespace {
             lastTimesFromGpu = queryPool != VK_NULL_HANDLE && lastGpuDecodeUs > 0;
             if (submitUs != nullptr) *submitUs = lastTimesFromGpu ? int64_t(lastGpuSubmitUs) : int64_t(wall);
             return lastTimesFromGpu ? int64_t(lastGpuDecodeUs) : int64_t(wall);
+        }
+
+        const char *decodeError(const char *otherwise) {
+            noteLibraryLoss();
+            return deviceLost ? "device_lost" : otherwise;
         }
 
         bool lastTimesWereGpu() const { return lastTimesFromGpu; }
@@ -499,9 +469,34 @@ namespace {
         bool check(VkResult result, const char *what) {
             if (result != VK_SUCCESS) {
                 LOGE("%s failed: %d", what, result);
+                if (result == VK_ERROR_DEVICE_LOST) markDeviceLost(what);
                 return false;
             }
             return true;
+        }
+
+        void markDeviceLost(const char *what) {
+            if (!deviceLost) LOGE("pyrowave_device_lost: %s", what);
+            deviceLost = true;
+        }
+
+        // The library can report another error (out of memory, say) for a decode a lost device failed
+        void noteLibraryLoss() {
+            if (pyroDevice != nullptr && pyrowave_device_is_lost(pyroDevice)) markDeviceLost("the decoder library");
+        }
+
+        // A GPU that takes this long is hung: some drivers never report it as lost
+        bool waitFrameFence(const char *what) {
+            const auto result = vk.WaitForFences(device, 1, &frameFence, VK_TRUE, FENCE_TIMEOUT_NS);
+            if (result == VK_TIMEOUT) markDeviceLost(what);
+            return check(result, what);
+        }
+
+        // Everything submitted so far, the decode without a fence too. vkDeviceWaitIdle has no
+        // timeout, so this comes first; the fence is signalled afterwards, as present() needs.
+        bool drainQueue() {
+            return (!frameFenceSubmitted || waitFrameFence("queue drain fence")) && skipDraw() &&
+                   waitFrameFence("queue drain fence");
         }
 
         bool createInstanceAndSurface() {
@@ -777,8 +772,6 @@ namespace {
         }
 
         bool createSwapchain() {
-            surfaceGone = false;
-            surfaceNotReady = false;
             VkSurfaceCapabilitiesKHR caps;
             const auto capsResult = vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, &caps);
             if (!check(capsResult, "surface capabilities")) {
@@ -938,8 +931,10 @@ namespace {
         }
 
         bool recreateSwapchain() {
-            vk.DeviceWaitIdle(device);
-            return createSwapchain();
+            // swapchainFailure() must not read the last attempt's reason when the drain fails
+            surfaceGone = false;
+            surfaceNotReady = false;
+            return drainQueue() && check(vk.DeviceWaitIdle(device), "vkDeviceWaitIdle") && createSwapchain();
         }
 
         VkShaderModule createShader(const uint32_t *code, size_t size) {
@@ -1194,6 +1189,7 @@ namespace {
             pyrowave_device_set_command_buffer(pyroDevice, VK_NULL_HANDLE);
             if (decoded != PYROWAVE_SUCCESS) {
                 LOGE("pyrowave_decoder_decode_gpu_buffer failed: %d", decoded);
+                noteLibraryLoss();
                 vk.EndCommandBuffer(decodeCommandBuffer);
                 return false;
             }
@@ -1215,10 +1211,8 @@ namespace {
             VkSubmitInfo decodeSubmit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
             decodeSubmit.commandBufferCount = 1;
             decodeSubmit.pCommandBuffers = &decodeCommandBuffer;
-            if (withFence) {
-                vk.ResetFences(device, 1, &frameFence);
-            }
-            if (!check(vk.QueueSubmit(queue, 1, &decodeSubmit, withFence ? frameFence : VK_NULL_HANDLE), "vkQueueSubmit(decode)")) {
+            if (withFence ? !submitWithFence(1, &decodeSubmit, "vkQueueSubmit(decode)")
+                          : !check(vk.QueueSubmit(queue, 1, &decodeSubmit, VK_NULL_HANDLE), "vkQueueSubmit(decode)")) {
                 return false;
             }
             queriesPending = withFence && queryPool != VK_NULL_HANDLE;
@@ -1249,8 +1243,14 @@ namespace {
         }
 
         bool skipDraw() {
-            return check(vk.ResetFences(device, 1, &frameFence), "vkResetFences") &&
-                   check(vk.QueueSubmit(queue, 0, nullptr, frameFence), "vkQueueSubmit(fence)");
+            return submitWithFence(0, nullptr, "vkQueueSubmit(fence)");
+        }
+
+        // A reset fence whose submit failed never signals; waiting on it would look like a hung GPU
+        bool submitWithFence(uint32_t count, const VkSubmitInfo *submit, const char *what) {
+            frameFenceSubmitted = check(vk.ResetFences(device, 1, &frameFence), "vkResetFences") &&
+                                  check(vk.QueueSubmit(queue, count, submit, frameFence), what);
+            return frameFenceSubmitted;
         }
 
         Present swapchainFailure() const {
@@ -1261,7 +1261,7 @@ namespace {
         Present present() {
             const uint64_t frameStart = nowUs();
 
-            if (!check(vk.WaitForFences(device, 1, &frameFence, VK_TRUE, FENCE_TIMEOUT_NS), "frame fence")) {
+            if (!waitFrameFence("frame fence")) {
                 return Present::Error;
             }
             const uint64_t afterFence = nowUs();
@@ -1345,8 +1345,7 @@ namespace {
             submitInfo.pCommandBuffers = &commandBuffer;
             submitInfo.signalSemaphoreCount = 1;
             submitInfo.pSignalSemaphores = &renderDone[imageIndex];
-            if (!check(vk.ResetFences(device, 1, &frameFence), "vkResetFences") ||
-                !check(vk.QueueSubmit(queue, 1, &submitInfo, frameFence), "vkQueueSubmit")) {
+            if (!submitWithFence(1, &submitInfo, "vkQueueSubmit")) {
                 return Present::Error;
             }
             queriesPending = queryPool != VK_NULL_HANDLE;
@@ -1383,20 +1382,39 @@ namespace {
         }
 
         void destroy() {
-            if (device != VK_NULL_HANDLE) {
-                vk.DeviceWaitIdle(device);
+            const bool lostBefore = deviceLost;
+            noteLibraryLoss();
+            // A queue that didn't drain may still be busy: treat it as lost. With no device
+            // there is nothing to leak.
+            bool lost = device != VK_NULL_HANDLE &&
+                        (deviceLost || (frameFence != VK_NULL_HANDLE && !drainQueue()));
+            if (device != VK_NULL_HANDLE && PyroTeardown::planTeardown(lost, false).waitIdle) {
+                check(vk.DeviceWaitIdle(device), "vkDeviceWaitIdle");
+                lost = deviceLost;
             }
-            if (decoder != nullptr) {
+            if (lost && !lostBefore) {
+                // No stream error follows, so nothing else shows that this keeps happening
+                static std::atomic<int> count{0};
+                LOGE("pyrowave_device_lost at stop: %d in this process", ++count);
+            }
+            const auto plan = PyroTeardown::planTeardown(
+                lost, pyroDevice != nullptr && pyrowave_device_is_lost(pyroDevice));
+            if (decoder != nullptr && plan.destroyLibrary) {
                 pyrowave_decoder_destroy(decoder);
-                decoder = nullptr;
             }
-            if (pyroDevice != nullptr) {
+            decoder = nullptr;
+            if (pyroDevice != nullptr && plan.destroyLibrary) {
                 pyrowave_device_destroy(pyroDevice);
-                pyroDevice = nullptr;
             }
-            if (device != VK_NULL_HANDLE) {
+            pyroDevice = nullptr;
+            if (device != VK_NULL_HANDLE && plan.destroyChildren) {
                 destroySwapchainResources();
-                if (swapchain != VK_NULL_HANDLE) vk.DestroySwapchainKHR(device, swapchain, nullptr);
+            }
+            if (swapchain != VK_NULL_HANDLE && plan.destroySwapchain) {
+                vk.DestroySwapchainKHR(device, swapchain, nullptr);
+                swapchain = VK_NULL_HANDLE;
+            }
+            if (device != VK_NULL_HANDLE && plan.destroyChildren) {
                 if (acquireSemaphore != VK_NULL_HANDLE) vk.DestroySemaphore(device, acquireSemaphore, nullptr);
                 if (frameFence != VK_NULL_HANDLE) vk.DestroyFence(device, frameFence, nullptr);
                 if (queryPool != VK_NULL_HANDLE) vk.DestroyQueryPool(device, queryPool, nullptr);
@@ -1416,12 +1434,19 @@ namespace {
                     if (plane.image != VK_NULL_HANDLE) vk.DestroyImage(device, plane.image, nullptr);
                     if (plane.memory != VK_NULL_HANDLE) vk.FreeMemory(device, plane.memory, nullptr);
                 }
-                vk.DestroyDevice(device, nullptr);
-                device = VK_NULL_HANDLE;
             }
+            if (device != VK_NULL_HANDLE && plan.destroyDevice) {
+                vk.DestroyDevice(device, nullptr);
+            }
+            device = VK_NULL_HANDLE;
             if (instance != VK_NULL_HANDLE) {
                 if (surface != VK_NULL_HANDLE) vk.DestroySurfaceKHR(instance, surface, nullptr);
-                vk.DestroyInstance(instance, nullptr);
+                if (plan.destroyDevice) {
+                    vk.DestroyInstance(instance, nullptr);
+                } else {
+                    // A leaked device needs its instance and the loader: ~VulkanLoader must not close it
+                    vk.library = nullptr;
+                }
                 instance = VK_NULL_HANDLE;
             }
             if (window != nullptr) {
@@ -1443,6 +1468,8 @@ namespace {
         char chosenName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {};
         uint32_t chosenUsedVersion = 0;
         bool dead = false;
+        bool deviceLost = false;
+        bool frameFenceSubmitted = true;  // created signalled
         int32_t deadStatus = PV_PYRO_ERROR;
         bool surfaceGone = false;
         bool surfaceNotReady = false;
@@ -1624,7 +1651,7 @@ namespace {
         }
         for (uint32_t i = 0; i < count; i++) {
             auto info = PyroVulkanDevice::query(deviceQueryFunctions(vk), devices[i], appInfo.apiVersion);
-            appendDump(out, int(i), info);
+            PyroDeviceRules::appendDump(out, int(i), info);
             auto why = info.unmet();
             LOGI("%s (Vulkan %u.%u, used as %u.%u): %s", info.name, VK_API_VERSION_MAJOR(info.facts.apiVersion),
                  VK_API_VERSION_MINOR(info.facts.apiVersion), VK_API_VERSION_MAJOR(info.facts.usedVersion),
@@ -1742,7 +1769,7 @@ namespace {
         }
         for (int i = 0; i < PyroTiming::kBuildDecodes; i++) {
             if (renderer->decodeTimed(bitstream.data(), bitstream.size()) < 0) {
-                return out + "ok=0\nerror=decode failed\n";
+                return out + "ok=0\nerror=" + renderer->decodeError("decode failed") + "\n";
             }
         }
         const auto monotonicNs = [] {
@@ -1771,7 +1798,7 @@ namespace {
                 return true;
             });
         if (!run.ok) {
-            return out + "ok=0\nerror=decode failed\n";
+            return out + "ok=0\nerror=" + renderer->decodeError("decode failed") + "\n";
         }
         const PyroTiming::Summary decode = PyroTiming::summarize(decodeUs);
         const PyroTiming::Summary submit = PyroTiming::summarize(submitUs);
@@ -1805,7 +1832,7 @@ namespace {
             const bool pushed = pyrowave_decoder_push_packet(dec, bitstream.data(), bitstream.size()) == PYROWAVE_SUCCESS &&
                                 pyrowave_decoder_decode_is_ready(dec, false);
             if (!pushed || pyrowave_decoder_decode_cpu_buffer_synchronous(dec, &outBuf) != PYROWAVE_SUCCESS) {
-                return out + "ok=0\nerror=round trip decode failed\n";
+                return out + "ok=0\nerror=" + renderer->decodeError("round trip decode failed") + "\n";
             }
             snprintf(line, sizeof(line), "roundTripPsnrY=%.1f\n", psnr(source[0], decoded[0]));
             out += line;
@@ -1855,7 +1882,7 @@ namespace {
         buf.height = kHeight;
         buf.format = PYROWAVE_CPU_BUFFER_FORMAT_YUV420P;
         if (pyrowave_decoder_decode_cpu_buffer_synchronous(dec, &buf) != PYROWAVE_SUCCESS) {
-            d.error = "reference decode failed";
+            d.error = renderer->decodeError("reference decode failed");
             return d;
         }
         d.ok = true;

@@ -9,10 +9,11 @@ export function h<K extends keyof HTMLElementTagNameMap>(
   ...children: Child[]
 ): HTMLElementTagNameMap[K] {
   const el = document.createElement(tag);
+  const on: Record<string, EventListener> = {};
   for (const [k, v] of Object.entries(attrs ?? {})) {
     if (v === undefined || v === null || v === false) continue;
     if (k.startsWith("on") && typeof v === "function") {
-      el.addEventListener(k.slice(2), v as EventListener);
+      on[k.slice(2)] = v as EventListener;
     } else if (k === "value" && "value" in el) {
       (el as HTMLInputElement).value = String(v);
     } else if (k === "checked" && "checked" in el) {
@@ -23,8 +24,34 @@ export function h<K extends keyof HTMLElementTagNameMap>(
       el.setAttribute(k, v === true ? "" : String(v));
     }
   }
+  bind(el, on);
   append(el, children);
   return el;
+}
+
+/** Each element's `on*` handlers by event type. A render gives an element that stays the new
+ *  ones, which know the new data (patch.ts). */
+export const handlers = new WeakMap<Element, Record<string, EventListener>>();
+
+let quiet = false;
+
+/** Runs `f` without calling a handler: removing a focused field blurs it, but the user didn't. */
+export function quietly(f: () => void) {
+  const before = quiet;
+  quiet = true;
+  try { f(); } finally { quiet = before; }
+}
+
+function dispatch(e: Event) {
+  const el = e.currentTarget as Element;
+  if (!quiet) handlers.get(el)?.[e.type]?.call(el, e);
+}
+
+/** Replace all of `el`'s handlers. `dispatch` is one function, so the browser attaches it once
+ *  per type. It sits on the element itself because `blur` and `toggle` don't bubble. */
+export function bind(el: Element, on: Record<string, EventListener>): void {
+  handlers.set(el, on);
+  for (const type of Object.keys(on)) el.addEventListener(type, dispatch);
 }
 
 function append(el: Element, children: Child[]) {

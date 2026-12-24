@@ -1,0 +1,1601 @@
+From f2cc3686fe0173c63010a95bb456c6955014530d Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:30:56 +0000
+Subject: [PATCH] windows: our gamepad driver, by its own name
+
+We build the driver now (pad-driver/). It has its own hardware id, interface, container ids and file
+names, so it runs beside another program's copy of the driver and neither replaces the other. The
+engine gets a copy of the submodule's protocol.h with our values, and the pins name our package. No
+package is built yet: the archive's hash is zeros, so a build that bundles the driver stops.
+
+- cleanup.ps1 removes only our devices and packages.
+- download_libvirtualgamepad_release.ps1 -ArchivePath takes a package from pad-driver/build.ps1.
+- Pads come back after sleep. Windows removes them when it powers the driver down, and the engine
+  only counted failed submits. Its feedback thread now creates them again: every 250 ms for about
+  10 s, then every 5 s while the client has the pad.
+- A new pad whose number Windows is still clearing is created by that thread too. alloc makes one
+  try and returns, because it runs on the only input worker.
+- The feedback thread makes one pad per lock hold and takes the lost ones in turn.
+- When the driver's host process ends, the engine closes the handle. Windows starts the driver again
+  only after that. The codes are 2, 6, 433, 1167 and 1291.
+
+Tests: test_pyrovision_gamepad_driver.cpp has the busy number, the retry times, the turns and the error codes.
+Not run on Windows.
+---
+ .github/workflows/ci-windows.yml              | 102 +++++-----
+ cmake/compile_definitions/windows.cmake       |  24 ++-
+ .../windows_virtual_gamepad_contract.cmake    |  35 ++--
+ docs/signpath/README.md                       |  20 +-
+ .../msi-file-apollo.artifact-config.xml       |  18 +-
+ .../download_libvirtualgamepad_release.ps1    |  77 +++----
+ scripts/read_gamepad_certificate_identity.ps1 |   2 +-
+ scripts/sign_daily_gamepad.ps1                |  12 +-
+ scripts/tests/test_daily_gamepad_signing.ps1  |   8 +-
+ src/input.cpp                                 |   3 +-
+ src/platform/windows/vhf_gamepad.cpp          | 176 ++++++++++++++--
+ src/pyrovision_feedback_poll.h                |   6 +-
+ src/pyrovision_gamepad_driver.h               | 168 +++++++++++++++-
+ .../windows/drivers/vhf-gamepad/cleanup.ps1   |  12 +-
+ tests/unit/test_pyrovision_gamepad_driver.cpp | 189 +++++++++++++++++-
+ tools/dualsense_haptics/ipc.h                 |   4 +-
+ 16 files changed, 693 insertions(+), 163 deletions(-)
+
+diff --git a/.github/workflows/ci-windows.yml b/.github/workflows/ci-windows.yml
+index 8b186aa..bac080e 100644
+--- a/.github/workflows/ci-windows.yml
++++ b/.github/workflows/ci-windows.yml
+@@ -236,11 +236,11 @@ jobs:
+         env:
+           GH_TOKEN: ${{ github.token }}
+           RELEASE_COMMIT: ${{ inputs.release_commit }}
+-          VHF_ARCHIVE_SHA256: 59e89ab90c6e360e3e23bb4717b43339c4ec0050aedc52fe05e4f3ef306d62ee
+-          VHF_DRIVER_VER: 10/16/2026,0.1.0.53
++          VHF_ARCHIVE_SHA256: 0000000000000000000000000000000000000000000000000000000000000000
++          VHF_DRIVER_VER: 12/22/2026,0.1.10.1
+           VHF_PROTOCOL_VERSION: '2'
+-          VHF_SOURCE_REVISION: 7b000a2b060b4daeb0b5c6aa7b77ae1d81857e7a
+-          VHF_TAG: v0.1.0-beta.9
++          VHF_SOURCE_REVISION: 9cfa2996a0f183724b1f0215553fc69cb0b5a8db
++          VHF_TAG: v0.1.10.1
+         run: |
+           $ErrorActionPreference = 'Stop'
+           $gitlink = (git rev-parse "$($env:RELEASE_COMMIT):third-party/libvirtualgamepad").Trim()
+@@ -250,7 +250,7 @@ jobs:
+ 
+           $packageRoot = Join-Path $env:RUNNER_TEMP 'vhf-gamepad-producer-release'
+           .\scripts\download_libvirtualgamepad_release.ps1 `
+-            -Repository Nonary/libvirtualgamepad `
++            -Repository pyrovision/pad-driver `
+             -Tag $env:VHF_TAG `
+             -ExpectedArchiveSha256 $env:VHF_ARCHIVE_SHA256 `
+             -ExpectedSourceRevision $env:VHF_SOURCE_REVISION `
+@@ -400,17 +400,17 @@ jobs:
+       - name: Revalidate VHF producer package for packaging
+         shell: pwsh
+         env:
+-          VHF_ARCHIVE_SHA256: 59e89ab90c6e360e3e23bb4717b43339c4ec0050aedc52fe05e4f3ef306d62ee
+-          VHF_DRIVER_VER: 10/16/2026,0.1.0.53
++          VHF_ARCHIVE_SHA256: 0000000000000000000000000000000000000000000000000000000000000000
++          VHF_DRIVER_VER: 12/22/2026,0.1.10.1
+           VHF_PROTOCOL_VERSION: '2'
+-          VHF_SOURCE_REVISION: 7b000a2b060b4daeb0b5c6aa7b77ae1d81857e7a
+-          VHF_TAG: v0.1.0-beta.9
++          VHF_SOURCE_REVISION: 9cfa2996a0f183724b1f0215553fc69cb0b5a8db
++          VHF_TAG: v0.1.10.1
+         run: |
+           $ErrorActionPreference = 'Stop'
+           $packageRoot = Join-Path $env:RUNNER_TEMP 'vhf-gamepad-producer-release'
+           .\scripts\download_libvirtualgamepad_release.ps1 `
+             -ValidateOnly `
+-            -Repository Nonary/libvirtualgamepad `
++            -Repository pyrovision/pad-driver `
+             -Tag $env:VHF_TAG `
+             -ExpectedArchiveSha256 $env:VHF_ARCHIVE_SHA256 `
+             -ExpectedSourceRevision $env:VHF_SOURCE_REVISION `
+@@ -673,16 +673,16 @@ jobs:
+           vhf_gamepad_package_arg=(
+             -DSUNSHINE_BUNDLE_VHF_GAMEPAD_DRIVER=ON
+             -DSUNSHINE_LIBVIRTUALGAMEPAD_PREBUILT_DIR="$(cygpath -u "${VHF_PACKAGE_ROOT}")"
+-            -DSUNSHINE_VHF_GAMEPAD_RELEASE_TAG=v0.1.0-beta.9
+-            -DSUNSHINE_VHF_GAMEPAD_RELEASE_ASSET_SHA256=59e89ab90c6e360e3e23bb4717b43339c4ec0050aedc52fe05e4f3ef306d62ee
+-            -DSUNSHINE_VHF_GAMEPAD_SOURCE_REVISION=7b000a2b060b4daeb0b5c6aa7b77ae1d81857e7a
+-            -DSUNSHINE_VHF_GAMEPAD_DRIVER_VER=10/16/2026,0.1.0.53
++            -DSUNSHINE_VHF_GAMEPAD_RELEASE_TAG=v0.1.10.1
++            -DSUNSHINE_VHF_GAMEPAD_RELEASE_ASSET_SHA256=0000000000000000000000000000000000000000000000000000000000000000
++            -DSUNSHINE_VHF_GAMEPAD_SOURCE_REVISION=9cfa2996a0f183724b1f0215553fc69cb0b5a8db
++            -DSUNSHINE_VHF_GAMEPAD_DRIVER_VER=12/22/2026,0.1.10.1
+             -DSUNSHINE_VHF_GAMEPAD_PROTOCOL_VERSION=2
+           )
+           if [[ "${DAILY_UNSIGNED}" == "true" ]]; then
+             vhf_gamepad_package_arg+=(-DSUNSHINE_ALLOW_LOCAL_VHF_GAMEPAD_TEST_PACKAGE=ON)
+           fi
+-          echo "Using verified VHF producer release v0.1.0-beta.9"
++          echo "Using verified VHF producer release v0.1.10.1"
+           truehdr_runtime_arg=()
+           if [[ "${REQUIRE_TRUEHDR_RUNTIME}" == "true" ]]; then
+             truehdr_runtime_arg=(
+@@ -952,22 +952,22 @@ jobs:
+             -ValidateOnly `
+             -PrebuiltPackageDir $env:VHF_PACKAGE_ROOT `
+             -PackageDir $packageDir `
+-            -ReleaseTag v0.1.0-beta.9 `
+-            -ExpectedReleaseAssetSha256 59e89ab90c6e360e3e23bb4717b43339c4ec0050aedc52fe05e4f3ef306d62ee `
+-            -ExpectedSourceRevision 7b000a2b060b4daeb0b5c6aa7b77ae1d81857e7a `
+-            -ExpectedDriverVer '10/16/2026,0.1.0.53' `
++            -ReleaseTag v0.1.10.1 `
++            -ExpectedReleaseAssetSha256 0000000000000000000000000000000000000000000000000000000000000000 `
++            -ExpectedSourceRevision 9cfa2996a0f183724b1f0215553fc69cb0b5a8db `
++            -ExpectedDriverVer '12/22/2026,0.1.10.1' `
+             -ExpectedProtocolVersion 2
+           $expected = @(
+             'cleanup.ps1',
+-            'driver/VibeshineVhfGamepad.cat',
+-            'driver/VibeshineVhfGamepad.dll',
+-            'driver/VibeshineVhfGamepad.inf',
++            'driver/PyrovisionVhfGamepad.cat',
++            'driver/PyrovisionVhfGamepad.dll',
++            'driver/PyrovisionVhfGamepad.inf',
+             'install.ps1',
+             'manifest.json',
+             'release-lock.json',
+-            'tools/VibeshineVhfGamepadDeviceSetup.exe'
++            'tools/PyrovisionVhfGamepadDeviceSetup.exe'
+           )
+-          if ($env:DAILY_UNSIGNED -eq 'true') { $expected = @(($expected + 'driver/VibeshineVhfGamepad.cer') | Sort-Object) }
++          if ($env:DAILY_UNSIGNED -eq 'true') { $expected = @(($expected + 'driver/PyrovisionVhfGamepad.cer') | Sort-Object) }
+           $actual = @(Get-ChildItem -LiteralPath $packageDir -Recurse -File | ForEach-Object {
+             $_.FullName.Substring($packageDir.Length).TrimStart('\', '/').Replace('\', '/')
+           } | Sort-Object)
+@@ -1011,7 +1011,7 @@ jobs:
+           $gamepadRoot = Join-Path $extractRoot 'Apollo/drivers/vhf-gamepad'
+           $manifest = Get-Content (Join-Path $gamepadRoot 'manifest.json') -Raw | ConvertFrom-Json
+           $lock = Get-Content (Join-Path $gamepadRoot 'release-lock.json') -Raw | ConvertFrom-Json
+-          $cer = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Join-Path $gamepadRoot 'driver/VibeshineVhfGamepad.cer'))
++          $cer = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Join-Path $gamepadRoot 'driver/PyrovisionVhfGamepad.cer'))
+           if ($manifest.signing.channel -cne 'self-signed-local-test' -or $lock.channel -cne 'self-signed-local-test' -or $lock.signing_channel -cne $manifest.signing.channel -or $lock.catalog_signer_thumbprint -cne $cer.Thumbprint -or $lock.device_setup_signer_thumbprint -cne $cer.Thumbprint) { throw 'Daily signing channel/public certificate/release lock is inconsistent.' }
+           if (@(Get-ChildItem -LiteralPath $extractRoot -Recurse -File | Where-Object { $_.Extension -in '.pfx', '.pem', '.key' }).Count -ne 0) { throw 'A daily MSI contains private signing material.' }
+           foreach ($driver in @('sunshine', 'sudovda', 'vhf-gamepad')) {
+@@ -1617,7 +1617,7 @@ jobs:
+           $optionalFirstParty = @('vibeshine_truehdr.dll')
+           $vendorSkip = @(
+             'SudoVDA.dll','nefconc.exe','SunshineVirtualDisplayDriver.dll',
+-            'VibeshineVhfGamepad.dll','VibeshineVhfGamepadDeviceSetup.exe',
++            'PyrovisionVhfGamepad.dll','PyrovisionVhfGamepadDeviceSetup.exe',
+             'nvngx_truehdr.dll','nvngx_vsr.dll'
+           )
+ 
+@@ -1682,7 +1682,7 @@ jobs:
+           }
+ 
+           # The VHF package arrives unsigned: SignPath is not available on
+-          # Nonary/libvirtualgamepad, so its catalog and setup tool are signed
++          # pyrovision/pad-driver, so its catalog and setup tool are signed
+           # by this repository's MSI request instead. That inverts what this
+           # check is for. The signature assertions below now confirm OUR
+           # signing ran, rather than that upstream signed it, and the manifest
+@@ -1696,13 +1696,13 @@ jobs:
+           } else {
+             $vhfRequired = @(
+               'cleanup.ps1',
+-              'driver\VibeshineVhfGamepad.inf',
+-              'driver\VibeshineVhfGamepad.dll',
+-              'driver\VibeshineVhfGamepad.cat',
++              'driver\PyrovisionVhfGamepad.inf',
++              'driver\PyrovisionVhfGamepad.dll',
++              'driver\PyrovisionVhfGamepad.cat',
+               'install.ps1',
+               'manifest.json',
+               'release-lock.json',
+-              'tools\VibeshineVhfGamepadDeviceSetup.exe'
++              'tools\PyrovisionVhfGamepadDeviceSetup.exe'
+             )
+             foreach ($relative in $vhfRequired) {
+               $path = Join-Path $vhfPackageDir $relative
+@@ -1720,14 +1720,14 @@ jobs:
+                 }
+                 $vhfManifest = Get-Content -LiteralPath $vhfManifestPath -Raw | ConvertFrom-Json
+                 $vhfManifestPayload = @(
+-                  'driver/VibeshineVhfGamepad.cat',
+-                  'driver/VibeshineVhfGamepad.dll',
+-                  'driver/VibeshineVhfGamepad.inf',
+-                  'tools/VibeshineVhfGamepadDeviceSetup.exe'
++                  'driver/PyrovisionVhfGamepad.cat',
++                  'driver/PyrovisionVhfGamepad.dll',
++                  'driver/PyrovisionVhfGamepad.inf',
++                  'tools/PyrovisionVhfGamepadDeviceSetup.exe'
+                 )
+                 if ($vhfManifest.schema_version -ne 1 -or
+-                    $vhfManifest.source_revision -cne '7b000a2b060b4daeb0b5c6aa7b77ae1d81857e7a' -or
+-                    $vhfManifest.driver_ver -cne '10/16/2026,0.1.0.53' -or
++                    $vhfManifest.source_revision -cne '9cfa2996a0f183724b1f0215553fc69cb0b5a8db' -or
++                    $vhfManifest.driver_ver -cne '12/22/2026,0.1.10.1' -or
+                     [uint16] $vhfManifest.protocol_version -ne 2 -or
+                     $vhfManifest.platform -cne 'x64' -or
+                     $vhfManifest.signing.channel -cne 'msi-request-signing') {
+@@ -1738,13 +1738,13 @@ jobs:
+                   throw 'manifest payload list is not exact'
+                 }
+                 $vhfDownstreamSigned = @(
+-                  'driver/VibeshineVhfGamepad.cat',
+-                  'tools/VibeshineVhfGamepadDeviceSetup.exe'
++                  'driver/PyrovisionVhfGamepad.cat',
++                  'tools/PyrovisionVhfGamepadDeviceSetup.exe'
+                 )
+                 $vhfUnsignedProducer = @(
+-                  'driver/VibeshineVhfGamepad.cat',
+-                  'driver/VibeshineVhfGamepad.dll',
+-                  'tools/VibeshineVhfGamepadDeviceSetup.exe'
++                  'driver/PyrovisionVhfGamepad.cat',
++                  'driver/PyrovisionVhfGamepad.dll',
++                  'tools/PyrovisionVhfGamepadDeviceSetup.exe'
+                 )
+                 if ((@($vhfManifest.signing.signed_downstream) -join "`n") -cne ($vhfDownstreamSigned -join "`n") -or
+                     (@($vhfManifest.signing.unsigned_payloads) -join "`n") -cne ($vhfUnsignedProducer -join "`n") -or
+@@ -1773,9 +1773,9 @@ jobs:
+                     throw "manifest hash mismatch: $($entry.path)"
+                   }
+                 }
+-                $vhfCatalog = Join-Path $vhfPackageDir 'driver\VibeshineVhfGamepad.cat'
+-                $vhfDll = Join-Path $vhfPackageDir 'driver\VibeshineVhfGamepad.dll'
+-                $vhfTool = Join-Path $vhfPackageDir 'tools\VibeshineVhfGamepadDeviceSetup.exe'
++                $vhfCatalog = Join-Path $vhfPackageDir 'driver\PyrovisionVhfGamepad.cat'
++                $vhfDll = Join-Path $vhfPackageDir 'driver\PyrovisionVhfGamepad.dll'
++                $vhfTool = Join-Path $vhfPackageDir 'tools\PyrovisionVhfGamepadDeviceSetup.exe'
+                 if (-not (Test-Signed $vhfCatalog)) { throw 'VHF catalog is unsigned or untrusted' }
+                 if (-not (Test-Signed $vhfTool)) { throw 'VHF setup tool is unsigned or untrusted' }
+                 $vhfDllSignature = Get-AuthenticodeSignature -LiteralPath $vhfDll
+@@ -1795,8 +1795,8 @@ jobs:
+                   }
+                   $signTool = Resolve-SignTool
+                   foreach ($payload in @(
+-                    (Join-Path $vhfPackageDir 'driver\VibeshineVhfGamepad.inf'),
+-                    (Join-Path $vhfPackageDir 'driver\VibeshineVhfGamepad.dll')
++                    (Join-Path $vhfPackageDir 'driver\PyrovisionVhfGamepad.inf'),
++                    (Join-Path $vhfPackageDir 'driver\PyrovisionVhfGamepad.dll')
+                   )) {
+                     & $signTool verify '/v' '/pa' '/c' $vhfCatalog $payload
+                     if ($LASTEXITCODE -ne 0) { throw "VHF catalog membership verification failed: $payload" }
+@@ -1809,10 +1809,10 @@ jobs:
+                 }
+                 $vhfManifestHash = (Get-FileHash -LiteralPath $vhfManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                 if ($vhfReleaseLock.channel -cne 'production' -or
+-                    $vhfReleaseLock.repository -cne 'Nonary/libvirtualgamepad' -or
+-                    $vhfReleaseLock.release_tag -cne 'v0.1.0-beta.9' -or
+-                    $vhfReleaseLock.release_asset_name -cne 'libvirtualgamepad-0.1.0-beta.9-windows-x64.zip' -or
+-                    $vhfReleaseLock.release_asset_sha256 -cne '59e89ab90c6e360e3e23bb4717b43339c4ec0050aedc52fe05e4f3ef306d62ee' -or
++                    $vhfReleaseLock.repository -cne 'pyrovision/pad-driver' -or
++                    $vhfReleaseLock.release_tag -cne 'v0.1.10.1' -or
++                    $vhfReleaseLock.release_asset_name -cne 'pyrovision-pad-driver-0.1.10.1-windows-x64.zip' -or
++                    $vhfReleaseLock.release_asset_sha256 -cne '0000000000000000000000000000000000000000000000000000000000000000' -or
+                     $vhfReleaseLock.source_revision -cne $vhfManifest.source_revision -or
+                     $vhfReleaseLock.driver_ver -cne $vhfManifest.driver_ver -or
+                     [uint16] $vhfReleaseLock.protocol_version -ne [uint16] $vhfManifest.protocol_version -or
+diff --git a/cmake/compile_definitions/windows.cmake b/cmake/compile_definitions/windows.cmake
+index 397360d..256af3f 100644
+--- a/cmake/compile_definitions/windows.cmake
++++ b/cmake/compile_definitions/windows.cmake
+@@ -59,7 +59,29 @@ if(NOT SUNSHINE_LIBVIRTUALGAMEPAD_SOURCE_DIR OR
+                         "or set SUNSHINE_LIBVIRTUALGAMEPAD_SOURCE_DIR.")
+ endif()
+ 
+-set(SUNSHINE_LIBVIRTUALGAMEPAD_INCLUDE_DIR "${SUNSHINE_LIBVIRTUALGAMEPAD_SOURCE_DIR}/include")
++# Pyrovision: our driver has its own identity (pad-driver/README.md, "Identity"). The submodule is
++# upstream's, so give the engine a copy of its headers with our values.
++set(_pv_vhf_include "${CMAKE_BINARY_DIR}/pyrovision-libvirtualgamepad/include")
++file(COPY "${SUNSHINE_LIBVIRTUALGAMEPAD_SOURCE_DIR}/include/libvirtualgamepad" DESTINATION "${_pv_vhf_include}")
++file(READ "${SUNSHINE_LIBVIRTUALGAMEPAD_SOURCE_DIR}/include/libvirtualgamepad/protocol.h" _pv_vhf_protocol)
++foreach(_pv_pair
++        "0x27debbf5=0x9d08093f"
++        "0x1d1e=0x42ef"
++        "0x4e9c=0x43b4"
++        "{0x90, 0x6d, 0xd1, 0x04, 0xb1, 0x41, 0x8b, 0x2b}={0xa6, 0xda, 0x05, 0x84, 0xa5, 0x17, 0xab, 0x02}"
++        "VIBESHINEVIRTUALGAMEPAD=PYROVISIONVIRTUALGAMEPAD")
++    string(REGEX MATCH "^(.*)=(.*)$" _ "${_pv_pair}")
++    set(_pv_from "${CMAKE_MATCH_1}")
++    set(_pv_to "${CMAKE_MATCH_2}")
++    string(FIND "${_pv_vhf_protocol}" "${_pv_from}" _pv_first)
++    string(FIND "${_pv_vhf_protocol}" "${_pv_from}" _pv_last REVERSE)
++    if(_pv_first EQUAL -1 OR NOT _pv_first EQUAL _pv_last)
++        message(FATAL_ERROR "libvirtualgamepad's protocol.h doesn't have ${_pv_from} exactly once")
++    endif()
++    string(REPLACE "${_pv_from}" "${_pv_to}" _pv_vhf_protocol "${_pv_vhf_protocol}")
++endforeach()
++file(WRITE "${_pv_vhf_include}/libvirtualgamepad/protocol.h" "${_pv_vhf_protocol}")
++set(SUNSHINE_LIBVIRTUALGAMEPAD_INCLUDE_DIR "${_pv_vhf_include}")
+ include_directories(SYSTEM "${SUNSHINE_LIBVIRTUALGAMEPAD_INCLUDE_DIR}")
+ 
+ set(SUNSHINE_WINDOWS_VDISPLAY_SOURCES
+diff --git a/cmake/packaging/windows_virtual_gamepad_contract.cmake b/cmake/packaging/windows_virtual_gamepad_contract.cmake
+index 338845d..44a86fd 100644
+--- a/cmake/packaging/windows_virtual_gamepad_contract.cmake
++++ b/cmake/packaging/windows_virtual_gamepad_contract.cmake
+@@ -14,7 +14,7 @@ function(sunshine_vhf_is_fixed_length_hex output_variable value expected_length)
+ endfunction()
+ 
+ # The virtual-gamepad package is independently versioned and released from
+-# Nonary/libvirtualgamepad. The application consumes its immutable archive; it
++# Pyrovision's pad-driver/ folder. The application consumes its immutable archive; it
+ # must never build the UMDF driver while assembling a consumer MSI.
+ #
+ # The producer archive is intentionally unsigned. Production signing remains
+@@ -30,33 +30,32 @@ endfunction()
+ #     NotSigned with no signer. After SignPath, the CAT and setup tool must have
+ #     intact signatures while the catalog-bound DLL must remain NotSigned.
+ #   - The signed catalogue is what makes the driver installable, and it is what
+-#     attests to VibeshineVhfGamepad.dll. The driver binary is deliberately
++#     attests to PyrovisionVhfGamepad.dll. The driver binary is deliberately
+ #     never Authenticode-signed: the catalogue hashes it, so signing it would
+ #     invalidate the catalogue.
+ set(SUNSHINE_VHF_GAMEPAD_REQUIRED_FILES
+     install.ps1
+     cleanup.ps1
+-    driver/VibeshineVhfGamepad.inf
+-    driver/VibeshineVhfGamepad.dll
+-    driver/VibeshineVhfGamepad.cat
+-    tools/VibeshineVhfGamepadDeviceSetup.exe
++    driver/PyrovisionVhfGamepad.inf
++    driver/PyrovisionVhfGamepad.dll
++    driver/PyrovisionVhfGamepad.cat
++    tools/PyrovisionVhfGamepadDeviceSetup.exe
+     manifest.json
+     release-lock.json)
+ set(SUNSHINE_VHF_GAMEPAD_DRIVER_DESTINATION "drivers/vhf-gamepad")
+-set(SUNSHINE_VHF_GAMEPAD_REPOSITORY "Nonary/libvirtualgamepad")
+-# Pyrovision (0274): the pins are only here. Before a newer release: beta.10's setup tool installs with
+-# INSTALLFLAG_NONINTERACTIVE, so Windows can't ask about our publisher, and its driver adds a keyboard
+-# and a mouse.
+-set(SUNSHINE_VHF_GAMEPAD_RELEASE_TAG "v0.1.0-beta.9" CACHE STRING
+-    "Pinned immutable libvirtualgamepad release tag.")
++set(SUNSHINE_VHF_GAMEPAD_REPOSITORY "pyrovision/pad-driver")
++# Pyrovision (0274, 0278): the pins are only here. pad-driver/build.ps1 prints them. No package is built
++# yet: the archive's hash is zeros, which no file has, so a build that bundles the driver stops.
++set(SUNSHINE_VHF_GAMEPAD_RELEASE_TAG "v0.1.10.1" CACHE STRING
++    "Pinned pad-driver version, v and the number of its DriverVer.")
+ set(SUNSHINE_VHF_GAMEPAD_RELEASE_ASSET_SHA256
+-    "59e89ab90c6e360e3e23bb4717b43339c4ec0050aedc52fe05e4f3ef306d62ee" CACHE STRING
+-    "SHA-256 of the pinned libvirtualgamepad Windows x64 release archive.")
++    "0000000000000000000000000000000000000000000000000000000000000000" CACHE STRING
++    "SHA-256 of the pinned pad-driver Windows x64 archive.")
+ set(SUNSHINE_VHF_GAMEPAD_SOURCE_REVISION
+-    "7b000a2b060b4daeb0b5c6aa7b77ae1d81857e7a" CACHE STRING
+-    "Commit targeted by the pinned lightweight libvirtualgamepad release tag.")
+-set(SUNSHINE_VHF_GAMEPAD_DRIVER_VER "10/16/2026,0.1.0.53" CACHE STRING
+-    "DriverVer recorded by the pinned libvirtualgamepad release.")
++    "9cfa2996a0f183724b1f0215553fc69cb0b5a8db" CACHE STRING
++    "Patched pad-driver commit that the archive's manifest records.")
++set(SUNSHINE_VHF_GAMEPAD_DRIVER_VER "12/22/2026,0.1.10.1" CACHE STRING
++    "DriverVer of the pinned pad-driver archive.")
+ set(SUNSHINE_VHF_GAMEPAD_PROTOCOL_VERSION 2 CACHE STRING
+     "Protocol version recorded by the pinned libvirtualgamepad release.")
+ # Optional. The upstream archive is unsigned, so these are only meaningful for
+diff --git a/docs/signpath/README.md b/docs/signpath/README.md
+index a7cc457..408fdf1 100644
+--- a/docs/signpath/README.md
++++ b/docs/signpath/README.md
+@@ -76,7 +76,7 @@ UX. That is intentionally out of scope.
+ ## The VHF gamepad driver is signed here, not upstream
+ 
+ SignPath is authorised for this repository. It is **not** authorised for
+-`Nonary/libvirtualgamepad`, so that project cannot produce a production-signed
++`pyrovision/pad-driver`, so that project cannot produce a production-signed
+ driver release no matter how its own CI is arranged. Waiting for an
+ origin-signed package would mean waiting forever.
+ 
+@@ -85,10 +85,10 @@ the MSI deep-sign, alongside the first-party PEs. Two files, and only two:
+ 
+ | File | Element | Why |
+ | --- | --- | --- |
+-| `driver/VibeshineVhfGamepad.cat` | `<catalog-file>` | A driver package is trusted through its catalogue. This is what makes it installable. |
+-| `tools/VibeshineVhfGamepadDeviceSetup.exe` | `<pe-file>` | Not listed in the INF's `CopyFiles`, so the catalogue does not hash it and signing it is safe. |
++| `driver/PyrovisionVhfGamepad.cat` | `<catalog-file>` | A driver package is trusted through its catalogue. This is what makes it installable. |
++| `tools/PyrovisionVhfGamepadDeviceSetup.exe` | `<pe-file>` | Not listed in the INF's `CopyFiles`, so the catalogue does not hash it and signing it is safe. |
+ 
+-`VibeshineVhfGamepad.dll` is **never** signed. The catalogue hashes it, so an
++`PyrovisionVhfGamepad.dll` is **never** signed. The catalogue hashes it, so an
+ Authenticode signature on the DLL changes the bytes the catalogue attests to
+ and the driver stops installing. The DLL's integrity comes from the signed
+ catalogue, which is how Windows validates a driver package anyway.
+@@ -158,7 +158,7 @@ invalidates its catalog hash and **breaks driver installation**. These must be
+ - `Apollo\drivers\sudovda\SudoVDA.dll`, `Apollo\drivers\sudovda\nefconc.exe` (CN=sudovda / Nefarius)
+ - `Apollo\drivers\sunshine\SunshineVirtualDisplayDriver.dll` (catalog-bound)
+ - `Apollo\drivers\sunshine\nefconc.exe` (publisher-signed upstream)
+-- `Apollo\drivers\vhf-gamepad\driver\VibeshineVhfGamepad.dll`
++- `Apollo\drivers\vhf-gamepad\driver\PyrovisionVhfGamepad.dll`
+   is catalog-bound and remains byte-for-byte unchanged. Its CAT and setup tool
+   deliberately arrive unsigned from the producer and are signed by this
+   repository's MSI request.
+@@ -174,11 +174,11 @@ package refresh builds the separate x86 layer from pinned source.
+ ## VHF gamepad release boundary
+ 
+ The VHF gamepad payload has a strict immutable-artifact boundary.
+-The Windows release flow pins `Nonary/libvirtualgamepad` tag
+-`v0.1.0-beta.9`, source/tag target
+-`7b000a2b060b4daeb0b5c6aa7b77ae1d81857e7a`, and archive SHA-256
+-`59e89ab90c6e360e3e23bb4717b43339c4ec0050aedc52fe05e4f3ef306d62ee`.
+-It also requires DriverVer `10/16/2026,0.1.0.53` and protocol version 2.
++The Windows release flow pins `pyrovision/pad-driver` tag
++`v0.1.10.1`, source/tag target
++`9cfa2996a0f183724b1f0215553fc69cb0b5a8db`, and archive SHA-256
++`0000000000000000000000000000000000000000000000000000000000000000`.
++It also requires DriverVer `12/22/2026,0.1.10.1` and protocol version 2.
+ 
+ The producer sidecars remain outside its ZIP. They travel only in the internal
+ CI artifact so the Windows build can revalidate the same public bytes without a
+diff --git a/docs/signpath/msi-file-apollo.artifact-config.xml b/docs/signpath/msi-file-apollo.artifact-config.xml
+index eb7a8df..5304fab 100644
+--- a/docs/signpath/msi-file-apollo.artifact-config.xml
++++ b/docs/signpath/msi-file-apollo.artifact-config.xml
+@@ -19,7 +19,7 @@
+   These first-party driver files are catalog-bound, because each driver's INF
+   copies exactly one binary:
+     SunshineVirtualDisplayDriver.dll   ([SourceDisksFiles] lists only it)
+-    VibeshineVhfGamepad.dll            ([VibeshineVhfGamepad.CopyFiles] ditto)
++    PyrovisionVhfGamepad.dll            ([PyrovisionVhfGamepad.CopyFiles] ditto)
+   Signing either changes the bytes its catalog attests to and the driver stops
+   installing. The optional usbip-win2 transport also contains catalog-bound
+   third-party SYS and INF files. Keep its entire drivers/usbip-win2 subtree
+@@ -31,18 +31,18 @@
+   catalog-bound driver DLL.
+ 
+   THE VHF GAMEPAD DRIVER IS DIFFERENT and is signed here. SignPath is not
+-  available on Nonary/libvirtualgamepad, so that package can never arrive
++  available on pyrovision/pad-driver, so that package can never arrive
+   production-signed; it is consumed unsigned and signed as part of this
+   request. Two files, and only these two:
+ 
+-    - VibeshineVhfGamepad.cat   <catalog-file>, because a driver package is
++    - PyrovisionVhfGamepad.cat   <catalog-file>, because a driver package is
+       trusted through its catalogue, not through a signature on the driver
+       binary. This is what makes the driver installable.
+-    - VibeshineVhfGamepadDeviceSetup.exe  <pe-file>. It is safe to sign only
+-      because it is NOT listed in the INF's [VibeshineVhfGamepad.CopyFiles]
++    - PyrovisionVhfGamepadDeviceSetup.exe  <pe-file>. It is safe to sign only
++      because it is NOT listed in the INF's [PyrovisionVhfGamepad.CopyFiles]
+       section, so the catalogue does not hash it.
+ 
+-  VibeshineVhfGamepad.dll MUST NOT be added. The catalogue hashes it, so
++  PyrovisionVhfGamepad.dll MUST NOT be added. The catalogue hashes it, so
+   signing it changes the hash the catalogue attests to and the driver stops
+   installing. Its integrity comes from the signed .cat, which is exactly how
+   Windows validates a driver package.
+@@ -107,11 +107,11 @@
+       min-matches="0" keeps a build without the payload from failing the whole
+       request.
+     -->
+-    <catalog-file path="Apollo/drivers/vhf-gamepad/driver/VibeshineVhfGamepad.cat"
++    <catalog-file path="Apollo/drivers/vhf-gamepad/driver/PyrovisionVhfGamepad.cat"
+                   min-matches="0" max-matches="1">
+       <authenticode-sign/>
+     </catalog-file>
+-    <pe-file path="Apollo/drivers/vhf-gamepad/tools/VibeshineVhfGamepadDeviceSetup.exe"
++    <pe-file path="Apollo/drivers/vhf-gamepad/tools/PyrovisionVhfGamepadDeviceSetup.exe"
+              min-matches="0" max-matches="1">
+       <authenticode-sign/>
+     </pe-file>
+@@ -121,7 +121,7 @@
+ 
+       Catalog-bound. Signing changes the hash its catalog attests to:
+         Apollo/drivers/sunshine/SunshineVirtualDisplayDriver.dll
+-        Apollo/drivers/vhf-gamepad/driver/VibeshineVhfGamepad.dll
++        Apollo/drivers/vhf-gamepad/driver/PyrovisionVhfGamepad.dll
+         Apollo/drivers/usbip-win2/usbip2_ude.sys    (+ usbip2_ude.inf)
+         Apollo/drivers/usbip-win2/usbip2_filter.sys (+ usbip2_filter.inf)
+ 
+diff --git a/scripts/download_libvirtualgamepad_release.ps1 b/scripts/download_libvirtualgamepad_release.ps1
+index b98b693..5f7799d 100644
+--- a/scripts/download_libvirtualgamepad_release.ps1
++++ b/scripts/download_libvirtualgamepad_release.ps1
+@@ -8,6 +8,9 @@ param(
+     [Parameter(Mandatory = $true)][string] $ExpectedDriverVer,
+     [Parameter(Mandatory = $true)][uint16] $ExpectedProtocolVersion,
+     [switch] $ValidateOnly,
++    # Pyrovision (0278): the zip that pad-driver/build.ps1 made, instead of a download. It has no
++    # sidecars, so the checks of those don't apply.
++    [string] $ArchivePath,
+     [string] $GitHubToken
+ )
+ 
+@@ -15,31 +18,31 @@ Set-StrictMode -Version Latest
+ $ErrorActionPreference = 'Stop'
+ $consumerLockName = 'consumer-release-lock.json'
+ $expectedLayout = @(
+-    'driver/VibeshineVhfGamepad.cat',
+-    'driver/VibeshineVhfGamepad.dll',
+-    'driver/VibeshineVhfGamepad.inf',
++    'driver/PyrovisionVhfGamepad.cat',
++    'driver/PyrovisionVhfGamepad.dll',
++    'driver/PyrovisionVhfGamepad.inf',
+     'manifest.json',
+-    'tools/VibeshineVhfGamepadDeviceSetup.exe'
++    'tools/PyrovisionVhfGamepadDeviceSetup.exe'
+ )
+ $expectedManifestFiles = @(
+-    'driver/VibeshineVhfGamepad.cat',
+-    'driver/VibeshineVhfGamepad.dll',
+-    'driver/VibeshineVhfGamepad.inf',
+-    'tools/VibeshineVhfGamepadDeviceSetup.exe'
++    'driver/PyrovisionVhfGamepad.cat',
++    'driver/PyrovisionVhfGamepad.dll',
++    'driver/PyrovisionVhfGamepad.inf',
++    'tools/PyrovisionVhfGamepadDeviceSetup.exe'
+ )
+ $expectedSignedDownstream = @(
+-    'driver/VibeshineVhfGamepad.cat',
+-    'tools/VibeshineVhfGamepadDeviceSetup.exe'
++    'driver/PyrovisionVhfGamepad.cat',
++    'tools/PyrovisionVhfGamepadDeviceSetup.exe'
+ )
+ $expectedUnsignedPayloads = @(
+-    'driver/VibeshineVhfGamepad.cat',
+-    'driver/VibeshineVhfGamepad.dll',
+-    'tools/VibeshineVhfGamepadDeviceSetup.exe'
++    'driver/PyrovisionVhfGamepad.cat',
++    'driver/PyrovisionVhfGamepad.dll',
++    'tools/PyrovisionVhfGamepadDeviceSetup.exe'
+ )
+ $expectedMembershipFiles = @(
+-    'driver/VibeshineVhfGamepad.cat',
+-    'driver/VibeshineVhfGamepad.dll',
+-    'driver/VibeshineVhfGamepad.inf'
++    'driver/PyrovisionVhfGamepad.cat',
++    'driver/PyrovisionVhfGamepad.dll',
++    'driver/PyrovisionVhfGamepad.inf'
+ )
+ 
+ function Write-Step {
+@@ -134,7 +137,7 @@ function Assert-ProducerReleaseDirectory {
+     $checksumPath = Join-Path $producerDir $script:checksumName
+     $lockPath = Join-Path $producerDir $script:producerLockName
+     $evidencePath = Join-Path $producerDir $script:evidenceName
+-    foreach ($path in @($archivePath, $checksumPath, $lockPath, $evidencePath)) {
++    foreach ($path in @($script:expectedAssetNames | ForEach-Object { Join-Path $producerDir $_ })) {
+         if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -le 0) {
+             throw "Pinned producer release file is missing or empty: $path"
+         }
+@@ -142,6 +145,7 @@ function Assert-ProducerReleaseDirectory {
+     if ((Get-Sha256 -Path $archivePath) -cne $ExpectedArchiveSha256) {
+         throw 'Producer archive hash does not match the consumer pin.'
+     }
++    if ($script:sidecars) {
+     $checksumText = (Get-Content -LiteralPath $checksumPath -Raw).TrimEnd("`r", "`n")
+     if ($checksumText -cne "$ExpectedArchiveSha256  $script:archiveName") {
+         throw 'Producer SHA-256 sidecar does not exactly identify the pinned archive.'
+@@ -164,6 +168,7 @@ function Assert-ProducerReleaseDirectory {
+             throw "Producer evidence does not affirm '$property'."
+         }
+     }
++    }
+ 
+     Add-Type -AssemblyName System.IO.Compression.FileSystem
+     $zip = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
+@@ -192,7 +197,7 @@ function Assert-ProducerReleaseDirectory {
+         } finally {
+             $stream.Dispose()
+         }
+-        if ($archivedManifestHash -cne [string] $producerLock.manifest.sha256) {
++        if ($script:sidecars -and $archivedManifestHash -cne [string] $producerLock.manifest.sha256) {
+             throw 'Archived manifest hash does not match producer sidecars.'
+         }
+     } finally {
+@@ -201,8 +206,8 @@ function Assert-ProducerReleaseDirectory {
+ 
+     $manifestPath = Join-Path $Root 'manifest.json'
+     $manifestHash = Get-Sha256 -Path $manifestPath
+-    if ($manifestHash -cne [string] $producerLock.manifest.sha256) {
+-        throw 'Staged manifest hash does not match producer sidecars.'
++    if ($manifestHash -cne $archivedManifestHash) {
++        throw 'Staged manifest is not the one in the pinned archive.'
+     }
+     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+     if ($manifest.schema_version -ne 1 -or
+@@ -237,6 +242,7 @@ function Assert-ProducerReleaseDirectory {
+             if ($membershipHash -cne $actualHash) {
+                 throw "Fresh Inf2Cat evidence hash mismatch: $relative"
+             }
++            if (-not $script:sidecars) { continue }
+             $lockMembershipHash = [string] $producerLock.signing.catalog_membership.files.PSObject.Properties[$relative].Value
+             $evidenceMembershipHash = [string] $evidence.signing.catalog_membership.files.PSObject.Properties[$relative].Value
+             if ($lockMembershipHash -cne $actualHash -or $evidenceMembershipHash -cne $actualHash) {
+@@ -281,19 +287,16 @@ function Assert-ProducerReleaseDirectory {
+     $expectedStagedFiles = @(
+         $consumerLockName
+         $expectedLayout
+-        "producer-release/$script:archiveName"
+-        "producer-release/$script:checksumName"
+-        "producer-release/$script:evidenceName"
+-        "producer-release/$script:producerLockName"
++        $script:expectedAssetNames | ForEach-Object { "producer-release/$_" }
+     ) | ForEach-Object { $_ } | Sort-Object
+     Assert-ExactList -Actual (Get-RelativeFiles -Root $Root) -Expected $expectedStagedFiles -Name 'Verified consumer artifact layout'
+ }
+ 
+-if ($Repository -cne 'Nonary/libvirtualgamepad') {
+-    throw 'Repository must be the public Nonary/libvirtualgamepad producer.'
++if ($Repository -cne 'pyrovision/pad-driver') {
++    throw 'Repository must be pyrovision/pad-driver.'
+ }
+-if ($Tag -notmatch '^v0\.1\.0-beta\.[1-9][0-9]*$') {
+-    throw 'Tag does not match the supported libvirtualgamepad release line.'
++if ($Tag -notmatch '^v0\.1\.10\.[1-9][0-9]*$') {
++    throw 'Tag does not match the supported pad-driver release line.'
+ }
+ if ($ExpectedArchiveSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+     throw 'ExpectedArchiveSha256 must be a 64-character SHA-256 value.'
+@@ -305,12 +308,14 @@ $ExpectedArchiveSha256 = $ExpectedArchiveSha256.ToLowerInvariant()
+ $ExpectedSourceRevision = $ExpectedSourceRevision.ToLowerInvariant()
+ $OutDir = [System.IO.Path]::GetFullPath($OutDir)
+ $version = $Tag.Substring(1)
+-$assetBase = "libvirtualgamepad-$version-windows-x64"
++$assetBase = "pyrovision-pad-driver-$version-windows-x64"
+ $archiveName = "$assetBase.zip"
+ $checksumName = "$archiveName.sha256"
+ $producerLockName = "$assetBase.release-lock.json"
+ $evidenceName = "$assetBase-evidence.json"
+-$expectedAssetNames = @($archiveName, $checksumName, $evidenceName, $producerLockName) | Sort-Object
++# $archivePath is also a local name in Assert-ProducerReleaseDirectory, and PowerShell ignores case
++$sidecars = [string]::IsNullOrEmpty($ArchivePath)
++$expectedAssetNames = @(if ($sidecars) { $archiveName, $checksumName, $evidenceName, $producerLockName | Sort-Object } else { $archiveName })
+ 
+ if ($ValidateOnly) {
+     Assert-ProducerReleaseDirectory -Root $OutDir
+@@ -322,6 +327,7 @@ if (Test-Path -LiteralPath $OutDir) {
+     Write-Step "Using verified pinned producer release at $OutDir"
+     exit 0
+ }
++if ($sidecars) {
+ if (-not $GitHubToken) {
+     $GitHubToken = if ($env:GH_TOKEN) { $env:GH_TOKEN } elseif ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } else { '' }
+ }
+@@ -344,6 +350,7 @@ foreach ($asset in $assets) {
+         throw "GitHub asset '$($asset.name)' lacks a usable immutable size, URL, or digest."
+     }
+ }
++}
+ 
+ $temporaryRoot = Join-Path ([System.IO.Path]::GetTempPath()) "libvirtualgamepad-consumer-$([System.Guid]::NewGuid().ToString('N'))"
+ $downloadDir = Join-Path $temporaryRoot 'download'
+@@ -351,7 +358,8 @@ $extractDir = Join-Path $temporaryRoot 'extract'
+ $stageDir = "$OutDir.partial-$([System.Guid]::NewGuid().ToString('N'))"
+ New-Item -ItemType Directory -Path $downloadDir, $extractDir, $stageDir -Force | Out-Null
+ try {
+-    foreach ($asset in $assets) {
++    if ($ArchivePath) { Copy-Item -LiteralPath $ArchivePath -Destination (Join-Path $downloadDir $archiveName) }
++    else { foreach ($asset in $assets) {
+         $destination = Join-Path $downloadDir ([string] $asset.name)
+         Write-Step "Downloading $($asset.name)"
+         Invoke-WebRequest -Uri ([string] $asset.url) -Headers (New-GitHubHeaders -Token $GitHubToken -Accept 'application/octet-stream') -OutFile $destination
+@@ -361,7 +369,7 @@ try {
+         if ("sha256:$(Get-Sha256 -Path $destination)" -cne [string] $asset.digest) {
+             throw "Downloaded asset digest mismatch: $($asset.name)"
+         }
+-    }
++    } }
+ 
+     $producerStageDir = Join-Path $stageDir 'producer-release'
+     New-Item -ItemType Directory -Path $producerStageDir -Force | Out-Null
+@@ -392,7 +400,6 @@ try {
+         Copy-Item -LiteralPath $source -Destination $destination -Force
+     }
+ 
+-    $producerLock = Get-Content -LiteralPath (Join-Path $downloadDir $producerLockName) -Raw | ConvertFrom-Json
+     $producerAssetHashes = [ordered]@{}
+     foreach ($name in $expectedAssetNames) {
+         $producerAssetHashes[$name] = Get-Sha256 -Path (Join-Path $downloadDir $name)
+@@ -404,7 +411,7 @@ try {
+         tag_target = $ExpectedSourceRevision
+         asset_name = $archiveName
+         archive_sha256 = $ExpectedArchiveSha256
+-        manifest_sha256 = [string] $producerLock.manifest.sha256
++        manifest_sha256 = Get-Sha256 -Path (Join-Path $stageDir 'manifest.json')
+         driver_ver = $ExpectedDriverVer
+         protocol_version = $ExpectedProtocolVersion
+         platform = 'x64'
+@@ -419,7 +426,7 @@ try {
+         [System.Text.UTF8Encoding]::new($false))
+     Assert-ProducerReleaseDirectory -Root $stageDir
+     Move-Item -LiteralPath $stageDir -Destination $OutDir
+-    Write-Step "Staged immutable $Repository release $Tag at $OutDir"
++    Write-Step "Staged $Repository $Tag at $OutDir"
+ } finally {
+     if (Test-Path -LiteralPath $stageDir) {
+         Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+diff --git a/scripts/read_gamepad_certificate_identity.ps1 b/scripts/read_gamepad_certificate_identity.ps1
+index 42cff9d..a6a9c01 100644
+--- a/scripts/read_gamepad_certificate_identity.ps1
++++ b/scripts/read_gamepad_certificate_identity.ps1
+@@ -1,7 +1,7 @@
+ param([Parameter(Mandatory=$true)][string]$PackageRoot)
+ $ErrorActionPreference = 'Stop'
+ $manifest = Get-Content -LiteralPath (Join-Path $PackageRoot 'manifest.json') -Raw | ConvertFrom-Json
+-$certificateBytes = [IO.File]::ReadAllBytes((Join-Path $PackageRoot 'driver/VibeshineVhfGamepad.cer'))
++$certificateBytes = [IO.File]::ReadAllBytes((Join-Path $PackageRoot 'driver/PyrovisionVhfGamepad.cer'))
+ if ([Security.Cryptography.X509Certificates.X509Certificate2]::GetCertContentType($certificateBytes) -ne [Security.Cryptography.X509Certificates.X509ContentType]::Cert) {
+     throw 'The public certificate must contain one raw certificate, never PKCS12/private-key material.'
+ }
+diff --git a/scripts/sign_daily_gamepad.ps1 b/scripts/sign_daily_gamepad.ps1
+index 4d89c12..c271fd1 100644
+--- a/scripts/sign_daily_gamepad.ps1
++++ b/scripts/sign_daily_gamepad.ps1
+@@ -14,11 +14,11 @@ function Update-DailyGamepadManifest {
+         signer_thumbprint = $Thumbprint
+         device_setup_signer_thumbprint = $Thumbprint
+         signed_downstream = @()
+-        unsigned_payloads = @('driver/VibeshineVhfGamepad.dll')
++        unsigned_payloads = @('driver/PyrovisionVhfGamepad.dll')
+         producer_release = $ProducerLock
+         trust = 'Manual OS security review required; no automatic certificate import'
+     }
+-    $paths = @('driver/VibeshineVhfGamepad.cat', 'driver/VibeshineVhfGamepad.cer', 'driver/VibeshineVhfGamepad.dll', 'driver/VibeshineVhfGamepad.inf', 'tools/VibeshineVhfGamepadDeviceSetup.exe')
++    $paths = @('driver/PyrovisionVhfGamepad.cat', 'driver/PyrovisionVhfGamepad.cer', 'driver/PyrovisionVhfGamepad.dll', 'driver/PyrovisionVhfGamepad.inf', 'tools/PyrovisionVhfGamepadDeviceSetup.exe')
+     $manifest.files = @($paths | ForEach-Object { [ordered]@{path=$_; sha256=(Get-FileHash -LiteralPath (Join-Path $Root $_) -Algorithm SHA256).Hash.ToLowerInvariant()} })
+     [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
+ }
+@@ -33,7 +33,7 @@ if ($source -eq $output -or (Test-Path -LiteralPath $output)) { throw 'Daily out
+ $manifest = Get-Content -LiteralPath (Join-Path $source 'manifest.json') -Raw | ConvertFrom-Json
+ $producerLock = Get-Content -LiteralPath (Join-Path $source 'consumer-release-lock.json') -Raw | ConvertFrom-Json
+ if ($manifest.signing.channel -cne 'msi-request-signing' -or $producerLock.signing_channel -cne 'msi-request-signing') { throw 'Only the prevalidated pinned producer signing-request package can enter daily signing.' }
+-$expected = @('driver/VibeshineVhfGamepad.cat', 'driver/VibeshineVhfGamepad.dll', 'driver/VibeshineVhfGamepad.inf', 'tools/VibeshineVhfGamepadDeviceSetup.exe')
++$expected = @('driver/PyrovisionVhfGamepad.cat', 'driver/PyrovisionVhfGamepad.dll', 'driver/PyrovisionVhfGamepad.inf', 'tools/PyrovisionVhfGamepadDeviceSetup.exe')
+ if ((@($manifest.files.path | Sort-Object) -join ',') -cne ($expected -join ',')) { throw 'Producer payload list is not exact.' }
+ foreach ($entry in $manifest.files) {
+     if ((Get-FileHash -LiteralPath (Join-Path $source $entry.path) -Algorithm SHA256).Hash.ToLowerInvariant() -cne $entry.sha256) { throw "Producer hash changed before signing: $($entry.path)" }
+@@ -63,9 +63,9 @@ try {
+         Copy-Item -LiteralPath (Join-Path $source $relative) -Destination $destination
+     }
+     $pfx = [IO.Path]::GetFullPath($PfxPath)
+-    $cer = Join-Path $output 'driver/VibeshineVhfGamepad.cer'
++    $cer = Join-Path $output 'driver/PyrovisionVhfGamepad.cer'
+     [IO.File]::WriteAllBytes($cer, $certificate.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+-    foreach ($relative in @('driver/VibeshineVhfGamepad.cat', 'tools/VibeshineVhfGamepadDeviceSetup.exe')) {
++    foreach ($relative in @('driver/PyrovisionVhfGamepad.cat', 'tools/PyrovisionVhfGamepadDeviceSetup.exe')) {
+         $path = Join-Path $output $relative
+         & $SignToolPath sign /fd SHA256 /f $pfx /p $env:DAILY_GAMEPAD_PFX_PASSWORD $path
+         if ($LASTEXITCODE -ne 0) { throw "Daily signature failed: $relative" }
+@@ -73,7 +73,7 @@ try {
+         if ($null -eq $signature.SignerCertificate -or $signature.SignerCertificate.Thumbprint -cne $certificate.Thumbprint -or $signature.Status -eq 'HashMismatch') { throw "Daily signature identity/integrity failed: $relative" }
+     }
+     # Never rewrite catalog-bound INF/DLL: preserve the verified producer membership.
+-    foreach ($relative in @('driver/VibeshineVhfGamepad.inf', 'driver/VibeshineVhfGamepad.dll')) {
++    foreach ($relative in @('driver/PyrovisionVhfGamepad.inf', 'driver/PyrovisionVhfGamepad.dll')) {
+         if ((Get-FileHash (Join-Path $source $relative)).Hash -cne (Get-FileHash (Join-Path $output $relative)).Hash) { throw "Catalog-bound payload changed: $relative" }
+     }
+     Update-DailyGamepadManifest -Root $output -Thumbprint $certificate.Thumbprint -ProducerLock $producerLock
+diff --git a/scripts/tests/test_daily_gamepad_signing.ps1 b/scripts/tests/test_daily_gamepad_signing.ps1
+index 00ea585..4b66cf0 100644
+--- a/scripts/tests/test_daily_gamepad_signing.ps1
++++ b/scripts/tests/test_daily_gamepad_signing.ps1
+@@ -2,16 +2,16 @@ $ErrorActionPreference = 'Stop'
+ . (Join-Path $PSScriptRoot '../sign_daily_gamepad.ps1') -FunctionsOnly
+ $root = Join-Path ([IO.Path]::GetTempPath()) ('daily-sign-metadata-test-' + [Guid]::NewGuid().ToString('N'))
+ try {
+-    $paths = @('driver/VibeshineVhfGamepad.cat', 'driver/VibeshineVhfGamepad.cer', 'driver/VibeshineVhfGamepad.dll', 'driver/VibeshineVhfGamepad.inf', 'tools/VibeshineVhfGamepadDeviceSetup.exe')
++    $paths = @('driver/PyrovisionVhfGamepad.cat', 'driver/PyrovisionVhfGamepad.cer', 'driver/PyrovisionVhfGamepad.dll', 'driver/PyrovisionVhfGamepad.inf', 'tools/PyrovisionVhfGamepadDeviceSetup.exe')
+     foreach ($relative in $paths) {
+         $path = Join-Path $root $relative
+         New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
+         [IO.File]::WriteAllText($path, "mock $relative")
+     }
+-    $before = (Get-FileHash (Join-Path $root 'driver/VibeshineVhfGamepad.dll')).Hash
++    $before = (Get-FileHash (Join-Path $root 'driver/PyrovisionVhfGamepad.dll')).Hash
+     $manifestPath = Join-Path $root 'manifest.json'
+     [IO.File]::WriteAllText($manifestPath, '{"schema_version":1,"source_revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","driver_ver":"10/04/2026,0.1.0.48","protocol_version":2,"platform":"x64","files":[],"signing":{"channel":"msi-request-signing"}}')
+-    $producer = [ordered]@{repository='Nonary/libvirtualgamepad'; tag='v0.1.0-beta.7'; archive_sha256=('a' * 64); manifest_sha256=('b' * 64)}
++    $producer = [ordered]@{repository='pyrovision/pad-driver'; tag='v0.1.10.1'; archive_sha256=('a' * 64); manifest_sha256=('b' * 64)}
+     Update-DailyGamepadManifest -Root $root -Thumbprint ('A' * 40) -ProducerLock $producer
+     $actual = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+     if ($actual.signing.channel -cne 'self-signed-local-test' -or $actual.signing.signer_thumbprint -cne ('A' * 40) -or $actual.signing.device_setup_signer_thumbprint -cne ('A' * 40) -or $actual.signing.producer_release.archive_sha256 -cne ('a' * 64)) { throw 'Daily signing channel, signer identities or producer archive audit was lost.' }
+@@ -19,7 +19,7 @@ try {
+     foreach ($entry in $actual.files) {
+         if ($entry.sha256 -cne (Get-FileHash (Join-Path $root $entry.path)).Hash.ToLowerInvariant()) { throw 'Daily payload hash is inconsistent.' }
+     }
+-    if ($before -cne (Get-FileHash (Join-Path $root 'driver/VibeshineVhfGamepad.dll')).Hash) { throw 'Catalog-bound DLL changed.' }
++    if ($before -cne (Get-FileHash (Join-Path $root 'driver/PyrovisionVhfGamepad.dll')).Hash) { throw 'Catalog-bound DLL changed.' }
+     $blocked = $false
+     try { Update-DailyGamepadManifest -Root $root -Thumbprint ('A' * 40) -ProducerLock $producer } catch { $blocked = $true }
+     if (-not $blocked) { throw 'An already signed manifest can be reinterpreted as a producer.' }
+diff --git a/src/input.cpp b/src/input.cpp
+index 5758e9f..a80ae83 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -1437,7 +1437,8 @@ namespace input {
+ 
+       if (platf::alloc_gamepad(platf_input, {id, (uint8_t) packet->controllerNumber}, {0, 0, 0, input->persist_gamepads}, input->feedback_queue)) {
+         free_id(gamepadMask, id);
+-        if (gamepad.alloc.on_result(false, now)) {
++        // Pyrovision (0278): timed after the try, or a slow one uses up its own backoff
++        if (gamepad.alloc.on_result(false, pyrovision_pad_alloc::clock::now())) {
+           BOOST_LOG(warning) << "Controller "sv << (int) packet->controllerNumber
+                              << ": no virtual pad could be made; its input is dropped"sv;
+         }
+diff --git a/src/platform/windows/vhf_gamepad.cpp b/src/platform/windows/vhf_gamepad.cpp
+index 43501a5..4386aa5 100644
+--- a/src/platform/windows/vhf_gamepad.cpp
++++ b/src/platform/windows/vhf_gamepad.cpp
+@@ -15,6 +15,7 @@
+ #include <condition_variable>
+ #include <map>
+ #include <mutex>
++#include <optional>
+ #include <shared_mutex>
+ #include <string>
+ #include <string_view>
+@@ -65,6 +66,14 @@ namespace platf {
+     static_assert(TOUCHPAD_BUTTON == lvg::button_mask::touchpad);
+     static_assert(MISC_BUTTON == lvg::button_mask::misc);
+ 
++    static_assert(pyrovision_gamepad_driver::file_not_found == ERROR_FILE_NOT_FOUND);
++    static_assert(pyrovision_gamepad_driver::invalid_handle == ERROR_INVALID_HANDLE);
++    static_assert(pyrovision_gamepad_driver::busy == ERROR_BUSY);
++    static_assert(pyrovision_gamepad_driver::no_such_device == ERROR_NO_SUCH_DEVICE);
++    static_assert(pyrovision_gamepad_driver::device_not_connected == ERROR_DEVICE_NOT_CONNECTED);
++    static_assert(pyrovision_gamepad_driver::driver_process_terminated == ERROR_DRIVER_PROCESS_TERMINATED);
++    static_assert(pyrovision_gamepad_driver::device_removed == ERROR_DEVICE_REMOVED);
++
+     // Global indices address driver slots directly, so the two limits have to agree.
+     static_assert(MAX_GAMEPADS <= lvg::k_max_controllers);
+ 
+@@ -82,6 +91,11 @@ namespace platf {
+ 
+       // Written while only the shared lock is held, so concurrent input threads cannot race.
+       std::atomic<bool> submit_failed {false};
++      // Pyrovision: whether the driver has this controller; the feedback thread makes a lost one
++      pyrovision_gamepad_driver::pad_t pad;
++      // Pyrovision: the last input, for a controller made again while a button is held
++      std::mutex last_input_mutex;
++      std::optional<vhf_gamepad::normalized_state_t> last_input;
+ 
+       // Only the feedback thread touches these.
+       bool have_feedback {};
+@@ -99,6 +113,8 @@ namespace platf {
+         free_contacts = 0x3;
+         feedback_queue.reset();
+         submit_failed.store(false, std::memory_order_relaxed);
++        pad.reset();
++        last_input.reset();
+         have_feedback = false;
+         last_feedback = {};
+         unread_feedback_logged = false;
+@@ -223,13 +239,20 @@ namespace platf {
+ 
+     std::atomic<unsigned> active_count {0};
+     std::atomic<bool> stopping {false};
++    // Pyrovision: the driver went away under the open handle
++    std::atomic<bool> handle_dead {false};
+     pyrovision_gamepad_driver::presence_t presence;
++    // The feedback thread's alone
++    pyrovision_gamepad_driver::turn_t turn;
+ 
+     std::mutex wake_mutex;
+     std::condition_variable wake;
+     std::thread feedback_thread;
+ 
+     void feedback_loop();
++    void note_error(slot_t &slot, DWORD status);
++    void drop_connection();
++    void recreate_lost();
+     void raise_feedback(int nr, const vhf_gamepad::rumble_rgb_t &feedback);
+   };
+ 
+@@ -312,6 +335,103 @@ namespace platf {
+     slot.have_feedback = true;
+   }
+ 
++  /**
++   * @brief Asks the client for the sensors of a controller that has them.
++   * @details The client only streams motion when asked. Without this a PlayStation pad enumerates with
++   *          sensors that never report.
++   */
++  static void request_motion(slot_t &slot) {
++    if (has_motion(slot.profile) && slot.feedback_queue) {
++      slot.feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(
++        slot.client_relative_index, LI_MOTION_TYPE_ACCEL, 100));
++      slot.feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(
++        slot.client_relative_index, LI_MOTION_TYPE_GYRO, 100));
++    }
++  }
++
++  /// Pyrovision: takes the error of an input or a poll. The shared lock is enough.
++  void vhf_gamepad_t::impl_t::note_error(slot_t &slot, const DWORD status) {
++    slot.pad.answered(status);
++    if (pyrovision_gamepad_driver::handle_is_dead(status)) {
++      handle_dead.store(true, std::memory_order_relaxed);
++    }
++  }
++
++  /// Pyrovision: closes a dead handle; every controller went with it. Needs the exclusive lock.
++  void vhf_gamepad_t::impl_t::drop_connection() {
++    client.close();
++    handle_dead.store(false, std::memory_order_relaxed);
++    for (auto &slot : slots) {
++      if (slot.active) {
++        slot.pad.lose();
++      }
++    }
++  }
++
++  /**
++   * @brief Pyrovision: makes the controllers that the driver doesn't have.
++   * @details Runs on the feedback thread. The driver retires every controller when Windows powers it down
++   *          for a sleep, and takes a create for the same number afterwards. A new controller is made here
++   *          when Windows was still removing the last one with its number.
++   */
++  void vhf_gamepad_t::impl_t::recreate_lost() {
++    std::unique_lock lock {lifetime};
++    if (handle_dead.load(std::memory_order_relaxed)) {
++      drop_connection();
++    }
++    const auto now = pyrovision_gamepad_driver::retry_t::clock::now();
++    const int nr = turn.next(MAX_GAMEPADS, [&](const int candidate) {
++      return slots[candidate].active && slots[candidate].pad.due(now);
++    });
++    if (nr < 0) {
++      return;
++    }
++    auto &slot = slots[nr];
++
++    DWORD status = client.connected() ? ERROR_SUCCESS : client.connect();
++    if (status == ERROR_SUCCESS) {
++      status = client.create_controller(static_cast<std::uint32_t>(nr), slot.profile);
++      if (pyrovision_gamepad_driver::pad_is_gone(status)) {
++        // The next try connects again.
++        drop_connection();
++      }
++    }
++    if (status != ERROR_SUCCESS) {
++      if (slot.pad.failed(pyrovision_gamepad_driver::retry_t::clock::now())) {
++        BOOST_LOG(warning) << "Couldn't create VHF gamepad "sv << nr << " for about 10 s ["sv
++                           << util::hex(status).to_string_view() << "]; it is tried every 5 s from now on, and not logged again until it works"sv;
++      }
++      return;
++    }
++
++    if (slot.pad.made()) {
++      BOOST_LOG(info) << "VHF gamepad "sv << nr << " created again: the driver had removed it"sv;
++    } else {
++      BOOST_LOG(info) << "VHF gamepad "sv << nr << " created as "sv << describe_profile(slot.profile)
++                      << ": Windows has removed the last one"sv;
++    }
++    if (const auto run = slot.feedback_poll.open_run(now); run.failures > 0) {
++      log_feedback_poll_run(nr, " made again after "sv, run, slot.feedback_poll.last_status);
++    }
++    // The effect that was running ended with the old controller.
++    if (slot.have_feedback) {
++      vhf_gamepad::rumble_rgb_t off {};
++      off.has_triggers = slot.last_feedback.has_triggers;
++      raise_feedback(nr, off);
++    }
++    slot.have_feedback = false;
++    slot.last_feedback = {};
++    slot.feedback_poll = {};
++    slot.contact_of_pointer.clear();
++    slot.free_contacts = 0x3;
++    slot.submit_failed.store(false, std::memory_order_relaxed);
++    dualsense_audio::set_slot(nr, slot.profile == lvg::profile::dualsense);
++    request_motion(slot);
++    if (slot.last_input) {
++      std::ignore = client.submit_input_state(vhf_gamepad::make_input_state(static_cast<std::uint32_t>(nr), *slot.last_input));
++    }
++  }
++
+   /**
+    * @brief Drains driver output reports for every owned controller.
+    * @details The driver has no completion notification, so feedback is polled. The loop sleeps
+@@ -338,6 +458,17 @@ namespace platf {
+       }
+ 
+       std::shared_lock lock {lifetime};
++      bool recreate = false;
++      for (auto &slot : slots) {
++        if (slot.active) {
++          recreate |= slot.pad.due(pyrovision_gamepad_driver::retry_t::clock::now());
++        }
++      }
++      if (recreate) {
++        lock.unlock();
++        recreate_lost();
++        lock.lock();
++      }
+       if (!client.connected()) {
+         continue;
+       }
+@@ -357,6 +488,9 @@ namespace platf {
+             slots[nr].feedback_queue->try_raise(std::move(msg));
+           }
+         }
++        if (slots[nr].pad.lost()) {
++          continue;
++        }
+         // Pyrovision: a controller whose poll keeps failing (one the system removed while Windows
+         // went to sleep) is polled about once a second, and logged once a run, not once a poll
+         auto &poll = slots[nr].feedback_poll;
+@@ -367,6 +501,7 @@ namespace platf {
+         lvg::feedback_event event {};
+         const DWORD status = client.poll_feedback(static_cast<std::uint32_t>(nr), &event);
+         if (status != ERROR_SUCCESS && status != ERROR_NO_MORE_ITEMS) {
++          note_error(slots[nr], status);
+           if (poll.failed(static_cast<std::uint32_t>(status), now)) {
+             BOOST_LOG(warning) << "VHF gamepad "sv << nr << " feedback poll failed ["sv
+                                << util::hex(status).to_string_view()
+@@ -512,6 +647,9 @@ namespace platf {
+       return -1;
+     }
+ 
++    if (impl->handle_dead.load(std::memory_order_relaxed)) {
++      impl->drop_connection();
++    }
+     if (!impl->client.connected()) {
+       const DWORD connect_status = impl->client.connect();
+       if (connect_status != ERROR_SUCCESS) {
+@@ -535,7 +673,9 @@ namespace platf {
+       static_cast<std::uint32_t>(id.globalIndex),
+       profile
+     );
+-    if (status != ERROR_SUCCESS) {
++    slot.reset();
++    // Pyrovision: this is the only input worker, so a busy number is left to the feedback thread
++    if (!slot.pad.arrived(status, pyrovision_gamepad_driver::retry_t::clock::now())) {
+       BOOST_LOG(error) << "Couldn't create VHF gamepad "sv << id.globalIndex << " ["sv
+                        << util::hex(status).to_string_view() << ']';
+       if (impl->active_count.load(std::memory_order_acquire) == 0) {
+@@ -544,21 +684,15 @@ namespace platf {
+       return -1;
+     }
+ 
+-    slot.reset();
+     slot.active = true;
+     slot.profile = profile;
+     slot.client_relative_index = id.clientRelativeIndex;
+     slot.feedback_queue = std::move(feedback_queue);
+-    dualsense_audio::set_slot(id.globalIndex, profile == lvg::profile::dualsense);
+     impl->active_count.fetch_add(1, std::memory_order_acq_rel);
+ 
+-    if (has_motion(profile) && slot.feedback_queue) {
+-      // The client only streams motion when asked. Without this a PlayStation
+-      // pad enumerates with sensors that never report.
+-      slot.feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(
+-        slot.client_relative_index, LI_MOTION_TYPE_ACCEL, 100));
+-      slot.feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(
+-        slot.client_relative_index, LI_MOTION_TYPE_GYRO, 100));
++    if (!slot.pad.lost()) {
++      dualsense_audio::set_slot(id.globalIndex, profile == lvg::profile::dualsense);
++      request_motion(slot);
+     }
+ 
+     if (!impl->feedback_thread.joinable()) {
+@@ -568,8 +702,12 @@ namespace platf {
+     }
+     impl->wake.notify_all();
+ 
+-    BOOST_LOG(info) << "VHF gamepad "sv << id.globalIndex << " created as "sv
+-                    << describe_profile(profile);
++    if (slot.pad.lost()) {
++      BOOST_LOG(info) << "VHF gamepad "sv << id.globalIndex << " is created once Windows has removed the last one"sv;
++    } else {
++      BOOST_LOG(info) << "VHF gamepad "sv << id.globalIndex << " created as "sv
++                      << describe_profile(profile);
++    }
+     return 0;
+   }
+ 
+@@ -585,7 +723,8 @@ namespace platf {
+     }
+ 
+     const DWORD status = impl->client.destroy_controller(static_cast<std::uint32_t>(nr));
+-    if (status != ERROR_SUCCESS) {
++    // Pyrovision: the driver may not have a lost one
++    if (status != ERROR_SUCCESS && !slot.pad.lost()) {
+       BOOST_LOG(warning) << "Couldn't destroy VHF gamepad "sv << nr << " ["sv
+                          << util::hex(status).to_string_view() << ']';
+     }
+@@ -619,7 +758,7 @@ namespace platf {
+     // Exclusive: the pointer-to-contact mapping is mutated here.
+     std::unique_lock lock {impl->lifetime};
+     auto &slot = impl->slots[nr];
+-    if (!slot.active || !is_playstation(slot.profile)) {
++    if (!slot.active || slot.pad.lost() || !is_playstation(slot.profile)) {
+       return;
+     }
+ 
+@@ -747,9 +886,18 @@ namespace platf {
+       gamepad_state.rsY
+     };
+ 
++    {
++      std::lock_guard input_lock {slot.last_input_mutex};
++      slot.last_input = normalized;
++    }
++    // Pyrovision: the feedback thread sends it once the controller is there
++    if (slot.pad.lost()) {
++      return;
++    }
+     const auto request = vhf_gamepad::make_input_state(static_cast<std::uint32_t>(nr), normalized);
+     const DWORD status = impl->client.submit_input_state(request);
+     if (status != ERROR_SUCCESS) {
++      impl->note_error(slot, status);
+       // A wedged or removed device would otherwise log on every input packet.
+       if (!slot.submit_failed.exchange(true, std::memory_order_relaxed)) {
+         BOOST_LOG(warning) << "Couldn't send gamepad input to the VHF driver ["sv
+diff --git a/src/pyrovision_feedback_poll.h b/src/pyrovision_feedback_poll.h
+index 9ae979c..859a003 100644
+--- a/src/pyrovision_feedback_poll.h
++++ b/src/pyrovision_feedback_poll.h
+@@ -14,9 +14,9 @@
+  * passed since its last failed poll (by the clock, so the length of a round does not matter); the
+  * first poll that answers again (a report, or nothing pending) ends the run, and the loop logs how
+  * many polls failed and over how long. A run still open when the controller is removed is logged
+- * the same way. Polling never stops: whether a controller the system removed can answer again
+- * without being made again (a stream kept through a sleep) has not been tested, and a controller
+- * that comes back keeps its rumble, about a second late at most (one interval plus one round).
++ * the same way. A controller that the driver reports as gone is not polled: the loop makes it again
++ * (pyrovision_gamepad_driver.h). Any other one is polled for as long as it exists, and gets its rumble
++ * back about a second after it answers again at most (one interval plus one round).
+  *
+  * Pure: the caller passes the time; the feedback thread owns each slot's state, and a controller made
+  * again starts from a fresh one.
+diff --git a/src/pyrovision_gamepad_driver.h b/src/pyrovision_gamepad_driver.h
+index 9060e28..573938d 100644
+--- a/src/pyrovision_gamepad_driver.h
++++ b/src/pyrovision_gamepad_driver.h
+@@ -1,10 +1,14 @@
+ /**
+  * @file src/pyrovision_gamepad_driver.h
+- * @brief Pyrovision (0275): whether the virtual gamepad driver is there, looked up again for each new pad.
++ * @brief Pyrovision (0275, 0278): whether the virtual gamepad driver is there, looked up again for each new
++ *        pad, and when to make a pad again that Windows took away.
+  */
+ #pragma once
+ 
+ // standard includes
++#include <atomic>
++#include <chrono>
++#include <tuple>
+ #include <utility>
+ 
+ namespace pyrovision_gamepad_driver {
+@@ -18,6 +22,168 @@ namespace pyrovision_gamepad_driver {
+     return open_error == 0 || open_error == open_elsewhere;
+   }
+ 
++  // Windows errors, held to its headers in vhf_gamepad.cpp
++  // https://learn.microsoft.com/windows/win32/debug/system-error-codes
++  inline constexpr unsigned long file_not_found {2};
++  inline constexpr unsigned long invalid_handle {6};
++  inline constexpr unsigned long busy {170};
++  inline constexpr unsigned long no_such_device {433};
++  inline constexpr unsigned long device_not_connected {1167};
++  inline constexpr unsigned long driver_process_terminated {1291};
++  inline constexpr unsigned long device_removed {1617};
++
++  /**
++   * @brief Whether an error means that the driver went away under the open handle.
++   * @details Windows starts a driver again only after every handle to the old one is closed. It answers
++   *          driver_process_terminated to the requests that were open when the driver's host process ended:
++   *          https://learn.microsoft.com/windows-hardware/drivers/wdf/how-umdf-handles-driver-failures
++   *          Later requests may get no_such_device or device_not_connected, the codes for a device that went
++   *          away. The driver itself answers neither.
++   */
++  [[nodiscard]] constexpr bool handle_is_dead(const unsigned long error) {
++    return error == invalid_handle || error == file_not_found || error == driver_process_terminated ||
++           error == no_such_device || error == device_not_connected;
++  }
++
++  /**
++   * @brief Whether an error of the driver means that the pad has to be made again.
++   * @details The driver answers device_removed after it was powered down for a sleep.
++   */
++  [[nodiscard]] constexpr bool pad_is_gone(const unsigned long error) {
++    return error == device_removed || handle_is_dead(error);
++  }
++
++  /**
++   * @brief When to try again to make a pad.
++   * @details Windows can still be removing the old pad, and the driver can be without power, so a try may
++   *          fail for a while. The tries are quick for about 10 s, then slow, and quick again after a sleep.
++   */
++  class retry_t {
++  public:
++    using clock = std::chrono::steady_clock;
++    static constexpr std::chrono::milliseconds interval {250};
++    static constexpr int quick_tries {40};
++    static constexpr std::chrono::seconds slow_interval {5};
++    /// Rounds are milliseconds apart, so a longer gap means that the PC slept.
++    static constexpr std::chrono::seconds slept {5};
++
++    /// Whether to try at now. Called on every round, or a sleep goes unseen.
++    [[nodiscard]] bool due(const clock::time_point now) {
++      if (now - std::exchange(last_round_, now) > slept) {
++        tries_ = 0;
++        next_try_ = now;
++      }
++      return now >= next_try_;
++    }
++
++    /// A try failed and ended at now. Returns true for the last quick one.
++    [[nodiscard]] bool failed(const clock::time_point now) {
++      last_round_ = now;
++      ++tries_;
++      next_try_ = now + (tries_ < quick_tries ? std::chrono::milliseconds {interval} : std::chrono::milliseconds {slow_interval});
++      return tries_ == quick_tries;
++    }
++
++  private:
++    int tries_ {0};
++    clock::time_point next_try_ {};
++    clock::time_point last_round_ {};
++  };
++
++  /**
++   * @brief Whether the driver has a pad that the engine holds a number for, and who makes it.
++   * @details The input worker makes one try and never waits. The feedback thread makes every later one.
++   *          lost() and answered() may run beside each other; the rest needs the backend's exclusive lock,
++   *          or is the feedback thread's alone.
++   */
++  class pad_t {
++  public:
++    using clock = retry_t::clock;
++
++    /**
++     * @brief The input worker's try ended at now with error.
++     * @return Whether the pad keeps its number. A busy one does: Windows is still removing the number's
++     *         last pad, and the feedback thread makes the new one.
++     */
++    [[nodiscard]] bool arrived(const unsigned long error, const clock::time_point now) {
++      reset();
++      made_ = error == 0;
++      if (error == busy) {
++        lose();
++        std::ignore = retry_.failed(now);
++      }
++      return made_ || lost();
++    }
++
++    /// The driver answered error to this pad's input or poll.
++    void answered(const unsigned long error) {
++      if (pad_is_gone(error)) {
++        lose();
++      }
++    }
++
++    void lose() {
++      lost_.store(true, std::memory_order_relaxed);
++    }
++
++    [[nodiscard]] bool lost() const {
++      return lost_.load(std::memory_order_relaxed);
++    }
++
++    /// Whether the feedback thread should make the pad now. Called on every round.
++    [[nodiscard]] bool due(const clock::time_point now) {
++      return lost() && retry_.due(now);
++    }
++
++    /// The feedback thread's try failed and ended at now. Returns true when that deserves a log line.
++    [[nodiscard]] bool failed(const clock::time_point now) {
++      return retry_.failed(now);
++    }
++
++    /// The feedback thread made the pad. Returns whether the driver had it before.
++    bool made() {
++      retry_ = {};
++      lost_.store(false, std::memory_order_relaxed);
++      return std::exchange(made_, true);
++    }
++
++    void reset() {
++      retry_ = {};
++      made_ = false;
++      lost_.store(false, std::memory_order_relaxed);
++    }
++
++  private:
++    std::atomic<bool> lost_ {false};
++    bool made_ {false};
++    retry_t retry_;
++  };
++
++  /**
++   * @brief Whose pad the feedback thread makes next.
++   * @details It makes one pad each time it takes the backend's exclusive lock, so that the input worker
++   *          waits for one try at most. The search starts after the last pad, or one that always fails
++   *          would keep the others waiting.
++   */
++  class turn_t {
++  public:
++    /// The next of count numbers that is due, or -1.
++    template<class Due>
++    [[nodiscard]] int next(const int count, Due &&due) {
++      for (int i = 1; i <= count; ++i) {
++        const int nr = (last_ + i) % count;
++        if (due(nr)) {
++          last_ = nr;
++          return nr;
++        }
++      }
++      return -1;
++    }
++
++  private:
++    int last_ {-1};
++  };
++
+   /**
+    * @brief The last answer to "is the driver there?".
+    * @details The Host installs and removes the driver while the engine runs, so an answer holds
+diff --git a/src_assets/windows/drivers/vhf-gamepad/cleanup.ps1 b/src_assets/windows/drivers/vhf-gamepad/cleanup.ps1
+index 473da9b..e0dc5db 100644
+--- a/src_assets/windows/drivers/vhf-gamepad/cleanup.ps1
++++ b/src_assets/windows/drivers/vhf-gamepad/cleanup.ps1
+@@ -6,12 +6,12 @@ param(
+ 
+ $ErrorActionPreference = 'Stop'
+ 
+-$ownedRootPrefix = 'ROOT\VIBESHINEVIRTUALGAMEPAD\'
++$ownedRootPrefix = 'ROOT\PYROVISIONVIRTUALGAMEPAD\'
+ $rebootExitCode = 3010
+ 
+ function Write-DriverMessage {
+     param([Parameter(Mandatory = $true)][string] $Message)
+-    Write-Host "[VibeshineVhfGamepad] $Message"
++    Write-Host "[PyrovisionVhfGamepad] $Message"
+ }
+ 
+ function Assert-Administrator {
+@@ -72,9 +72,9 @@ function Remove-OwnedRootDevices {
+     }
+ 
+     if ($instances.Count -eq 0) {
+-        Write-DriverMessage 'No Vibepollo-managed VHF source devices were present.'
++        Write-DriverMessage 'None of our VHF source devices were present.'
+     } else {
+-        Write-DriverMessage 'Removed only Vibepollo-managed VHF source devices.'
++        Write-DriverMessage 'Removed only our VHF source devices.'
+     }
+     return $rebootRequired
+ }
+@@ -93,7 +93,7 @@ function Remove-OwnedDriverStorePackages {
+     $rebootRequired = $false
+     # OriginalFileName is a full path in the Driver Store; Driver is the published oemNN.inf.
+     $packages = @(Get-WindowsDriver -Online -All | Where-Object {
+-        ([string] $_.OriginalFileName -split '[\\/]')[-1] -ieq 'VibeshineVhfGamepad.inf' -and
++        ([string] $_.OriginalFileName -split '[\\/]')[-1] -ieq 'PyrovisionVhfGamepad.inf' -and
+         [string] $_.Driver -match '^oem\d+\.inf$'
+     })
+     foreach ($package in $packages) {
+@@ -125,6 +125,6 @@ try {
+         Write-DriverMessage "VIRTUAL_GAMEPAD_DRIVER_WARNING: $message"
+         exit 0
+     }
+-    Write-Error "[VibeshineVhfGamepad] $message" -ErrorAction Continue
++    Write-Error "[PyrovisionVhfGamepad] $message" -ErrorAction Continue
+     exit 1
+ }
+diff --git a/tests/unit/test_pyrovision_gamepad_driver.cpp b/tests/unit/test_pyrovision_gamepad_driver.cpp
+index c225d0a..01a4d9e 100644
+--- a/tests/unit/test_pyrovision_gamepad_driver.cpp
++++ b/tests/unit/test_pyrovision_gamepad_driver.cpp
+@@ -1,12 +1,14 @@
+ /**
+  * @file tests/unit/test_pyrovision_gamepad_driver.cpp
+- * @brief Pyrovision (0275): the virtual gamepad driver is looked up again when a pad arrives.
++ * @brief Pyrovision (0275, 0278): the virtual gamepad driver is looked up again when a pad arrives, and a
++ *        pad that Windows took away is made again.
+  */
+ #include "../../src/pyrovision_gamepad_driver.h"
+ 
+ #include <fstream>
+ #include <gtest/gtest.h>
+ #include <iterator>
++#include <set>
+ #include <string>
+ 
+ namespace {
+@@ -79,6 +81,191 @@ TEST(PyrovisionGamepadDriver, ADriverThatAnotherClientHasOpenIsThere) {
+   EXPECT_FALSE(pyrovision_gamepad_driver::is_there(5));  // ERROR_ACCESS_DENIED
+ }
+ 
++TEST(PyrovisionGamepadDriver, APadIsMadeAgainOnlyWhenTheDriverLostIt) {
++  EXPECT_TRUE(pyrovision_gamepad_driver::pad_is_gone(1617));  // ERROR_DEVICE_REMOVED
++  EXPECT_TRUE(pyrovision_gamepad_driver::pad_is_gone(6));  // ERROR_INVALID_HANDLE
++  EXPECT_TRUE(pyrovision_gamepad_driver::pad_is_gone(2));  // ERROR_FILE_NOT_FOUND
++  EXPECT_FALSE(pyrovision_gamepad_driver::pad_is_gone(0));
++  EXPECT_FALSE(pyrovision_gamepad_driver::pad_is_gone(259));  // ERROR_NO_MORE_ITEMS: nothing pending
++  EXPECT_FALSE(pyrovision_gamepad_driver::pad_is_gone(170));  // ERROR_BUSY
++}
++
++TEST(PyrovisionGamepadDriver, ADriverThatEndedNeedsANewHandle) {
++  EXPECT_TRUE(pyrovision_gamepad_driver::pad_is_gone(1291));  // ERROR_DRIVER_PROCESS_TERMINATED
++  EXPECT_TRUE(pyrovision_gamepad_driver::handle_is_dead(1291));
++  EXPECT_TRUE(pyrovision_gamepad_driver::handle_is_dead(6));  // ERROR_INVALID_HANDLE
++  EXPECT_TRUE(pyrovision_gamepad_driver::handle_is_dead(433));  // ERROR_NO_SUCH_DEVICE
++  EXPECT_TRUE(pyrovision_gamepad_driver::handle_is_dead(1167));  // ERROR_DEVICE_NOT_CONNECTED
++  EXPECT_FALSE(pyrovision_gamepad_driver::handle_is_dead(1168));  // ERROR_NOT_FOUND: no pad with this number
++  EXPECT_FALSE(pyrovision_gamepad_driver::handle_is_dead(1617));  // ERROR_DEVICE_REMOVED: the driver is there
++  EXPECT_FALSE(pyrovision_gamepad_driver::handle_is_dead(170));  // ERROR_BUSY
++}
++
++namespace {
++  using retry_t = pyrovision_gamepad_driver::retry_t;
++
++  // The feedback loop's rounds, 8 ms apart, for a time in which every try fails.
++  int failed_tries(retry_t &retry, retry_t::clock::time_point &now, const std::chrono::milliseconds time, int &last_ones) {
++    int tries = 0;
++    for (const auto end = now + time; now < end; now += std::chrono::milliseconds {8}) {
++      if (retry.due(now)) {
++        ++tries;
++        last_ones += retry.failed(now);
++      }
++    }
++    return tries;
++  }
++}  // namespace
++
++TEST(PyrovisionGamepadDriver, TriesToMakeAPadAreSlowAfterTenSecondsAndNeverEnd) {
++  retry_t retry;
++  retry_t::clock::time_point now {std::chrono::hours {1}};
++  int last_ones = 0;
++  EXPECT_TRUE(retry.due(now));
++  EXPECT_EQ(failed_tries(retry, now, std::chrono::seconds {1}, last_ones), 4);
++  EXPECT_EQ(last_ones, 0);
++  EXPECT_EQ(failed_tries(retry, now, std::chrono::seconds {10}, last_ones), 36);
++  EXPECT_EQ(last_ones, 1);
++  EXPECT_NEAR(failed_tries(retry, now, std::chrono::minutes {5}, last_ones), 60, 1);
++  EXPECT_EQ(last_ones, 1);
++}
++
++TEST(PyrovisionGamepadDriver, ASleepStartsTheQuickTriesAfresh) {
++  retry_t retry;
++  retry_t::clock::time_point now {std::chrono::hours {1}};
++  int last_ones = 0;
++  failed_tries(retry, now, std::chrono::seconds {30}, last_ones);
++  now += std::chrono::hours {8};
++  EXPECT_EQ(failed_tries(retry, now, std::chrono::seconds {1}, last_ones), 4);
++  EXPECT_EQ(last_ones, 1);
++}
++
++TEST(PyrovisionGamepadDriver, TheWaitStartsWhenTheTryEnds) {
++  retry_t retry;
++  const retry_t::clock::time_point begin {std::chrono::hours {1}};
++  EXPECT_TRUE(retry.due(begin));
++  // A try that takes longer than a sleep's gap
++  const auto end = begin + std::chrono::seconds {6};
++  EXPECT_FALSE(retry.failed(end));
++  EXPECT_FALSE(retry.due(end + std::chrono::milliseconds {8}));
++  EXPECT_TRUE(retry.due(end + retry_t::interval));
++}
++
++namespace {
++  using pad_t = pyrovision_gamepad_driver::pad_t;
++
++  // The feedback thread's rounds until the pad is there. The driver answers error until free_at.
++  // Returns the tries, or -1 when the pad isn't there after an hour.
++  int rounds_until_made(pad_t &pad, pad_t::clock::time_point &now, const pad_t::clock::time_point free_at, int &log_lines, bool &had_it) {
++    int tries = 0;
++    for (const auto end = now + std::chrono::hours {1}; now < end; now += std::chrono::milliseconds {8}) {
++      if (!pad.due(now)) {
++        continue;
++      }
++      ++tries;
++      if (now >= free_at) {
++        had_it = pad.made();
++        return tries;
++      }
++      log_lines += pad.failed(now);
++    }
++    return -1;
++  }
++}  // namespace
++
++TEST(PyrovisionGamepadDriver, ANewPadWithABusyNumberIsLeftToTheFeedbackThread) {
++  pad_t pad;
++  pad_t::clock::time_point now {std::chrono::hours {1}};
++  EXPECT_TRUE(pad.arrived(170, now));  // ERROR_BUSY
++  EXPECT_TRUE(pad.lost());
++  // The input worker's try counts, so the next one isn't at once
++  EXPECT_FALSE(pad.due(now + std::chrono::milliseconds {8}));
++
++  int log_lines = 0;
++  bool had_it = true;
++  EXPECT_EQ(rounds_until_made(pad, now, now + std::chrono::milliseconds {600}, log_lines, had_it), 3);
++  EXPECT_FALSE(had_it);
++  EXPECT_FALSE(pad.lost());
++  EXPECT_EQ(log_lines, 0);
++  EXPECT_FALSE(pad.due(now + std::chrono::minutes {1}));
++}
++
++TEST(PyrovisionGamepadDriver, OnlyAMadeOrABusyPadKeepsItsNumber) {
++  const pad_t::clock::time_point now {std::chrono::hours {1}};
++  pad_t pad;
++  EXPECT_TRUE(pad.arrived(0, now));
++  EXPECT_FALSE(pad.lost());
++  EXPECT_FALSE(pad.due(now));
++  for (const unsigned long error : {2ul, 5ul, 6ul, 21ul, 1291ul, 1617ul}) {
++    EXPECT_FALSE(pad.arrived(error, now)) << error;
++    EXPECT_FALSE(pad.lost()) << error;
++  }
++}
++
++TEST(PyrovisionGamepadDriver, ALostPadComesBackHoweverLongItTakes) {
++  pad_t pad;
++  pad_t::clock::time_point now {std::chrono::hours {1}};
++  EXPECT_TRUE(pad.arrived(0, now));
++  now += std::chrono::minutes {10};
++  pad.answered(259);  // ERROR_NO_MORE_ITEMS
++  EXPECT_FALSE(pad.lost());
++  pad.answered(1617);  // ERROR_DEVICE_REMOVED
++  EXPECT_TRUE(pad.due(now));
++
++  int log_lines = 0;
++  bool had_it = false;
++  const auto free_at = now + std::chrono::minutes {20};
++  EXPECT_GT(rounds_until_made(pad, now, free_at, log_lines, had_it), 40);
++  EXPECT_LE(now - free_at, retry_t::slow_interval);
++  EXPECT_TRUE(had_it);
++  EXPECT_EQ(log_lines, 1);
++
++  // Lost again: at once, and quick again
++  pad.answered(1291);  // ERROR_DRIVER_PROCESS_TERMINATED
++  EXPECT_TRUE(pad.due(now));
++  EXPECT_FALSE(pad.failed(now));
++  EXPECT_FALSE(pad.due(now + std::chrono::milliseconds {8}));
++  EXPECT_TRUE(pad.due(now + retry_t::interval));
++}
++
++TEST(PyrovisionGamepadDriver, AnUnpluggedPadIsNotMade) {
++  pad_t pad;
++  const pad_t::clock::time_point now {std::chrono::hours {1}};
++  EXPECT_TRUE(pad.arrived(170, now));  // ERROR_BUSY
++  pad.reset();
++  EXPECT_FALSE(pad.due(now + std::chrono::minutes {1}));
++}
++
++TEST(PyrovisionGamepadDriver, APadPluggedInAgainGetsTheQuickTries) {
++  pad_t pad;
++  pad_t::clock::time_point now {std::chrono::hours {1}};
++  EXPECT_TRUE(pad.arrived(170, now));  // ERROR_BUSY
++  for (int i = 0; i < retry_t::quick_tries; ++i) {
++    now += retry_t::interval;
++    std::ignore = pad.failed(now);
++  }
++  EXPECT_FALSE(pad.due(now + retry_t::interval));
++  pad.reset();
++  EXPECT_TRUE(pad.arrived(170, now));
++  EXPECT_TRUE(pad.due(now + retry_t::interval));
++}
++
++TEST(PyrovisionGamepadDriver, APadThatAlwaysFailsKeepsNoOtherWaiting) {
++  pyrovision_gamepad_driver::turn_t turn;
++  const auto next = [&turn](const std::set<int> &due) {
++    return turn.next(16, [&due](const int nr) {
++      return due.contains(nr);
++    });
++  };
++  EXPECT_EQ(next({}), -1);
++  EXPECT_EQ(next({0, 3, 15}), 0);
++  EXPECT_EQ(next({0, 3, 15}), 3);
++  EXPECT_EQ(next({0, 3, 15}), 15);
++  EXPECT_EQ(next({0, 3, 15}), 0);
++  EXPECT_EQ(next({}), -1);
++  EXPECT_EQ(next({0}), 0);
++}
++
+ TEST(PyrovisionGamepadDriver, TheWindowsCodeUsesIt) {
+   // Read from the source: no Linux build compiles it.
+   const auto input = read(PYROVISION_WINDOWS_INPUT_CPP);
+diff --git a/tools/dualsense_haptics/ipc.h b/tools/dualsense_haptics/ipc.h
+index b59d199..dfc3e81 100644
+--- a/tools/dualsense_haptics/ipc.h
++++ b/tools/dualsense_haptics/ipc.h
+@@ -37,8 +37,8 @@ namespace dualsense_haptics {
+   };
+ 
+   inline GUID container_id(unsigned index) {
+-    // Matches libvirtualgamepad's per-controller ContainerID, not a physical pad.
+-    return {0x9a2f1c74, 0x6b83, 0x4d51, {0xa7, 0x0e, 0x35, 0x1d, 0xc6, 0x84, 0x00, static_cast<unsigned char>(index)}};
++    // Matches our gamepad driver's per-controller ContainerID, not a physical pad.
++    return {0xeda86921, 0x9dcd, 0x4644, {0xaa, 0xb8, 0xfb, 0x73, 0x75, 0x68, 0x00, static_cast<unsigned char>(index)}};
+   }
+ 
+   inline bool try_lock(slot &s) {
+-- 
+2.56.1
+

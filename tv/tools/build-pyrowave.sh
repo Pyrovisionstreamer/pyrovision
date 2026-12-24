@@ -1,9 +1,9 @@
 #!/bin/bash
 # Builds the TV app's PyroWave decoder library, libpyrowave-shared.so, from pinned sources:
 # upstream PyroWave 186f0393 (the commit the engine encodes with, C API 0.6.0), Granite
-# 53090429, the volk and Vulkan-Headers commits Granite names, and the patch series in
-# tv/tools/pyrowave/patches (a decoder bounds check and upstream's two decoder shader fixes,
-# a0d2e71 and a32b05e). See tv/app/src/main/jni/pyrowave-renderer/prebuilt/README.md.
+# 53090429, the volk and Vulkan-Headers commits Granite names, and the patches listed in
+# tv/tools/pyrowave/patches/series (a decoder bounds check, upstream's two decoder shader fixes,
+# a0d2e71 and a32b05e, and the patches shared with the Windows client). See tv/app/src/main/jni/pyrowave-renderer/prebuilt/README.md.
 #
 # The Granite pin is deliberately newer than the b6cffd5 that 186f0393's checkout_granite.sh
 # names (PYROWAVE_NAMED_GRANITE_COMMIT, still checked exactly): 53090429 brings Granite fa034b8e
@@ -29,7 +29,8 @@
 #              $ANDROID_HOME/ndk/<version> or $ANDROID_SDK_ROOT/ndk/<version>, else
 #              ~/.local/share/android-build/sdk/ndk/<version>.
 #   --host     instead a Linux x86_64 library with the system compiler, for the host decode
-#              test (tv/tools/test-pyrowave-decode.sh); not shipped.
+#              test (tv/tools/test-pyrowave-decode.sh); not shipped. It also gets the test
+#              fault hook, patch 0020, which patches/series leaves out.
 #   --upstream unpatched 186f0393 on the same Granite 53090429: no patches, no shader splice
 #              (the control build for the decode test).
 #   --out      output folder (default $PV_SCRATCH or ~/Work/.scratch/pv-dev, then
@@ -72,6 +73,11 @@
 #              build from a bundle instead of github.com: check it as above, put its objects in
 #              the --sources cache (required: a new or empty folder), then go on with --offline
 #              (steps: prebuilt/README.md).
+#   PYROWAVE_EXTRA_CFLAGS
+#              environment: more C and C++ flags for every ABI (sanitizers, a define). CMake puts
+#              Release's -O3 -DNDEBUG after them, so an -O flag here has no effect. PROVENANCE
+#              records them as extra_cflags, which the checks of the shipped libraries refuse, and
+#              --check refuses to run with it set.
 #   -h, --help this text (the comment block at the top of the script).
 #
 # Fetches only from github.com, each commit by its full id, into a cache; each build copies the
@@ -100,6 +106,7 @@ scratch=${PV_SCRATCH:-$HOME/Work/.scratch/pv-dev}
 
 abis=arm64-v8a,x86_64
 host=0
+fault_hook_patch=0020-pyrovision-granite-test-fault-hook.patch
 variant=patched
 out=
 sources=
@@ -171,6 +178,8 @@ if [[ -n $from_bundle ]]; then
   [[ " ${given[*]} " == *" --sources "* ]] || die "--from-bundle needs --sources, a new or empty folder for the cache it fills"
   [[ ! -e $sources || -d $sources && -z $(ls -A "$sources") ]] || die "--from-bundle: --sources $sources must be new or empty"
 fi
+# Checked-in libraries built with the same flags would match this build
+[[ -z $check || -z ${PYROWAVE_EXTRA_CFLAGS:-} ]] || die "--check does not go with PYROWAVE_EXTRA_CFLAGS: unset it"
 if [[ -n ${PYROWAVE_TEST_UPSTREAM:-} ]]; then
   t=$PYROWAVE_TEST_UPSTREAM
   [[ $t == /* && -d $t && -f $t/pins.env ]] || { echo "build-pyrowave.sh: PYROWAVE_TEST_UPSTREAM must be a local folder with pins.env" >&2; exit 2; }
@@ -277,13 +286,14 @@ if [[ -n $source_bundle ]]; then
   source_bundle=$(cd "$source_bundle" && pwd)
 fi
 
+# No background maintenance: it rewrites the shallow file while the next fetch reads it
 git_() {
   env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
     -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_CONFIG_SYSTEM -u GIT_NAMESPACE \
     -u GIT_EXEC_PATH -u GIT_SSH -u GIT_SSH_COMMAND -u GIT_PROXY_COMMAND -u GIT_ASKPASS \
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
     git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null \
-    -c protocol.version=2 "$@"
+    -c protocol.version=2 -c maintenance.auto=false -c gc.auto=0 "$@"
 }
 gits="$out/git"
 rm -rf "$gits"
@@ -389,7 +399,10 @@ fi
 
 patches=()
 if [[ $variant == patched ]]; then
-  mapfile -t patches < <(cd "$tools/patches" && LC_ALL=C ls -- *.patch)
+  series=$(python3 -I -B "$tools/source_bundle.py" series "$tools/patches") || die "no usable patch series (above)"
+  mapfile -t patches <<< "$series"
+  # The fault hook (0020) goes in the test library only: an environment variable arms it
+  ((host)) && patches+=("$fault_hook_patch")
   for p in "${patches[@]}"; do
     log "patch $p"
     patch -d "$src/pyrowave" -p1 --fuzz=0 --no-backup-if-mismatch --quiet < "$tools/patches/$p"
@@ -433,7 +446,7 @@ build_one() {
   local abi=$1 bdir="$out/build-$1" cfg=()
   rm -rf "$bdir" "${out:?}/$abi"
   mkdir -p "$bdir" "$out/$abi"
-  local cflags; cflags=$(prefix_map "$bdir")
+  local cflags; cflags="$(prefix_map "$bdir")${PYROWAVE_EXTRA_CFLAGS:+ $PYROWAVE_EXTRA_CFLAGS}"
   if [[ $abi == host ]]; then
     cfg=(-DCMAKE_BUILD_TYPE=Release)
   else
@@ -510,6 +523,7 @@ command -v "$readelf_tool" > /dev/null || readelf_tool=readelf
   fi
   echo "cmake $(cmake --version | head -1 | awk '{print $3}')"
   echo "generator ${generator[1]}"
+  [[ -z ${PYROWAVE_EXTRA_CFLAGS:-} ]] || echo "extra_cflags $PYROWAVE_EXTRA_CFLAGS"
   echo "source_date_epoch $SOURCE_DATE_EPOCH"
   for t in "${targets[@]}"; do
     lib="$out/$t/libpyrowave-shared.so"

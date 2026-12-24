@@ -13,9 +13,11 @@ scripts. Each part follows its upstream:
   Granite library it vendors, both licensed under the MIT licence. They are numbered in the fork's
   own series of PyroWave patches, which is separate from the Moonlight patches' numbering:
   PyroWave patches 0012, 0013 and 0014 are carried inside Moonlight patches 0002, 0003 and 0005
-  and have no separate copy here; PyroWave patches 0015 to 0021 are the files
-  `pyrowave-decoder/0015-*.patch` to `0021-*.patch`, carried by Moonlight patches 0006 to 0011.
-  PyroWave patches 0012, 0018 and 0020 change Granite. Upstream's code keeps upstream's licence;
+  and have no separate copy here; PyroWave patches 0015 to 0020 are
+  `../tv/tools/pyrowave/patches/0015-*.patch` to `0020-*.patch`, 0022 and 0023 are
+  `../tv/tools/pyrowave/patches/0022-*.patch` to `0023-*.patch` (shared with the TV app's tree) and
+  0021 is `pyrowave-decoder/0021-*.patch`, carried by Moonlight patches 0006 to 0011 and 0013.
+  PyroWave patches 0012, 0018, 0020 and 0023 change Granite. Upstream's code keeps upstream's licence;
   the new code in each patch is MIT, as the patch's header says (for example "New code (c) 2026
   Pyrovision Inc., MIT."). `pyrowave-decoder/patch-header.txt` is the header of PyroWave patch 0015
   and, like it, MIT.

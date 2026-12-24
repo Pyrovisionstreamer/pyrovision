@@ -28,7 +28,6 @@ public class PyroCapabilityTest {
         assertEquals(1, d.devices.size());
         PyroCapability.Device dev = d.devices.get(0);
         assertEquals("Adreno (TM) 750", dev.name());
-        assertNull(PyroCapability.unmet(dev));
         assertEquals(dev, PyroCapability.capableDevice(d, null));
     }
 
@@ -47,107 +46,27 @@ public class PyroCapabilityTest {
         PyroCapability.Device dev = d.devices.get(0);
         assertEquals("NVIDIA Tegra X1 (nvgpu)", dev.name());
         assertEquals(PyroCapability.VK_API_1_1, PyroCapability.usedVersion(dev));
-        assertNull(PyroCapability.unmet(dev));
         assertEquals(dev, PyroCapability.capableDevice(d, null));
     }
 
     @Test
-    public void shieldRefusals() throws IOException {
-        String f = "shield-tegrax1.dump";
-        assertEquals("no VK_KHR_create_renderpass2", PyroCapability.unmet(tweak(f, "extCreateRenderpass2", "0")));
-        assertEquals("no VK_EXT_subgroup_size_control", PyroCapability.unmet(tweak(f, "extSubgroupSizeControl", "0")));
-        assertEquals("no subgroup size control", PyroCapability.unmet(tweak(f, "computeFullSubgroups", "0")));
-        assertEquals("no 8- and 16-bit storage or large texel buffers",
-                PyroCapability.unmet(tweak(f, "maxTexelBufferElements", "65536")));
-        assertEquals("no shaderStorageImageWriteWithoutFormat",
-                PyroCapability.unmet(tweak(f, "shaderStorageImageWriteWithoutFormat", "0")));
-        assertNull(PyroCapability.unmet(tweak(f, "storageBuffer16BitAccess", "0")));
-        PyroCapability.Device v12 = tweak(f, "usedApiVersion", "4202496");
-        assertEquals("Vulkan 1.2 under a 1.3 instance (not supported yet)", PyroCapability.unmet(v12));
+    public void theVerdictIsTheProbes() throws IOException {
+        String[] why = new String[1];
+        String passes = fixture("oneplus12-adreno750.dump");
+        String refused = passes.replace("device.0.unmet=\n", "device.0.unmet=no shaderInt16\n");
+        assertNull(PyroCapability.capableDevice(PyroCapability.parseDump(refused), why));
+        assertEquals("Adreno (TM) 750: no shaderInt16", why[0]);
+        String older = passes.replace("device.0.unmet=\n", "");
+        assertNull(PyroCapability.capableDevice(PyroCapability.parseDump(older), why));
+        assertEquals("Adreno (TM) 750: probe from an older app version", why[0]);
     }
 
     @Test
-    public void forcedVulkan11OnA13Device() throws IOException {
-        String text = fixture("oneplus12-adreno750.dump").replace("device.0.apiVersion=4206720",
-                "device.0.apiVersion=4206720\ndevice.0.usedApiVersion=4198400");
-        PyroCapability.Device dev = PyroCapability.parseDump(text).devices.get(0);
-        assertEquals("no VK_KHR_create_renderpass2", PyroCapability.unmet(dev));
-        dev = PyroCapability.parseDump(text + "device.0.extCreateRenderpass2=1\ndevice.0.extSubgroupSizeControl=1\n")
-                .devices.get(0);
-        assertNull(PyroCapability.unmet(dev));
-    }
-
-    @Test
-    public void subgroupSizeOneFailsWhereArtemisPassed() throws IOException {
-        PyroCapability.Device dev = PyroCapability.parseDump(fixture("powervr-vk13-subgroup1.dump")).devices.get(0);
-        for (String f : new String[]{"shaderInt16", "storageBuffer8BitAccess", "timelineSemaphore",
-                "subgroupSizeControl", "computeFullSubgroups", "synchronization2"}) {
-            assertEquals(f, 1, dev.get(f));
-        }
-        assertEquals("subgroup size outside 4..128", PyroCapability.unmet(dev));
-    }
-
-    private static PyroCapability.Device tweak(String fixture, String key, String value) throws IOException {
-        String text = fixture(fixture).replaceAll("(?m)^device\\.0\\." + key + "=.*$", "device.0." + key + "=" + value);
-        return PyroCapability.parseDump(text).devices.get(0);
-    }
-
-    @Test
-    public void eachRequirementIsChecked() throws IOException {
-        String f = "oneplus12-adreno750.dump";
-        assertEquals("Vulkan older than 1.1", PyroCapability.unmet(tweak(f, "apiVersion", "4194404")));
-        assertEquals("no shaderInt16", PyroCapability.unmet(tweak(f, "shaderInt16", "0")));
-        assertNull(PyroCapability.unmet(tweak(f, "timelineSemaphore", "0")));
-        assertNull(PyroCapability.unmet(tweak(f, "synchronization2", "0")));
-        assertEquals("no subgroup size control", PyroCapability.unmet(tweak(f, "subgroupSizeControl", "0")));
-        assertEquals("no subgroup size control", PyroCapability.unmet(tweak(f, "computeFullSubgroups", "0")));
-        assertEquals("no subgroups in compute", PyroCapability.unmet(tweak(f, "subgroupSupportedStages", "31")));
-        assertEquals("missing subgroup operations", PyroCapability.unmet(tweak(f, "subgroupSupportedOperations", "31")));
-        assertNull(PyroCapability.unmet(tweak(f, "subgroupSupportedOperations", "63")));
-    }
-
-    @Test
-    public void subgroupSizeRange() throws IOException {
-        String f = "oneplus12-adreno750.dump";
-        assertNull(PyroCapability.unmet(tweak(f, "requiredSubgroupSizeStages", "0")));
-        PyroCapability.Device wide = tweak(f, "maxSubgroupSize", "256");
-        assertNull(PyroCapability.unmet(wide));
-        String text = fixture(f).replace("maxSubgroupSize=128", "maxSubgroupSize=256")
-                .replace("requiredSubgroupSizeStages=32", "requiredSubgroupSizeStages=16");
-        assertEquals("subgroup size not selectable in compute",
-                PyroCapability.unmet(PyroCapability.parseDump(text).devices.get(0)));
-        text = fixture(f).replace("minSubgroupSize=64", "minSubgroupSize=2").replace("maxSubgroupSize=128", "maxSubgroupSize=2");
-        assertEquals("subgroup size outside 4..128", PyroCapability.unmet(PyroCapability.parseDump(text).devices.get(0)));
-    }
-
-    @Test
-    public void texelBuffersStandInForEightBitStorage() throws IOException {
-        String f = "oneplus12-adreno750.dump";
-        assertNull(PyroCapability.unmet(tweak(f, "storageBuffer8BitAccess", "0")));
-        String text = fixture(f).replace("storageBuffer8BitAccess=1", "storageBuffer8BitAccess=0")
-                .replace("maxTexelBufferElements=134217728", "maxTexelBufferElements=65536");
-        assertEquals("no 8- and 16-bit storage or large texel buffers",
-                PyroCapability.unmet(PyroCapability.parseDump(text).devices.get(0)));
-    }
-
-    @Test
-    public void eightBitStorageCountsOnlyWithSixteenBitStorage() throws IOException {
-        String small = fixture("oneplus12-adreno750.dump").replace("maxTexelBufferElements=134217728", "maxTexelBufferElements=65536");
-        assertNull(PyroCapability.unmet(PyroCapability.parseDump(small).devices.get(0)));
-        assertNull(PyroCapability.unmet(PyroCapability.parseDump(small + "device.0.storageBuffer16BitAccess=1\n").devices.get(0)));
-        assertEquals("no 8- and 16-bit storage or large texel buffers",
-                PyroCapability.unmet(PyroCapability.parseDump(small + "device.0.storageBuffer16BitAccess=0\n").devices.get(0)));
-        assertNull(PyroCapability.unmet(PyroCapability.parseDump(fixture("oneplus12-adreno750.dump")
-                + "device.0.storageBuffer16BitAccess=0\n").devices.get(0)));
-    }
-
-    @Test
-    public void storageWritesWithoutFormatOnlyBelowVulkan13() throws IOException {
-        String f = fixture("oneplus12-adreno750.dump") + "device.0.shaderStorageImageWriteWithoutFormat=0\n";
-        assertNull(PyroCapability.unmet(PyroCapability.parseDump(f).devices.get(0)));
-        String vk11 = f.replace("device.0.apiVersion=4206720", "device.0.apiVersion=4206720\ndevice.0.usedApiVersion=4198400")
-                + "device.0.extCreateRenderpass2=1\ndevice.0.extSubgroupSizeControl=1\n";
-        assertEquals("no shaderStorageImageWriteWithoutFormat", PyroCapability.unmet(PyroCapability.parseDump(vk11).devices.get(0)));
+    public void subgroupSizeOneFails() throws IOException {
+        String[] why = new String[1];
+        PyroCapability.Dump d = PyroCapability.parseDump(fixture("powervr-vk13-subgroup1.dump"));
+        assertNull(PyroCapability.capableDevice(d, why));
+        assertTrue(why[0], why[0].endsWith(": subgroup size outside 4..128"));
     }
 
     @Test
@@ -191,7 +110,8 @@ public class PyroCapabilityTest {
         PyroCapability.Dump d = PyroCapability.parseDump("device.x.deviceName=a\ngarbage\n=1\ndevice.0.apiVersion=notanumber\n");
         assertEquals(1, d.devices.size());
         assertEquals(0, d.devices.get(0).get("apiVersion"));
-        assertEquals("Vulkan older than 1.1", PyroCapability.unmet(d.devices.get(0)));
+        assertNull(PyroCapability.capableDevice(d, why));
+        assertEquals("?: probe from an older app version", why[0]);
     }
 
     @Test

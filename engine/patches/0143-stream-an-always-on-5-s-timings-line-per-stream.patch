@@ -378,10 +378,10 @@ index 0000000..5fb117a
 +  };
 +}  // namespace pyrovision_stream_timings
 diff --git a/src/stream.cpp b/src/stream.cpp
-index d38d4f2..55dc892 100644
+index dbb2443..c6661a9 100644
 --- a/src/stream.cpp
 +++ b/src/stream.cpp
-@@ -64,6 +64,7 @@ extern "C" {
+@@ -65,6 +65,7 @@ extern "C" {
  #include "pyrovision_link_pacing.h"
  #include "pyrovision_send_refusal.h"
  #include "pyrovision_session_hook.h"
@@ -389,7 +389,7 @@ index d38d4f2..55dc892 100644
  #include "remote_display_topology.h"
  #include "rtsp.h"
  #include "rtsp_pending_policy.h"
-@@ -677,6 +678,9 @@ namespace stream {
+@@ -678,6 +679,9 @@ namespace stream {
      std::shared_ptr<void> display_power_guard;
      std::shared_ptr<void> normal_display_capture;
      config_t config;
@@ -399,7 +399,7 @@ index d38d4f2..55dc892 100644
      int stream_fps = 0;
      int stream_fps_scaled = 0;
      std::uint32_t client_display_refresh_millihz = 0;
-@@ -994,6 +998,7 @@ namespace stream {
+@@ -995,6 +999,7 @@ namespace stream {
        // Keep the session metadata (runtime sessions API, history, stats) in sync with the
        // value the encoder thread will adopt from the event below.
        session->config.monitor.bitrate = bitrate_kbps;
@@ -407,7 +407,7 @@ index d38d4f2..55dc892 100644
        session->config.monitor.client_requested_bitrate = bitrate_kbps;
        session->video.bitrate_events->raise(bitrate_kbps);
        ++updated;
-@@ -2399,6 +2404,44 @@ namespace stream {
+@@ -2400,6 +2405,44 @@ namespace stream {
      return all_sessions_latency.stats(std::chrono::steady_clock::now());
    }
  
@@ -452,7 +452,7 @@ index d38d4f2..55dc892 100644
    /**
     * @brief Send one session's video: FEC, encryption, pacing and the datagrams.
     *
-@@ -2457,6 +2500,8 @@ namespace stream {
+@@ -2458,6 +2501,8 @@ namespace stream {
        pyrovision_send_refusal::keyframe_asks_t keyframe_asks;
        std::uint64_t frames = 0;  ///< frames popped, for the test refusals
        std::uint64_t left_out_since_log = 0;
@@ -461,7 +461,7 @@ index d38d4f2..55dc892 100644
      };
      std::unordered_map<session_t *, pyro_sender_t> pyro_sender_by_session;
      const auto test_refuse_every = pyrovision_send_refusal::test_refuse_every(std::getenv(pyrovision_send_refusal::test_env.data()));
-@@ -2568,6 +2613,13 @@ namespace stream {
+@@ -2569,6 +2614,13 @@ namespace stream {
        if (!packet->decoder_nudge) {
          ++pyro_sender.frames;
        }
@@ -475,7 +475,7 @@ index d38d4f2..55dc892 100644
  
        // Pyrovision link pacing (0042): on a paced link the queue can fall behind (a keyframe
        // takes several frame intervals). The mail queue clears itself, every frame, when 32 are
-@@ -3445,6 +3497,20 @@ namespace stream {
+@@ -3446,6 +3498,20 @@ namespace stream {
            wire_timeline_state.previous_frame = current_wire_frame;
          }
  
@@ -496,7 +496,7 @@ index d38d4f2..55dc892 100644
          // Update per-session performance counters (frames: real ones only; a nudge's bytes and
          // packets were counted above)
          if (!decoder_nudge) {
-@@ -4813,6 +4879,7 @@ namespace stream {
+@@ -4828,6 +4894,7 @@ namespace stream {
        session->config = config;
        session->config.gcpersist = launch_session.gcpersist;
        session->stream_fps = session->config.monitor.framerate;
@@ -505,10 +505,10 @@ index d38d4f2..55dc892 100644
        if (launch_session.fps > 0) {
          int fps_millihz = launch_session.fps;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index c602a8b..d0f9e58 100644
+index 1e3f1a0..132c5af 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -953,6 +953,7 @@ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOUR
+@@ -954,6 +954,7 @@ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOUR
  sunshine_register_component(NAME test_component_pyrovision_idr_limiter TEST_SOURCE unit/test_pyrovision_idr_limiter.cpp)
  sunshine_register_component(NAME test_component_pyrovision_fec_status TEST_SOURCE unit/test_pyrovision_fec_status.cpp)
  sunshine_register_component(NAME test_component_pyrovision_send_refusal TEST_SOURCE unit/test_pyrovision_send_refusal.cpp)
@@ -516,7 +516,7 @@ index c602a8b..d0f9e58 100644
  sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
  sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
  sunshine_register_component(NAME test_component_pyrovision_session_end TEST_SOURCE unit/test_pyrovision_session_end.cpp)
-@@ -1431,6 +1432,9 @@ if(Python3_Interpreter_FOUND)
+@@ -1436,6 +1437,9 @@ if(Python3_Interpreter_FOUND)
      # Pyrovision: a keyframe at once when the PC's own socket refuses a frame
      add_test(NAME regression_send_refusal_wiring
          COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_send_refusal_wiring.py")

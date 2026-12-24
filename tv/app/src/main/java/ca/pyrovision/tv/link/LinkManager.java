@@ -74,6 +74,9 @@ public final class LinkManager {
     private Status lastStatus;
     private long lastStatusAt = -1;
     private Sources lastSources = Sources.empty();
+    private boolean sourcesKnown;
+    private boolean refused;
+    private boolean otherKey;
     private int failedConnects;
     private final LaunchTracker launches = new LaunchTracker();
     private volatile boolean statsUnsupported;
@@ -83,7 +86,8 @@ public final class LinkManager {
     private final java.util.concurrent.atomic.AtomicBoolean statsInFlight =
             new java.util.concurrent.atomic.AtomicBoolean();
     private final ClientAppReport appReport = new ClientAppReport(
-            ca.pyrovision.tv.BuildConfig.VERSION_CODE, ca.pyrovision.tv.BuildConfig.VERSION_NAME, worker);
+            ca.pyrovision.tv.BuildConfig.VERSION_CODE, ca.pyrovision.tv.BuildConfig.VERSION_NAME,
+            this::deviceKind, worker);
 
     private LinkManager(Context context) {
         this.context = context;
@@ -101,6 +105,12 @@ public final class LinkManager {
     public Status lastStatus() { return lastStatus; }
     public long lastStatusAt() { return lastStatusAt; }
     public Sources lastSources() { return lastSources; }
+    /** False until this PC has sent its list; {@link #lastSources} is empty then too. */
+    public boolean sourcesKnown() { return sourcesKnown; }
+    /** Offline, but the PC answered: it refused this device, or its key isn't the paired one. */
+    public boolean refused() { return refused; }
+    /** Offline because the PC's key isn't the paired one. */
+    public boolean otherKey() { return otherKey; }
     public LaunchTracker launches() { return launches; }
     public LinkClient client() { return client; }
 
@@ -110,6 +120,9 @@ public final class LinkManager {
         networkTestUnsupported = false;
         clientDisplayUnsupported = false;
         windowFocus.reset();
+        sourcesKnown = false;
+        refused = false;
+        otherKey = false;
         state = client == null ? State.UNPAIRED : State.CONNECTING;
     }
 
@@ -131,8 +144,18 @@ public final class LinkManager {
     }
 
     private void setState(State s) {
-        if (state == s) return;
+        setState(s, false);
+    }
+
+    private void setState(State s, boolean refused) {
+        setState(s, refused, false);
+    }
+
+    private void setState(State s, boolean refused, boolean otherKey) {
+        if (state == s && this.refused == refused && this.otherKey == otherKey) return;
         state = s;
+        this.refused = refused;
+        this.otherKey = otherKey;
         for (Listener l : listeners) l.onLinkState(s);
     }
 
@@ -164,10 +187,10 @@ public final class LinkManager {
             }
 
             @Override
-            public void onDisconnected(boolean willRetry) {
+            public void onDisconnected(boolean willRetry, boolean answered, boolean otherKey) {
                 main.post(() -> {
                     if (c != client) return;
-                    setState(State.OFFLINE);
+                    setState(State.OFFLINE, answered, otherKey);
                     failedConnects++;
                     if (failedConnects >= 2) {
                         startRediscovery();
@@ -325,13 +348,17 @@ public final class LinkManager {
                     // The code only: the cause chain can carry certificate details.
                     LimeLog.warning("Pyrovision: status failed on the pinned link: " + e.code);
                     main.post(() -> {
-                        if (c == client && state == State.CONNECTING) setState(State.OFFLINE);
+                        if (c == client && state == State.CONNECTING) {
+                            setState(State.OFFLINE, true, LinkTls.isOtherKey(e));
+                        }
                     });
                 }
             } catch (Exception e) {
                 LimeLog.info("Pyrovision: status failed: " + e.getMessage());
                 main.post(() -> {
-                    if (c == client && state == State.CONNECTING) setState(State.OFFLINE);
+                    if (c == client && state == State.CONNECTING) {
+                        setState(State.OFFLINE, e instanceof javax.net.ssl.SSLException);
+                    }
                 });
             }
         });
@@ -347,6 +374,7 @@ public final class LinkManager {
                 main.post(() -> {
                     if (c != client) return;
                     lastSources = s;
+                    sourcesKnown = true;
                     for (Listener l : listeners) l.onSources(s);
                 });
             } catch (Exception e) {
@@ -515,6 +543,10 @@ public final class LinkManager {
             });
         } catch (java.util.concurrent.RejectedExecutionException ignored) {
         }
+    }
+
+    private String deviceKind() {
+        return DeviceKind.of(context);
     }
 
     private void sendClientApp(LinkClient c) {
@@ -719,7 +751,7 @@ public final class LinkManager {
     private void waitForHost(LinkClient c) {
         if (c != client) return;
         closeEvents();
-        setState(State.OFFLINE);
+        setState(State.OFFLINE, true);
         main.postDelayed(() -> {
             if (c != client) return;
             refresh();
@@ -763,7 +795,7 @@ public final class LinkManager {
                 ca.pyrovision.tv.Diagnostics.note(context, "link: " + what + ": CHECK_AGAIN in "
                         + LinkRejection.CONFIRM_MS / 1000 + " s (first refusal " + iso(rejectedSinceWall) + ")");
                 closeEvents();
-                setState(State.OFFLINE);
+                setState(State.OFFLINE, true);
                 main.postDelayed(() -> {
                     if (c != client) return;
                     refresh();
@@ -775,7 +807,7 @@ public final class LinkManager {
                 long next = LinkRejection.nextCheckMs(retryAfterSec);
                 logKeep(what, v, sinceOther, searching, next, now);
                 closeEvents();
-                setState(State.OFFLINE);
+                setState(State.OFFLINE, true);
                 if (!listeners.isEmpty()) startRediscovery();
                 main.postDelayed(() -> {
                     if (c == client && events == null && !listeners.isEmpty()) connect();
@@ -867,6 +899,7 @@ public final class LinkManager {
         client = null;
         lastStatus = null;
         lastSources = Sources.empty();
+        sourcesKnown = false;
         setState(State.UNPAIRED);
         for (Listener l : listeners) l.onSources(lastSources);
     }

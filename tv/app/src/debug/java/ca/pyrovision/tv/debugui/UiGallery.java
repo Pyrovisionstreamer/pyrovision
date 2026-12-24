@@ -22,6 +22,12 @@ public class UiGallery extends Activity {
         return super.dispatchKeyEvent(event);
     }
     @Override
+    protected void attachBaseContext(android.content.Context base) {
+        ca.pyrovision.tv.core.utils.UiHelper.applyTvScale(this, base);
+        super.attachBaseContext(base);
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_game);
@@ -53,7 +59,7 @@ public class UiGallery extends Activity {
                         "Not enough graphics memory on the PC: about 412 MB free, a stream needs about 600 MB."
                                 + " Lower the game's texture quality or close other programs, then try again.") : null;
                 Dialog.displayDialog(this, getString(R.string.pyro_gpu_memory_title),
-                        ca.pyrovision.tv.stream.GpuMemory.message(this, detail), false, this::finish);
+                        ca.pyrovision.tv.stream.GpuMemory.message(this, null, detail), false, this::finish);
                 break;
             }
             case "menu":
@@ -159,10 +165,18 @@ public class UiGallery extends Activity {
     }
 
     private void showEveryRow() {
-        android.view.ViewGroup menu = (android.view.ViewGroup) field(
-                ca.pyrovision.tv.stream.StreamOverlay.class, overlay, "menu", null);
-        for (int i = 0; i < menu.getChildCount(); i++) {
-            View row = menu.getChildAt(i);
+        showEveryRow((android.view.ViewGroup) field(
+                ca.pyrovision.tv.stream.StreamOverlay.class, overlay, "menu", null));
+    }
+
+    private void showEveryRow(android.view.ViewGroup rows) {
+        for (int i = 0; i < rows.getChildCount(); i++) {
+            View row = rows.getChildAt(i);
+            // It takes the place of What to show, which has sample sources here
+            if (row instanceof TextView && getString(R.string.pyro_menu_no_link).contentEquals(((TextView) row).getText())) {
+                continue;
+            }
+            if (row instanceof android.view.ViewGroup) showEveryRow((android.view.ViewGroup) row);
             if (row.getVisibility() != View.GONE) continue;
             row.setVisibility(View.VISIBLE);
             if (row instanceof TextView && ((TextView) row).length() == 0) {

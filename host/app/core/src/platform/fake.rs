@@ -77,6 +77,10 @@ pub struct FakeState {
     pub packages: BTreeMap<String, String>,
     /// What `system_package` answers (a `.deb` or `.rpm` install).
     pub system_package: Option<crate::pkgver::SystemPackage>,
+    /// What `driver_state` and `driver_ours` answer; not in it: unknown, not ours.
+    pub drivers: std::collections::HashMap<super::admin::Driver, (DriverState, bool)>,
+    /// An elevated driver change runs.
+    pub driver_change: bool,
     /// What `control_file` answers (tests: the mock engine's). `None`: [`CONTROL_ENV`]'s.
     pub engine_control: Option<std::path::PathBuf>,
     /// Every program the Host asked to start, in order.
@@ -143,6 +147,8 @@ pub struct FakeState {
     pub shortcut_taken: Option<String>,
     /// The shortcut and pointer calls, in order (kept apart from `log`).
     pub input_log: Vec<String>,
+    /// The next window list is taken, then held back until the test releases it.
+    pub held_window_list: Option<HeldList>,
     /// When set, listing windows fails with this message.
     pub list_windows_error: Option<String>,
     /// What `foreground_fullscreen` answers (pid 4242, on the engine's display).
@@ -159,6 +165,17 @@ pub struct FakeState {
     pub fullscreen_game: Option<crate::model::FullscreenGame>,
     /// Pages and folders handed to the desktop (`url <url>`, `folder <path>`), in order.
     pub opened: Vec<String>,
+}
+
+/// A window list the test holds back ([`FakeState::held_window_list`]).
+#[derive(Debug)]
+pub struct HeldList {
+    /// Lists to let through first.
+    pub skip: u32,
+    /// Sent to once the list is taken.
+    pub taken: tokio::sync::oneshot::Sender<()>,
+    /// The list returns when this is sent to or dropped.
+    pub release: std::sync::mpsc::Receiver<()>,
 }
 
 /// Called with `start`, `stop` or `restart` as that engine command begins, on the blocking
@@ -326,6 +343,9 @@ impl Outputs for FakePlatform {
             return Ok(());
         }
         if let Some(e) = st.create_error.clone() {
+            if st.engine_makes_virtual {
+                return Err(Error::not_found(e)); // as on Windows
+            }
             return Err(Error::internal(e));
         }
         st.log.push(format!(
@@ -368,6 +388,10 @@ impl Outputs for FakePlatform {
         Ok(())
     }
 
+    fn virtual_ready(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.create_error.is_none() || st.monitors.iter().any(|m| m.connector == SCREEN_NAME)
+    }
     fn engine_makes_virtual(&self) -> bool {
         self.state.lock().unwrap().engine_makes_virtual
     }
@@ -416,7 +440,20 @@ impl super::Windows for FakePlatform {
         if let Some(e) = st.list_windows_error.clone() {
             return Err(Error::internal(e));
         }
-        Ok((st.windows.clone(), st.own_window_shown))
+        let list = (st.windows.clone(), st.own_window_shown);
+        match st.held_window_list.take() {
+            Some(mut held) if held.skip > 0 => {
+                held.skip -= 1;
+                st.held_window_list = Some(held);
+            }
+            Some(held) => {
+                drop(st);
+                let _ = held.taken.send(());
+                let _ = held.release.recv();
+            }
+            None => {}
+        }
+        Ok(list)
     }
 
     fn move_to_output(&self, window_id: &str, connector: &str) -> Result<()> {
@@ -923,6 +960,22 @@ impl EngineService for FakePlatform {
         self.state.lock().unwrap().engine_unit_restarts
     }
 
+    fn driver_state(&self, driver: super::admin::Driver) -> DriverState {
+        let st = self.state.lock().unwrap();
+        st.drivers
+            .get(&driver)
+            .map_or(DriverState::Unknown, |d| d.0)
+    }
+
+    fn driver_ours(&self, driver: super::admin::Driver) -> bool {
+        let st = self.state.lock().unwrap();
+        st.drivers.get(&driver).is_some_and(|d| d.1)
+    }
+
+    fn driver_change_running(&self) -> bool {
+        self.state.lock().unwrap().driver_change
+    }
+
     fn ask_service_first(&self) -> bool {
         self.state.lock().unwrap().engine_service_first
     }
@@ -1034,6 +1087,7 @@ impl Firewall for FakePlatform {
                 missing: rules.to_vec(),
                 fix_command: Some("fake-firewall allow".into()),
                 warning: true,
+                blocks_all: false,
             }
         } else if self.state.lock().unwrap().firewall_open {
             FirewallReport {
@@ -1042,6 +1096,7 @@ impl Firewall for FakePlatform {
                 missing: vec![],
                 fix_command: None,
                 warning: false,
+                blocks_all: false,
             }
         } else {
             FirewallReport {
@@ -1050,6 +1105,7 @@ impl Firewall for FakePlatform {
                 missing: rules.to_vec(),
                 fix_command: (!no_fix).then(|| "fake-firewall allow".into()),
                 warning: false,
+                blocks_all: false,
             }
         }
     }

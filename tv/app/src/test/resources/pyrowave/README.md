@@ -1,7 +1,15 @@
 # PyroWave capability fixtures
 
 Feature dumps in the format `PyroWaveNative.nativeProbe` prints (`key=value`, device
-properties as `device.N.key`), for `PyroCapabilityTest`.
+properties as `device.N.key`), for `PyroCapabilityTest` and `device_rules_test.cpp`.
+
+`device.N.unmet` is the verdict of `Facts::unmet()` in `pyrowave_device_rules.h`, empty when the
+device passes. After a change to the rule or to a dump, write it again from `tv/app/src`:
+
+```
+g++ -std=c++20 -o <build folder>/device_rules_test main/jni/pyrowave-renderer/tests/device_rules_test.cpp
+<build folder>/device_rules_test --annotate <dump> > <new dump>
+```
 
 | File | Source |
 |---|---|

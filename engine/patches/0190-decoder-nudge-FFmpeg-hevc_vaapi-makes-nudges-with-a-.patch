@@ -110,7 +110,6 @@ test_pyrovision_decoder_nudge_wiring.py checks the loop's order and the nudge's 
  src/stream.cpp                                |   3 +
  src/video.cpp                                 | 314 ++++++++++++++++++
  src/video.h                                   |   3 +-
- .../assets/web/public/assets/locale/en.json   |   2 +-
  tests/CMakeLists.txt                          |   3 +
  tests/unit/pyrovision_n6_lines.py             |  30 ++
  tests/unit/test_pyrovision_decoder_nudge.cpp  | 192 +++++++++++
@@ -119,7 +118,7 @@ test_pyrovision_decoder_nudge_wiring.py checks the loop's order and the nudge's 
  ...est_pyrovision_link_rate_signals_wiring.py |  17 +-
  tests/unit/test_pyrovision_stream_timings.cpp |  44 +++
  tests/unit/test_pyrovision_vaapi_rate.cpp     | 129 +++++++
- 20 files changed, 1171 insertions(+), 18 deletions(-)
+ 19 files changed, 1170 insertions(+), 17 deletions(-)
  create mode 100644 tests/unit/test_pyrovision_decoder_nudge_wiring.py
 
 diff --git a/docs/configuration.md b/docs/configuration.md
@@ -1108,24 +1107,11 @@ index 01e3fd2..3ba23ff 100644
      bool decoder_nudge = false;
      // Pyrovision (pyrovision_fec_cap.h): frames held within full FEC while the link isn't proven
      // clean; the stream session's sender flips it, the encoder follows. None for PyroWave.
-diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
-index c64c42b..a3431f3 100644
---- a/src_assets/common/assets/web/public/assets/locale/en.json
-+++ b/src_assets/common/assets/web/public/assets/locale/en.json
-@@ -825,7 +825,7 @@
-     "minimum_fps_target": "Minimum FPS Target",
-     "minimum_fps_target_desc": "The lowest effective FPS a stream can reach. A value of 0 is treated as roughly half of the stream's FPS. A setting of 20 is recommended if you stream 24 or 30fps content.",
-     "decoder_nudge": "Decoder Nudge",
--    "decoder_nudge_desc": "For clients that ask for it (TV decoders that output a frame only when the next one arrives): right after each new frame, send the same image again as a nearly empty frame that the client never shows, so its decoder outputs the real frame a frame period sooner. H.264 and HEVC with the native NVENC encoder only. Disable to refuse every client.",
-+    "decoder_nudge_desc": "For clients that ask for it (TV decoders that output a frame only when the next one arrives): right after each new frame, send the same image again as a nearly empty frame that the client never shows, so its decoder outputs the real frame a frame period sooner. H.264 and HEVC with the native NVENC encoder, and HEVC with VA-API when the driver supports it. Disable to refuse every client.",
-     "gpu_priority": "GPU Priority",
-     "gpu_priority_desc": "High (default): the stream's capture import, colour conversion and encode ask the GPU driver for high priority (EGL context, CUDA streams, PyroWave's Vulkan queues), so a game loading the GPU slows them less. A driver that refuses keeps the default priority. Default: ask for none.",
-     "vram_check": "Graphics Memory Check",
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index bd96f84..2fa6bb9 100644
+index 55f6045..142f829 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -1492,6 +1492,9 @@ if(Python3_Interpreter_FOUND)
+@@ -1494,6 +1494,9 @@ if(Python3_Interpreter_FOUND)
      # Pyrovision: a wireless client's video paced adaptively from the first frame
      add_test(NAME regression_wifi_pacing_wiring
          COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_wifi_pacing_wiring.py")
@@ -1451,7 +1437,7 @@ index 0000000..2cfce26
 +    print("FAIL:", failure)
 +sys.exit(1 if failures else 0)
 diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
-index d6ad449..caa3bc3 100644
+index 519d82d..5242851 100644
 --- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
 +++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
 @@ -71,10 +71,21 @@ STREAM_0176_REPLACED = N6_LINES["STREAM_0176_REPLACED"]  # 0176's changed chunks

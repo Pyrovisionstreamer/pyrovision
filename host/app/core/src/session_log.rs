@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub const FILE: &str = "sessions.jsonl";
 /// The file's size limit; past it the oldest lines go, down to about half.
@@ -105,6 +106,7 @@ pub struct SessionRecord {
 struct Open {
     start: u64,
     start_seen: bool,
+    first_seen: Instant,
     last_seen: u64,
     client: String,
     uuid: Option<String>,
@@ -129,6 +131,7 @@ impl Open {
         let mut o = Open {
             start: now,
             start_seen,
+            first_seen: Instant::now(),
             last_seen: now,
             client: s.client_name.clone(),
             uuid: s.client_uuid.clone(),
@@ -244,6 +247,15 @@ impl SessionTracker {
     /// every session) that ends next counts as ended by `outcome`.
     pub fn expect_end(&mut self, uuid: Option<&str>, outcome: Outcome, now: u64) {
         self.expected.push((uuid.map(String::from), outcome, now));
+    }
+
+    /// Whether `s` started less than `limit` ago, as far as the polls tell: one they haven't
+    /// seen yet did, one that ran when the Host started didn't.
+    pub fn started_within(&self, s: &StreamSession, limit: Duration) -> bool {
+        match self.open.get(&key(s)).filter(|o| o.same_stream(s)) {
+            Some(o) => o.start_seen && o.first_seen.elapsed() < limit,
+            None => self.primed,
+        }
     }
 
     /// One status poll (the Host's whole view, not one device's). Returns the sessions

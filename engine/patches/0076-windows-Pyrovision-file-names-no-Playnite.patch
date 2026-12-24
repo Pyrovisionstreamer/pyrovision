@@ -28,11 +28,7 @@ installer policy test follows the kill list.
 ---
  CMakeLists.txt                                |   3 +-
  cmake/packaging/common.cmake                  |   5 +-
- cmake/packaging/windows.cmake                 |   9 +--
- cmake/packaging/windows_wix.cmake             |   2 +-
  cmake/targets/windows.cmake                   |  66 ++----------------
- .../bootstrapper/VibeshineInstaller.cs        |  18 +++--
- packaging/windows/wix/custom_actions.wxs      |  18 ++---
  src/config.cpp                                |   4 +-
  src/main.cpp                                  |   2 +-
  src/platform/windows/frame_limiter_nvcp.cpp   |   2 +-
@@ -46,17 +42,12 @@ installer policy test follows the kill list.
  ...llo-pausing.ico => pyrovision-pausing.ico} | Bin
  ...llo-playing.ico => pyrovision-playing.ico} | Bin
  .../images/{apollo.ico => pyrovision.ico}     | Bin
- .../windows/drivers/sunshine/install.ps1      |   4 +-
- .../misc/migration/factory-reset-appdata.ps1  |   1 +
- .../windows/misc/service/install-service.bat  |   2 +-
- src_assets/windows/misc/sunshine-setup.ps1    |   4 +-
- tests/unit/test_windows_installer_policy.py   |   2 +-
  tools/CMakeLists.txt                          |  39 ++---------
  tools/display_helper_paths.h                  |  12 ++--
  tools/display_settings_helper.cpp             |  12 ++--
  tools/sunshine_wgc_capture.cpp                |   6 +-
  tools/sunshinesvc.cpp                         |   6 +-
- 30 files changed, 80 insertions(+), 159 deletions(-)
+ 21 files changed, 48 insertions(+), 131 deletions(-)
  rename src_assets/common/assets/web/public/images/{apollo-locked.ico => pyrovision-locked.ico} (100%)
  rename src_assets/common/assets/web/public/images/{apollo-pausing.ico => pyrovision-pausing.ico} (100%)
  rename src_assets/common/assets/web/public/images/{apollo-playing.ico => pyrovision-playing.ico} (100%)
@@ -99,53 +90,6 @@ index 72f4837..6c26189 100644
  endif()
  
  # platform specific packaging
-diff --git a/cmake/packaging/windows.cmake b/cmake/packaging/windows.cmake
-index 3f71c5d..ced9ad2 100644
---- a/cmake/packaging/windows.cmake
-+++ b/cmake/packaging/windows.cmake
-@@ -72,7 +72,6 @@ install(TARGETS dxgi-info RUNTIME DESTINATION "tools" COMPONENT dxgi)
- install(TARGETS audio-info RUNTIME DESTINATION "tools" COMPONENT audio)
- 
- # Helpers and tools
--# - Playnite launcher helper used for Playnite-managed app launches
- # - WGC capture helper used by the WGC display backend
- # - Display helper used for applying/reverting display settings
- install(TARGETS vibepollo_dualsense_haptics vibepollo_dualsense_audio
-@@ -81,9 +80,6 @@ if(DEFINED _MINHOOK_DLL)
-     install(FILES "${_MINHOOK_DLL}" DESTINATION "tools" COMPONENT application)
- endif()
- 
--if (TARGET playnite-launcher)
--    install(TARGETS playnite-launcher RUNTIME DESTINATION "tools" COMPONENT application)
--endif()
- if (TARGET sunshine_wgc_capture)
-     install(TARGETS sunshine_wgc_capture RUNTIME DESTINATION "tools" COMPONENT application)
- endif()
-@@ -528,10 +524,7 @@ install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/assets/"
-         DESTINATION "${SUNSHINE_ASSETS_DIR}"
-         COMPONENT assets)
- 
--# Plugins (built binaries and manifests only; no SDK or project sources)
--install(DIRECTORY "${CMAKE_BINARY_DIR}/plugins/"
--        DESTINATION "plugins"
--        COMPONENT assets)
-+# Pyrovision: no plugins (the Playnite plugin isn't built)
- 
- # copy assets (excluding shaders) to build directory, for running without install
- file(COPY "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/assets/"
-diff --git a/cmake/packaging/windows_wix.cmake b/cmake/packaging/windows_wix.cmake
-index 1dd9e18..a778316 100644
---- a/cmake/packaging/windows_wix.cmake
-+++ b/cmake/packaging/windows_wix.cmake
-@@ -5,7 +5,7 @@
- set(CPACK_GENERATOR "WIX")
- 
- # Product identity and visuals
--set(CPACK_WIX_PRODUCT_ICON "${CMAKE_SOURCE_DIR}/src_assets/common/assets/web/public/images/apollo.ico")
-+set(CPACK_WIX_PRODUCT_ICON "${CMAKE_SOURCE_DIR}/src_assets/common/assets/web/public/images/pyrovision.ico")
- set(CPACK_WIX_PROGRAM_MENU_FOLDER "${SUNSHINE_PRODUCT_NAME}")
- 
- # Stable Upgrade GUID to enable in-place upgrades
 diff --git a/cmake/targets/windows.cmake b/cmake/targets/windows.cmake
 index 8f5580f..8645a4c 100644
 --- a/cmake/targets/windows.cmake
@@ -244,132 +188,6 @@ index 8f5580f..8645a4c 100644
      COMMENT "Building MSI installer via CPack (WiX)"
  )
  
-diff --git a/packaging/windows/bootstrapper/VibeshineInstaller.cs b/packaging/windows/bootstrapper/VibeshineInstaller.cs
-index b164276..5ef7039 100644
---- a/packaging/windows/bootstrapper/VibeshineInstaller.cs
-+++ b/packaging/windows/bootstrapper/VibeshineInstaller.cs
-@@ -2418,12 +2418,15 @@ namespace VibepolloInstaller {
-     private static readonly string[] RelatedServiceNames = {
-       "PyrovisionEngine"
-     };
-+    // Pyrovision: since 0.2.0 pyrovision-engine and pyrovision-service, and the app (pyrovision);
-+    // sunshine and sunshinesvc for an older install of ours (only ever under our own folder).
-     private static readonly string[] RelatedProcessNames = {
-+      "pyrovision-engine",
-+      "pyrovision-service",
-+      "pyrovision",
-       "sunshine",
-       "sunshinesvc",
-       "sunshine_wgc_capture",
--      "playnite-launcher",
--      "playnite_launcher",
-       "sunshine_display_helper",
-       "vibepollo_dualsense_haptics"
-     };
-@@ -2961,6 +2964,11 @@ namespace VibepolloInstaller {
-       return MsiGetComponentPath(productCode, component, path, ref length) == 3 ? path.ToString() : null;
-     }
- 
-+    internal static bool IsOwnEngineFileName(string name) {
-+      return string.Equals(name, "pyrovision-engine.exe", StringComparison.OrdinalIgnoreCase)
-+        || string.Equals(name, "sunshine.exe", StringComparison.OrdinalIgnoreCase);
-+    }
-+
-     internal static string ReadCachedMsiInstallRoot(string cache, string productCode, Func<string, string, string> componentPath) {
-       IntPtr database = IntPtr.Zero, view = IntPtr.Zero;
-       try {
-@@ -2971,10 +2979,11 @@ namespace VibepolloInstaller {
-         while (MsiViewFetch(view, out record) == 0 && record != IntPtr.Zero) {
-           try {
-             var name = ReadMsiRecordString(record, 2).Split('|').Last();
--            if (!string.Equals(name, "sunshine.exe", StringComparison.OrdinalIgnoreCase)) continue;
-+            // Pyrovision: pyrovision-engine.exe since 0.2.0, sunshine.exe before
-+            if (!IsOwnEngineFileName(name)) continue;
-             var component = ReadMsiRecordString(record, 1);
-             var path = componentPath(productCode, component);
--            if (!string.IsNullOrWhiteSpace(path) && string.Equals(Path.GetFileName(path), "sunshine.exe", StringComparison.OrdinalIgnoreCase)) return Path.GetDirectoryName(path);
-+            if (!string.IsNullOrWhiteSpace(path) && IsOwnEngineFileName(Path.GetFileName(path))) return Path.GetDirectoryName(path);
-           } finally { MsiCloseHandle(record); }
-         }
-       } catch { return null; }
-@@ -6954,6 +6963,7 @@ namespace VibepolloInstaller {
-       }
- 
-       var sentinelFiles = new[] {
-+        Path.Combine(fullRoot, "pyrovision-engine.exe"),
-         Path.Combine(fullRoot, "sunshine.exe"),
-         Path.Combine(fullRoot, "uninstall.exe"),
-         Path.Combine(fullRoot, "scripts", "factory-reset-appdata.ps1")
-diff --git a/packaging/windows/wix/custom_actions.wxs b/packaging/windows/wix/custom_actions.wxs
-index bd5b02c..80d1ede 100644
---- a/packaging/windows/wix/custom_actions.wxs
-+++ b/packaging/windows/wix/custom_actions.wxs
-@@ -83,7 +83,7 @@
-   <Fragment>
-     <DirectoryRef Id="DIR_Tools">
-       <Component Id="ApolloSvc" Guid="{CBA8A3D9-5A2A-4F76-9923-5B23D1EDFBB6}">
--        <File Id="ApolloSvcExe" Source="!(bindpath.PayloadRoot)tools\\sunshinesvc.exe" KeyPath="yes" />
-+        <File Id="ApolloSvcExe" Source="!(bindpath.PayloadRoot)tools\\pyrovision-service.exe" KeyPath="yes" />
-         <ServiceInstall
-             Id="ApolloServiceInstall"
-             Name="PyrovisionEngine"
-@@ -188,10 +188,10 @@
-                  Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]drivers\usbip-win2\install.ps1&quot; -InstallerBestEffort"/>
- 
- 
--    <!-- Guard NV prefs restore on uninstall: only run if sunshine.exe still exists -->
-+    <!-- Guard NV prefs restore on uninstall: only run if pyrovision-engine.exe still exists -->
-     <CustomAction Id="SetRestoreNvPrefsUndo"
-                  Property="RestoreNvPrefsUndo"
--                 Value="&quot;[SystemFolder]cmd.exe&quot; /C if exist &quot;[INSTALL_ROOT]sunshine.exe&quot; ( &quot;[INSTALL_ROOT]sunshine.exe&quot; --restore-nvprefs-undo ) else ( exit /b 0 )"/>
-+                 Value="&quot;[SystemFolder]cmd.exe&quot; /C if exist &quot;[INSTALL_ROOT]pyrovision-engine.exe&quot; ( &quot;[INSTALL_ROOT]pyrovision-engine.exe&quot; --restore-nvprefs-undo ) else ( exit /b 0 )"/>
- 
-     <CustomAction Id="SetUninstallSudovda"
-                  Property="UninstallSudovda"
-@@ -235,13 +235,13 @@
-     <!-- Immediate setters for quiet process kill and service removal on manual uninstall.
-          Pyrovision: only our program names, and only directly in our install folder or its
-          tools\ folder (a whole-folder compare), so an INSTALL_ROOT that is a parent folder never
--         reaches another host's sunshine.exe below it. -->
-+         reaches another host's program below it. -->
-     <CustomAction Id="SetKillProcsQuietImmediate"
-                  Property="QtExecCmdLine"
--                 Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -Command &quot;$n='sunshine','sunshinesvc','sunshine_wgc_capture','sunshine_display_helper','playnite-launcher','playnite_launcher','vibepollo_dualsense_haptics'; $r=('[INSTALL_ROOT]').TrimEnd('\'); $d=@($r, ($r + '\tools')); if ($r.Length -gt 3) { foreach($p in $n){ Get-Process -Name $p -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($d -icontains [IO.Path]::GetDirectoryName($_.Path)) } | Stop-Process -Force -ErrorAction SilentlyContinue } }&quot;"/>
-+                 Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -Command &quot;$n='pyrovision-engine','pyrovision-service','sunshine_wgc_capture','sunshine_display_helper','vibepollo_dualsense_haptics'; $r=('[INSTALL_ROOT]').TrimEnd('\'); $d=@($r, ($r + '\tools')); if ($r.Length -gt 3) { foreach($p in $n){ Get-Process -Name $p -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($d -icontains [IO.Path]::GetDirectoryName($_.Path)) } | Stop-Process -Force -ErrorAction SilentlyContinue } }&quot;"/>
-     <CustomAction Id="SetKillProcsQuiet"
-                  Property="KillProcsQuiet"
--                 Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -Command &quot;$n='sunshine','sunshinesvc','sunshine_wgc_capture','sunshine_display_helper','playnite-launcher','playnite_launcher','vibepollo_dualsense_haptics'; $r=('[INSTALL_ROOT]').TrimEnd('\'); $d=@($r, ($r + '\tools')); if ($r.Length -gt 3) { foreach($p in $n){ Get-Process -Name $p -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($d -icontains [IO.Path]::GetDirectoryName($_.Path)) } | Stop-Process -Force -ErrorAction SilentlyContinue } }&quot;"/>
-+                 Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -Command &quot;$n='pyrovision-engine','pyrovision-service','sunshine_wgc_capture','sunshine_display_helper','vibepollo_dualsense_haptics'; $r=('[INSTALL_ROOT]').TrimEnd('\'); $d=@($r, ($r + '\tools')); if ($r.Length -gt 3) { foreach($p in $n){ Get-Process -Name $p -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($d -icontains [IO.Path]::GetDirectoryName($_.Path)) } | Stop-Process -Force -ErrorAction SilentlyContinue } }&quot;"/>
- 
-     <CustomAction Id="SetUpdatePathRemove"
-                  Property="UpdatePathRemove"
-@@ -285,7 +285,7 @@
-           <RegistryValue Name="URLInfoAbout" Type="string" Value="$(var.PyrovisionPublisherWebsite)" />
-           <RegistryValue Name="HelpLink" Type="string" Value="$(var.PyrovisionPublisherIssueUrl)" />
-           <RegistryValue Name="InstallLocation" Type="string" Value="[INSTALL_ROOT]" />
--          <RegistryValue Name="DisplayIcon" Type="string" Value="[INSTALL_ROOT]sunshine.exe" />
-+          <RegistryValue Name="DisplayIcon" Type="string" Value="[INSTALL_ROOT]pyrovision-engine.exe" />
-           <RegistryValue Name="UninstallString" Type="string" Value="&quot;[INSTALL_ROOT]uninstall.exe&quot;" />
-           <RegistryValue Name="QuietUninstallString" Type="string" Value="&quot;[INSTALL_ROOT]uninstall.exe&quot; /quiet" />
-           <RegistryValue Name="NoModify" Type="integer" Value="1" />
-@@ -303,7 +303,7 @@
-         <Firewall:FirewallException xmlns:Firewall="http://schemas.microsoft.com/wix/FirewallExtension"
-                                     Id="FE_PyrovisionStreamTcp"
-                                     Name="Pyrovision stream TCP"
--                                    Program="[INSTALL_ROOT]sunshine.exe"
-+                                    Program="[INSTALL_ROOT]pyrovision-engine.exe"
-                                     Protocol="tcp"
-                                     Port="47984,47989,48010"
-                                     IgnoreFailure="yes"
-@@ -312,7 +312,7 @@
-         <Firewall:FirewallException xmlns:Firewall="http://schemas.microsoft.com/wix/FirewallExtension"
-                                     Id="FE_PyrovisionStreamUdp"
-                                     Name="Pyrovision stream UDP"
--                                    Program="[INSTALL_ROOT]sunshine.exe"
-+                                    Program="[INSTALL_ROOT]pyrovision-engine.exe"
-                                     Protocol="udp"
-                                     Port="47998-48000"
-                                     IgnoreFailure="yes"
 diff --git a/src/config.cpp b/src/config.cpp
 index 5705830..f69c665 100644
 --- a/src/config.cpp
@@ -522,88 +340,6 @@ diff --git a/src_assets/common/assets/web/public/images/apollo.ico b/src_assets/
 similarity index 100%
 rename from src_assets/common/assets/web/public/images/apollo.ico
 rename to src_assets/common/assets/web/public/images/pyrovision.ico
-diff --git a/src_assets/windows/drivers/sunshine/install.ps1 b/src_assets/windows/drivers/sunshine/install.ps1
-index b4a8fbd..8f78db0 100644
---- a/src_assets/windows/drivers/sunshine/install.ps1
-+++ b/src_assets/windows/drivers/sunshine/install.ps1
-@@ -818,7 +818,7 @@ function Remove-CertificateIfPresent {
-     }
- }
- 
--# Pyrovision: our service is PyrovisionEngine. ApolloService, and a sunshine.exe running
-+# Pyrovision: our service is PyrovisionEngine. ApolloService, and a program running
- # from another folder, belong to a user's own Apollo/Vibepollo/Sunshine: left alone.
- function Stop-ApolloForDriverInstall {
-     $service = Get-Service -Name 'PyrovisionEngine' -ErrorAction SilentlyContinue
-@@ -838,7 +838,7 @@ function Stop-ApolloForDriverInstall {
- 
-     # This script is <install root>\drivers\sunshine\install.ps1
-     $installRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($scriptDir, '..', '..')).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
--    foreach ($process in @(Get-Process -Name 'sunshine', 'sunshinesvc' -ErrorAction SilentlyContinue | Where-Object {
-+    foreach ($process in @(Get-Process -Name 'pyrovision-engine', 'pyrovision-service', 'sunshine', 'sunshinesvc' -ErrorAction SilentlyContinue | Where-Object {
-         $_.Path -and $_.Path.StartsWith($installRoot, [System.StringComparison]::OrdinalIgnoreCase)
-     })) {
-         Write-Host "[SunshineVirtualDisplay] Stopping Pyrovision Engine process $($process.Id) before driver repair."
-diff --git a/src_assets/windows/misc/migration/factory-reset-appdata.ps1 b/src_assets/windows/misc/migration/factory-reset-appdata.ps1
-index 515d690..e5381a9 100644
---- a/src_assets/windows/misc/migration/factory-reset-appdata.ps1
-+++ b/src_assets/windows/misc/migration/factory-reset-appdata.ps1
-@@ -19,6 +19,7 @@ function Test-SafeInstallRoot {
-     }
- 
-     foreach ($sentinel in @(
-+        (Join-Path -Path $fullPath -ChildPath 'pyrovision-engine.exe'),
-         (Join-Path -Path $fullPath -ChildPath 'sunshine.exe'),
-         (Join-Path -Path $fullPath -ChildPath 'uninstall.exe'),
-         (Join-Path -Path (Join-Path -Path $fullPath -ChildPath 'scripts') -ChildPath 'factory-reset-appdata.ps1')
-diff --git a/src_assets/windows/misc/service/install-service.bat b/src_assets/windows/misc/service/install-service.bat
-index f0ffca0..55d7804 100644
---- a/src_assets/windows/misc/service/install-service.bat
-+++ b/src_assets/windows/misc/service/install-service.bat
-@@ -6,7 +6,7 @@ for %%I in ("%~dp0\..") do set "ROOT_DIR=%%~fI"
- 
- rem Pyrovision: our own service. ApolloService and sunshinesvc belong to a user's own host.
- set SERVICE_NAME=PyrovisionEngine
--set "SERVICE_BIN=%ROOT_DIR%\tools\sunshinesvc.exe"
-+set "SERVICE_BIN=%ROOT_DIR%\tools\pyrovision-service.exe"
- set "SERVICE_CONFIG_DIR=%LOCALAPPDATA%\Pyrovision\Engine"
- set "SERVICE_CONFIG_FILE=%SERVICE_CONFIG_DIR%\service_start_type.txt"
- 
-diff --git a/src_assets/windows/misc/sunshine-setup.ps1 b/src_assets/windows/misc/sunshine-setup.ps1
-index 7e34245..dd4c771 100644
---- a/src_assets/windows/misc/sunshine-setup.ps1
-+++ b/src_assets/windows/misc/sunshine-setup.ps1
-@@ -360,7 +360,7 @@ function Invoke-ScriptIfExist {
-     }
- }
- 
--# Function to execute sunshine.exe with arguments if it exists
-+# Function to execute pyrovision-engine.exe with arguments if it exists
- function Invoke-SunshineIfExist {
-     param(
-         [string]$Arguments,
-@@ -372,7 +372,7 @@ function Invoke-SunshineIfExist {
-         Write-LogMessage -Message "$Emoji $Description" -Level "Step"
-     }
- 
--    $SunshinePath = Join-Path $RootDir "sunshine.exe"
-+    $SunshinePath = Join-Path $RootDir "pyrovision-engine.exe"
- 
-     if (Test-Path $SunshinePath) {
-         Write-LogMessage -Message "Executing: $SunshinePath $Arguments" -Level "Information"
-diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
-index 29dda0f..aecb9b0 100644
---- a/tests/unit/test_windows_installer_policy.py
-+++ b/tests/unit/test_windows_installer_policy.py
-@@ -344,7 +344,7 @@ def msi_actions():
-     kill = ("$r=('[INSTALL_ROOT]').TrimEnd('\\'); $d=@($r, ($r + '\\tools')); if ($r.Length -gt 3) { foreach($p in $n){ "
-             "Get-Process -Name $p -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($d -icontains [IO.Path]::GetDirectoryName($_.Path)) } "
-             "| Stop-Process -Force -ErrorAction SilentlyContinue } }")
--    names = "$n='sunshine','sunshinesvc','sunshine_wgc_capture','sunshine_display_helper','playnite-launcher','playnite_launcher','vibepollo_dualsense_haptics'; "
-+    names = "$n='pyrovision-engine','pyrovision-service','sunshine_wgc_capture','sunshine_display_helper','vibepollo_dualsense_haptics'; "
-     kills = re.findall(r'<CustomAction Id="SetKillProcsQuiet(?:Immediate)?"\s+Property="[^"]+"\s+Value="([^"]+)"', custom)
-     check(len(kills) == 2 and all(names + kill in value for value in kills),
-           "the process kill: our program names only, directly in our folder or its tools folder")
 diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
 index 030c97f..17b069c 100644
 --- a/tools/CMakeLists.txt

@@ -1599,7 +1599,8 @@ async fn client_display(
     Ok(Json(json!({})))
 }
 
-/// v1.12: the device's app version (`versionCode`, `versionName`), kept with its pairing;
+/// v1.12: the device's app version (`versionCode`, `versionName`) and, since v1.19, its `kind`;
+/// kept with its pairing;
 /// `status.update.tv` then says when a newer TV app is out.
 async fn client_app(
     State(host): State<Host>,

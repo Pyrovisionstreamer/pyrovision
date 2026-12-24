@@ -71,12 +71,10 @@ or run on Windows yet.
  src/platform/windows/nvprefs/undo_file.cpp    |  14 +-
  src/platform/windows/protected_data_dir.h     | 175 ++++++++++++++----
  src/platform/windows/rtss_integration.cpp     |  76 +++++---
- .../windows/misc/migration/pyrovision-app.ps1 |  51 +----
  tests/CMakeLists.txt                          |   3 +
  tests/unit/test_nvprefs_cleanup.py            |   9 +
  .../test_pyrovision_recovery_folder_wiring.py | 113 +++++++++++
- tests/unit/test_windows_installer_policy.py   |  18 +-
- 10 files changed, 377 insertions(+), 132 deletions(-)
+ 8 files changed, 360 insertions(+), 80 deletions(-)
  create mode 100644 tests/unit/test_pyrovision_recovery_folder_wiring.py
 
 diff --git a/src/platform/windows/frame_limiter_nvcp.cpp b/src/platform/windows/frame_limiter_nvcp.cpp
@@ -559,92 +557,6 @@ index 1c5f8f5..ea2e262 100644
      } else {
        BOOST_LOG(warning) << "RTSS overrides: failed to restore one or more settings";
      }
-diff --git a/src_assets/windows/misc/migration/pyrovision-app.ps1 b/src_assets/windows/misc/migration/pyrovision-app.ps1
-index 0ffec99..0d6d6ba 100644
---- a/src_assets/windows/misc/migration/pyrovision-app.ps1
-+++ b/src_assets/windows/misc/migration/pyrovision-app.ps1
-@@ -6,8 +6,7 @@ Pyrovision: the app's part of the one install (what the separate Host's NSIS hoo
-                      uninstalled (its own uninstaller, /S /UPDATE, run in place: its Start menu
-                      and Apps entries and rules go, its users' settings and Start at login stay),
-                      and Start at login that started it starts pyrovision.exe instead: the logon
--                     task and every signed-in user's Run value. Also ProgramData\Sunshine's
--                     crash-recovery files of ours move to ProgramData\Pyrovision, and what
-+                     task and every signed-in user's Run value. Also what
-                      the separate Host leaves once its program is gone is removed: its
-                      all-users shortcuts and the firewall rules for its program (Windows
-                      makes block rules when its prompt goes unanswered), its NSIS keys.
-@@ -191,16 +190,14 @@ if ($Action -eq 'Install') {
-             if ($p -and $p.SubKeyCount -eq 0 -and $p.ValueCount -eq 0) { Remove-Item -LiteralPath $parentKey -Force -ErrorAction SilentlyContinue }
-         }
-     }
--    # 4. Crash-recovery files of ours from ProgramData\Sunshine (the engine reads ProgramData\Pyrovision
--    #    since 0.2.0). Only our file names; another host's files there stay. By handle (SafeFs, as
--    #    factory-reset-appdata.ps1 does; track W2): any user can make folders, files and links in
--    #    ProgramData, so both folders are opened from ProgramData without following a link and
--    #    entered only when SYSTEM or Administrators own them, and a file moves only when it is a
--    #    plain file with one name that they own, renamed through its own handle, never over one
--    #    that is there already.
-+    # 4. Crash-recovery files in ProgramData\Sunshine stay where they are. The engine reads its own in
-+    #    ProgramData\Pyrovision since 0.2.0; the same names in ProgramData\Sunshine may be another
-+    #    host's (Sunshine, Apollo or Vibepollo installed beside us, which restores them at its own
-+    #    start), and nothing tells them from a 0.1.x engine's, so none is moved: only said. By handle
-+    #    (SafeFs, as factory-reset-appdata.ps1 does; track W2): the folder is opened from ProgramData
-+    #    without following a link and listed only when SYSTEM or Administrators own it.
-     $programData = [Environment]::GetFolderPath('CommonApplicationData')
-     $oldData = Join-Path $programData 'Sunshine'
--    $newData = Join-Path $programData 'Pyrovision'
-     $recoveryNames = @('nvprefs_undo.json', 'nvcp_overrides.json', 'rtss_overrides.json',
-                        'display_golden_restore.json', 'display_golden_restore_status.json',
-                        'display_session_current.json', 'display_session_previous.json')
-@@ -209,46 +206,16 @@ if ($Action -eq 'Install') {
-         [void][System.Reflection.Assembly]::LoadFile((Join-Path $PSScriptRoot 'pyrovision-safe-fs.dll'))
-     }
-     $fromDir = $null
--    $toDir = $null
-     try {
-         $fromDir = [Pyrovision.SafeFs]::OpenBelow($programData, $oldData)
--        $present = @()
-         if ($null -ne $fromDir) {
--            $present = @([Pyrovision.SafeFs]::List($fromDir) | Where-Object { $recoveryNames -contains $_ })
--        }
--        if ($present.Count -gt 0) {
--            $toDir = [Pyrovision.SafeFs]::OpenBelow($programData, $newData)
--            if ($null -eq $toDir) {
--                # As the setup makes it (SYSTEM and Administrators only), then opened by handle like
--                # any other: a folder or link someone else put there meanwhile is refused
--                $list = New-Object System.Security.AccessControl.DirectorySecurity
--                $list.SetAccessRuleProtection($true, $false)
--                foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
--                    $list.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
--                        (New-Object System.Security.Principal.SecurityIdentifier($sid)), 'FullControl',
--                        'ContainerInherit, ObjectInherit', 'None', 'Allow')))
--                }
--                [void][System.IO.Directory]::CreateDirectory($newData, $list)
--                $toDir = [Pyrovision.SafeFs]::OpenBelow($programData, $newData)
--                if ($null -eq $toDir) { throw "$newData isn't there" }
--            }
--            foreach ($name in $present) {
--                try {
--                    $result = [Pyrovision.SafeFs]::MoveFileIn($fromDir, $name, $toDir)
--                    if ($result -eq 'moved') {
--                        Write-Step "moved $(Join-Path $oldData $name) to $newData"
--                    } elseif ($null -ne $result) {
--                        Write-Step "$(Join-Path $oldData $name) stays: $result"
--                    }
--                } catch {
--                    Write-Step "$(Join-Path $oldData $name) stays: $($_.Exception.Message)"
--                }
-+            foreach ($name in @([Pyrovision.SafeFs]::List($fromDir) | Where-Object { $recoveryNames -contains $_ })) {
-+                Write-Step "$(Join-Path $oldData $name) stays (it may be another host's)"
-             }
-         }
-     } catch {
-         Write-Step "the crash-recovery files in $oldData stay: $($_.Exception.Message)"
-     } finally {
--        if ($null -ne $toDir) { $toDir.Dispose() }
-         if ($null -ne $fromDir) { $fromDir.Dispose() }
-     }
-     # ProgramData\Sunshine itself when empty, by handle: only a real folder SYSTEM or Administrators own
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
 index f2d956b..fdb254a 100644
 --- a/tests/CMakeLists.txt
@@ -798,46 +710,6 @@ index 0000000..59adfec
 +        print("FAIL:", f)
 +    sys.exit(1)
 +print("OK: recovery folder and files")
-diff --git a/tests/unit/test_windows_installer_policy.py b/tests/unit/test_windows_installer_policy.py
-index 3f08e31..d35e7e2 100644
---- a/tests/unit/test_windows_installer_policy.py
-+++ b/tests/unit/test_windows_installer_policy.py
-@@ -2100,7 +2100,8 @@ def engine_file_versions():
- @section
- def programdata_by_handle_in_scripts():
-     """Track W2: no PowerShell script the MSI carries changes anything below ProgramData by path;
--    pyrovision-app.ps1 moves the crash-recovery files by handle (SafeFs.MoveFileIn)."""
-+    pyrovision-app.ps1 lists ProgramData\\Sunshine's crash-recovery files by handle and moves none
-+    (0254: they may be another host's)."""
-     scripts = []
-     for top in ("src_assets/windows", "packaging/windows"):
-         scripts += [p for p in (ROOT / top).rglob("*.ps1")
-@@ -2150,19 +2151,16 @@ def programdata_by_handle_in_scripts():
-     app = read("src_assets", "windows", "misc", "migration", "pyrovision-app.ps1")
-     step = app[app.index("# 4. Crash-recovery files"):app.index("if ($Action -eq 'Uninstall')")]
-     check("[Pyrovision.SafeFs]::OpenBelow($programData, $oldData)" in step
--          and "[Pyrovision.SafeFs]::MoveFileIn($fromDir, $name, $toDir)" in step
-+          and "[Pyrovision.SafeFs]::List($fromDir)" in step
-           and "[Pyrovision.SafeFs]::RemoveIfEmpty($topDir, 'Sunshine')" in step
-           and "Join-Path $PSScriptRoot 'pyrovision-safe-fs.dll'" in step
-           and "pyrovision-safe-fs.dll" not in app[:app.index("if ($Action -eq 'Install')")],
--          "pyrovision-app.ps1 moves the crash-recovery files by handle, loading SafeFs only in -Action Install")
--    # Review of track W, L1: the folder moved into is opened as the one moved from, from ProgramData
--    # (OpenBelow: an owner check on every part), never by OpenFolder (no owner check)
--    to_dir = re.findall(r"\$toDir = ([^\n]+)", step)
--    check(step.count("[Pyrovision.SafeFs]::OpenBelow($programData, $newData)") == 2
--          and to_dir == ["$null", "[Pyrovision.SafeFs]::OpenBelow($programData, $newData)",
--                         "[Pyrovision.SafeFs]::OpenBelow($programData, $newData)"]
-+          "pyrovision-app.ps1 lists the crash-recovery files by handle, loading SafeFs only in -Action Install")
-+    # 0254 (review of track W, L4): ProgramData\Sunshine's same-named files may be another host's, so
-+    # none is moved or made a folder for; OpenFolder (no owner check) is used only on ProgramData
-+    check("MoveFileIn" not in step and "$newData" not in step and "$toDir" not in step
-           and re.findall(r"OpenFolder\(([^)]*)\)", step) == ["$programData"],
--          f"$newData is opened with SafeFs.OpenBelow from ProgramData, before and after it is made ({to_dir})")
-+          "pyrovision-app.ps1 moves no crash-recovery file out of ProgramData\\Sunshine")
-     safe = read("packaging", "windows", "safe-fs", "PyrovisionSafeFs.cs")
-     move = re.search(r"public static string MoveFileIn\(.*?\n    \}\n", safe, re.S)
-     move = move.group(0) if move else ""
 -- 
 2.56.1
 

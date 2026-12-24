@@ -11,6 +11,7 @@
 //   can ask too.
 
 import { h, icon } from "./dom";
+import { SETTLE_MS } from "./press";
 
 export interface DialogButton {
   id: string;
@@ -31,6 +32,14 @@ export interface DialogSpec {
   focus: string;
   /** What Esc and a click on the scrim answer (the first button by default). */
   cancel?: string;
+  /** A pointer's click counts only once the dialog has been there for a while, so the click
+   *  that opened it can't answer it as well. The action's button follows press.ts. */
+  settle?: boolean;
+  /** Closes the dialog with the cancel answer when what it asks about is gone. */
+  until?: AbortSignal;
+  /** What gets the focus back, looked up at the close; the page's title for null. Without it,
+   *  what had the focus before. */
+  opener?: () => HTMLElement | null;
 }
 
 const SHIELD = '<path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z" stroke-linejoin="round"></path>';
@@ -62,25 +71,46 @@ function root(): HTMLElement {
   return r;
 }
 
+/** The page and the bigger dialogs take no focus, click or screen reader while a dialog is up. */
+function setBehind(inert: boolean) {
+  for (const id of ["app", "modal-root"]) {
+    const el = document.getElementById(id);
+    if (el) el.inert = inert;
+  }
+}
+
 function next() {
   const w = queue.shift();
   if (!w) return;
-  showing = true;
   const { spec } = w;
+  const cancel = spec.cancel ?? spec.buttons[0]?.id ?? "";
+  if (spec.until?.aborted) { w.resolve(cancel); next(); return; }
+  showing = true;
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const id = ++seq;
-  const cancel = spec.cancel ?? spec.buttons[0]?.id ?? "";
+  // Cancel and the space beside the dialog wait by the clock alone: a page painted too slowly for
+  // press.ts must still let the mouse close it
+  const press = (part: string) => (spec.settle && part !== cancel ? `dialog:${id}:${part}` : null);
+  const opened = performance.now();
+  const early = (e: MouseEvent) => !!spec.settle && e.detail > 0 && performance.now() - opened < SETTLE_MS;
   const r = root();
+  const gone = () => done(cancel);
   const done = (answer: string) => {
+    spec.until?.removeEventListener("abort", gone);
     r.replaceChildren();
     document.body.classList.remove("dialog-open");
     showing = false;
-    if (opener && opener.isConnected) opener.focus();
+    // Before the focus goes back: nothing inside an inert part can take it
+    setBehind(false);
+    const back = spec.opener ? spec.opener() : opener;
+    if (back?.isConnected) back.focus();
+    // Its row went away meanwhile
+    else if (!document.body.classList.contains("modal-open")) document.querySelector<HTMLElement>("#app main h1")?.focus({ preventScroll: true });
     w.resolve(answer);
     next();
   };
   const buttons = spec.buttons.map((b) =>
-    h("button", { class: "pv-btn" + (b.kind ? ` ${b.kind}` : ""), "data-id": b.id, onclick: () => done(b.id) },
+    h("button", { class: "pv-btn" + (b.kind ? ` ${b.kind}` : ""), "data-id": b.id, "data-press": press(b.id), onclick: (e: MouseEvent) => { if (b.id !== cancel || !early(e)) done(b.id); } },
       b.shield ? icon(SHIELD, 16) : null, b.label));
   const card = h("div", {
     class: "dl-card", role: "alertdialog", "aria-modal": "true",
@@ -104,9 +134,13 @@ function next() {
     h("div", { class: "dl-btns" }, buttons));
   const scrim = h("div", {
     class: "dl-scrim",
-    onclick: (e: MouseEvent) => { if (e.target === e.currentTarget) done(cancel); },
+    onclick: (e: MouseEvent) => { if (e.target === e.currentTarget && !early(e)) done(cancel); },
+    // A press that doesn't count leaves the focus on Cancel, not on the action or outside
+    onmousedown: spec.settle ? (e: MouseEvent) => e.preventDefault() : null,
   }, card);
   r.replaceChildren(scrim);
+  spec.until?.addEventListener("abort", gone);
+  setBehind(true);
   document.body.classList.add("dialog-open");
   (buttons[spec.buttons.findIndex((b) => b.id === spec.focus)] ?? buttons[0])?.focus();
 }

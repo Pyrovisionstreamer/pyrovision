@@ -351,7 +351,17 @@ impl Host {
             // Hidden from the TV: as good as unknown to it
             return Err(Error::not_found("Unknown app"));
         }
-        let snap = self.snapshot().await?;
+        let mut snap = self.snapshot().await?;
+        let mut guard = None;
+        if self.0.platform.outputs.engine_makes_virtual()
+            && app.if_running == IfRunning::Reuse
+            && launch::find_window(&app, &snap.windows, None).is_some()
+        {
+            // Looked up again under the lock its select keeps, so a stream's end can't close the
+            // window after this pick. One that is still closing is found all the same (backlog)
+            guard = Some(self.0.switch_lock.lock().await);
+            snap = self.snapshot().await?;
+        }
         if app.if_running == IfRunning::Reuse {
             if let Some(w) = launch::find_window(&app, &snap.windows, None) {
                 let wid = w.id.clone();
@@ -362,21 +372,31 @@ impl Host {
                     .unwrap()
                     .app_windows
                     .insert(wid.clone(), app.id.clone());
+                let guard = match guard {
+                    Some(g) => g,
+                    None => self.0.switch_lock.lock().await,
+                };
                 let source = self
-                    .select_for_device(
+                    .select_locked(
                         SourceRef {
                             kind: SourceKind::Program,
                             id: wid.clone(),
                         },
                         None,
                         device,
+                        Pick::App { idle: false },
                     )
                     .await?;
+                drop(guard);
                 self.foreground_launched(&app.name, &wid, pid, None).await;
                 return Ok(AppSelect::Selected(source));
             }
         }
+        drop(guard);
         let known: HashSet<String> = snap.windows.iter().map(|w| w.id.clone()).collect();
+        // Windows: a stream that starts before the window opens may be another device's
+        let idle = self.0.platform.outputs.engine_makes_virtual()
+            && !self.engine().session().await.is_ok_and(|s| s.streaming());
         // The same app still starting (a second press, or a second device): that launch is
         // the answer, not another copy. Checked and recorded under one lock, so two selects
         // at once start it once. A launch past its own time is not waited on.
@@ -415,7 +435,7 @@ impl Host {
         self.emit(Event::Launch(status.clone()));
         self.emit(Event::Sources);
         let host = self.clone();
-        tokio::spawn(async move { host.run_launch(app, known, gen, device).await });
+        tokio::spawn(async move { host.run_launch(app, known, gen, device, idle).await });
         Ok(AppSelect::Launching(status))
     }
 
@@ -459,6 +479,7 @@ impl Host {
         known: HashSet<String>,
         gen: u64,
         device: Option<String>,
+        idle: bool,
     ) {
         let argv = match launch::split_command(&app.command) {
             Ok(v) if !v.is_empty() => v,
@@ -504,7 +525,7 @@ impl Host {
                             continue;
                         };
                         return self
-                            .stream_launched(&app, w.id.clone(), w.pid, gen, device)
+                            .stream_launched(&app, w.id.clone(), w.pid, gen, device, idle)
                             .await;
                     }
                 } else {
@@ -537,6 +558,7 @@ impl Host {
         pid: u32,
         gen: u64,
         device: Option<String>,
+        idle: bool,
     ) {
         self.0
             .rt
@@ -548,7 +570,7 @@ impl Host {
             kind: SourceKind::Program,
             id: window_id.clone(),
         };
-        match self.select_for_device(source, None, device).await {
+        match self.select_app_window(source, device, idle).await {
             Ok(_) => {
                 self.foreground_launched(&app.name, &window_id, pid, Some(gen))
                     .await;
@@ -607,15 +629,18 @@ impl Host {
         let r = blocking(move || {
             {
                 let mut rt = host.0.rt.lock().unwrap();
+                // It may wait for its device's stream while another device's shows its own
+                let waits = rt.stage.as_ref().is_some_and(|s| s.source.id == id);
                 let still_ours = gen.is_none_or(|g| rt.launch_gen == g)
-                    && rt
-                        .selected
-                        .as_ref()
-                        .is_some_and(|s| s.kind == SourceKind::Program && s.id == id);
+                    && (waits
+                        || rt
+                            .selected
+                            .as_ref()
+                            .is_some_and(|s| s.kind == SourceKind::Program && s.id == id));
                 if !still_ours {
                     return Ok(Front::NotOurs);
                 }
-                if rt.staged {
+                if rt.staged || waits {
                     // Checked under the same lock the stream start's select sets `staged`
                     // under, so the owed try can't be missed
                     rt.foreground_owed = Some(ForegroundOwed {
@@ -652,8 +677,15 @@ impl Host {
     /// A stream has started: the foreground owed to a staged app's window is taken in any
     /// case (called after the staged select, never before it), and tried once, under the
     /// same guards (`foreground_launched`), only when that select succeeded (`applied`).
+    /// Windows: a window that still waits for its own device's stream stays owed it.
     pub(super) async fn foreground_at_stream_start(&self, applied: bool) {
-        let owed = self.0.rt.lock().unwrap().foreground_owed.take();
+        let owed = {
+            let mut rt = self.0.rt.lock().unwrap();
+            if rt.stage.is_some() {
+                return;
+            }
+            rt.foreground_owed.take()
+        };
         if let (true, Some(o)) = (applied, owed) {
             self.foreground_launched(&o.app_name, &o.window_id, o.pid, o.gen)
                 .await;
@@ -768,13 +800,14 @@ impl Host {
     }
 
     /// The streamed windows of apps set to `close_window`, forgotten as moved: the caller
-    /// closes them.
+    /// closes them. Not one picked again for the next stream.
     pub(super) fn take_windows_to_close(&self) -> Vec<String> {
         let apps = self.0.store.read(|c| c.apps.clone());
         let to_close: Vec<String> = {
             let rt = self.0.rt.lock().unwrap();
             rt.moved
                 .keys()
+                .filter(|wid| rt.stage.as_ref().is_none_or(|s| &s.source.id != *wid))
                 .filter(|wid| {
                     rt.app_windows
                         .get(*wid)

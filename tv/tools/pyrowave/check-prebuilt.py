@@ -14,6 +14,7 @@ Errors, always:
 - its source records differ from the fresh build's (every source commit, the patch list with
   each sha256 in order, the slangmosh.hpp, SPIR-V bank and pyrowave.h hashes, the API
   version), so a patch or pin changed without rebuilding the libraries fails;
+- either PROVENANCE records extra compiler flags (PYROWAVE_EXTRA_CFLAGS);
 - an ABI's library missing on either side; a library's sha256 not the one PROVENANCE records;
   exported symbols other than the fresh build's; NEEDED beyond libc, libm, libdl and liblog; a
   LOAD segment aligned below 16 KB; the fresh build's SPIR-V bank not embedded; the header the
@@ -94,6 +95,9 @@ def compare_sources(pre, fresh):
     """Problems (strings) where the checked-in PROVENANCE's source records differ from the fresh
     build's. Both are parse_provenance() results."""
     problems = []
+    for name, prov in (("checked-in", pre), ("fresh build", fresh)):
+        if "extra_cflags" in prov[""]:
+            problems.append(f"PROVENANCE: {name} has extra compiler flags: {prov['']['extra_cflags']}")
     for k in SOURCE_KEYS:
         a, b = pre[""].get(k), fresh[""].get(k)
         if a != b:
@@ -261,6 +265,9 @@ def main(argv, elf_info=None, env=None):
                 if int(a, 16) < 0x4000:
                     rep.err(f"{abi}: the {name} library has a LOAD segment aligned to {a}, below 16 KB")
         pdata, fdata = _read(p), _read(f)
+        for name, data in (("checked-in", pdata), ("fresh", fdata)):
+            if b"PYROWAVE_PV_TEST_" in data:
+                rep.err(f"{abi}: the {name} library has the test fault hook, patch 0020 (an environment variable arms it)")
         if pp is None:
             continue
         if pp.get(abi, {}).get("sha256") != pi["sha256"]:

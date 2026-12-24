@@ -9,10 +9,9 @@
   bitrate_probe.py calls <client state dir> <events file> <schedule>
       mid-stream calls as the client, each at its time in seconds after this starts, e.g.
       10:caps,20:bitrate=20000,30:fail0: caps = GET /api/abr/capabilities, bitrate=<kbps> =
-      GET /bitrate?bitrate=<kbps>, fail0 = GET /bitrate?bitrate=0 and failneg = GET
-      /bitrate?bitrate=-1 (both answered 400 for their argument), failbad = GET
-      /bitrate?bitrate=abc (NOT a failure on this engine: its number parser reads "abc" as 5451
-      and answers 200; kept to show it). Times rise strictly. One line per call in
+      GET /bitrate?bitrate=<kbps>, fail0 = GET /bitrate?bitrate=0, failneg = GET
+      /bitrate?bitrate=-1 and failbad = GET /bitrate?bitrate=abc (all answered 400 for their
+      argument; before 0279 the engine read "abc" as 5451 and answered 200). Times rise strictly. One line per call in
       <events file>: CLOCK_MONOTONIC ms when it was sent, the call, its status (the XML
       status_code for /bitrate, the HTTP status for capabilities; http<code> for an HTTP error,
       error for no answer) and what was applied (/bitrate's bitrate; capabilities'

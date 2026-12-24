@@ -5,6 +5,8 @@
 # shipped installer is made.
 #
 #   build-windows.sh --host-dir DIR --release-tag TAG [--out DIR] [--vhf-package DIR] [--tests]
+#                    [--allow-update-client] [--allow-unknown-host]
+#   build-windows.sh --stage build|msi|setup|record ...   the same in stages, to sign in between
 #
 # Run it in an MSYS2 UCRT64 shell on Windows x64 (upstream's toolchain: .github/workflows/
 # ci-windows.yml at the pinned commit lists the pacman packages), with WiX Toolset 3.14 on PATH
@@ -23,14 +25,21 @@
 #   --host-dir DIR     the app, built separately (GPL-3.0-only; not in the engine's source bundle):
 #                      pyrovision-host.exe, LICENSE, NOTICE, THIRD-PARTY-NOTICES. The MSI
 #                      installs it as pyrovision.exe (cmake PYROVISION_HOST_DIR).
+#                      host/app/scripts/build-windows.sh makes it, with a host-build.txt that says
+#                      whether the new update client is compiled in: such an app is refused without
+#                      --allow-update-client. Without that file (an app built by hand) nothing
+#                      says so, and the folder is refused. --allow-unknown-host takes it, in a
+#                      build in one go only, with `host_build update_client unknown` in the
+#                      record: scripts/release-manifest.py refuses that record.
 #   engine/NOTICE      the engine's notice (cmake PYROVISION_ENGINE_NOTICE)
 #   the drivers        prebuilt, each a separate program the MSI carries: the virtual display
 #                      driver (third-party/libvirtualdisplay-release/windows-x64.json pins the
 #                      release and its hashes) and the virtual gamepad driver
 #                      (cmake/packaging/windows_virtual_gamepad_contract.cmake pins
-#                      Nonary/libvirtualgamepad's release, its SHA-256 and source revision);
-#                      cmake downloads and checks both, or --vhf-package DIR gives the gamepad
-#                      package already downloaded; either way this script checks the packed
+#                      our package of it from pad-driver/, its SHA-256 and source revision);
+#                      cmake downloads and checks the first. --vhf-package DIR gives the second, as
+#                      scripts/download_libvirtualgamepad_release.ps1 -ArchivePath staged it. This
+#                      script checks the packed
 #                      files against those pins (and --vhf-package before it is used)
 #   FFmpeg             built here from the tree's build-deps sources by build-ffmpeg.sh, without
 #                      x264, x265 or SVT-AV1 (owner decision 2026-11-22, hardware encoders only;
@@ -54,6 +63,7 @@
 #                    the source bundle's patched tree (check-source-bundle.sh --windows-build,
 #                    release-manifest.py build)
 #   upstream_commit, engine_version, patches_sha256, release_tag, toolchain versions,
+#   signatures       none; stage record writes valid or test. The feed lists only valid
 #   ffmpeg           build-deps' commit, the FFmpeg build's stamp and the encoders it has
 #   gamepad_driver, display_driver   their pins, checked
 #   msys2 <package> <version>                the UCRT64 packages installed
@@ -63,6 +73,28 @@
 # The record is this build's own report: until CI builds Windows, nothing but the person who ran
 # it vouches for it. The release checks that it names the bundle's tree and queue.
 #   output <sha256> <file>  the MSI and the EXEs
+#
+# In stages, for a signed release: the signing jobs run elsewhere, with no source code. Every
+# stage takes --out DIR (empty or new), writes DIR/to-sign for the signing job, and stops when a
+# file it gets differs from the one that went out in anything but its signature
+# (windows-stage.py). The signing job returns the to-sign folder with its files signed in place.
+#   build    the options above. Writes kit/ and to-sign/ (our programs and scripts, as
+#            engine/packaging/windows/sign-list.txt has them)
+#   msi      --kit DIR --signed DIR. Packs the MSI again, from the signed files: msi/, to-sign/
+#   setup    --kit DIR --msi DIR --signed-msi DIR. The setup EXE around the signed MSI: setup/, to-sign/
+#   record   --kit --signed --msi --signed-msi --setup --signed-setup. The release's files, and
+#            windows-build.txt with a `signed <sha256 before> <sha256 after> <file>` line for each
+#            signed file. Needs no MSYS2: Git Bash and Python are enough
+# Every folder of msi, setup and record needs --expect NAME=SHA256 (kit, signed, msi, signed-msi,
+# setup, signed-setup), handed over apart from the folder, as a job output: the SHA-256 of
+#   kit, msi, setup   its stage.json
+#   signed...         its list of hashes: `sha256sum` of the files, sorted by path (LC_ALL=C)
+# msi and setup need the same patched tree at the same path as stage build (its submodules aren't
+# used), and the same CMake. msi, setup and record want signatures Windows trusts, with a
+# timestamp, by the signer the app's updater pins (check-signatures.ps1; SIGNER in
+# host/app/core/src/release_install.rs, so they need the repository, not a source bundle).
+# --allow-test-certificate takes any; the record is then windows-build-test.txt and says
+# `signatures test`, which the release tools refuse.
 set -euo pipefail
 
 engine_dir=$(cd "$(dirname "$0")/.." && pwd)
@@ -75,6 +107,17 @@ host_dir=
 release_tag=
 vhf_package=
 tests=OFF
+stage=
+kit=
+signed=
+msi_dir=
+signed_msi=
+setup_dir=
+signed_setup=
+allow_test_certificate=false
+allow_update_client=false
+allow_unknown_host=false
+expects=()
 
 die() {
   echo "build-windows.sh: error: $*" >&2
@@ -88,11 +131,125 @@ while (($#)); do
     --out) out=${2:?}; shift ;;
     --vhf-package) vhf_package=${2:?}; shift ;;
     --tests) tests=ON ;;
-    -h | --help) sed -n '2,52p' "$0"; exit 0 ;;
+    --stage) stage=${2:?}; shift ;;
+    --kit) kit=${2:?}; shift ;;
+    --signed) signed=${2:?}; shift ;;
+    --msi) msi_dir=${2:?}; shift ;;
+    --signed-msi) signed_msi=${2:?}; shift ;;
+    --setup) setup_dir=${2:?}; shift ;;
+    --signed-setup) signed_setup=${2:?}; shift ;;
+    --expect) expects+=(--expect "${2:?}"); shift ;;
+    --allow-update-client) allow_update_client=true ;;
+    --allow-unknown-host) allow_unknown_host=true ;;
+    --allow-test-certificate) allow_test_certificate=true ;;
+    -h | --help) sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d'; exit 0 ;;
     *) die "unknown argument '$1' (--help)" ;;
   esac
   shift
 done
+win() { cygpath -w "$1"; }
+mixed() { cygpath -m "$1"; }
+python3=${PYTHON3:-$(command -v python3 || command -v python || true)}
+stage_py() { "$python3" "$(mixed "$engine_dir/scripts/windows-stage.py")" "$@"; }
+
+# The later stages
+folders=()
+case $stage in
+  '' | build) ;;
+  msi) folders=(kit signed) ;;
+  setup) folders=(kit msi_dir signed_msi) ;;
+  record) folders=(kit signed msi_dir signed_msi setup_dir signed_setup) ;;
+  *) die "--stage is build, msi, setup or record" ;;
+esac
+for f in kit signed msi_dir signed_msi setup_dir signed_setup; do
+  if [[ " ${folders[*]} " == *" $f "* ]]; then
+    [[ -d ${!f} ]] || die "--stage $stage needs the folder of ${f/_dir/} (--help)"
+    printf -v "$f" %s "$(mixed "$(cd "${!f}" && pwd)")"
+  else
+    [[ -z ${!f} ]] || die "the folder of ${f/_dir/} isn't for ${stage:+--stage }${stage:-a build in one go}"
+  fi
+done
+if [[ -n $stage ]]; then
+  [[ -n $python3 ]] || die "--stage needs Python (PYTHON3, or python3 on PATH)"
+  mkdir -p "$out"
+  [[ -z $(ls -A "$out") ]] || die "--out $out isn't empty"
+  out=$(cd "$out" && pwd)
+fi
+sign_list=$(mixed "$engine_dir/packaging/windows/sign-list.txt")
+if ((${#folders[@]})); then
+  [[ -z $host_dir$release_tag$vhf_package && $tests == OFF ]] \
+    || die "--host-dir, --release-tag, --vhf-package and --tests go with --stage build"
+  # Who must have signed: the production SIGNER the app's updater checks an MSI against
+  pins=$engine_dir/../host/app/core/src/release_install.rs
+  pin() {
+    [[ ! -f $pins ]] || tr -d '\r' < "$pins" \
+      | sed -n '/^#\[cfg(not(feature = "staging"))\]$/,/^};$/s/^ *'"$1"': "\(.*\)",$/\1/p'
+  }
+  signer=()
+  profile_eku=$(pin profile_eku)
+  organization=$(pin organization)
+  if [[ -n $profile_eku && -n $organization && $profile_eku$organization != *TODO-* ]]; then
+    signer=(-ProfileEku "$profile_eku" -Organization "$organization")
+  else
+    $allow_test_certificate || die "no signer to check against: SIGNER in $pins is missing or a placeholder"
+  fi
+  # Prints valid or test
+  signatures() {
+    local args=(-Folder "$(win "$1")" "${signer[@]}")
+    ! $allow_test_certificate || args+=(-AllowTestCertificate)
+    powershell.exe -NoProfile -ExecutionPolicy Bypass \
+      -File "$(win "$engine_dir/scripts/check-signatures.ps1")" "${args[@]}" | tr -d '\r'
+  }
+  if [[ $stage == record ]]; then
+    kind=valid
+    for f in "$signed" "$signed_msi" "$signed_setup"; do
+      one=$(signatures "$f") || die "the signatures of $f"
+      [[ $one == valid ]] || kind="test"
+    done
+    allow=()
+    ! $allow_test_certificate || allow=(--allow-test-certificate)
+    stage_py record --kit "$kit" --sign-list "$sign_list" "${expects[@]}" --signed "$signed" --msi "$msi_dir" --signed-msi "$signed_msi" \
+      --setup "$setup_dir" --signed-setup "$signed_setup" --signatures "$kind" "${allow[@]}" --out "$(mixed "$out")"
+    exit 0
+  fi
+
+  [[ ${MSYSTEM:-} == UCRT64 ]] || die "run this in an MSYS2 UCRT64 shell (MSYSTEM is '${MSYSTEM:-}')"
+  for tool in cmake cpack git candle.exe light.exe dark.exe powershell.exe; do
+    command -v "$tool" > /dev/null || die "$tool isn't on PATH"
+  done
+  dirty=$(git -C "$src" status --porcelain --ignored --untracked-files=all --ignore-submodules=all) \
+    || die "git status failed in $src"
+  [[ -z $dirty ]] || die "$src has uncommitted, untracked or ignored files
+$(head -5 <<< "$dirty")"
+  where=(--engine-dir "$(mixed "$engine_dir")" --source-tree "$(git -C "$src" rev-parse 'HEAD^{tree}')"
+    --cmake "$(cmake --version | head -1 | awk '{print $3}')")
+  work=$engine_dir/work/windows-$stage
+  rm -rf "$work"
+  work_m=$(mixed "$work")
+  if [[ $stage == msi ]]; then
+    stage_py msi-prepare --kit "$kit" --sign-list "$sign_list" "${expects[@]}" --signed "$signed" --work "$work_m" "${where[@]}"
+    kind=$(signatures "$signed") || die "the signatures of $signed"
+    (cd "$work" && cpack --config "$work_m/CPackConfig.cmake" -G WIX -C Release)
+    msis=("$work"/cpack_artifacts/*.msi)
+    [[ ${#msis[@]} == 1 && -f ${msis[0]} ]] || die "expected one MSI in $work/cpack_artifacts"
+    # What the MSI really holds: the service comes from WiX's own folder, not from CPack's
+    dark.exe -nologo -x "$(win "$work/extracted")" -o "$(win "$work/extracted.wxs")" "$(win "${msis[0]}")" > "$work/dark.log" \
+      || die "dark.exe couldn't unpack the MSI: $(tail -n 3 "$work/dark.log")"
+    stage_py msi-finish --kit "$kit" --sign-list "$sign_list" "${expects[@]}" --signed "$signed" --work "$work_m" --msi "$(mixed "${msis[0]}")" \
+      --extracted "$work_m/extracted" --signatures "$kind" --out "$(mixed "$out")"
+  else
+    release_tag=$(stage_py setup-prepare --kit "$kit" --sign-list "$sign_list" "${expects[@]}" --msi "$msi_dir" \
+      --signed-msi "$signed_msi" --work "$work_m" "${where[@]}" | tr -d '\r')
+    kind=$(signatures "$signed_msi") || die "the MSI's signature"
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(win "$src/packaging/windows/bootstrapper/build_bootstrapper.ps1")" \
+      -BuildDir "$(win "$work")" -MsiPath "$(win "$signed_msi/Pyrovision.msi")" -ProductName Pyrovision -CompanyName Pyrovision \
+      -AppLicensePath "$(win "$kit/package/LICENSE")" -ReleaseTag "$release_tag" -DisableSignPath
+    stage_py setup-finish --kit "$kit" --sign-list "$sign_list" "${expects[@]}" --msi "$msi_dir" --signed-msi "$signed_msi" \
+      --setup "$work_m/cpack_artifacts/PyrovisionSetup.exe" --signatures "$kind" --out "$(mixed "$out")"
+  fi
+  exit 0
+fi
+
 [[ -n $host_dir && -n $release_tag ]] || die "--host-dir and --release-tag are required (--help)"
 [[ $release_tag =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "--release-tag may hold only letters, digits, '.', '_' and '-'"
 for f in pyrovision-host.exe LICENSE NOTICE THIRD-PARTY-NOTICES; do
@@ -113,12 +270,22 @@ else
   grep -q '(target x86_64-pc-windows-msvc)' "$host_dir/THIRD-PARTY-NOTICES" \
     || die "$host_dir/THIRD-PARTY-NOTICES isn't the Windows app's notices (its header must name the target x86_64-pc-windows-msvc)"
 fi
-# The setup shows this LICENSE on its licence page (no tick since patch 0259):
+# The setup shows this LICENSE on its licence page:
 # in a repository checkout it must be host/app/LICENSE, not a copy left by an older Host build
 app_license=$engine_dir/../host/app/LICENSE
 if [[ -f $app_license ]]; then
   [[ $(sha256sum < "$host_dir/LICENSE") == "$(sha256sum < "$app_license")" ]] \
     || die "$host_dir/LICENSE isn't host/app/LICENSE: copy that file"
+fi
+if [[ -f $host_dir/host-build.txt ]]; then
+  host_field() { sed -n "s/^$1 //p" "$host_dir/host-build.txt"; }
+  [[ $(host_field sha256) == "$(sha256sum < "$host_dir/pyrovision-host.exe" | cut -d' ' -f1)" ]] \
+    || die "$host_dir/host-build.txt is another pyrovision-host.exe's"
+  [[ $(host_field update_client) == off ]] || $allow_update_client \
+    || die "the app has the new update client compiled in ($(host_field update_client)): --allow-update-client packs it"
+else
+  [[ -z $stage ]] && $allow_unknown_host \
+    || die "$host_dir has no host-build.txt, so nothing says whether the app has the new update client (host/app/scripts/build-windows.sh writes it; ${stage:+not with --stage: }--allow-unknown-host packs it, not for a release)"
 fi
 [[ ${MSYSTEM:-} == UCRT64 ]] || die "run this in an MSYS2 UCRT64 shell (MSYSTEM is '${MSYSTEM:-}')"
 for tool in cmake ninja gcc git sha256sum curl pacman nm candle.exe light.exe powershell.exe; do
@@ -230,7 +397,18 @@ check_vhf_lock() {
   want=$(grep -Po '"manifest_sha256"\s*:\s*"\K[0-9a-fA-F]{64}' "$lock")
   [[ ${want,,} == "$(sha256sum "$dir/manifest.json" | cut -d' ' -f1)" ]] || die "$dir/manifest.json isn't the locked one"
 }
-[[ -z $vhf_package ]] || check_vhf_lock "$vhf_package"
+# The staged package before cmake makes that file: the lock beside it, and the archive itself
+check_vhf_package() {
+  local dir=$1 lock=$1/consumer-release-lock.json want archive
+  [[ -f $lock ]] || { check_vhf_lock "$dir"; return; }
+  grep -Pq "\"tag\"\\s*:\\s*\"\\Q$vhf_tag\\E\"" "$lock" || die "$lock isn't release $vhf_tag"
+  grep -Piq "\"archive_sha256\"\\s*:\\s*\"$vhf_sha\"" "$lock" || die "$lock isn't the archive $vhf_sha"
+  want=$(grep -Po '"manifest_sha256"\s*:\s*"\K[0-9a-fA-F]{64}' "$lock")
+  [[ ${want,,} == "$(sha256sum "$dir/manifest.json" | cut -d' ' -f1)" ]] || die "$dir/manifest.json isn't the locked one"
+  archive=$dir/producer-release/pyrovision-pad-driver-${vhf_tag#v}-windows-x64.zip
+  [[ -f $archive && $(sha256sum "$archive" | cut -d' ' -f1) == "${vhf_sha,,}" ]] || die "$archive isn't the pinned archive"
+}
+[[ -z $vhf_package ]] || check_vhf_package "$vhf_package"
 
 cmake_args=(
   -S "$src" -B "$build" -G Ninja -Wno-dev
@@ -262,7 +440,6 @@ cmake_args=(
 [[ -n $vhf_package ]] && cmake_args+=(-D SUNSHINE_LIBVIRTUALGAMEPAD_PREBUILT_DIR="$(cd "$vhf_package" && pwd)")
 # The Python and PowerShell regression tests register only when cmake finds Python (PYTHON3, or
 # python3/python on PATH; a Windows Python, which the tests run as)
-python3=${PYTHON3:-$(command -v python3 || command -v python || true)}
 [[ -n $python3 ]] && cmake_args+=(-D Python3_EXECUTABLE="$python3")
 cmake "${cmake_args[@]}"
 cmake --build "$build" --target all
@@ -287,23 +464,35 @@ msis=("$build"/cpack_artifacts/*.msi)
 restore_drivers
 [[ -z $(git -C "$src" status --porcelain --untracked-files=no) ]] \
   || die "$src still has changed tracked files after the drivers were put back: the setup's version would say -dirty"
-win() { cygpath -w "$1"; }
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(win "$src/packaging/windows/bootstrapper/build_bootstrapper.ps1")" \
-  -BuildDir "$(win "$build")" -MsiPath "$(win "${msis[0]}")" -ProductName Pyrovision -CompanyName Pyrovision \
-  -AppLicensePath "$(win "$host_dir/LICENSE")" -ReleaseTag "$release_tag" -DisableSignPath
-setup=$build/cpack_artifacts/PyrovisionSetup.exe
-[[ -f $setup ]] || die "build_bootstrapper.ps1 made no $setup"
+# Every program in the MSI has its decision in the sign list, whether this build is signed or not.
+# A build in one go also runs on a machine without Python
+cpack_dir=$build/cpack_artifacts/_CPack_Packages/win64/WIX
+if [[ -n $python3 ]]; then
+  stage_py check-list --staged "$(mixed "$cpack_dir/Pyrovision")" --payload "$(mixed "$build/wix_payload")" --sign-list "$sign_list"
+else
+  echo "build-windows.sh: warning: no Python, so the packed programs weren't checked against $sign_list" >&2
+fi
+if [[ -z $stage ]]; then
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(win "$src/packaging/windows/bootstrapper/build_bootstrapper.ps1")" \
+    -BuildDir "$(win "$build")" -MsiPath "$(win "${msis[0]}")" -ProductName Pyrovision -CompanyName Pyrovision \
+    -AppLicensePath "$(win "$host_dir/LICENSE")" -ReleaseTag "$release_tag" -DisableSignPath
+  setup=$build/cpack_artifacts/PyrovisionSetup.exe
+  [[ -f $setup ]] || die "build_bootstrapper.ps1 made no $setup"
+fi
 
 # 4. Out, and the record
 mkdir -p "$out"
-cp "${msis[0]}" "$out/Pyrovision.msi"
-cp "$setup" "$out/PyrovisionSetup.exe"
-cp "$build/uninstall.exe" "$out/uninstall.exe"
+if [[ -z $stage ]]; then
+  cp "${msis[0]}" "$out/Pyrovision.msi"
+  cp "$setup" "$out/PyrovisionSetup.exe"
+  cp "$build/uninstall.exe" "$out/uninstall.exe"
+fi
 staged=$build/cpack_artifacts/_CPack_Packages
 [[ -d $staged ]] || die "CPack left no $staged to record"
 
 # The drivers the MSI carries are the pinned ones: every packed file of the display driver whose
-# name the lock lists under driver/ (the .inf, .cat, .dll, ...) has the lock's SHA-256, and the gamepad package its pinned release-lock.json
+# name the lock lists under driver/, tools/ or vulkan-layer/ has the lock's SHA-256, and the
+# gamepad package its pinned release-lock.json
 vdd_lock=$src/third-party/libvirtualdisplay-release/windows-x64.json
 matched=0
 while read -r rel sha; do
@@ -311,12 +500,23 @@ while read -r rel sha; do
     [[ $(sha256sum "$f" | cut -d' ' -f1) == "${sha,,}" ]] || die "$f isn't the pinned display driver's ${rel} ($vdd_lock)"
     matched=$((matched + 1))
   done < <(find "$staged" -path '*drivers/sunshine/*' -name "${rel##*/}" -type f -print0)
-done < <(sed -n '/"files"/,/}/p' "$vdd_lock" | grep -Po '"\K[^"]+(?=": "[0-9a-fA-F]{64}")|[0-9a-fA-F]{64}' | paste - - | grep '^driver/')
+done < <(sed -n '/"files"/,/}/p' "$vdd_lock" | grep -Po '"\K[^"]+(?=": "[0-9a-fA-F]{64}")|[0-9a-fA-F]{64}' | paste - - | grep -E '^(driver|tools|vulkan-layer)/')
 ((matched >= 3)) || die "only $matched packed display driver files matched $vdd_lock"
 vhf_staged=$(find "$staged" -path '*drivers/vhf-gamepad/release-lock.json' -type f -print -quit)
 [[ -n $vhf_staged ]] || die "the MSI has no drivers/vhf-gamepad/release-lock.json"
 vhf_scripts=$(find "$staged" -path '*assets/drivers/vhf-gamepad/cleanup.ps1' -type f -print -quit)
 check_vhf_lock "$(dirname "$vhf_staged")" "$(dirname "${vhf_scripts:-$vhf_staged}")"
+# A driver with our own catalog has a DriverVer above the one PCs have, or they keep the old driver
+if [[ -n $python3 ]]; then
+  vdd_inf=$(find "$staged" -path '*drivers/sunshine/SunshineVirtualDisplayDriver.inf' -type f -print -quit)
+  [[ -n $vdd_inf ]] || die "the MSI has no SunshineVirtualDisplayDriver.inf"
+  for package in "display $(dirname "$vdd_inf")" "gamepad $(dirname "$vhf_staged")/driver"; do
+    "$python3" "$(mixed "$engine_dir/scripts/check-driver-version.py")" "${package%% *}" "$(mixed "${package#* }")" \
+      || die "the ${package%% *} driver's DriverVer can't ship"
+  done
+else
+  echo "build-windows.sh: warning: no Python, so the drivers' DriverVer wasn't checked" >&2
+fi
 
 # The MSYS2 packages: the static libraries the engine links come from them (boost, openssl, curl,
 # opus, miniupnpc, ...). All of the UCRT64 ones are recorded with their versions, and their
@@ -336,6 +536,7 @@ tar -C "$out" --owner=0 --group=0 --numeric-owner --sort=name --mtime='2026-01-0
   -cf "$out/windows-build-licences.tar" windows-build-licences
 rm -rf "$licences"
 record=$out/windows-build.txt
+[[ -z $stage ]] || record=$scratch/record.txt
 {
   echo "# Pyrovision Windows build record (engine/scripts/build-windows.sh)"
   echo "engine_version $BUILD_VERSION"
@@ -343,7 +544,16 @@ record=$out/windows-build.txt
   echo "source_tree $source_tree"
   echo "patches ${#patches[@]}"
   echo "patches_sha256 $patches_sha256"
+  # scripts/release-manifest.py refuses such a build. The setup installs no driver;
+  # remove this line when the Host can install the display and controller drivers.
+  echo "release_blocked no_host_driver_step"
   echo "release_tag $release_tag"
+  [[ -n $stage ]] || echo "signatures none"
+  if [[ -f $host_dir/host-build.txt ]]; then
+    sed 's/^/host_build /' "$host_dir/host-build.txt"
+  else
+    echo "host_build update_client unknown"
+  fi
   echo "toolchain gcc $(gcc -dumpfullversion)"
   echo "toolchain cmake $(cmake --version | head -1 | awk '{print $3}')"
   echo "toolchain ninja $(ninja --version)"
@@ -358,9 +568,23 @@ record=$out/windows-build.txt
   # "<sha256>  <name>" (names may hold spaces: everything after the two separators)
   (cd "$host_dir" && sha256sum pyrovision-host.exe LICENSE NOTICE THIRD-PARTY-NOTICES) \
     | sed -E 's#^([0-9a-f]{64}) [ *]#input \1 host-dir/#'
+} > "$record"
+if [[ -n $stage ]]; then
+  # The MSI made above only shows what CPack packs; stage msi packs the signed files
+  stage_py kit --cpack "$(mixed "$cpack_dir")" --package-name Pyrovision --payload "$(mixed "$build/wix_payload")" \
+    --sign-list "$sign_list" --build "$(mixed "$build")" --uninstall "$(mixed "$build/uninstall.exe")" \
+    --host-license "$(mixed "$host_dir/LICENSE")" --licences "$(mixed "$out/windows-build-licences.tar")" \
+    --record "$(mixed "$record")" --release-tag "$release_tag" --engine-dir "$(mixed "$engine_dir")" \
+    --source-tree "$source_tree" --cmake "$(cmake --version | head -1 | awk '{print $3}')" --out "$(mixed "$out/stage")"
+  mv "$out/stage/kit" "$out/stage/to-sign" "$out/"
+  rm -r "$out/stage" "$out/windows-build-licences.tar"
+  echo "build-windows.sh: wrote $out/kit, and $out/to-sign to sign"
+  exit 0
+fi
+{
   (cd "$staged" && find . -type f ! -name '*.log' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) \
     | sed -E 's#^([0-9a-f]{64}) [ *]\./#input \1 _CPack_Packages/#'
   (cd "$out" && sha256sum Pyrovision.msi PyrovisionSetup.exe uninstall.exe windows-build-licences.tar) | sed -E 's#^([0-9a-f]{64}) [ *]#output \1 #'
-} > "$record"
+} >> "$record"
 echo "build-windows.sh: wrote $out (Pyrovision.msi, PyrovisionSetup.exe, uninstall.exe, windows-build-licences.tar, windows-build.txt)"
 echo "build-windows.sh: publish them with the source bundle whose manifest says 'patched $source_tree'"

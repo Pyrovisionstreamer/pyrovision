@@ -108,6 +108,15 @@ public class CodecSwitchTest {
     }
 
     @Test
+    public void graphicsMemoryMovesOnlyAutomaticToAnotherFormat() {
+        for (String pref : new String[]{"auto", "pyrowave", "forceh265", "neverh265", "forceav1"}) {
+            CodecPlanner.Inputs in = started(pref, "display");
+            assertEquals(pref, pref.equals("auto"),
+                    CodecSwitch.pyroWaveForMemory(true, in, CodecPlanner.plan(in), false));
+        }
+    }
+
+    @Test
     public void aFallbacksCodecNeverChanges() {
         CodecPlanner.Inputs in = started(CodecPlanner.PREF_HEVC, "program");
         CodecPlanner.Plan p = CodecPlanner.plan(in);

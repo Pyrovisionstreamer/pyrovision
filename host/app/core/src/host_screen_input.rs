@@ -346,7 +346,7 @@ impl Host {
                 CheckState::Warn,
                 format!(
                     "{keys} already does something else here ({by}), so Pyrovision didn't take \
-                     it. Use the tray's \"Pointer: desk / TV display\" instead."
+                     it. Use the tray's \"Pointer: PC monitors / TV display\" instead."
                 ),
             )),
             // The raw cause on its own line, as the desktop restore's
@@ -356,7 +356,7 @@ impl Host {
                     "Desk/TV shortcut",
                     CheckState::Warn,
                     format!(
-                        "{} couldn't be registered. Use the tray's \"Pointer: desk / TV display\" \
+                        "{} couldn't be registered. Use the tray's \"Pointer: PC monitors / TV display\" \
                          instead.",
                         if keys.is_empty() {
                             "The shortcut"

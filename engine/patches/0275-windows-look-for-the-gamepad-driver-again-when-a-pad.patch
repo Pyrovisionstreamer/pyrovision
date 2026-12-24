@@ -1,0 +1,477 @@
+From 005196dfd0d3fb3a7763cafae3b22098f94ef292 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:40:35 +0000
+Subject: [PATCH] windows: look for the gamepad driver again when a pad arrives
+
+The engine looked for the virtual gamepad driver once, at start, and kept
+the answer. A driver that the Host installed later was not used until the
+engine restarted.
+
+vhf_gamepad_t::probe now looks again for each new pad, unless a pad has the
+driver open. It logs the first answer and each change. A removed driver is
+seen too. The answer also goes to serverinfo's PyrovisionPadDriver, which
+kept the one from engine start.
+
+GET /api/metadata on Windows has virtual_gamepad_driver.status: "ready", or
+"unavailable" when the driver is missing, not started or has no usable pad.
+A sharing violation counts as ready: the driver's client opens it for itself
+alone, so a pad in use made the status say unavailable.
+
+Tests: test_component_pyrovision_gamepad_driver, with a fake driver, and
+test_component_pyrovision_pad_alloc. The
+Windows sources were not compiled here.
+---
+ cmake/compile_definitions/common.cmake        |  1 +
+ src/confighttp.cpp                            |  9 ++
+ src/nvhttp.cpp                                |  2 +-
+ src/platform/windows/input.cpp                |  5 +-
+ src/platform/windows/misc.cpp                 |  7 +-
+ src/platform/windows/vhf_gamepad.cpp          | 49 ++++++----
+ src/platform/windows/vhf_gamepad.h            |  3 +-
+ src/pyrovision_gamepad_driver.h               | 55 ++++++++++++
+ src/pyrovision_pad_alloc.h                    | 12 ++-
+ tests/CMakeLists.txt                          |  3 +
+ tests/unit/test_pyrovision_gamepad_driver.cpp | 89 +++++++++++++++++++
+ tests/unit/test_pyrovision_pad_alloc.cpp      |  3 +
+ 12 files changed, 214 insertions(+), 24 deletions(-)
+ create mode 100644 src/pyrovision_gamepad_driver.h
+ create mode 100644 tests/unit/test_pyrovision_gamepad_driver.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index d6585aa..332a3ab 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -142,6 +142,7 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_client_record.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_close_app.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_control_key.h"
++        "${CMAKE_SOURCE_DIR}/src/pyrovision_gamepad_driver.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_quiet_host.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_pair_expiry.h"
+         "${CMAKE_SOURCE_DIR}/src/pyrovision_server_stop.h"
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 538a5d9..cb2aafa 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -52,6 +52,7 @@
+ #include "confighttp.h"
+ #include "pyrovision_client_record.h"
+ #include "pyrovision_control_key.h"
++#include "pyrovision_pad_alloc.h"
+ #include "pyrovision_reconnect_guard.h"
+ #include "pyrovision_server_stop.h"
+ #include "crypto.h"
+@@ -1201,6 +1202,14 @@ namespace confighttp {
+       driver_metadata["active"] = nullptr;
+     }
+     output_tree["virtual_display_driver"] = std::move(driver_metadata);
++    // Pyrovision (0275): "unavailable" is a driver that is missing, not started or without a usable pad
++    const bool pad_driver = platf::is_virtual_gamepad_driver_available();
++    if (pad_driver) {
++      pyrovision_pad_alloc::backend().probed(true);
++    }
++    output_tree["virtual_gamepad_driver"] = {
++      {"status", pad_driver ? "ready" : "unavailable"},
++    };
+     try {
+       const auto gpus = platf::enumerate_gpus();
+       if (!gpus.empty()) {
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index cfd8295..647f9c2 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -4166,7 +4166,7 @@ namespace nvhttp {
+       tree.put("root.PairStatus", pair_status);
+       // Pyrovision (0248): 0 when this PC cannot make a virtual pad (no driver), so a Pyrovision
+       // TV can say once that its pad does nothing; absent when controllers are off in the config.
+-      // Windows only: its backends are probed at engine start and fixed until a restart; a Linux
++      // Windows only: its backends are probed again for each new pad (0275); a Linux
+       // probe can miss a uinput that opens later, so there the state is not known well enough.
+ #ifdef _WIN32
+       if (pair_status && config::input.controller) {
+diff --git a/src/platform/windows/input.cpp b/src/platform/windows/input.cpp
+index 6db858b..30016e3 100644
+--- a/src/platform/windows/input.cpp
++++ b/src/platform/windows/input.cpp
+@@ -24,6 +24,7 @@
+ #include "src/globals.h"
+ #include "src/logging.h"
+ #include "src/platform/common.h"
++#include "src/pyrovision_pad_alloc.h"
+ #include "vhf_gamepad.h"
+ #include "dualsense_usbip_gamepad.h"
+ #include "dualsense_usbip_gamepad_policy.h"
+@@ -1314,7 +1315,9 @@ namespace platf {
+     }
+ 
+     const bool vigem_available = raw->vigem != nullptr && raw->vigem->available();
+-    const bool vhf_available = raw->vhf != nullptr && raw->vhf->available();
++    // Pyrovision (0275): the driver can come and go while the engine runs
++    const bool vhf_available = raw->vhf != nullptr && raw->vhf->probe();
++    pyrovision_pad_alloc::backend().probed(vigem_available || vhf_available || (raw->usbip != nullptr && raw->usbip->available()));
+     const bool automatic_vhf_fallback =
+       config::input.gamepad == "auto"sv &&
+       vhf_gamepad::select_automatic_backend(vigem_available, vhf_available) == vhf_gamepad::backend_e::vhf;
+diff --git a/src/platform/windows/misc.cpp b/src/platform/windows/misc.cpp
+index cd58a96..ad5740f 100644
+--- a/src/platform/windows/misc.cpp
++++ b/src/platform/windows/misc.cpp
+@@ -67,6 +67,7 @@
+ #include "src/platform/common.h"
+ #include "src/process.h"
+ #include "src/platform/windows/service_constants.h"
++#include "src/pyrovision_gamepad_driver.h"
+ #include "src/pyrovision_service_relaunch.h"
+ #include "src/utility.h"
+ #include "udp_send_retry.h"
+@@ -446,10 +447,12 @@ namespace platf {
+     // can be staged while the source device is not started, and a stream would
+     // fail in exactly that case.
+     lvg::client probe;
+-    if (probe.connect() != ERROR_SUCCESS) {
++    const DWORD status = probe.connect();
++    if (!pyrovision_gamepad_driver::is_there(status)) {
+       return false;
+     }
+-    return probe.available_profiles() != 0;
++    // Pyrovision (0275): a pad of this engine, or another program, can have it open
++    return status != ERROR_SUCCESS || probe.available_profiles() != 0;
+   }
+ 
+   bool is_vigem_installed(std::string *version_out) {
+diff --git a/src/platform/windows/vhf_gamepad.cpp b/src/platform/windows/vhf_gamepad.cpp
+index f3007ff..43501a5 100644
+--- a/src/platform/windows/vhf_gamepad.cpp
++++ b/src/platform/windows/vhf_gamepad.cpp
+@@ -27,6 +27,7 @@
+ // local includes
+ #include "src/logging.h"
+ #include "src/pyrovision_feedback_poll.h"
++#include "src/pyrovision_gamepad_driver.h"
+ #include "src/utility.h"
+ #include "vhf_gamepad.h"
+ #include "dualsense_haptics.h"
+@@ -222,8 +223,7 @@ namespace platf {
+ 
+     std::atomic<unsigned> active_count {0};
+     std::atomic<bool> stopping {false};
+-    bool probed {false};
+-    bool driver_available {false};
++    pyrovision_gamepad_driver::presence_t presence;
+ 
+     std::mutex wake_mutex;
+     std::condition_variable wake;
+@@ -427,27 +427,40 @@ namespace platf {
+     impl->active_count.store(0, std::memory_order_release);
+   }
+ 
+-  bool vhf_gamepad_t::probe() {
+-    std::unique_lock lock {impl->lifetime};
+-    if (impl->probed) {
+-      return impl->driver_available;
+-    }
+-    impl->probed = true;
+-
++  /**
++   * @brief Opens the driver once to see whether it can create controllers.
++   * @param is_news Whether the answer deserves a log line.
++   */
++  template<class IsNews>
++  static bool look_for_driver(const IsNews &is_news) {
+     lvg::client probe_client;
+     const DWORD status = probe_client.connect();
+-    if (status != ERROR_SUCCESS) {
+-      BOOST_LOG(info) << "The virtual gamepad driver is not available ["sv
+-                      << util::hex(status).to_string_view() << ']';
++    if (!pyrovision_gamepad_driver::is_there(status)) {
++      if (is_news(false)) {
++        BOOST_LOG(info) << "The virtual gamepad driver is not available ["sv
++                        << util::hex(status).to_string_view() << ']';
++      }
+       return false;
+     }
++    if (status != ERROR_SUCCESS) {
++      if (is_news(true)) {
++        BOOST_LOG(info) << "The virtual gamepad driver is there, and another program has it open"sv;
++      }
++      return true;
++    }
+ 
+     lvg::profile profile {};
+     if (!select_profile(probe_client, vhf_profile_e::automatic, profile)) {
+-      BOOST_LOG(warning) << "The virtual gamepad driver does not expose a usable gamepad profile"sv;
++      if (is_news(false)) {
++        BOOST_LOG(warning) << "The virtual gamepad driver does not expose a usable gamepad profile"sv;
++      }
+       return false;
+     }
+ 
++    if (!is_news(true)) {
++      return true;
++    }
++
+     // List the public console profiles rather than what automatic selection
+     // would pick. Reserved generic enum values are intentionally not surfaced.
+     std::string offered;
+@@ -468,13 +481,19 @@ namespace platf {
+     BOOST_LOG(info) << "The virtual gamepad driver is available (up to "sv
+                     << probe_client.maximum_controllers() << " controllers; offers "sv
+                     << offered << ')';
+-    impl->driver_available = true;
+     return true;
+   }
+ 
++  bool vhf_gamepad_t::probe() {
++    std::unique_lock lock {impl->lifetime};
++    return impl->presence.check(impl->client.connected(), [](const auto &is_news) {
++      return look_for_driver(is_news);
++    });
++  }
++
+   bool vhf_gamepad_t::available() const {
+     std::shared_lock lock {impl->lifetime};
+-    return impl->driver_available;
++    return impl->presence.available();
+   }
+ 
+   int vhf_gamepad_t::alloc(
+diff --git a/src/platform/windows/vhf_gamepad.h b/src/platform/windows/vhf_gamepad.h
+index 39bf03f..7d57bf1 100644
+--- a/src/platform/windows/vhf_gamepad.h
++++ b/src/platform/windows/vhf_gamepad.h
+@@ -28,7 +28,8 @@ namespace platf {
+     vhf_gamepad_t &operator=(const vhf_gamepad_t &) = delete;
+ 
+     /**
+-     * @brief Checks once whether the driver is installed and speaks a compatible protocol.
++     * @brief Checks whether the driver is installed and speaks a compatible protocol.
++     * @details Looks again on each call, unless a pad has the driver open.
+      * @return `true` when virtual controllers can be created.
+      */
+     bool probe();
+diff --git a/src/pyrovision_gamepad_driver.h b/src/pyrovision_gamepad_driver.h
+new file mode 100644
+index 0000000..9060e28
+--- /dev/null
++++ b/src/pyrovision_gamepad_driver.h
+@@ -0,0 +1,55 @@
++/**
++ * @file src/pyrovision_gamepad_driver.h
++ * @brief Pyrovision (0275): whether the virtual gamepad driver is there, looked up again for each new pad.
++ */
++#pragma once
++
++// standard includes
++#include <utility>
++
++namespace pyrovision_gamepad_driver {
++  /// ERROR_SHARING_VIOLATION: the driver takes one client at a time, so one that has it open proves it is there.
++  inline constexpr unsigned long open_elsewhere {32};
++
++  /**
++   * @brief Whether the driver is there, from the Windows error of an attempt to open it.
++   */
++  [[nodiscard]] constexpr bool is_there(const unsigned long open_error) {
++    return open_error == 0 || open_error == open_elsewhere;
++  }
++
++  /**
++   * @brief The last answer to "is the driver there?".
++   * @details The Host installs and removes the driver while the engine runs, so an answer holds
++   *          only while a pad keeps the driver open.
++   */
++  class presence_t {
++  public:
++    /**
++     * @brief Looks for the driver, unless it is in use.
++     * @param in_use Whether the engine has the driver open for a pad.
++     * @param look Called as `look(is_news)`, returns whether the driver is there. `is_news(answer)`
++     *             says whether that answer deserves a log line: the first one and each change.
++     */
++    template<class Look>
++    bool check(const bool in_use, Look &&look) {
++      if (in_use && available_) {
++        return true;
++      }
++      const bool first = !std::exchange(known_, true);
++      const bool before = available_;
++      available_ = look([first, before](const bool answer) {
++        return first || answer != before;
++      });
++      return available_;
++    }
++
++    [[nodiscard]] bool available() const noexcept {
++      return available_;
++    }
++
++  private:
++    bool known_ {false};
++    bool available_ {false};
++  };
++}  // namespace pyrovision_gamepad_driver
+diff --git a/src/pyrovision_pad_alloc.h b/src/pyrovision_pad_alloc.h
+index 6d019b8..89a8b7f 100644
+--- a/src/pyrovision_pad_alloc.h
++++ b/src/pyrovision_pad_alloc.h
+@@ -12,7 +12,8 @@
+  *
+  * Whether the PC can make a pad at all is kept for the clients (serverinfo PyrovisionPadDriver,
+  * Windows only), so a Pyrovision TV can say once that its pad does nothing. On Windows the
+- * backends are probed when the engine starts: a driver installed later needs an engine restart.
++ * backends are probed when the engine starts and when a pad arrives; the driver status the Host
++ * asks for counts as well when it finds the driver.
+  */
+ #pragma once
+ 
+@@ -61,12 +62,15 @@ namespace pyrovision_pad_alloc {
+   };
+ 
+   /**
+-   * Process-wide: whether this PC can make a virtual pad. The startup probe says so; a pad made
+-   * later proves it can. Any thread.
++   * Process-wide: whether this PC can make a virtual pad. The last probe says so; a pad made
++   * after it proves it can. Any thread.
+    */
+   class backend_t {
+   public:
+     void probed(bool any_backend) {
++      if (!any_backend) {
++        made.store(false, std::memory_order_relaxed);
++      }
+       probed_none.store(!any_backend, std::memory_order_relaxed);
+     }
+ 
+@@ -74,7 +78,7 @@ namespace pyrovision_pad_alloc {
+       made.store(true, std::memory_order_relaxed);
+     }
+ 
+-    /// True when the probe found no backend and no pad has been made since.
++    /// True when the last probe found no backend and no pad has been made since.
+     [[nodiscard]] bool none() const {
+       return probed_none.load(std::memory_order_relaxed) && !made.load(std::memory_order_relaxed);
+     }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 985c862..14691b0 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -951,6 +951,9 @@ if(TARGET test_component_pyrovision_server_stop)
+     set_tests_properties(test_component_pyrovision_server_stop PROPERTIES TIMEOUT 60)
+ endif()
+ sunshine_register_component(NAME test_component_pyrovision_control_key TEST_SOURCE unit/test_pyrovision_control_key.cpp)
++sunshine_register_component(NAME test_component_pyrovision_gamepad_driver TEST_SOURCE unit/test_pyrovision_gamepad_driver.cpp
++    DEFINITIONS "PYROVISION_WINDOWS_INPUT_CPP=\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/windows/input.cpp\""
++        "PYROVISION_CONFIGHTTP_CPP=\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src/confighttp.cpp\"")
+ sunshine_register_component(NAME test_component_pyrovision_stream_size TEST_SOURCE unit/test_pyrovision_stream_size.cpp)
+ sunshine_register_component(NAME test_component_pyrovision_close_app TEST_SOURCE unit/test_pyrovision_close_app.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_cancel_scope.cpp")
+diff --git a/tests/unit/test_pyrovision_gamepad_driver.cpp b/tests/unit/test_pyrovision_gamepad_driver.cpp
+new file mode 100644
+index 0000000..c225d0a
+--- /dev/null
++++ b/tests/unit/test_pyrovision_gamepad_driver.cpp
+@@ -0,0 +1,89 @@
++/**
++ * @file tests/unit/test_pyrovision_gamepad_driver.cpp
++ * @brief Pyrovision (0275): the virtual gamepad driver is looked up again when a pad arrives.
++ */
++#include "../../src/pyrovision_gamepad_driver.h"
++
++#include <fstream>
++#include <gtest/gtest.h>
++#include <iterator>
++#include <string>
++
++namespace {
++  // Stands in for the driver's client: the driver is there or not, and each look is counted.
++  struct fake_driver_t {
++    bool installed {false};
++    int looks {0};
++    int log_lines {0};
++
++    bool check(pyrovision_gamepad_driver::presence_t &presence, const bool in_use = false) {
++      return presence.check(in_use, [this](const auto &is_news) {
++        ++looks;
++        log_lines += is_news(installed);
++        return installed;
++      });
++    }
++  };
++
++  std::string read(const char *path) {
++    std::ifstream file {path};
++    return {std::istreambuf_iterator<char> {file}, std::istreambuf_iterator<char> {}};
++  }
++}  // namespace
++
++TEST(PyrovisionGamepadDriver, ADriverInstalledLaterIsFoundByTheNextPad) {
++  pyrovision_gamepad_driver::presence_t presence;
++  fake_driver_t driver;
++  EXPECT_FALSE(driver.check(presence));
++  EXPECT_FALSE(presence.available());
++  driver.installed = true;
++  EXPECT_TRUE(driver.check(presence));
++  EXPECT_TRUE(presence.available());
++}
++
++TEST(PyrovisionGamepadDriver, ARemovedDriverIsNoLongerAvailable) {
++  pyrovision_gamepad_driver::presence_t presence;
++  fake_driver_t driver {.installed = true};
++  EXPECT_TRUE(driver.check(presence));
++  driver.installed = false;
++  EXPECT_FALSE(driver.check(presence));
++  EXPECT_FALSE(presence.available());
++}
++
++TEST(PyrovisionGamepadDriver, ADriverInUseIsNotOpenedAgain) {
++  pyrovision_gamepad_driver::presence_t presence;
++  fake_driver_t driver {.installed = true};
++  EXPECT_TRUE(driver.check(presence));
++  EXPECT_TRUE(driver.check(presence, true));
++  EXPECT_EQ(driver.looks, 1);
++}
++
++TEST(PyrovisionGamepadDriver, OnlyTheFirstAnswerAndChangesAreLogged) {
++  pyrovision_gamepad_driver::presence_t presence;
++  fake_driver_t driver;
++  for (int pad = 0; pad < 3; ++pad) {
++    driver.check(presence);
++  }
++  EXPECT_EQ(driver.looks, 3);
++  EXPECT_EQ(driver.log_lines, 1);
++  driver.installed = true;
++  driver.check(presence);
++  driver.check(presence);
++  EXPECT_EQ(driver.log_lines, 2);
++}
++
++TEST(PyrovisionGamepadDriver, ADriverThatAnotherClientHasOpenIsThere) {
++  EXPECT_TRUE(pyrovision_gamepad_driver::is_there(0));
++  EXPECT_TRUE(pyrovision_gamepad_driver::is_there(32));  // ERROR_SHARING_VIOLATION
++  EXPECT_FALSE(pyrovision_gamepad_driver::is_there(2));  // ERROR_FILE_NOT_FOUND
++  EXPECT_FALSE(pyrovision_gamepad_driver::is_there(5));  // ERROR_ACCESS_DENIED
++}
++
++TEST(PyrovisionGamepadDriver, TheWindowsCodeUsesIt) {
++  // Read from the source: no Linux build compiles it.
++  const auto input = read(PYROVISION_WINDOWS_INPUT_CPP);
++  const auto arrival = input.find("int alloc_gamepad(input_t &input");
++  ASSERT_NE(arrival, std::string::npos);
++  EXPECT_NE(input.find("raw->vhf->probe()", arrival), std::string::npos);
++  EXPECT_NE(read(PYROVISION_CONFIGHTTP_CPP).find("output_tree[\"virtual_gamepad_driver\"]"), std::string::npos);
++}
+diff --git a/tests/unit/test_pyrovision_pad_alloc.cpp b/tests/unit/test_pyrovision_pad_alloc.cpp
+index 7a1fd6e..cfad6ed 100644
+--- a/tests/unit/test_pyrovision_pad_alloc.cpp
++++ b/tests/unit/test_pyrovision_pad_alloc.cpp
+@@ -63,4 +63,7 @@ TEST(PyrovisionPadAlloc, TheBackendIsNoneOnlyWhenTheProbeFoundNoneAndNoPadWasMad
+   EXPECT_TRUE(b.none());
+   b.created();
+   EXPECT_FALSE(b.none());
++  // The driver was removed after that pad (0275)
++  b.probed(false);
++  EXPECT_TRUE(b.none());
+ }
+-- 
+2.56.1
+

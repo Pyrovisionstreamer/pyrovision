@@ -200,22 +200,21 @@ flag's wiring check holds after the last wireless assignment (for N4's rebase).
  src/stream.cpp                                | 174 +++-
  src/stream.h                                  |  20 +
  src/video.h                                   |   4 +
- .../assets/web/public/assets/locale/en.json   |   2 +
  tests/CMakeLists.txt                          |   4 +
  tests/unit/test_pyrovision_adaptive_fec.cpp   | 796 ++++++++++++++++++
- .../test_pyrovision_adaptive_fec_wiring.py    | 179 ++++
+ .../test_pyrovision_adaptive_fec_wiring.py    | 177 ++++
  tests/unit/test_pyrovision_fec_status.cpp     |  20 +
  tests/unit/test_pyrovision_stream_timings.cpp |   9 +
- 19 files changed, 1953 insertions(+), 11 deletions(-)
+ 18 files changed, 1949 insertions(+), 11 deletions(-)
  create mode 100644 src/pyrovision_adaptive_fec.h
  create mode 100644 tests/unit/test_pyrovision_adaptive_fec.cpp
  create mode 100644 tests/unit/test_pyrovision_adaptive_fec_wiring.py
 
 diff --git a/docs/configuration.md b/docs/configuration.md
-index a3b9628..80c05d5 100644
+index 61e99c4..d3feece 100644
 --- a/docs/configuration.md
 +++ b/docs/configuration.md
-@@ -2976,7 +2976,8 @@ back to a physical output, the virtual-only promotion is not applied.
+@@ -2990,7 +2990,8 @@ back to a physical output, the virtual-only promotion is not applied.
      <tr>
          <td>Description</td>
          <td colspan="2">
@@ -225,7 +224,7 @@ index a3b9628..80c05d5 100644
              PyroWave ignores this setting; its parity is controlled by `pyrowave_critical_fec_percentage`.
              @warning{Higher values can correct for more network packet loss,
              but at the cost of increasing bandwidth usage.}
-@@ -3000,6 +3001,46 @@ back to a physical output, the virtual-only promotion is not applied.
+@@ -3014,6 +3015,46 @@ back to a physical output, the virtual-only promotion is not applied.
      </tr>
  </table>
  
@@ -273,7 +272,7 @@ index a3b9628..80c05d5 100644
  
  <table>
 diff --git a/src/config.cpp b/src/config.cpp
-index b27019b..8c2d63f 100644
+index 3379e7c..d3d5f2d 100644
 --- a/src/config.cpp
 +++ b/src/config.cpp
 @@ -54,6 +54,7 @@
@@ -292,7 +291,7 @@ index b27019b..8c2d63f 100644
      true,  // dscp_tagging
    };
  
-@@ -2192,6 +2194,19 @@ namespace config {
+@@ -2194,6 +2196,19 @@ namespace config {
  #endif
  
      int_between_f(vars, "fec_percentage", stream.fec_percentage, {1, 255});
@@ -1163,7 +1162,7 @@ index 7793882..0f95fb4 100644
      // TEST ONLY, as 0002 for PyroWave: PYROVISION_PEER_LINK_MBPS stands in for a client that
      // announces no link, so loopback tests can pace H.264/HEVC/AV1 like a slow client's
 diff --git a/src/stream.cpp b/src/stream.cpp
-index 99867f0..9153b8c 100644
+index e97e5a0..1be71f3 100644
 --- a/src/stream.cpp
 +++ b/src/stream.cpp
 @@ -57,6 +57,7 @@ extern "C" {
@@ -1421,7 +1420,7 @@ index 99867f0..9153b8c 100644
            }
            if (cap_back_on) {
              log_fec_cap_back_on(*session, "the PC's socket refused a frame"sv);
-@@ -5126,6 +5272,26 @@ namespace stream {
+@@ -5134,6 +5280,26 @@ namespace stream {
        // configured percentage) until the link proves clean, which needs the client's FEC
        // reports; the encoder follows the flag the sender flips. PyroWave budgets its own frames.
        session->fec_link.start(std::chrono::steady_clock::now(), (config.mlFeatureFlags & ML_FF_FEC_STATUS) != 0);
@@ -1499,21 +1498,8 @@ index 2c697d1..685abde 100644
      // Highest loss-free frame pace the client calibrated (0 = not calibrated).
      std::uint64_t pyrowave_peer_pace_bps = 0;
      // Pyrovision: the client asked for decoder nudges and may get them (pyrovision_decoder_nudge.h):
-diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
-index aa0f3c5..30dfc63 100644
---- a/src_assets/common/assets/web/public/assets/locale/en.json
-+++ b/src_assets/common/assets/web/public/assets/locale/en.json
-@@ -736,6 +736,8 @@
-     "csrf_allowed_origins_desc": "Comma-separated list of additional origins allowed for CSRF protection. Only add origins you trust, including protocol and host, for example https://example.com.",
-     "fec_percentage": "FEC Percentage",
-     "fec_percentage_desc": "Percentage of error correcting packets per data packet in each video frame. Higher values can correct for more network packet loss, but at the cost of increasing bandwidth usage. PyroWave always sends without FEC.",
-+    "fec_mode": "FEC Mode",
-+    "fec_mode_desc": "Adaptive (default): for a client that adapts its bitrate or announces a wired link, each stream starts at the FEC Percentage and follows the loss the client reports, between 10 and 30 percent: more error correction while packets are lost, less on a clean link. Other clients get the FEC Percentage, as with Fixed. Fixed: every frame gets the FEC Percentage. PyroWave has its own error correction.",
-     "frame_limiter_fps_limit": "Frame limiter FPS limit",
-     "frame_limiter_fps_limit_desc": "Optional global FPS limit for the frame limiter. MangoHUD and RTSS support up to three decimal places; NVIDIA Control Panel rounds fractional limits. Set to 0 to use the stream's requested FPS.",
-     "mangohud_limiter_method": "MangoHUD limiter timing",
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 1cb24a3..7efecbe 100644
+index f7af9eb..a7cb499 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -954,6 +954,7 @@ sunshine_register_component(NAME test_component_pyrovision_link_pacing TEST_SOUR
@@ -1524,7 +1510,7 @@ index 1cb24a3..7efecbe 100644
  sunshine_register_component(NAME test_component_pyrovision_send_refusal TEST_SOURCE unit/test_pyrovision_send_refusal.cpp)
  sunshine_register_component(NAME test_component_pyrovision_stream_timings TEST_SOURCE unit/test_pyrovision_stream_timings.cpp)
  sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
-@@ -1434,6 +1435,9 @@ if(Python3_Interpreter_FOUND)
+@@ -1438,6 +1439,9 @@ if(Python3_Interpreter_FOUND)
      # Pyrovision: frames held within full FEC on links not proven clean
      add_test(NAME regression_fec_cap_wiring
          COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_fec_cap_wiring.py")
@@ -2338,10 +2324,10 @@ index 0000000..41e46f5
 +}
 diff --git a/tests/unit/test_pyrovision_adaptive_fec_wiring.py b/tests/unit/test_pyrovision_adaptive_fec_wiring.py
 new file mode 100644
-index 0000000..e2fbba1
+index 0000000..9765713
 --- /dev/null
 +++ b/tests/unit/test_pyrovision_adaptive_fec_wiring.py
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,177 @@
 +#!/usr/bin/env python3
 +"""Pyrovision: the FEC percentage follows the client's loss (fec_mode, pyrovision_adaptive_fec.h).
 +
@@ -2399,8 +2385,6 @@ index 0000000..e2fbba1
 +section = body(docs, "### fec_mode", "</table>")
 +check("adaptive" in section and "fixed" in section and re.search(r"Default</td>\s*<td colspan=\"2\">@code\{\}\s*adaptive", section),
 +      "configuration.md: fec_mode is documented, default adaptive")
-+locale = read("src_assets/common/assets/web/public/assets/locale/en.json")
-+check('"fec_mode": ' in locale and '"fec_mode_desc": ' in locale, "en.json: fec_mode is named and described")
 +
 +stream = read("src/stream.cpp")
 +alloc = body(stream, "std::shared_ptr<session_t> alloc(", "return session;")

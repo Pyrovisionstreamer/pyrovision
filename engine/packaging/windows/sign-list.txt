@@ -1,0 +1,64 @@
+# Which of the MSI's files get our Authenticode signature (engine/scripts/windows-stage.py).
+#
+#   sign <path>       must be in the package, and unsigned when the build ends
+#   never <pattern>   stays byte for byte as it is; `*` also crosses folders, no match is no error
+#
+# Paths are <CPack component>/<installed path>; payload/ is the folder WiX takes the service from.
+# A program, library, script or driver file that no line covers fails the build, so a new one
+# needs a decision here. .bat files can't carry a signature.
+
+sign application/pyrovision-engine.exe
+sign application/pyrovision.exe
+sign application/uninstall.exe
+sign application/tools/sunshine_display_helper.exe
+sign application/tools/sunshine_wgc_capture.exe
+sign audio/tools/audio-info.exe
+sign dxgi/tools/dxgi-info.exe
+sign payload/tools/pyrovision-service.exe
+sign Unspecified/tools/vibepollo_dualsense_audio.dll
+sign Unspecified/tools/vibepollo_dualsense_haptics.exe
+
+# Run elevated by the installer or the Host
+sign assets/scripts/pyrovision-safe-fs.dll
+sign assets/scripts/driver-ownership.ps1
+sign assets/scripts/factory-reset-appdata.ps1
+sign assets/scripts/installer-migrations.ps1
+sign assets/scripts/move-engine-state.ps1
+sign assets/scripts/pyrovision-app.ps1
+sign assets/scripts/sunshine-setup.ps1
+sign assets/scripts/update-path.ps1
+
+# Vibepollo's driver scripts as our patches leave them; nothing pins their bytes
+sign sudovda/drivers/sudovda/install.ps1
+sign virtual_display_driver/drivers/sunshine/install.ps1
+
+# MSYS2's zlib: we sign "the installer and the Host's own files" (docs/release.md, "Windows code signing")
+never application/zlib1.dll
+
+# Other projects' drivers and their tools. Each file by name, so a new one needs a decision too.
+# The display and gamepad drivers' files are those of pinned releases, SudoVDA's and both
+# nefconc.exe the pinned tree's.
+never sudovda/drivers/sudovda/SudoVDA.dll
+never sudovda/drivers/sudovda/sudovda.cat
+never sudovda/drivers/sudovda/nefconc.exe
+never virtual_display_driver/drivers/sunshine/SunshineVirtualDisplayDriver.cat
+never virtual_display_driver/drivers/sunshine/SunshineVirtualDisplayDriver.dll
+never virtual_display_driver/drivers/sunshine/nefconc.exe
+never virtual_display_driver/drivers/sunshine/virtualdisplay_probe.exe
+never virtual_display_driver/drivers/sunshine/vulkan-layer/VkLayer_sunshine_hdr.dll
+# Built from the display driver's source by the packaging, so no hash pins it
+never virtual_display_driver/drivers/sunshine/vulkan-layer/VkLayer_sunshine_hdr_x86.dll
+never virtual_gamepad_driver/drivers/vhf-gamepad/driver/PyrovisionVhfGamepad.cat
+never virtual_gamepad_driver/drivers/vhf-gamepad/driver/PyrovisionVhfGamepad.dll
+# install.ps1 wants our signature on it. The driver's manifest expects one, so no hash breaks.
+sign virtual_gamepad_driver/drivers/vhf-gamepad/tools/PyrovisionVhfGamepadDeviceSetup.exe
+# Its release-lock.json has these scripts' hashes, and install.ps1 refuses to run on others
+never assets/drivers/vhf-gamepad/cleanup.ps1
+never virtual_gamepad_driver/drivers/vhf-gamepad/install.ps1
+# usbip-win2's drivers have Microsoft's signature; the scripts are Vibepollo's, unpatched
+never usbip_transport/drivers/usbip-win2/install.ps1
+never usbip_transport/drivers/usbip-win2/package.ps1
+never usbip_transport/drivers/usbip-win2/usbip2_filter.cat
+never usbip_transport/drivers/usbip-win2/usbip2_filter.sys
+never usbip_transport/drivers/usbip-win2/usbip2_ude.cat
+never usbip_transport/drivers/usbip-win2/usbip2_ude.sys

@@ -38,6 +38,12 @@ pub struct HealthCheck {
     /// with `_undo` after it). GNOME and KDE session settings only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo: Option<Fix>,
+    /// Set when this check failing means no device can stream: the Host says Not ready.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blocks_all: bool,
+    /// Set while the engine is still finding this out: the window asks again soon.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 impl HealthCheck {
@@ -50,7 +56,21 @@ impl HealthCheck {
             reason: None,
             fix: None,
             undo: None,
+            blocks_all: false,
+            pending: false,
         }
+    }
+
+    /// No device can stream while this check fails.
+    pub fn with_blocks_all(mut self) -> Self {
+        self.blocks_all = true;
+        self
+    }
+
+    /// The engine has no result for this check yet.
+    pub fn with_pending(mut self) -> Self {
+        self.pending = true;
+        self
     }
 
     /// Keep a raw cause beside the sentence (`None` keeps none).
@@ -136,32 +156,37 @@ pub fn engine_build_check(log: Option<&str>, encoder: Option<&str>) -> HealthChe
                  signed in to the desktop.",
             );
         }
-        // An install seeded before 0196 may still pin native NVENC on an AMD or Intel PC
-        if line == NVENC_PINNED_LINE {
-            return HealthCheck::new(
+        let failed = if line == NVENC_PINNED_LINE {
+            // An install seeded before 0196 may still pin native NVENC on an AMD or Intel PC
+            HealthCheck::new(
                 ID,
                 TITLE,
                 CheckState::Fail,
                 "NVIDIA's encoder is set but doesn't work on this PC, so H.264, HEVC and AV1 \
                  can't stream. Remove encoder = nvenc, then restart the engine.",
-            );
-        }
-        if line == AMF_PINNED_LINE {
-            return HealthCheck::new(
+            )
+        } else if line == AMF_PINNED_LINE {
+            HealthCheck::new(
                 ID,
                 TITLE,
                 CheckState::Fail,
                 "AMD's encoder is set but doesn't work on this PC, so H.264, HEVC and AV1 \
                  can't stream. Remove the encoder line from engine.conf, then restart the engine.",
-            );
-        }
-        return HealthCheck::new(
-            ID,
-            TITLE,
-            CheckState::Fail,
-            "No graphics card encoder works, so H.264, HEVC and AV1 can't stream. \
-             Update the graphics driver, then restart the engine.",
-        );
+            )
+        } else {
+            HealthCheck::new(
+                ID,
+                TITLE,
+                CheckState::Fail,
+                "No graphics card encoder works, so H.264, HEVC and AV1 can't stream. \
+                 Update the graphics driver, then restart the engine.",
+            )
+        };
+        return if log.is_some_and(|l| pyrowave_after(l, line)) {
+            failed
+        } else {
+            failed.with_blocks_all()
+        };
     }
     let encoder = encoder
         .map(str::trim)
@@ -283,21 +308,78 @@ fn probe_gave_up(log: &str) -> Option<&'static str> {
     found.is_none_or(|f| f < failed).then_some(line)
 }
 
+/// Whether PyroWave still streams after the probe gave up with `line`. The engine tries it right
+/// after that line and offers it when it works (patch 0028), and the TV app's Auto then picks it
+/// for programs and games on Ethernet (CodecPlanner.plan), so no setting has to change.
+fn pyrowave_after(log: &str, line: &str) -> bool {
+    log.rfind(line)
+        .is_some_and(|at| log[at..].contains("Found PyroWave encoder"))
+}
+
 /// The log from the engine's last start on. The log covers every engine run of this boot,
 /// and the engine logs "<name> version: <version> commit: <commit>" once as it starts (its
 /// `config:` lines come again before every stream). The whole log when it has no start
 /// line (cut off, or a log file that holds one run).
 fn last_engine_run(log: &str) -> &str {
+    last_engine_start(log).unwrap_or(log)
+}
+
+/// [`last_engine_run`], `None` when the log has no start line.
+fn last_engine_start(log: &str) -> Option<&str> {
     let start = log.rmatch_indices(" version: ").find_map(|(i, _)| {
         let from = log[..i].rfind('\n').map_or(0, |n| n + 1);
         let to = log[i..].find('\n').map_or(log.len(), |n| i + n);
         log[from..to].contains(" commit: ").then_some(from)
     });
-    start.map_or(log, |s| &log[s..])
+    start.map(|s| &log[s..])
+}
+
+/// Whether the engine's encoder probe still runs: it started in this log, and no encoder was
+/// found and no line ended the probe since it last went on. "Couldn't find any working encoder"
+/// ends nothing, because the engine then tries the other encoders, and Windows retries a failed
+/// probe. A failed probe ends with PyroWave's own result (engine video.cpp, fail_probe). A log
+/// that lost the engine's start can't tell, so it doesn't count as running.
+fn probe_running(log: &str) -> bool {
+    let Some(run) = last_engine_start(log) else {
+        return false;
+    };
+    let found = run
+        .rfind("Found H.264 encoder: ")
+        .max(run.rfind("Found HEVC encoder: "))
+        .max(run.rfind("Found AV1 encoder: "));
+    if found.is_some() {
+        return false;
+    }
+    let went_on = run
+        .rfind("Trying encoder [")
+        .max(run.rfind("Couldn't find any working encoder"))
+        .max(run.rfind("Startup encoder probe failed; retrying"));
+    let ended = run
+        .rfind("Found PyroWave encoder")
+        .max(run.rfind("PyroWave is unavailable"))
+        .max(run.rfind("PyroWave is disabled by configuration"))
+        .max(run.rfind("GPU memory check: refusing the PyroWave probe"))
+        .max(run.rfind("Failed to probe encoders"))
+        .max(run.rfind("reached its terminal retry limit"));
+    ended.is_none_or(|e| went_on.is_some_and(|w| w > e))
 }
 
 /// Which encoders the engine's start-up probe found (optimization plan H-4).
 pub fn encoders_check(log: Option<&str>) -> HealthCheck {
+    let mut check = encoders_found(log);
+    if log.is_some_and(probe_running) {
+        // One that failed so far isn't the probe's result
+        if check.state != CheckState::Warn {
+            check.state = CheckState::Unknown;
+            check.detail = "The engine is still probing its encoders.".into();
+            check.blocks_all = false;
+        }
+        check.pending = true;
+    }
+    check
+}
+
+fn encoders_found(log: Option<&str>) -> HealthCheck {
     const ID: &str = "encoders";
     const TITLE: &str = "Encoders";
     let Some(log) = log else {
@@ -341,6 +423,10 @@ pub fn encoders_check(log: Option<&str>) -> HealthCheck {
             || log.contains("no hardware video encoder works")
             || log.contains("Startup encoder probe failed")
             || log.contains("Failed to probe encoders");
+        // The engine names the graphics card's encoders as the cause. Without a usable card on
+        // Windows no "Creating encoder" comes before that
+        let no_hardware = probe_gave_up(log).is_some_and(|l| l != NO_CAPTURE_PROBE_LINE)
+            && !log.contains(CAPTURE_INIT_FAILED_LINE);
         if started && log.contains("Creating encoder") && !probe_failed {
             return HealthCheck::new(
                 ID,
@@ -349,13 +435,14 @@ pub fn encoders_check(log: Option<&str>) -> HealthCheck {
                 "The engine is still probing its encoders.",
             );
         }
-        return if started && log.contains("Creating encoder") && probe_failed {
+        return if started && probe_failed && (no_hardware || log.contains("Creating encoder")) {
             HealthCheck::new(
                 ID,
                 TITLE,
                 CheckState::Fail,
                 "The engine found no working video encoder. Check the graphics driver, then restart the engine.",
             )
+            .with_blocks_all()
         } else if started && probe_failed {
             // The probe gave up before it reached an encoder: nothing to capture (P1.10
             // review L3: GNOME without screen sharing)
@@ -644,9 +731,13 @@ pub fn priority_check(log: Option<&str>) -> HealthCheck {
 }
 
 /// Windows: the engine's own virtual display driver, from `/api/metadata`
-/// (`virtual_display_driver.status`), which makes each device's screen.
-/// Replaces the VirtualDrivers `pnputil` check.
-pub fn virtual_display_check(metadata: Option<&serde_json::Value>) -> HealthCheck {
+/// (`virtual_display_driver.status`), which makes each device's screen. The engine reports a
+/// driver that isn't there as failed, so `installed` (Windows' own device list; `None`: it
+/// didn't say) tells off from broken. Off is a choice, not a problem.
+pub fn virtual_display_check(
+    metadata: Option<&serde_json::Value>,
+    installed: Option<bool>,
+) -> HealthCheck {
     const ID: &str = "virtual_display";
     const TITLE: &str = "Device displays";
     let Some(m) = metadata else {
@@ -675,14 +766,43 @@ pub fn virtual_display_check(metadata: Option<&serde_json::Value>) -> HealthChec
             CheckState::Ok,
             format!("Each device gets a display at its own size.{gpu}"),
         ),
+        // Name Settings' Turn on here once `win_driver::switch_ready` lets its row show
+        Some(_) if installed == Some(false) => HealthCheck::new(
+            ID,
+            TITLE,
+            CheckState::Ok,
+            "Off. Devices show one of this PC's monitors, so one has to be connected.",
+        ),
+        // The engine checks again when a stream starts
+        Some("unknown") => HealthCheck::new(
+            ID,
+            TITLE,
+            CheckState::Unknown,
+            "The engine hasn't checked its display driver yet. It does when a stream starts.",
+        ),
+        // A restart changes nothing here
+        Some("version_incompatible") => HealthCheck::new(
+            ID,
+            TITLE,
+            if installed == Some(true) {
+                CheckState::Fail
+            } else {
+                CheckState::Warn
+            },
+            "The display driver's version doesn't match the engine's, so devices see a PC \
+             monitor instead of a display at their own size.",
+        ),
         Some(s) => HealthCheck::new(
             ID,
             TITLE,
-            CheckState::Fail,
+            if installed == Some(true) {
+                CheckState::Fail
+            } else {
+                CheckState::Warn
+            },
             format!(
                 "The engine's display driver is {}: devices see a PC monitor instead of a \
-                 display at their own size. Run the Pyrovision installer again (Windows 11 \
-                 needed).",
+                 display at their own size. Restart Windows, then check again.",
                 s.replace('_', " ")
             ),
         ),
@@ -879,7 +999,7 @@ pub fn screen_share_check(
         (None, false) => "tick the monitor and click Share".to_string(),
     };
     let run = log.map(last_engine_run).unwrap_or("");
-    let last = |lines: &[&str]| lines.iter().filter_map(|l| run.rfind(l)).max();
+    let last = |lines: &[&str]| lines.iter().filter_map(|l| run.rfind(*l)).max();
     let asked = last(&PORTAL_ASK_LINES);
     let granted = last(&PORTAL_GRANTED_LINES);
     let refused = run.rfind(PORTAL_REFUSED_LINE);
@@ -1163,10 +1283,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_screen_driver_that_is_off_is_not_a_failure() {
+        let check = |status: &str, installed| {
+            let m = serde_json::json!({"virtual_display_driver": {"status": status}});
+            let c = virtual_display_check(Some(&m), installed);
+            assert!(c.fix.is_none());
+            assert!(!c.detail.contains("installer"), "{}", c.detail);
+            assert!(!c.detail.contains("Turn on"), "{}", c.detail);
+            let restart = c.detail.contains("Restart Windows");
+            assert!(!restart || status != "version_incompatible", "{}", c.detail);
+            if installed == Some(false) && status != "ready" {
+                assert!(c.detail.contains("has to be connected"), "{}", c.detail);
+            }
+            // A stream falls back to a PC monitor, so no state of the driver stops them all
+            assert!(!c.blocks_all, "{status}");
+            c.state
+        };
+        for status in ["failed", "unknown", "watchdog_failed"] {
+            assert_eq!(check(status, Some(false)), CheckState::Ok, "{status}");
+        }
+        assert_eq!(check("ready", Some(false)), CheckState::Ok);
+        for status in ["failed", "version_incompatible", "watchdog_failed"] {
+            assert_eq!(check(status, Some(true)), CheckState::Fail, "{status}");
+            // Windows didn't say whether it is there: no failure claimed
+            assert_eq!(check(status, None), CheckState::Warn, "{status}");
+        }
+        assert_eq!(check("unknown", Some(true)), CheckState::Unknown);
+        assert_eq!(
+            virtual_display_check(None, Some(false)).state,
+            CheckState::Unknown
+        );
+    }
+
+    #[test]
     fn cuda_guard() {
         let bad = "[2026-10-19 10:00:00]: Info: config: 'capture' = wlr\n\
                    [2026-10-19 10:00:01]: Warning: NVENC without CUDA support. Reverting back to GPU -> RAM -> GPU";
-        assert_eq!(engine_build_check(Some(bad), None).state, CheckState::Fail);
+        let c = engine_build_check(Some(bad), None);
+        assert_eq!((c.state, c.blocks_all), (CheckState::Fail, false));
         assert_eq!(
             engine_build_check(Some(bad), Some("nvenc")).state,
             CheckState::Fail
@@ -1368,6 +1522,149 @@ mod tests {
         );
     }
 
+    /// The engine's lines after a failed probe (video.cpp, fail_probe): PyroWave's own result.
+    #[test]
+    fn no_hardware_encoder_stops_every_device_only_without_pyrowave() {
+        let found = "[x]: Info: Found PyroWave encoder [Vulkan] (probe took 235.51 ms)";
+        let gone = "[x]: Info: PyroWave is unavailable: no Vulkan device";
+        for line in [NO_HW_ENCODER_LINE, NVENC_PINNED_LINE, AMF_PINNED_LINE] {
+            let failed = format!("[x]: Info: config: 'encoder' = \n[x]: Fatal: {line}");
+            for (log, blocks) in [
+                (format!("{failed}\n{found}"), false),
+                (format!("{failed}\n{gone}"), true),
+                (failed.clone(), true),
+                // An earlier probe's PyroWave says nothing about this one
+                (format!("{found}\n{failed}\n{gone}"), true),
+                (format!("{failed}\n{found}\n{failed}\n{gone}"), true),
+                (format!("{failed}\n{gone}\n{failed}\n{found}"), false),
+            ] {
+                let c = engine_build_check(Some(&log), None);
+                assert_eq!((c.state, c.blocks_all), (CheckState::Fail, blocks), "{log}");
+            }
+        }
+    }
+
+    #[test]
+    fn blocks_all_and_pending_are_sent_only_when_set() {
+        let c = HealthCheck::new("x", "X", CheckState::Fail, "x");
+        let json = |c: &HealthCheck| serde_json::to_value(c).unwrap();
+        assert!(json(&c).get("blocks_all").is_none() && json(&c).get("pending").is_none());
+        assert_eq!(json(&c.clone().with_blocks_all())["blocks_all"], true);
+        assert_eq!(json(&c.with_pending())["pending"], true);
+    }
+
+    /// The probe's lines as the engine logs them (video.cpp, probe_encoders; main.cpp,
+    /// startup_probe): the row is pending until the one that settles it.
+    #[test]
+    fn encoders_are_pending_until_the_probe_ends() {
+        let start = "[x]: Info: Pyrovision Engine version: 2.0.2-pyrovision.9 commit: c7613d7";
+        let row = |lines: &[&str]| {
+            let c = encoders_check(Some(&format!("{start}\n{}", lines.join("\n"))));
+            (c.state, c.blocks_all, c.pending)
+        };
+        let config = "[x]: Info: config: 'encoder' = nvenc_legacy";
+        let trying = "[x]: Info: Trying encoder [nvenc]";
+        let creating = "[x]: Info: Creating encoder [hevc_nvenc]";
+        let next = "[x]: Error: Couldn't find any working encoder matching [nvenc_legacy]";
+        let none = &*format!("[x]: Fatal: {NO_HW_ENCODER_LINE}, and the engine has no software");
+        let gone = "[x]: Info: PyroWave is unavailable: no Vulkan device";
+        let retry = "[x]: Warning: Startup encoder probe failed; retrying without waiting for \
+                     desktop publication (attempt 2/3).";
+        let hevc = "[x]: Info: Found HEVC encoder: hevc_vaapi [vaapi]";
+        use CheckState::*;
+        for (lines, want) in [
+            (vec![], (Unknown, false, true)),
+            (vec![config], (Unknown, false, true)),
+            (vec![config, trying], (Unknown, false, true)),
+            (vec![config, trying, creating], (Unknown, false, true)),
+            // The other encoders come next, so this failure isn't settled
+            (vec![config, trying, creating, next], (Unknown, false, true)),
+            (
+                vec![config, trying, creating, next, hevc],
+                (Ok, false, false),
+            ),
+            // PyroWave's own probe comes next
+            (vec![config, trying, creating, none], (Unknown, false, true)),
+            (
+                vec![config, trying, creating, none, gone],
+                (Fail, true, false),
+            ),
+            // Windows tries again
+            (
+                vec![config, trying, creating, none, gone, retry],
+                (Unknown, false, true),
+            ),
+            (
+                vec![
+                    config, trying, creating, none, gone, retry, trying, none, gone,
+                ],
+                (Fail, true, false),
+            ),
+        ] {
+            assert_eq!(row(&lines), want, "{lines:?}");
+        }
+        // A stream that starts later opens an encoder too
+        assert!(!row(&[config, trying, creating, hevc, config, creating]).2);
+        // The start of the log is gone (it rolled over): nothing says a probe runs
+        assert!(!encoders_check(Some(config)).pending);
+        assert!(!encoders_check(None).pending);
+    }
+
+    /// Every line that ends the probe without an H.264, HEVC or AV1 encoder (video.cpp,
+    /// main.cpp, the memory check): one the Host missed would keep the PC on Checking for ever.
+    #[test]
+    fn each_line_that_ends_the_probe_settles_it() {
+        let went_on = format!(
+            "[x]: Info: Pyrovision Engine version: 2.0.2-pyrovision.9 commit: c7613d7\n\
+             [x]: Info: config: 'encoder' = \n\
+             [x]: Info: Trying encoder [nvenc]\n\
+             [x]: Info: Creating encoder [hevc_nvenc]\n\
+             [x]: Fatal: {NO_HW_ENCODER_LINE}"
+        );
+        assert!(encoders_check(Some(&went_on)).pending);
+        let still_pending: Vec<_> = [
+            "Info: Found PyroWave encoder [Vulkan] (probe took 235.51 ms)",
+            "Info: PyroWave is unavailable: no Vulkan device",
+            "Info: PyroWave is disabled by configuration",
+            "Warning: GPU memory check: refusing the PyroWave probe",
+            "Error: Failed to probe encoders during startup.",
+            "Error: Startup encoder probing reached its terminal retry limit without a \
+             successful cache.",
+        ]
+        .into_iter()
+        .filter(|end| encoders_check(Some(&format!("{went_on}\n[x]: {end}"))).pending)
+        .collect();
+        assert!(still_pending.is_empty(), "{still_pending:?}");
+    }
+
+    /// Windows without a usable graphics card: the probe's own display fails first, so no encoder
+    /// is ever created (video.cpp, make_synthetic_probe_display).
+    #[test]
+    fn no_usable_graphics_card_stops_every_device() {
+        let tried = "[x]: Info: config: 'encoder' = \n\
+                     [x]: Info: Trying encoder [nvenc]\n\
+                     [x]: Info: Encoder [nvenc] failed\n\
+                     [x]: Fatal: Unable to initialize a working video encoder during startup.";
+        let gone = "[x]: Info: PyroWave is unavailable: no Vulkan device";
+        for line in [NO_HW_ENCODER_LINE, AMF_PINNED_LINE] {
+            let c = encoders_check(Some(&format!("{tried}\n[x]: Fatal: {line}\n{gone}")));
+            assert_eq!((c.state, c.blocks_all), (CheckState::Fail, true), "{line}");
+        }
+        // PyroWave passed: devices can stream with it
+        let c = encoders_check(Some(&format!(
+            "{tried}\n[x]: Fatal: {NO_HW_ENCODER_LINE}\n[x]: Info: Found PyroWave encoder [Vulkan]"
+        )));
+        assert_eq!((c.state, c.blocks_all), (CheckState::Warn, false));
+        // Without the screen the probe says nothing about the card
+        for log in [
+            format!("{tried}\n[x]: Fatal: {NO_CAPTURE_PROBE_LINE}\n{gone}"),
+            format!("[x]: Error: {CAPTURE_INIT_FAILED_LINE}\n{tried}\n[x]: Fatal: {NO_HW_ENCODER_LINE}\n{gone}"),
+        ] {
+            let c = encoders_check(Some(&log));
+            assert_eq!((c.state, c.blocks_all), (CheckState::Unknown, false), "{log}");
+        }
+    }
+
     #[test]
     fn encoders() {
         let log = "[x]: Info: config: 'encoder' = nvenc_legacy\n\
@@ -1396,7 +1693,8 @@ mod tests {
             "Error: Failed to probe encoders during startup.",
         ] {
             let none = format!("{probing}\n[x]: {end}");
-            assert_eq!(encoders_check(Some(&none)).state, CheckState::Fail, "{end}");
+            let c = encoders_check(Some(&none));
+            assert_eq!((c.state, c.blocks_all), (CheckState::Fail, true), "{end}");
         }
         // No capture, so no encoder was ever created (fedora-workstation VM, 2026-11-30): the
         // probe's failure lines alone are not an encoder Fail; the row points at capture
@@ -1555,7 +1853,7 @@ mod tests {
             Some(Other),
             Some(&engine_start(Some("kms"), &[])),
         );
-        assert_eq!(r.state, CheckState::Fail);
+        assert_eq!((r.state, r.blocks_all), (CheckState::Fail, false));
         assert_eq!(
             r.fix.unwrap().label,
             "Set capture = wlr and restart the engine"

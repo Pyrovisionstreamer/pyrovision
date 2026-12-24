@@ -16,6 +16,11 @@ different domains can't be subtracted. The domains:
   camera, capture        timestamps in the video, or of the capture device
   device:<id>            the sensor's own clock, not yet aligned
 
+A domain names a kind of clock, and its zero moves: CLOCK_MONOTONIC restarts at every boot, the
+other clocks with every recording. So g2g_samples.py pairs two files only if they prove that they
+share a clock. With a PC clock, write `boot=` from pc_boot(). When one recording is split into two
+files, write the same `recording=` into both: a random id, new for each recording.
+
 Times never go back within a channel, and every number is finite. The last line ends in \\n too:
 without it the file was cut short. The writers refuse anything read() would refuse, and replace
 the file in one step, so a failed write leaves the old one.
@@ -43,6 +48,7 @@ EVENTS_HEADER = "channel,t_s,pol"
 DELAYS_HEADER = "event,delay_ms"
 # Containers often have no machine-id, or an empty one. boot_id at least differs per machine.
 MACHINE_ID_FILES = ("/etc/machine-id", "/var/lib/dbus/machine-id", "/proc/sys/kernel/random/boot_id")
+BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
 
 
 class PvlatError(ValueError):
@@ -256,6 +262,18 @@ def pc_domain() -> str:
         if machine and machine != b"uninitialized":
             return "pc-monotonic:" + hashlib.sha256(machine).hexdigest()[:8]
     raise PvlatError(f"no machine id in {', '.join(paths)}")
+
+
+def pc_boot() -> str:
+    """The value of `boot=`: which boot of this PC its CLOCK_MONOTONIC belongs to, hashed too."""
+    try:
+        with open(BOOT_ID_FILE, "rb") as f:
+            boot = f.read().strip()
+    except OSError:
+        boot = b""
+    if not boot:
+        raise PvlatError(f"no boot id in {BOOT_ID_FILE}")
+    return hashlib.sha256(boot).hexdigest()[:8]
 
 
 def main():

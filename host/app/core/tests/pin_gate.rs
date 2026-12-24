@@ -286,6 +286,49 @@ async fn cancelling_a_pairing_clears_its_refusal() {
     assert_eq!(left[0].pairing_id, PAIR_B);
 }
 
+/// The tray takes the pairing notification away on this event.
+#[tokio::test]
+async fn settling_a_refusal_says_so() {
+    let h = Harness::new().await;
+    let token = h.pair_tv("tv").await;
+    let mut events = h.host.subscribe();
+    let mut told = move || {
+        let mut n = 0;
+        while let Ok(e) = events.try_recv() {
+            n += usize::from(e == Event::Pairing);
+        }
+        n
+    };
+    let refuse = |id: &'static str| {
+        h.engine.state.lock().unwrap().pairings.clear();
+        request_then_relay(&h, &token, id, "192.0.2.77", OTHER_CERT_SHA256)
+    };
+
+    // Cancelled on the card; a second cancel has nothing to settle
+    assert_eq!(refuse(PAIR_A).await, 409);
+    told();
+    h.host.cancel_moonlight(PAIR_A).await.unwrap();
+    assert_eq!(told(), 1, "cancel");
+    let _ = h.host.cancel_moonlight(PAIR_A).await;
+    assert_eq!(told(), 0, "nothing left to cancel");
+
+    // The code typed on the PC
+    assert_eq!(refuse(PAIR_B).await, 409);
+    told();
+    h.host.pair_moonlight(PAIR_B, "1234", "").await.unwrap();
+    assert!(h.host.pin_refusals().is_empty());
+    assert_eq!(told(), 1, "typed on the PC");
+
+    // The TV's retry goes through
+    assert_eq!(refuse(PAIR_C).await, 409);
+    told();
+    h.engine.state.lock().unwrap().pairings.clear();
+    let retry = request_then_relay(&h, &token, PAIR_A, "192.0.2.50", TV_CERT_SHA256).await;
+    assert_eq!(retry, 200);
+    assert!(h.host.pin_refusals().is_empty());
+    assert_eq!(told(), 1, "retry");
+}
+
 #[test]
 fn pick_pin_pairing_never_matches_an_empty_fingerprint() {
     let p = |id: &str, fp: &str| EnginePairing {

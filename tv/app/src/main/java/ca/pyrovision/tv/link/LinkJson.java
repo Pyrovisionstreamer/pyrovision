@@ -609,13 +609,14 @@ public final class LinkJson {
         }
     }
 
-    public static String clientAppBody(int versionCode, String versionName) {
+    public static String clientAppBody(int versionCode, String versionName, String kind) {
         try {
             JSONObject o = new JSONObject().put("versionCode", versionCode);
             if (versionName != null) {
                 String n = versionName.replaceAll("\\p{Cc}", "").trim();
                 if (!n.isEmpty()) o.put("versionName", cutCodePoints(n, MAX_VERSION_NAME));
             }
+            if (kind != null) o.put("kind", kind);
             return o.toString();
         } catch (JSONException e) {
             throw new IllegalStateException(e);

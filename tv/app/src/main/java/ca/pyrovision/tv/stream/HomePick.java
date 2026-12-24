@@ -6,13 +6,14 @@ import ca.pyrovision.tv.link.LinkException;
 import ca.pyrovision.tv.link.LinkModels;
 import ca.pyrovision.tv.link.LinkModels.SourceRef;
 import ca.pyrovision.tv.link.LinkModels.Sources;
+import ca.pyrovision.tv.link.LinkTls;
 
 public final class HomePick {
     public static final long WAIT_MS = 8000;
     static final String UNKNOWN_PROGRAM = "Unknown program";
 
     public enum Answer {
-        ACCEPTED, STREAM_FIRST, REFUSED, LATE, NO_HOST;
+        ACCEPTED, STREAM_FIRST, REFUSED, LATE, NO_HOST, OTHER_KEY, NOT_PAIRED;
 
         public boolean starts() {
             return this == ACCEPTED || this == STREAM_FIRST;
@@ -89,14 +90,30 @@ public final class HomePick {
         return settle(of(e, online, engineMakesScreen));
     }
 
-    public Answer late() {
-        return settle(online ? Answer.LATE : Answer.NO_HOST);
+    public Answer late(Answer unreachable) {
+        return settle(online ? Answer.LATE : unreachable);
     }
 
-    public Answer link(boolean nowOnline) {
-        boolean lost = online && !nowOnline;
+    public Answer link(boolean nowOnline, Answer unreachable) {
+        // The first 401 already took the link down, so the forgotten PC has no drop of its own
+        boolean lost = online && !nowOnline || unreachable == Answer.NOT_PAIRED;
         online = nowOnline;
-        return lost ? settle(Answer.NO_HOST) : null;
+        return lost ? settle(unreachable) : null;
+    }
+
+    /** UNPAIRED comes only after a confirmed 401 or the user's own Forget; one 401 is OFFLINE. */
+    public static Answer unreachable(LinkManager.State link, boolean otherKey) {
+        if (link == LinkManager.State.UNPAIRED) return Answer.NOT_PAIRED;
+        return otherKey ? Answer.OTHER_KEY : Answer.NO_HOST;
+    }
+
+    /** 0: the answer has no sentence of its own. */
+    public static int text(Answer a) {
+        switch (a) {
+            case OTHER_KEY: return R.string.pyro_link_error_identity_changed;
+            case NOT_PAIRED: return R.string.pyro_link_not_paired;
+            default: return 0;
+        }
     }
 
     private Answer settle(Answer a) {
@@ -106,6 +123,7 @@ public final class HomePick {
     }
 
     static Answer of(Exception e, boolean online, boolean engineMakesScreen) {
+        if (LinkTls.isOtherKey(e)) return Answer.OTHER_KEY;
         if (e instanceof LinkException) {
             LinkException l = (LinkException) e;
             boolean needsStream = l.isNoSession() || l.isBadResponse()

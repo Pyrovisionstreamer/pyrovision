@@ -234,6 +234,18 @@ public class LinkModesTest {
     }
 
     @Test
+    public void eachSettingsRowShowsItsOwnAutomaticValue() {
+        assertEquals("4K", LinkModes.automaticSize(auto(K4_120, 0), "auto").size());
+        assertEquals(120, LinkModes.automaticFps(auto(K4_120, 0), "auto").fps);
+        // 94 Mbps carries 4K at 60 fps
+        assertEquals(60, LinkModes.automaticFps(auto(K4_120, 94), "auto").fps);
+        assertEquals(120, LinkModes.automaticFps(auto(K4_120, 94), "1920x1080").fps);
+        LinkModes.Inputs in = auto(K4_120, 94);
+        LinkModes.automaticSize(in, "60");
+        assertEquals("the first row leaves nothing behind", K4_60, LinkModes.automaticFps(in, "auto"));
+    }
+
+    @Test
     public void aPickedRowIsKept() {
         LinkModes.Inputs in = auto(K4_120, 50);
         in.autoSize = false;
@@ -405,5 +417,27 @@ public class LinkModesTest {
         assertEquals("4K · 60 fps", K4_60.label());
         assertEquals("1440p · 120 fps", P1440_120.label());
         assertEquals("1080p · 60 fps", P1080_60.label());
+    }
+
+    @Test
+    public void aPickedSizeIsNeverLowered() {
+        for (int link : new int[]{-1, 0, 30, 94, 1000}) {
+            for (Mode pick : new Mode[]{P1080_120, P1440_120, K4_120}) {
+                LinkModes.Inputs in = auto(P1080_60, link);
+                in.requested = pick;
+                in.requestedFpsFree = true;
+                Mode m = LinkModes.choose(in).mode;
+                assertEquals(pick + " at " + link, pick.width, m.width);
+                assertEquals(pick + " at " + link, pick.height, m.height);
+            }
+        }
+    }
+
+    @Test
+    public void aFreeFrameRateFollowsTheDecoder() {
+        assertEquals(K4_60, LinkModes.atFps(K4_120, m -> m.fps <= 60));
+        assertEquals(K4_120, LinkModes.atFps(K4_120, m -> true));
+        assertEquals("nothing fits: the pick stays", K4_120, LinkModes.atFps(K4_120, m -> false));
+        assertEquals("never raised", P1080_30, LinkModes.atFps(P1080_30, m -> m.fps == 60));
     }
 }

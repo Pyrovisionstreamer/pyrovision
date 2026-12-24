@@ -9,9 +9,9 @@
 //! The logic is here, over [`WinSystem`], so it is compiled and tested on every OS;
 //! `windows.rs` supplies the real `sc` / PowerShell / file system.
 
-use super::admin::{ServiceAction, Verb};
-use super::command;
-use super::{EngineService, ServicePhase, ServiceRunState, ServiceStatus};
+use super::admin::{Driver, ServiceAction, Verb};
+use super::{command, win_driver};
+use super::{DriverState, EngineService, ServicePhase, ServiceRunState, ServiceStatus};
 use crate::error::{Error, Result};
 use crate::health::{CheckState, HealthCheck};
 
@@ -49,8 +49,22 @@ const HELPER_LOG_DIRS: &[&str] = &[r"Pyrovision\logs", r"Sunshine\logs"];
 const HELPER_LOG_PREFIX: &str = "sunshine_display_helper";
 /// The most of the display helper's log read at once.
 const HELPER_LOG_READ_MAX: u64 = 2 * 1024 * 1024;
-/// The driver the engine's virtual gamepads use.
+/// The gamepad driver the engine takes first (`gamepad = auto`): a kernel driver with a service.
 const GAMEPAD_SERVICE: &str = "ViGEmBus";
+/// Our own, which it takes next: a user-mode driver, so there is no service of its name to ask
+/// `sc` about, only its root device (`drivers\vhf-gamepad\install.ps1`).
+const GAMEPAD_DEVICE: &str = r"ROOT\PYROVISIONVIRTUALGAMEPAD";
+/// The root devices of the drivers the engine makes screens with (`drivers\sunshine` and
+/// `drivers\sudovda`, each `install.ps1`'s `$hardwareId`).
+const SCREEN_DEVICES: [&str; 2] = [r"ROOT\SUNSHINEVIRTUALDISPLAY", r"ROOT\SUDOMAKER\SUDOVDA"];
+
+/// The hardware id of the device our `driver` works through.
+pub fn driver_device(driver: Driver) -> &'static str {
+    match driver {
+        Driver::Display => SCREEN_DEVICES[0],
+        Driver::Gamepad => GAMEPAD_DEVICE,
+    }
+}
 /// Their folders under Program Files.
 const OTHER_DIRS: &[&str] = &["Apollo", "Vibepollo", "Vibeshine", "Sunshine"];
 
@@ -63,6 +77,16 @@ pub trait WinSystem: Send + Sync {
     fn sc_qc(&self, name: &str) -> Option<String>;
     /// `sc query <name>`, telling a service that isn't there from one that can't be read.
     fn sc_query_state(&self, name: &str) -> ScQuery;
+    /// The device a driver of ours works through, by its hardware id (any case).
+    fn root_device(&self, hardware_id: &str) -> RootDevice;
+    /// The version of the driver that device has, as Windows names it (`1.6.4.0`).
+    fn driver_version(&self, hardware_id: &str) -> Option<String>;
+    /// Whether the ownership records say Pyrovision put `name` on this PC (`win_driver.rs`).
+    fn driver_recorded(&self, name: &str) -> bool;
+    /// Whether a driver verb, or its guard, holds its lock (`win_driver::LOCKS`).
+    fn driver_change_running(&self) -> bool;
+    /// The installed program's folder.
+    fn install_dir(&self) -> Option<String>;
     fn is_file(&self, path: &str) -> bool;
     fn is_dir(&self, path: &str) -> bool;
     fn read_file(&self, path: &str) -> Option<String>;
@@ -85,6 +109,18 @@ pub enum ScQuery {
     /// Exit code 1060: Windows has no such service.
     NotFound,
     /// `sc` didn't run or failed some other way: this says nothing about the service.
+    Unreadable,
+}
+
+/// What Windows' device list says about a root device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootDevice {
+    /// There, with its driver started.
+    Started,
+    /// There, but its driver isn't started (disabled, failed, waiting for a restart).
+    NotStarted,
+    NotFound,
+    /// The list couldn't be read: this says nothing about the device.
     Unreadable,
 }
 
@@ -312,7 +348,7 @@ if ($t) {{
 pub fn login_task_create_script(exe: &str) -> String {
     format!(
         "$ErrorActionPreference = 'Stop'
-$u = \"$env:USERDOMAIN\\$env:USERNAME\"
+$u = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $a = New-ScheduledTaskAction -Execute {exe} -Argument '--minimized'
 $t = New-ScheduledTaskTrigger -AtLogOn -User $u
 $p = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited
@@ -609,6 +645,18 @@ impl<S: WinSystem> WinEngine<S> {
             .find(|p| self.sys.is_file(p))
     }
 
+    /// Whether the installed program's folder has a newer driver than `device` runs. Only for one
+    /// Pyrovision put there: another program's is that program's to update.
+    fn driver_update_waits(&self, driver: Driver, device: &str) -> bool {
+        let (record, inf) = win_driver::record_and_inf(driver);
+        let versions = || {
+            let has = win_driver::driver_version(&self.sys.driver_version(device)?)?;
+            let inf = format!(r"{}\{inf}", self.sys.install_dir()?);
+            Some(win_driver::inf_version(&self.sys.read_file(&inf)?)? > has)
+        };
+        self.sys.driver_recorded(record) && versions().unwrap_or(false)
+    }
+
     /// Other streaming hosts installed on this PC, in order and without repeats: a service by
     /// its display name, a folder by its name. Only looked at; never acted on.
     pub fn other_hosts(&self) -> Vec<String> {
@@ -635,38 +683,65 @@ impl<S: WinSystem> WinEngine<S> {
         v
     }
 
-    /// Whether streams can make a virtual gamepad. `gamepad = auto` takes ViGEmBus first and
-    /// falls back to the VHF driver, but our builds don't bundle that one (it's a UMDF driver,
-    /// which `sc` can't see), so ViGEmBus is what decides today. Informational: installing a
-    /// driver is the installer's job (step 4), which should revisit this if it adds VHF.
+    /// Whether one of them may still use a driver: a folder an uninstall left behind counts only
+    /// with a program in it.
+    pub fn other_host_works(&self) -> bool {
+        let pf = self.program_files();
+        let program = |f: &String| f.to_ascii_lowercase().ends_with(".exe");
+        OTHER_SERVICES
+            .iter()
+            .any(|svc| self.sys.sc_query(svc).is_some())
+            || OTHER_DIRS.iter().any(|dir| {
+                self.sys
+                    .file_names(&format!(r"{pf}\{dir}"))
+                    .iter()
+                    .any(program)
+            })
+    }
+
+    /// Whether streams can make a virtual gamepad: with ViGEmBus or with our own driver.
     fn gamepad_check(&self) -> HealthCheck {
-        const ID: &str = "gamepad_driver";
-        const TITLE: &str = "Gamepad driver";
-        match self.sys.sc_query_state(GAMEPAD_SERVICE) {
-            ScQuery::Listing(s) if s.contains("RUNNING") => {
-                HealthCheck::new(ID, TITLE, CheckState::Ok, "ViGEmBus is running.")
+        let vigem = self.sys.sc_query_state(GAMEPAD_SERVICE);
+        let ours = self.sys.root_device(GAMEPAD_DEVICE);
+        let (state, detail) = match (vigem, ours) {
+            (ScQuery::Listing(s), _) if s.contains("RUNNING") => {
+                (CheckState::Ok, "ViGEmBus is running.")
             }
-            ScQuery::Listing(_) => HealthCheck::new(
-                ID,
-                TITLE,
+            (_, RootDevice::Started) => (CheckState::Ok, "Pyrovision's gamepad driver is running."),
+            (ScQuery::Unreadable, _) | (_, RootDevice::Unreadable) => (
+                CheckState::Unknown,
+                "Windows didn't say whether a gamepad driver is installed.",
+            ),
+            (_, RootDevice::NotStarted) => (
+                CheckState::Warn,
+                "Pyrovision's gamepad driver isn't running, so streams can't use a virtual \
+                 gamepad. Keyboard and mouse still work.",
+            ),
+            (ScQuery::Listing(_), RootDevice::NotFound) => (
                 CheckState::Warn,
                 "ViGEmBus isn't running, so streams can't use a virtual gamepad. Keyboard and \
                  mouse still work.",
             ),
-            ScQuery::NotFound => HealthCheck::new(
-                ID,
-                TITLE,
+            // Name Settings' Turn on here once `win_driver::switch_ready` lets its row show
+            (ScQuery::NotFound, RootDevice::NotFound) => (
                 CheckState::Warn,
-                "ViGEmBus isn't installed, so streams can't use a virtual gamepad. Keyboard and \
-                 mouse still work.",
+                "No gamepad driver is installed, so streams can't use a virtual gamepad. \
+                 Keyboard and mouse still work.",
             ),
-            ScQuery::Unreadable => HealthCheck::new(
-                ID,
-                TITLE,
-                CheckState::Unknown,
-                "Windows didn't say whether ViGEmBus is installed.",
-            ),
-        }
+        };
+        HealthCheck::new("gamepad_driver", "Gamepad driver", state, detail)
+    }
+
+    /// The control file next to the config file the service's engine uses (its default folder
+    /// before the engine has written one). Never in another host's folder.
+    pub fn installed_control_file(&self) -> Option<std::path::PathBuf> {
+        let service = self.service()?;
+        let exe = self.engine_exe(&service)?;
+        let dir = match self.engine_config(&service, &exe) {
+            Some(config) => parent(&config)?.to_string(),
+            None => format!(r"{}\config", parent(&exe)?),
+        };
+        Some(format!(r"{dir}\{}", crate::engine::CONTROL_FILE).into())
     }
 
     fn own_service(&self) -> Result<String> {
@@ -772,6 +847,51 @@ impl<S: WinSystem> EngineService for WinEngine<S> {
         self.sys.read_file_tail(&file, HELPER_LOG_READ_MAX)
     }
 
+    fn screen_driver_installed(&self) -> Option<bool> {
+        let found = SCREEN_DEVICES.map(|id| self.sys.root_device(id));
+        if found
+            .iter()
+            .any(|d| matches!(d, RootDevice::Started | RootDevice::NotStarted))
+        {
+            return Some(true);
+        }
+        (!found.contains(&RootDevice::Unreadable)).then_some(false)
+    }
+
+    fn driver_ours(&self, driver: Driver) -> bool {
+        self.sys
+            .driver_recorded(win_driver::record_and_inf(driver).0)
+    }
+
+    fn driver_change_running(&self) -> bool {
+        self.sys.driver_change_running()
+    }
+
+    fn driver_state(&self, driver: Driver) -> DriverState {
+        let [_, sudovda] = SCREEN_DEVICES;
+        let ours = driver_device(driver);
+        match self.sys.root_device(ours) {
+            RootDevice::Started if self.driver_update_waits(driver, ours) => {
+                return DriverState::Update
+            }
+            RootDevice::Started => return DriverState::On,
+            RootDevice::NotStarted => return DriverState::NotStarted,
+            RootDevice::Unreadable => return DriverState::Unknown,
+            RootDevice::NotFound => {}
+        }
+        // The other driver the engine takes for the same job
+        let other = match driver {
+            Driver::Display => self.sys.root_device(sudovda) == RootDevice::Started,
+            Driver::Gamepad => matches!(self.sys.sc_query_state(GAMEPAD_SERVICE),
+                ScQuery::Listing(s) if s.contains("RUNNING")),
+        };
+        if other {
+            DriverState::Other
+        } else {
+            DriverState::Off
+        }
+    }
+
     fn platform_checks(&self) -> Vec<HealthCheck> {
         // The virtual display driver is the engine's own: the Host reads its status from
         // the engine (`/api/metadata`, host.rs `virtual_display_check`).
@@ -799,20 +919,13 @@ impl<S: WinSystem> EngineService for WinEngine<S> {
         Err(Error::not_found(format!("No automatic fix for {check_id}")))
     }
 
-    /// Next to the config file the service's engine uses (its default folder before the
-    /// engine has written one). Never in another host's folder.
+    /// The environment's override, else [`WinEngine::installed_control_file`].
     fn control_file(&self) -> Option<std::path::PathBuf> {
         let over = self.sys.env(crate::engine::CONTROL_ENV);
         if let Some(p) = over.filter(|p| !p.trim().is_empty()) {
             return Some(p.trim().into());
         }
-        let service = self.service()?;
-        let exe = self.engine_exe(&service)?;
-        let dir = match self.engine_config(&service, &exe) {
-            Some(config) => parent(&config)?.to_string(),
-            None => format!(r"{}\config", parent(&exe)?),
-        };
-        Some(format!(r"{dir}\{}", crate::engine::CONTROL_FILE).into())
+        self.installed_control_file()
     }
 }
 
@@ -833,6 +946,10 @@ mod tests {
         files: HashMap<String, String>,
         dirs: HashSet<String>,
         sc_broken: bool,
+        devices: HashMap<&'static str, RootDevice>,
+        driver_version: Option<&'static str>,
+        driver_ours: bool,
+        driver_change: bool,
         ran: Mutex<Vec<Verb>>,
     }
 
@@ -885,6 +1002,24 @@ mod tests {
             }
             self.sc_query(name)
                 .map_or(ScQuery::NotFound, ScQuery::Listing)
+        }
+        fn root_device(&self, hardware_id: &str) -> RootDevice {
+            self.devices
+                .get(hardware_id)
+                .copied()
+                .unwrap_or(RootDevice::NotFound)
+        }
+        fn driver_version(&self, _: &str) -> Option<String> {
+            self.driver_version.map(String::from)
+        }
+        fn driver_recorded(&self, _: &str) -> bool {
+            self.driver_ours
+        }
+        fn driver_change_running(&self) -> bool {
+            self.driver_change
+        }
+        fn install_dir(&self) -> Option<String> {
+            Some(format!(r"{PF}\Pyrovision"))
         }
         fn is_file(&self, path: &str) -> bool {
             self.files.contains_key(path)
@@ -1063,7 +1198,10 @@ mod tests {
         };
         let (state, detail) = gamepad(FakeWin::default().ours());
         assert_eq!(state, CheckState::Warn);
-        assert!(detail.starts_with("ViGEmBus isn't installed"), "{detail}");
+        assert!(
+            detail.starts_with("No gamepad driver is installed"),
+            "{detail}"
+        );
         let (state, detail) = gamepad(FakeWin::default().ours().with_service(
             GAMEPAD_SERVICE,
             false,
@@ -1087,6 +1225,143 @@ mod tests {
             "{}",
             checks[0].detail
         );
+    }
+
+    #[test]
+    fn either_gamepad_driver_will_do() {
+        let check = |vigem: Option<bool>, ours| {
+            let mut sys = FakeWin::default().ours();
+            if let Some(running) = vigem {
+                sys = sys.with_service(GAMEPAD_SERVICE, running, "x");
+            }
+            sys.devices.insert(GAMEPAD_DEVICE, ours);
+            let c = engine(sys).platform_checks().remove(0);
+            (c.state, c.detail)
+        };
+        use RootDevice::*;
+        for (vigem, ours, state, start) in [
+            (
+                None,
+                Started,
+                CheckState::Ok,
+                "Pyrovision's gamepad driver is",
+            ),
+            (Some(false), Started, CheckState::Ok, "Pyrovision's gamepad"),
+            (
+                Some(true),
+                NotStarted,
+                CheckState::Ok,
+                "ViGEmBus is running",
+            ),
+            (
+                Some(true),
+                Unreadable,
+                CheckState::Ok,
+                "ViGEmBus is running",
+            ),
+            (None, NotStarted, CheckState::Warn, "Pyrovision's gamepad"),
+            (Some(false), NotFound, CheckState::Warn, "ViGEmBus isn't"),
+            (None, Unreadable, CheckState::Unknown, "Windows didn't say"),
+        ] {
+            let (s, detail) = check(vigem, ours);
+            assert_eq!(s, state, "{vigem:?} {ours:?}");
+            assert!(detail.starts_with(start), "{detail}");
+        }
+    }
+
+    #[test]
+    fn the_screen_driver_is_looked_for_in_the_device_list() {
+        let installed = |devices: &[(&'static str, RootDevice)]| {
+            let mut sys = FakeWin::default().ours();
+            sys.devices.extend(devices.iter().copied());
+            engine(sys).screen_driver_installed()
+        };
+        let [ours, sudovda] = SCREEN_DEVICES;
+        assert_eq!(installed(&[]), Some(false));
+        assert_eq!(installed(&[(ours, RootDevice::Started)]), Some(true));
+        assert_eq!(installed(&[(ours, RootDevice::NotStarted)]), Some(true));
+        assert_eq!(installed(&[(sudovda, RootDevice::Started)]), Some(true));
+        assert_eq!(installed(&[(ours, RootDevice::Unreadable)]), None);
+    }
+
+    #[test]
+    fn an_update_is_offered_for_our_own_older_driver() {
+        let state = |driver, device, seen, ours, has, ships: &str| {
+            let mut sys = FakeWin::default().ours();
+            sys.devices.insert(device, seen);
+            sys.driver_ours = ours;
+            sys.driver_version = has;
+            let inf = win_driver::record_and_inf(driver).1;
+            let text = format!("[Version]\nDriverVer=12/22/2026,{ships}\n");
+            sys.files.insert(format!(r"{PF}\Pyrovision\{inf}"), text);
+            engine(sys).driver_state(driver)
+        };
+        use RootDevice::*;
+        let has = Some("1.6.4.0");
+        for (driver, device) in [
+            (Driver::Display, SCREEN_DEVICES[0]),
+            (Driver::Gamepad, GAMEPAD_DEVICE),
+        ] {
+            let state = |seen, ours, has, ships| state(driver, device, seen, ours, has, ships);
+            assert_eq!(state(Started, true, has, "1.6.10.0"), DriverState::Update);
+            for (seen, ours, has, ships, want) in [
+                (Started, true, has, "1.6.4.0", DriverState::On),
+                (Started, true, has, "1.6.3.9", DriverState::On),
+                (Started, false, has, "1.6.10.0", DriverState::On),
+                (Started, true, None, "1.6.10.0", DriverState::On),
+                (Started, true, has, "x", DriverState::On),
+                (NotStarted, true, has, "1.6.10.0", DriverState::NotStarted),
+            ] {
+                assert_eq!(
+                    state(seen, ours, has, ships),
+                    want,
+                    "{seen:?} {ours} {ships}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn whose_driver_and_whether_one_changes_come_from_windows() {
+        for yes in [true, false] {
+            let mut sys = FakeWin::default().ours();
+            (sys.driver_ours, sys.driver_change) = (yes, yes);
+            let e = engine(sys);
+            assert_eq!(e.driver_ours(Driver::Display), yes);
+            assert_eq!(e.driver_ours(Driver::Gamepad), yes);
+            assert_eq!(e.driver_change_running(), yes);
+        }
+    }
+
+    #[test]
+    fn a_drivers_row_is_read_from_windows() {
+        let state = |driver, devices: &[(&'static str, RootDevice)], vigem: Option<bool>| {
+            let mut sys = FakeWin::default().ours();
+            sys.devices.extend(devices.iter().copied());
+            if let Some(running) = vigem {
+                sys = sys.with_service(GAMEPAD_SERVICE, running, "x");
+            }
+            engine(sys).driver_state(driver)
+        };
+        use RootDevice::*;
+        let [ours, sudovda] = SCREEN_DEVICES;
+        for (driver, device) in [(Driver::Display, ours), (Driver::Gamepad, GAMEPAD_DEVICE)] {
+            assert_eq!(state(driver, &[], None), DriverState::Off);
+            for (seen, want) in [
+                (Started, DriverState::On),
+                (NotStarted, DriverState::NotStarted),
+                (Unreadable, DriverState::Unknown),
+            ] {
+                assert_eq!(state(driver, &[(device, seen)], None), want);
+            }
+        }
+        // Another driver for the same job: nothing of ours to turn off
+        let display = |seen| state(Driver::Display, &[(sudovda, seen)], Some(true));
+        assert_eq!(display(Started), DriverState::Other);
+        assert_eq!(display(NotStarted), DriverState::Off);
+        let gamepad = |running| state(Driver::Gamepad, &[], Some(running));
+        assert_eq!(gamepad(true), DriverState::Other);
+        assert_eq!(gamepad(false), DriverState::Off);
     }
 
     #[test]
@@ -1477,17 +1752,25 @@ mod tests {
         ] {
             assert!(c.contains(part), "{part} not in {c}");
         }
+        // A Host run as administrator gives it no USERNAME (`command::system_env`)
+        assert!(!c.contains("$env:"));
         // A quote in the path stays inside its string
         assert!(login_task_create_script(r"C:\Jo's\pyrovision-host.exe")
             .contains(r"-Execute 'C:\Jo''s\pyrovision-host.exe'"));
     }
 
-    /// The uninstall's "Remove settings and pairings" (engine patch 0077, pyrovision-app.ps1)
+    /// The uninstall's "Remove settings and pairings" (the installer's pyrovision-app.ps1)
     /// names every file and folder the app writes there, and nothing that isn't the app's (the
     /// whole folders go only when empty).
     #[test]
     fn the_uninstaller_deletes_the_hosts_own_files() {
-        let hooks = super::super::engine_patch("0077-");
+        let script = super::super::engine_installer_file(
+            "src_assets/windows/misc/migration/pyrovision-app.ps1",
+        );
+        // The setup EXE's done screen names them again
+        let setup = super::super::engine_installer_file(
+            "packaging/windows/bootstrapper/VibeshineInstaller.cs",
+        );
         // The names the code writes, and their temporary copies as the code makes them
         let tmp = |name: &str, ext: &str| {
             std::path::Path::new(name)
@@ -1521,10 +1804,8 @@ mod tests {
             .iter()
             .map(|f| format!("(Join-Path $roaming '{f}')"))
             .chain(local.iter().map(|f| format!("(Join-Path $local '{f}')")));
-        // 0086 splits the list by kind (the script) and names it again for the setup EXE's done
-        // screen: what ships
-        let by_kind = super::super::engine_patch("0086-");
-        let added = |s: &str| by_kind.lines().any(|l| l.starts_with('+') && l.contains(s));
+        // An entry of a list, not a mention elsewhere in the script
+        let listed = |f: &str| script.lines().any(|l| l.trim().trim_end_matches(',') == f);
         let shown = roaming
             .iter()
             .map(|f| format!(r#"@"AppData\Roaming\Pyrovision\{f}""#))
@@ -1534,16 +1815,12 @@ mod tests {
                     .map(|f| format!(r#"@"AppData\Local\Pyrovision\{f}""#)),
             );
         for (f, cs) in named.zip(shown) {
-            assert!(
-                hooks.contains(&format!("+    {f},")),
-                "{f} not in pyrovision-app.ps1"
-            );
-            assert!(added(&f), "{f} not in 0086's pyrovision-app.ps1");
-            assert!(added(&cs), "{cs} not in 0086's VibeshineInstaller.cs");
+            assert!(listed(&f), "{f} not in pyrovision-app.ps1");
+            assert!(setup.contains(&cs), "{cs} not in VibeshineInstaller.cs");
         }
         // The folders themselves only when empty (no -Recurse on them)
-        assert!(hooks.contains(
-            "+    Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue  # only when empty"
+        assert!(script.contains(
+            "    Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue  # only when empty"
         ));
     }
 
@@ -1622,7 +1899,25 @@ mod tests {
         // A folder alone (service removed) still counts
         let mut sys = FakeWin::default();
         sys.dirs.insert(format!(r"{PF}\Sunshine"));
-        assert_eq!(engine(sys).other_hosts(), ["Sunshine"]);
+        let e = engine(sys);
+        assert_eq!(e.other_hosts(), ["Sunshine"]);
+        // Nothing in it uses a driver
+        assert!(!e.other_host_works());
+    }
+
+    #[test]
+    fn a_leftover_folder_uses_no_driver() {
+        let works = |file: &str| {
+            let mut sys = FakeWin::default();
+            sys.dirs.insert(format!(r"{PF}\Sunshine"));
+            sys.files
+                .insert(format!(r"{PF}\Sunshine\{file}"), String::new());
+            engine(sys).other_host_works()
+        };
+        assert!(works("sunshine.exe") && works("Sunshine.EXE"));
+        assert!(!works("sunshine.log"));
+        assert!(engine(FakeWin::default().apollo()).other_host_works());
+        assert!(!engine(FakeWin::default()).other_host_works());
     }
 
     #[test]

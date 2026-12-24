@@ -1,0 +1,359 @@
+From 75bf8b596d5acd4c479cf72971f88c56607abd02 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:19:51 +0000
+Subject: [PATCH] rtsp: the bitrate limit holds after the frame-rate multiply
+
+With limit_framerate on, a stream whose frame rate is at least twice the
+launch mode's gets its bitrate multiplied by that factor. The multiply came
+after the engine's ceiling (500000 kbps), so the encoder could be set above
+it. NVENC's rate fields are bits per second in 32 bits, and bitrate * 1000
+no longer fits above 2147483 kbps.
+
+cmd_announce now holds the multiplied value to the ceiling, before PyroWave's
+link cap and the FEC and audio reserves, so every encoder and PyroWave start
+from it. A line at info gives the value before and after when they differ. A
+stream without the multiply is unchanged.
+
+max_bitrate stays where it was, before the multiply. The encoder counts on
+maxFPS, so when capture delivers the launch mode's frame rate it sends
+1/factor of the value it is set to: at launch 60, maxFPS 120 and max_bitrate
+50000 it is set to 100000 and sends about 50 Mbps. Nothing enforces that frame
+rate: fixed-rate KMS capture, a faster display or minimum_fps_target = 0 can
+deliver more frames and send up to the value set, as before this patch. The
+exception is PyroWave without critical FEC or
+without its record framing: its budget follows the time between frames, so it
+sends the whole value. max_bitrate is applied again there.
+
+An ask that the ceiling cuts after the multiply sends less than it asked for,
+because the 32-bit fields can't hold the multiplied value.
+
+/bitrate checks the number before it casts it to int: 4294968296 used to
+become 1000 and is now held to the limit, like any other large value. The
+number has to be a whole decimal of up to 11 characters, as in an ANNOUNCE;
+anything else is answered 400.
+
+0277's "Client asked for" line comes after the multiply, so its "using" is
+the bitrate the stream starts from. PyroWave's link cap still logs its own.
+
+N6's session wiring check takes these lines out of cmd_announce and
+setBitrate before it compares the rest with its pins, which don't move.
+
+Tests: test_component_stream_params_policy
+(ABitrateIsHeldToTheCeilingAndTheHostsLimit,
+WarpKeepsTheHostsLimitAsTheRealRate), test_component_pyrowave_policy
+(WarpModeSendsTheHostsLimit),
+regression_link_rate_session_wiring.
+---
+ src/nvhttp.cpp                                | 12 +---
+ src/pyrovision_avcodec_rate.cpp               |  3 +-
+ src/rtsp.cpp                                  | 29 +++++++--
+ src/stream_params_policy.h                    | 16 +++--
+ ...est_pyrovision_link_rate_session_wiring.py | 61 ++++++++++++++++---
+ tests/unit/test_pyrowave_policy.cpp           | 22 +++++++
+ tests/unit/test_stream_params_policy.cpp      | 27 ++++++++
+ 7 files changed, 142 insertions(+), 28 deletions(-)
+
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 647f9c2..5eeaef7 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -6769,7 +6769,8 @@ namespace nvhttp {
+     stream::link_rate_client_takeover(verified_client->uuid, pyrovision_link_rate_session::takeover_e::bitrate);
+ 
+     auto args = request->parse_query_string();
+-    const int requested = (int) util::from_view(get_arg(args, "bitrate", "0"));
++    // Pyrovision (0279): a whole decimal, checked in 64 bits; it is cast once it is held
++    const auto requested = stream_params_policy::parse_integer(get_arg(args, "bitrate", "0")).value_or(0);
+     if (requested <= 0) {
+       tree.put("root.bitrate", 0);
+       tree.put("root.<xmlattr>.status_code", 400);
+@@ -6780,14 +6781,7 @@ namespace nvhttp {
+     // Clamp to the host bitrate ceiling. max_bitrate == 0 means "unlimited" in config, so also
+     // enforce an absolute ceiling to keep the value sane and avoid overflow downstream
+     // (bitrate_kbps * 1000 must fit the encoder's 32-bit rate-control fields).
+-    constexpr int absolute_max_bitrate_kbps = 500000;  // 500 Mbps
+-    int applied = requested;
+-    if (config::video.max_bitrate > 0 && applied > config::video.max_bitrate) {
+-      applied = config::video.max_bitrate;
+-    }
+-    if (applied > absolute_max_bitrate_kbps) {
+-      applied = absolute_max_bitrate_kbps;
+-    }
++    const int applied = static_cast<int>(stream_params_policy::hold_bitrate(requested, config::video.max_bitrate));
+     if (applied != requested) {
+       BOOST_LOG(info) << "Clamped requested bitrate "sv << requested << " kbps to "sv << applied << " kbps"sv;
+     }
+diff --git a/src/pyrovision_avcodec_rate.cpp b/src/pyrovision_avcodec_rate.cpp
+index 47c2fe0..9221bd8 100644
+--- a/src/pyrovision_avcodec_rate.cpp
++++ b/src/pyrovision_avcodec_rate.cpp
+@@ -17,8 +17,7 @@ namespace pyrovision_avcodec_rate {
+     fields_t fields;
+     // int arithmetic, as the encoder setup has always done it, from a value held to the
+     // engine's ceiling first (stream_params_policy::max_bitrate_kbps, 500000, so * 1000 fits):
+-    // the ANNOUNCE and /bitrate are held to it already, but the warp-mode multiplication in
+-    // cmd_announce is not
++    // the ANNOUNCE, its warp-mode multiplication and /bitrate are held to it already
+     const int bitrate = static_cast<int>(
+       std::min<std::int64_t>(bitrate_kbps, stream_params_policy::max_bitrate_kbps) * 1000
+     );
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index 74da368..e379ac7 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -2408,16 +2408,24 @@ namespace rtsp_stream {
+ 
+       BOOST_LOG(info) << "Host Streaming bitrate is [" << configuredBitrateKbps << "kbps]";
+ 
+-      if (asked_above_ceiling) {  // Pyrovision (0277)
+-        BOOST_LOG(info) << "Client asked for "sv << *asked_above_ceiling << " kbps, above the engine's ceiling of "sv
+-                        << stream_params_policy::max_bitrate_kbps << " kbps: using "sv << configuredBitrateKbps << " kbps"sv;
+-      }
+-
+       // Hack: Restore bitrate for warp mode
+       size_t warp_factor = std::round((float) config.monitor.framerate * 1000 / session->fps);
+       if (config::video.limit_framerate && warp_factor >= 2) {
+         configuredBitrateKbps *= warp_factor;
+         BOOST_LOG(info) << "Warp factor [" << warp_factor << "] engaged";
++
++        // Pyrovision (0279): the ceiling holds after the multiply too. Not max_bitrate: the encoder
++        // counts on maxFPS, so at the launch mode's frame rate it sends 1/factor of this value
++        const auto multiplied = configuredBitrateKbps;
++        configuredBitrateKbps = stream_params_policy::hold_bitrate(multiplied, 0);
++        if (configuredBitrateKbps < multiplied) {
++          BOOST_LOG(info) << "Bitrate after the frame-rate multiply: "sv << multiplied << " kbps held to the ceiling, "sv << configuredBitrateKbps << " kbps"sv;
++        }
++      }
++
++      if (asked_above_ceiling) {  // Pyrovision (0277)
++        BOOST_LOG(info) << "Client asked for "sv << *asked_above_ceiling << " kbps, above the engine's ceiling of "sv
++                        << stream_params_policy::max_bitrate_kbps << " kbps: using "sv << configuredBitrateKbps << " kbps"sv;
+       }
+ 
+     } catch (std::out_of_range &) {
+@@ -2482,6 +2490,17 @@ namespace rtsp_stream {
+       }
+       const bool pyrowave_adaptive_fec = args.contains(pyrowave::protocol::ANNOUNCE_ADAPTIVE_FEC);
+       config.monitor.pyrowave_framing = pyrowave::policy::select_framing(pyrowave_adaptive_fec, pyrowave_features);
++
++      // Pyrovision (0279): without critical FEC and its framing, PyroWave's budget follows the time
++      // between frames (budget_t's stable_frame_size is off), so it sends the multiplied bitrate
++      // in full: max_bitrate holds again. Without the multiply it already does
++      if (config::stream.pyrowave_critical_fec_percentage <= 0 || config.monitor.pyrowave_framing != pyrowave::policy::framing_e::records) {
++        const auto held = stream_params_policy::hold_bitrate(configuredBitrateKbps, config::video.max_bitrate);
++        if (held < configuredBitrateKbps) {
++          BOOST_LOG(info) << "PyroWave: "sv << configuredBitrateKbps << " kbps held to max_bitrate, "sv << held << " kbps"sv;
++          configuredBitrateKbps = held;
++        }
++      }
+       config.monitor.packetsize = config.packetsize;
+       config.monitor.pyrowave_min_parity_shards = std::max(2, config.minRequiredFecPackets);
+       if (const auto it = args.find("x-ss-video[0].pyrowaveLinkMbps"sv); it != args.end()) {
+diff --git a/src/stream_params_policy.h b/src/stream_params_policy.h
+index a6c0416..1c65f3d 100644
+--- a/src/stream_params_policy.h
++++ b/src/stream_params_policy.h
+@@ -17,6 +17,7 @@
+  */
+ #pragma once
+ 
++#include <algorithm>
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
+@@ -66,14 +67,21 @@ namespace stream_params_policy {
+   /// announced, for every codec)
+   inline constexpr std::int64_t max_link_mbps = 400000;
+   /// The engine's bitrate ceiling in kbps (500 Mbps): the most a stream starts at (an ANNOUNCE that
+-  /// asks for more is held to it, clamp_announce_bitrates), the value a runtime `/bitrate` change is
+-  /// clamped to (nvhttp.cpp's absolute_max_bitrate_kbps) and the most the FFmpeg encoders' rate fields are set
+-  /// from (pyrovision_avcodec_rate.cpp). Those fields are bits per second in a 32-bit int, so
+-  /// max_bitrate_kbps * 1000 must fit. The TV's PyroWave planner stops there too
++  /// asks for more is held to it, clamp_announce_bitrates, and so is warp mode's multiplied value,
++  /// hold_bitrate without a host limit), the value a runtime `/bitrate` change is held to (hold_bitrate) and the most the
++  /// FFmpeg encoders' rate fields are set from (pyrovision_avcodec_rate.cpp). Those fields and
++  /// NVENC's are bits per second in 32 bits, so max_bitrate_kbps * 1000 must fit. The TV's PyroWave planner stops there too
+   /// (PyroModes.ENGINE_MAX_KBPS).
+   inline constexpr std::int64_t max_bitrate_kbps = 500000;
+   static_assert(max_bitrate_kbps * 1000 <= int_max);
+ 
++  /// @p kbps held to max_bitrate_kbps and to the host's max_bitrate setting (@p host_max_kbps, 0: not
++  /// set). In 64 bits, so hold a value before casting it to int.
++  constexpr std::int64_t hold_bitrate(const std::int64_t kbps, const std::int64_t host_max_kbps) {
++    const auto limit = host_max_kbps > 0 ? std::min(host_max_kbps, max_bitrate_kbps) : max_bitrate_kbps;
++    return std::min(kbps, limit);
++  }
++
+   /// The longest number taken: a 32-bit value's ("-2147483648")
+   inline constexpr std::size_t max_integer_length = 11;
+ 
+diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+index 29c2af5..a5d0956 100644
+--- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+@@ -230,7 +230,8 @@ log_at = n6_record.find("BOOST_LOG(")
+ check(0 <= n6_record.find("if (!link_rate.pyrovision_client && !link_rate.pyrowave) {") < log_at,
+       "rtsp.cpp: a Pyrovision client's (and PyroWave's) session logs nothing about N6")
+ # 0277's lines (an ask above the bitrate ceiling is held to it), each with the line after it so its place is
+-# pinned too: before the values are checked and read, and after max_bitrate. Without them the text is the pinned one
++# pinned too: before the values are checked and read, and after the last limit (0279). Without them the text
++# is the pinned one
+ RTSP_0277 = [(
+     "    // Pyrovision (0277): a bitrate above the engine's ceiling starts at the ceiling, not a 400. In\n"
+     "    // args, so everything below (max_bitrate, the encoder, PyroWave's budget, pacing) reads it held\n"
+@@ -239,15 +240,43 @@ RTSP_0277 = [(
+     '    // Pyrovision: every number read below is a whole decimal within what the engine handles\n',
+     '    // Pyrovision: every number read below is a whole decimal within what the engine handles\n'
+ ), (
+-    '      if (asked_above_ceiling) {  // Pyrovision (0277)\n'
++    "      if (asked_above_ceiling) {  // Pyrovision (0277)\n"
+     '        BOOST_LOG(info) << "Client asked for "sv << *asked_above_ceiling << " kbps, above the engine\'s ceiling of "sv\n'
+     '                        << stream_params_policy::max_bitrate_kbps << " kbps: using "sv << configuredBitrateKbps << " kbps"sv;\n'
+-    '      }\n'
+-    '\n'
+-    '      // Hack: Restore bitrate for warp mode\n',
+-    '      // Hack: Restore bitrate for warp mode\n'
++    "      }\n"
++    "\n"
++    "    } catch (std::out_of_range &) {\n",
++    "    } catch (std::out_of_range &) {\n"
++)]
++# 0279's: the ceiling holds after warp mode's multiply; max_bitrate holds again only for PyroWave without critical
++# FEC and its framing, once the framing is known
++RTSP_0279 = [(
++    '        BOOST_LOG(info) << "Warp factor [" << warp_factor << "] engaged";\n'
++    "\n"
++    "        // Pyrovision (0279): the ceiling holds after the multiply too. Not max_bitrate: the encoder\n"
++    "        // counts on maxFPS, so at the launch mode's frame rate it sends 1/factor of this value\n"
++    "        const auto multiplied = configuredBitrateKbps;\n"
++    "        configuredBitrateKbps = stream_params_policy::hold_bitrate(multiplied, 0);\n"
++    "        if (configuredBitrateKbps < multiplied) {\n"
++    '          BOOST_LOG(info) << "Bitrate after the frame-rate multiply: "sv << multiplied << " kbps held to the ceiling, "sv << configuredBitrateKbps << " kbps"sv;\n'
++    "        }\n",
++    '        BOOST_LOG(info) << "Warp factor [" << warp_factor << "] engaged";\n'
++), (
++    "      config.monitor.pyrowave_framing = pyrowave::policy::select_framing(pyrowave_adaptive_fec, pyrowave_features);\n"
++    "\n"
++    "      // Pyrovision (0279): without critical FEC and its framing, PyroWave's budget follows the time\n"
++    "      // between frames (budget_t's stable_frame_size is off), so it sends the multiplied bitrate\n"
++    "      // in full: max_bitrate holds again. Without the multiply it already does\n"
++    "      if (config::stream.pyrowave_critical_fec_percentage <= 0 || config.monitor.pyrowave_framing != pyrowave::policy::framing_e::records) {\n"
++    "        const auto held = stream_params_policy::hold_bitrate(configuredBitrateKbps, config::video.max_bitrate);\n"
++    "        if (held < configuredBitrateKbps) {\n"
++    '          BOOST_LOG(info) << "PyroWave: "sv << configuredBitrateKbps << " kbps held to max_bitrate, "sv << held << " kbps"sv;\n'
++    "          configuredBitrateKbps = held;\n"
++    "        }\n"
++    "      }\n",
++    "      config.monitor.pyrowave_framing = pyrowave::policy::select_framing(pyrowave_adaptive_fec, pyrowave_features);\n"
+ )]
+-pinned(put_back(without(announce, [KEY_READ, n6_record], "rtsp.cpp cmd_announce"), RTSP_0277, "rtsp.cpp cmd_announce (0277)"),
++pinned(put_back(without(announce, [KEY_READ, n6_record], "rtsp.cpp cmd_announce"), RTSP_0277 + RTSP_0279, "rtsp.cpp cmd_announce (0277, 0279)"),
+        "5042bfc83816fd789e0b3a28497370b211671a067e7500d1845c63fb999fda90", "rtsp.cpp cmd_announce")
+ 
+ # --- The session ---
+@@ -405,7 +434,23 @@ order = [capabilities.find(s) for s in ("has_client_perm(verified_client, PERM::
+                                         "stream::link_rate_client_takeover(")]
+ check(all(i >= 0 for i in order) and order == sorted(order), "nvhttp.cpp: capabilities: the permission check, 0147's mark, the takeover")
+ check(nvhttp.count("stream::link_rate_client_takeover(") == 2, "nvhttp.cpp: the takeover only in /bitrate and capabilities")
+-pinned(without(set_bitrate, [BITRATE], "nvhttp.cpp setBitrate"), "361c217345657e97cd3dbb27a3d8a22b3a7f2f0b8d3e28562927dd3956379e2e", "nvhttp.cpp setBitrate")
++# 0279's: the asked value is checked and held in 64 bits, then cast
++NVHTTP_0279 = [(
++    "    // Pyrovision (0279): a whole decimal, checked in 64 bits; it is cast once it is held\n"
++    '    const auto requested = stream_params_policy::parse_integer(get_arg(args, "bitrate", "0")).value_or(0);\n',
++    '    const int requested = (int) util::from_view(get_arg(args, "bitrate", "0"));\n'
++), (
++    "    const int applied = static_cast<int>(stream_params_policy::hold_bitrate(requested, config::video.max_bitrate));\n",
++    "    constexpr int absolute_max_bitrate_kbps = 500000;  // 500 Mbps\n"
++    "    int applied = requested;\n"
++    "    if (config::video.max_bitrate > 0 && applied > config::video.max_bitrate) {\n"
++    "      applied = config::video.max_bitrate;\n"
++    "    }\n"
++    "    if (applied > absolute_max_bitrate_kbps) {\n"
++    "      applied = absolute_max_bitrate_kbps;\n"
++    "    }\n"
++)]
++pinned(put_back(without(set_bitrate, [BITRATE], "nvhttp.cpp setBitrate"), NVHTTP_0279, "nvhttp.cpp setBitrate (0279)"), "361c217345657e97cd3dbb27a3d8a22b3a7f2f0b8d3e28562927dd3956379e2e", "nvhttp.cpp setBitrate")
+ pinned(without(capabilities, [CAPABILITIES], "nvhttp.cpp getAbrCapabilities"), "16720aedb5e821b2c2035c2c1ae712dfbf41a57b6666c5f72b6729741b76a941", "nvhttp.cpp getAbrCapabilities")
+ 
+ # --- The encoders ---
+diff --git a/tests/unit/test_pyrowave_policy.cpp b/tests/unit/test_pyrowave_policy.cpp
+index 69568ce..4d9b1f4 100644
+--- a/tests/unit/test_pyrowave_policy.cpp
++++ b/tests/unit/test_pyrowave_policy.cpp
+@@ -1,6 +1,7 @@
+ #include "../tests_common.h"
+ 
+ #include "src/pyrowave_policy.h"
++#include "src/stream_params_policy.h"
+ #include "src/pyrowave_protocol.h"
+ 
+ #include <algorithm>
+@@ -757,6 +758,27 @@ TEST(PyroWavePolicy, BudgetFollowsSubmittedFramesIncludingRepeats) {
+   EXPECT_EQ(budget.bytes_per_frame() % 4, 0u);
+ }
+ 
++TEST(PyroWavePolicy, WarpModeSendsTheHostsLimit) {
++  using namespace std::chrono_literals;
++  // Launch 60, maxFPS 120, max_bitrate 50000: cmd_announce's bitrate, 60 frames a second
++  constexpr int max_bitrate = 50000;
++  const auto sent_kbps = [](const std::int64_t kbps, const bool stable_frame_size) {
++    budget_t budget(120, int(kbps), 0, stable_frame_size);
++    auto t = std::chrono::steady_clock::time_point {} + 1s;
++    for (int i = 0; i < 10; i++) {
++      budget.on_frame(t);
++      t += 16667us;
++    }
++    return double(budget.bytes_per_frame()) * 8 * 60 / 1000;
++  };
++  const auto multiplied = stream_params_policy::hold_bitrate(max_bitrate * 2, 0);
++  // With critical FEC and its framing a frame gets at most 1/120 s of the multiplied bitrate
++  EXPECT_NEAR(sent_kbps(multiplied, true), 50000, 500);
++  // Without them it gets the elapsed 1/60 s, so max_bitrate holds again
++  EXPECT_NEAR(sent_kbps(multiplied, false), 100000, 1000);
++  EXPECT_NEAR(sent_kbps(stream_params_policy::hold_bitrate(multiplied, max_bitrate), false), 50000, 500);
++}
++
+ TEST(PyroWavePolicy, BudgetHonorsLimits) {
+   budget_t capped(60, 2000000, 1000000);
+   EXPECT_EQ(capped.bytes_per_frame(), 1000000u);
+diff --git a/tests/unit/test_stream_params_policy.cpp b/tests/unit/test_stream_params_policy.cpp
+index 43a39a3..371dc2d 100644
+--- a/tests/unit/test_stream_params_policy.cpp
++++ b/tests/unit/test_stream_params_policy.cpp
+@@ -270,6 +270,33 @@ TEST(StreamParamsPolicy, BitratesAboveTheCeilingAreHeldToIt) {
+   EXPECT_FALSE(args.contains(maximum) || args.contains(configured));
+ }
+ 
++TEST(StreamParamsPolicy, ABitrateIsHeldToTheCeilingAndTheHostsLimit) {
++  using stream_params_policy::hold_bitrate;
++  // Below both limits: as it is
++  EXPECT_EQ(hold_bitrate(40000, 0), 40000);
++  EXPECT_EQ(hold_bitrate(500000, 0), 500000);
++  EXPECT_EQ(hold_bitrate(40000, 100000), 40000);
++  EXPECT_EQ(hold_bitrate(0, 100000), 0);
++  // Warp mode's multiplied value, up to the largest factor
++  EXPECT_EQ(hold_bitrate(500000 * 2, 0), 500000);
++  EXPECT_EQ(hold_bitrate(std::int64_t {500000} * 400, 0), 500000);
++  // The lower limit wins
++  EXPECT_EQ(hold_bitrate(90000, 50000), 50000);
++  EXPECT_EQ(hold_bitrate(800000, 700000), 500000);
++  // /bitrate: a value that an int would wrap
++  EXPECT_EQ(hold_bitrate(4294968296, 0), 500000);
++  EXPECT_EQ(hold_bitrate(4294968296, 80000), 80000);
++}
++
++TEST(StreamParamsPolicy, WarpKeepsTheHostsLimitAsTheRealRate) {
++  // Launch 60, maxFPS 120, max_bitrate 50000 (applied before the multiply): the encoder counts on 120
++  // frames a second and gets 60, so it sends half of what it is set to
++  const auto limited = stream_params_policy::hold_bitrate(80000, 50000);
++  const auto encoder = stream_params_policy::hold_bitrate(limited * 2, 0);
++  EXPECT_EQ(encoder, 100000);
++  EXPECT_EQ(encoder / 120 * 60, 49980);
++}
++
+ TEST(StreamParamsPolicy, PyroWaveFourTwoZeroNeedsAnEvenSize) {
+   auto args = tv_announce();
+   args["x-nv-vqos[0].bitStreamFormat"] = "3";
+-- 
+2.56.1
+

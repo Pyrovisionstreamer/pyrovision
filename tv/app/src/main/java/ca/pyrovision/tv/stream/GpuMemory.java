@@ -32,8 +32,9 @@ public final class GpuMemory {
         return null;
     }
 
-    public static CharSequence message(Context c, String hostDetail) {
-        String body = c.getString(R.string.pyro_gpu_memory_msg);
+    public static CharSequence message(Context c, String format, String hostDetail) {
+        String body = format != null ? c.getString(R.string.pyro_gpu_memory_msg_format, format)
+                : c.getString(R.string.pyro_gpu_memory_msg);
         if (hostDetail == null) return body;
         SpannableStringBuilder b = new SpannableStringBuilder(body).append("\n\n");
         int start = b.length();

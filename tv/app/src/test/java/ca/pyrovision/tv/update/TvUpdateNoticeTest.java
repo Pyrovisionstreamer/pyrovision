@@ -52,6 +52,13 @@ public class TvUpdateNoticeTest {
     }
 
     @Test
+    public void theTextFitsAPhoneToo() {
+        for (String line : ca.pyrovision.tv.ui.Res.text("res/values/pyro_strings.xml").split("\n")) {
+            if (line.contains("name=\"pyro_update_")) assertFalse(line, line.contains("TV"));
+        }
+    }
+
+    @Test
     public void playBuildShowsNone() {
         TvUpdate newer = update(OWN + 1);
         assertSame("enabled: today's behaviour", newer,

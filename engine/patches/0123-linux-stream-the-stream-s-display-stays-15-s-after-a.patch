@@ -84,7 +84,7 @@ the command backend's revert releases at once).
  docs/configuration.md                         |  20 +-
  src/confighttp.cpp                            |  10 +-
  src/platform/linux/display_backend.cpp        |  16 +-
- src/platform/linux/display_backend.h          |  20 +-
+ src/platform/linux/display_backend.h          |  18 +-
  src/pyrovision_display_command.cpp            | 108 +++-
  src/pyrovision_display_command.h              |  83 ++-
  src/pyrovision_session_end.h                  |  19 +
@@ -93,7 +93,7 @@ the command backend's revert releases at once).
  .../unit/test_pyrovision_display_command.cpp  | 529 ++++++++++++++++++
  .../test_pyrovision_display_hold_wiring.py    | 122 ++++
  tests/unit/test_pyrovision_session_end.cpp    |  11 +
- 12 files changed, 927 insertions(+), 26 deletions(-)
+ 12 files changed, 926 insertions(+), 25 deletions(-)
  create mode 100644 tests/unit/test_pyrovision_display_hold_wiring.py
 
 diff --git a/docs/configuration.md b/docs/configuration.md
@@ -205,25 +205,25 @@ index 773c3f6..e51daa1 100644
  #include <chrono>
  #include <display_device/types.h>
  #include <optional>
-@@ -66,10 +68,22 @@ namespace platf::linux_display {
+@@ -65,11 +67,23 @@ namespace platf::linux_display {
+   /// Engine shutdown: releases the display (if any) and waits for display_release_cmd, 7 s at most.
    void release_display_at_shutdown();
  
-   /**
--   * The last session ended. Runs display_release_cmd for the display display_prepare_cmd
--   * named, if any, after delay, unless a new stream comes first.
++  /**
 +   * The RTSP session whose end leaves none running ended this way, for this paired client
 +   * (patch 0123): recorded for the stream end's release; a new stream's prepare forgets it.
-    */
--  void schedule_display_release(std::chrono::milliseconds delay);
++   */
 +  void last_session_ended(pyrovision_session_end::kind_e end, const std::string &client_uuid);
 +
-+  /**
-+   * The last session ended. Runs display_release_cmd for the display display_prepare_cmd
+   /**
+    * The last session ended. Runs display_release_cmd for the display display_prepare_cmd
+-   * named, if any, after delay, unless a new stream comes first.
 +   * named, if any, after delay, unless a new stream comes first. After a dropped session while
 +   * the app still runs (app_running; patch 0123) the display is held 15 s at least: this
 +   * release and the backend's own scheduled reverts that follow wait for the hold's end; an
 +   * explicit revert, an app's end, a new stream or end_display_hold() ends it.
-+   */
+    */
+-  void schedule_display_release(std::chrono::milliseconds delay);
 +  void schedule_display_release(std::chrono::milliseconds delay, bool app_running);
 +
 +  /// The PC disconnected this client with nothing of it left to stop: a hold for its display ends now.
@@ -646,10 +646,10 @@ index 9003d48..a875326 100644
          const bool rtsp_pending = rtsp_stream::has_pending_launch_or_startup();
          const bool webrtc_active =
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 569fe0b..554b160 100644
+index bb5f848..f695904 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -1430,6 +1430,9 @@ if(Python3_Interpreter_FOUND)
+@@ -1434,6 +1434,9 @@ if(Python3_Interpreter_FOUND)
      # Pyrovision: no automatic reconnect for 30 s after the PC ended a client's stream
      add_test(NAME regression_reconnect_guard_hooks
          COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_reconnect_guard_hooks.py")

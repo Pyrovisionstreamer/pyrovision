@@ -190,10 +190,28 @@ async fn a_status_check_during_the_fixs_health_keeps_the_restart() {
 async fn health_waits_for_an_engine_that_is_starting() {
     let engine_row = |checks: &[pyrovision_host_core::health::HealthCheck]| {
         let c = checks.iter().find(|c| c.id == "engine").unwrap().clone();
+        // Starting is no failure, and a failed engine stops every device
+        assert_eq!(
+            c.blocks_all,
+            c.state == pyrovision_host_core::health::CheckState::Fail,
+            "{c:?}"
+        );
+        // The window asks again only while it starts
+        assert_eq!(
+            c.pending,
+            c.state == pyrovision_host_core::health::CheckState::Unknown,
+            "{c:?}"
+        );
         (serde_json::to_value(c.state).unwrap(), c.detail)
     };
     let h = Harness::new().await;
     h.engine.stop().await;
+    // Stopped, with a Start button
+    h.fake.state.lock().unwrap().engine_active = false;
+    let checks = h.host.health().await;
+    assert_eq!(engine_row(&checks).0, "fail");
+    assert!(checks.iter().any(|c| c.id == "engine" && c.fix.is_some()));
+    h.fake.state.lock().unwrap().engine_active = true;
     // Its service became active 2 s ago (at login, before the Host): starting
     service_since(&h, ServicePhase::Active, 0, Some(2), "active/running");
     let (state, detail) = engine_row(&h.host.health().await);
@@ -287,6 +305,10 @@ async fn the_old_engine_answering_right_after_the_restart_doesnt_end_it() {
     h.host.restart_engine().await.unwrap();
     assert_eq!(h.engine.state.lock().unwrap().restarts, 1);
     assert_eq!(engine_of(&h, &token).await["state"], "running");
+    // Health doesn't settle for its answer either
+    let checks = h.host.health().await;
+    let engine = checks.iter().find(|c| c.id == "engine").unwrap();
+    assert!(engine.pending, "{engine:?}");
     h.engine.stop().await;
     assert_eq!(engine_of(&h, &token).await["state"], "restarting");
 }

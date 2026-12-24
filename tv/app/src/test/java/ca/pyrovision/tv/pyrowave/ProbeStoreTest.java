@@ -42,6 +42,7 @@ public class ProbeStoreTest {
         ProbeStore.Verdict v = s.get(KEY);
         assertEquals(ProbeStore.State.FAIL, v.state);
         assertTrue(v.reason.contains("did not finish"));
+        assertTrue(v.unfinished());
     }
 
     @Test
@@ -1186,5 +1187,122 @@ public class ProbeStoreTest {
         s.record(KEY, false, "no Vulkan 1.3", null);
         s.clear();
         assertEquals(ProbeStore.State.UNKNOWN, s.get(KEY).state);
+    }
+
+    @Test
+    public void aSlowCheckBesideAStreamIsNoFinalFailure() {
+        ProbeStore s = new ProbeStore(new MapPrefs());
+        int runs = 0;
+        while (s.get(KEY).state == ProbeStore.State.UNKNOWN && runs < 20) {
+            s.markRunning(KEY);
+            s.record(KEY, false, "decode too slow", null, true);
+            s.slowWhileDisturbed(KEY);
+            runs++;
+        }
+        assertEquals("the usual tries and the extra ones", ProbeStore.MAX_ATTEMPTS + ProbeStore.MAX_REMEASURED, runs);
+        assertTrue(s.get(KEY).recheck);
+        s = new ProbeStore(new MapPrefs());
+        s.markRunning(KEY);
+        s.record(KEY, false, "no Vulkan 1.3", null, false);
+        s.slowWhileDisturbed(KEY);
+        assertEquals("a missing feature stays one", ProbeStore.State.FAIL, s.get(KEY).state);
+        s.record(KEY, true, null, null);
+        s.slowWhileDisturbed(KEY);
+        assertTrue(s.get(KEY).capable());
+    }
+
+    // source-text: the check runs in its own process
+    @Test
+    public void aDeadCheckEndsTheWaitAndAStreamMarksTheCheck() {
+        String probe = "java/ca/pyrovision/tv/pyrowave/PyroProbe.java";
+        String check = ca.pyrovision.tv.ui.Res.body(probe, "private static void startCheck(");
+        assertTrue(check.contains("if (waiters.current(run[0])) callWaiters(app, run[0]);"));
+        assertTrue(check.contains("if (disturbed) store.slowWhileDisturbed(key);"));
+        assertTrue(ca.pyrovision.tv.ui.Res.body("java/ca/pyrovision/tv/pyrowave/PyroProbeService.java",
+                "public int onStartCommand(").contains("broadcast(CODE_ALIVE, alive)"));
+        assertTrue(ca.pyrovision.tv.ui.Res.body("java/ca/pyrovision/tv/core/Game.java", "protected void onCreate(")
+                .contains("PyroProbe.streamStarts();"));
+        assertTrue(ca.pyrovision.tv.ui.Res.body("java/ca/pyrovision/tv/core/Game.java", "protected void onDestroy(")
+                .contains("PyroProbe.streamEnds();"));
+        String home = "java/ca/pyrovision/tv/HomeActivity.java";
+        assertTrue(ca.pyrovision.tv.ui.Res.body(home, "protected void onResume(").contains("main.postDelayed(whenIdle, IDLE_MS);"));
+        String pause = ca.pyrovision.tv.ui.Res.body(home, "protected void onPause(");
+        assertTrue(pause.contains("main.removeCallbacks(whenIdle);") && pause.contains("PyroProbe.disturb();"));
+        assertTrue(ca.pyrovision.tv.ui.Res.text(home).contains("if (!startPending()) ca.pyrovision.tv.pyrowave.PyroProbe.whenIdle(this);"));
+        String settings = "java/ca/pyrovision/tv/core/preferences/StreamSettings.java";
+        assertTrue(ca.pyrovision.tv.ui.Res.body(settings, "protected void onPause(").contains("PyroProbe.disturb();"));
+        assertTrue(ca.pyrovision.tv.ui.Res.body(settings, "private boolean readPyroWave(").contains("PyroProbe.slowSizeClosed(this"));
+        assertTrue(ca.pyrovision.tv.ui.Res.body("java/ca/pyrovision/tv/pyrowave/PyroProbeService.java",
+                "public int onStartCommand(").contains("receiver.send(CODE_JOINED"));
+        assertTrue(check.contains("CODE_JOINED"));
+        String idle = ca.pyrovision.tv.ui.Res.body(probe, "public static void whenIdle(");
+        assertTrue(idle.contains("CODE_JOINED) disturb();"));
+        assertTrue(idle.contains("if (streams > 0 || running()) return;"));
+        assertTrue(ca.pyrovision.tv.ui.Res.body(probe, "private static int runStarted(").contains("disturbed = streams > 0;"));
+        assertTrue(ca.pyrovision.tv.ui.Res.body(probe, "static void progress(").contains("p95, disturbed)"));
+    }
+
+    @Test
+    public void aSizeThatWasSlowBesideAStreamIsMeasuredAgain() {
+        PyroModes.Tier p1440 = PyroModes.Tier.P1440, p2160 = PyroModes.Tier.P2160;
+        MapPrefs prefs = new MapPrefs();
+        ProbeStore s = new ProbeStore(prefs);
+        s.record(KEY, true, null, null);
+        DecodePath path = DecodePath.COMPUTE;
+        s.recordPath(KEY, path, PathChoice.PathResult.started(path), null);
+        s.markRunning(KEY);
+        PathChoice.PathResult r = new PathChoice.PathResult(path);
+        r.finished = r.checked = r.correct = true;
+        r.p95Us = 2000;
+        s.recordPath(KEY, path, r, null);
+        s.finishPaths(KEY);
+        assertEquals(path, s.decodePath(KEY));
+
+        s.recordDecode(path, p1440, 3000, true);
+        s.recordDecode(path, p2160, 30_000, true);
+        assertEquals("a pass counts at once", 3000, s.decodeTimes(KEY).p95Us(p1440));
+        assertEquals(java.util.List.of(p2160), s.openSizes(KEY));
+        assertFalse("one is due", s.slowSizeClosed(KEY, 60));
+        s.remeasureStarted();
+        s.recordDecode(path, p2160, 4500, false);
+        assertEquals(4500, s.decodeTimes(KEY).p95Us(p2160));
+        assertTrue(s.openSizes(KEY).isEmpty());
+
+        assertFalse(s.slowSizeClosed(KEY, 120));
+
+        s.recordDecode(path, p2160, 12_000, false);
+        assertTrue("slow undisturbed is final", s.openSizes(KEY).isEmpty());
+        assertTrue(s.slowSizeClosed(KEY, 60));
+        assertFalse("fast enough for this screen", s.slowSizeClosed(KEY, 30));
+
+        int runs = 1;
+        s.recordDecode(path, p2160, 30_000, true);
+        while (!s.openSizes(KEY).isEmpty() && runs < 20) {
+            s.remeasureStarted();
+            s.recordDecode(path, p2160, 30_000, true);
+            runs++;
+        }
+        assertEquals(ProbeStore.MAX_REMEASURED, runs);
+        assertEquals("as last measured", 30_000, s.decodeTimes(KEY).p95Us(p2160));
+        assertTrue("Settings offers the check", s.slowSizeClosed(KEY, 60));
+        assertTrue("the verdict stands", s.get(KEY).capable());
+
+        s.beginRun(KEY, true, skip -> true);
+        assertFalse(s.slowSizeClosed(KEY, 60));
+        assertEquals("a check by hand adds no tries", ProbeStore.MAX_REMEASURED, prefs.getInt(ProbeStore.K_REMEASURED, 0));
+        s.markRunning("another version");
+        assertEquals(0, prefs.getInt(ProbeStore.K_REMEASURED, 0));
+    }
+
+    @Test
+    public void theChecksBinderIsHeldSoItsDeathIsReported() {
+        android.os.IBinder b = (android.os.IBinder) java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{android.os.IBinder.class}, (p, m, a) -> null);
+        PyroProbe.onDeath(b, () -> { });
+        assertTrue(b == PyroProbe.alive);
+        PyroProbe.onDeath(null, () -> { });
+        assertEquals(null, PyroProbe.alive);
+        assertTrue(ca.pyrovision.tv.ui.Res.body("java/ca/pyrovision/tv/pyrowave/PyroProbe.java",
+                "private static void callWaiters(").contains("alive = null;"));
     }
 }

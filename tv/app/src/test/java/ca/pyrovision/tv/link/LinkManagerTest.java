@@ -6,11 +6,17 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import android.content.Context;
+import android.content.ContextWrapper;
+import android.content.SharedPreferences;
+
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
@@ -45,6 +51,47 @@ public class LinkManagerTest {
     public void tearDown() throws Exception {
         discovery.stop();
         for (MockWebServer s : servers) s.shutdown();
+    }
+
+    private static LinkManager manager() throws Exception {
+        SharedPreferences prefs = new LinkStoreTest.MemPrefs();
+        Constructor<LinkManager> c = LinkManager.class.getDeclaredConstructor(Context.class);
+        c.setAccessible(true);
+        LinkManager m = c.newInstance(new ContextWrapper(null) {
+            @Override public Context getApplicationContext() { return this; }
+            @Override public SharedPreferences getSharedPreferences(String name, int mode) { return prefs; }
+        });
+        // Static: this context's getString has no texts
+        LinkTls.useTexts(null);
+        return m;
+    }
+
+    private static void offline(LinkManager m, boolean answered, boolean otherKey) throws Exception {
+        Method set = LinkManager.class.getDeclaredMethod("setState", LinkManager.State.class, boolean.class,
+                boolean.class);
+        set.setAccessible(true);
+        set.invoke(m, LinkManager.State.OFFLINE, answered, otherKey);
+    }
+
+    @Test
+    public void aPcThatIsOffAfterAWrongKeyIsOnlyOff() throws Exception {
+        LinkManager m = manager();
+        offline(m, true, true);
+        assertTrue(m.otherKey());
+        offline(m, false, false);
+        assertEquals(LinkManager.State.OFFLINE, m.state());
+        assertFalse(m.otherKey());
+    }
+
+    @Test
+    public void aNewClientStartsWithoutTheWrongKey() throws Exception {
+        LinkManager m = manager();
+        offline(m, true, true);
+        assertTrue(m.otherKey());
+        Method rebuild = LinkManager.class.getDeclaredMethod("rebuildClient");
+        rebuild.setAccessible(true);
+        rebuild.invoke(m);
+        assertFalse(m.otherKey());
     }
 
     private MockWebServer responder() throws Exception {

@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """Tests of scripts/ci/changed-paths.py, which engine.yml's changes job uses for its optional
-jobs.
+jobs, and of path lists that two workflows share.
 
     scripts/ci/test-changed-paths.py
 
 Each case runs the script in a small git repository made here, with an origin/main ref.
 """
 
+import importlib.util
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -234,6 +236,60 @@ class WorkflowLists(unittest.TestCase):
         listed = [a for a in shlex.split(run.replace("\\\n", " ")) if not a.startswith("-")]
         self.assertTrue(listed and re.match(r"^engine/", listed[0]), listed)
         self.assertEqual(sorted(listed), sorted(push))
+
+    def test_powershell_yml_starts_on_the_setup_sources(self):
+        # it compiles them (setup-cs-check): a .cs change must start it, on a push and on a pull request
+        sys.path.insert(0, os.path.join(REPO, "tools", "dev"))
+        import pvsweep_bot
+        with open(os.path.join(REPO, ".gitea", "workflows", "powershell.yml")) as f:
+            text = f.read()
+        push, pull = (pvsweep_bot.workflow_filter(text, event)["paths"] for event in ("push", "pull_request"))
+        self.assertEqual(push, pull)
+        for path in ("engine/packaging/windows-installer/files/packaging/windows/bootstrapper/VibeshineInstaller.cs",
+                     "engine/packaging/windows-installer/files/packaging/windows/safe-fs/PyrovisionSafeFs.cs",
+                     "tools/dev/setup-cs-check", "tools/dev/tests/test_setup_cs_check.py",
+                     "tools/dev/tests/test_setup_stream_note.py"):
+            self.assertTrue(os.path.isfile(os.path.join(REPO, path)), path)
+            self.assertTrue(pvsweep_bot.path_in(path, push), path)
+        self.assertFalse(pvsweep_bot.path_in("README.md", push))
+
+    def test_published_host_job_starts_on_host_app_paths(self):
+        # checks.yml has its own copy of the paths that Host tests read. Its script runs here with
+        # one changed file at a time; `git` is a function that answers for it
+        sys.path.insert(0, os.path.join(REPO, "tools", "dev"))
+        import pvsweep_bot
+        spec = importlib.util.spec_from_file_location("public_export", os.path.join(REPO, "scripts", "public-export.py"))
+        export = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(export)
+        with open(os.path.join(REPO, "public", ".github", "workflows", "checks.yml")) as f:
+            step = f.read().split("- id: diff\n", 1)[1].split("        run: |\n", 1)[1].split("\n\n", 1)[0]
+        with open(os.path.join(REPO, ".gitea", "workflows", "host-app.yml")) as f:
+            text = f.read()
+        tracked = subprocess.run(["git", "-C", REPO, "ls-files", "-z"], check=True, capture_output=True,
+                                 text=True).stdout.split("\0")[:-1]
+        published = [p for p in tracked if export.published(p)]
+        out = os.path.join(tempfile.mkdtemp(prefix="changed-paths."), "out")
+        self.addCleanup(shutil.rmtree, os.path.dirname(out))
+
+        def starts_host(path):
+            with open(out, "w"):
+                pass
+            script = "git() { [[ $1 != diff ]] || printf '%s\\n' \"$CHANGED\"; }\n" + textwrap.dedent(step)
+            subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], check=True, capture_output=True,
+                           env=dict(os.environ, CHANGED=path, GITHUB_OUTPUT=out, GITHUB_EVENT_NAME="push"))
+            with open(out) as f:
+                return "host=true\n" in f.readlines()
+
+        self.assertFalse(starts_host("README.md"))
+        for event in ("push", "pull_request"):
+            patterns = pvsweep_bot.workflow_filter(text, event)["paths"]
+            self.assertIn("engine/packaging/windows-installer/files/**", patterns)
+            self.assertIn("engine/packaging/arch/pyrovision.install", patterns)
+            for pattern in patterns:
+                # A pattern that matches no published file has nothing to start there
+                files = [p for p in published if pvsweep_bot.path_in(p, [pattern])]
+                for path in files[:1] if pattern == "host/app/**" else files:
+                    self.assertTrue(starts_host(path), f"{path} ({pattern}) starts host-app.yml, not checks.yml's host")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,30 @@
+From: Pyrovision
+Subject: [PATCH] Granite: keep the VkInstance of a lost device
+
+On top of 0018. Applies to the TV's tree and the Windows client's.
+
+0018 leaks a lost VkDevice, since a driver thread may still work on it. The context then
+destroyed its own VkInstance, which unloads the driver under that thread: on lavapipe that
+crashed or hung. Now the instance is leaked with the device. An instance the caller lent was
+never destroyed here, so nothing changes for it.
+
+New code (c) 2026 Pyrovision Inc., MIT.
+
+diff --git a/Granite/vulkan/context.cpp b/Granite/vulkan/context.cpp
+index fba9804..2b4a38b 100644
+--- a/Granite/vulkan/context.cpp
++++ b/Granite/vulkan/context.cpp
+@@ -331,7 +331,12 @@ void Context::destroy_instance()
+ 
+ 	if (owned_instance && instance != VK_NULL_HANDLE)
+ 	{
+-		vkDestroyInstance(instance, nullptr);
++		// Pyrovision (patch 0023): a driver thread may still work on the leaked lost device (patch
++		// 0018), and destroying the instance would unload the driver under it.
++		if (pv_device_lost.load())
++			LOGE("Pyrovision: not destroying the lost device's VkInstance (it is leaked).\n");
++		else
++			vkDestroyInstance(instance, nullptr);
+ 		instance = VK_NULL_HANDLE;
+ 		owned_instance = false;
+ 	}

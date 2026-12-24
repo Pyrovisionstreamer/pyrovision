@@ -1,0 +1,116 @@
+From 3e25d8307d0a1a4e2cff9b679aeb01b69b3f3ff5 Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:45:15 +0000
+Subject: [PATCH] windows: the gamepad driver needs our signature
+
+The gamepad driver script put the driver's own certificate, or SignPath's, into TrustedPublisher and
+Root. It now imports nothing and accepts only a catalog signed by Pyrovision Inc. with our profile
+and a timestamp, the rule of 0273. The catalog must cover the INF and the DLL. The setup tool keeps
+its released hash. Daily and local-test packages are refused.
+
+The version is pinned only in windows_virtual_gamepad_contract.cmake.
+
+- "Off" with -RemoveDriverStorePackage 1 now removes the package. Both scripts compared the full
+  path in OriginalFileName with a bare name, and found nothing.
+- A failed install removes the package and the device it added. An install fails when the device
+  doesn't run this driver afterwards.
+- Exit code 10, as in 0273: a driver that isn't this one stays.
+- A package without its device gets the device back instead of being skipped as up to date.
+
+Tests: test_gamepad_install.ps1 (any OS), test_gamepad_catalog.ps1 (Windows only, read-only, not run
+yet): the catalog check refuses a changed INF, DLL or catalog, and another signer.
+---
+ .github/workflows/ci-windows.yml                   |  2 --
+ .../windows_virtual_gamepad_contract.cmake         |  3 +++
+ src_assets/windows/drivers/vhf-gamepad/cleanup.ps1 | 10 ++++++----
+ tests/CMakeLists.txt                               | 14 ++++++++++++++
+ 4 files changed, 23 insertions(+), 6 deletions(-)
+
+diff --git a/.github/workflows/ci-windows.yml b/.github/workflows/ci-windows.yml
+index d7c32e3..8b186aa 100644
+--- a/.github/workflows/ci-windows.yml
++++ b/.github/workflows/ci-windows.yml
+@@ -1021,8 +1021,6 @@ jobs:
+               throw "Packaged $driver installer is not the policy-tested source script."
+             }
+           }
+-          & powershell.exe -NoProfile -NonInteractive -File packaging/windows/test_gamepad_published_package.ps1 -FixtureRoot $gamepadRoot -RepositoryRoot $PWD
+-          if ($LASTEXITCODE -ne 0) { throw 'Actual daily MSI gamepad package validation failed.' }
+ 
+       - name: Upload unsigned MSI for package job
+         id: upload-unsigned-msi-for-package
+diff --git a/cmake/packaging/windows_virtual_gamepad_contract.cmake b/cmake/packaging/windows_virtual_gamepad_contract.cmake
+index 5e3f58f..338845d 100644
+--- a/cmake/packaging/windows_virtual_gamepad_contract.cmake
++++ b/cmake/packaging/windows_virtual_gamepad_contract.cmake
+@@ -44,6 +44,9 @@ set(SUNSHINE_VHF_GAMEPAD_REQUIRED_FILES
+     release-lock.json)
+ set(SUNSHINE_VHF_GAMEPAD_DRIVER_DESTINATION "drivers/vhf-gamepad")
+ set(SUNSHINE_VHF_GAMEPAD_REPOSITORY "Nonary/libvirtualgamepad")
++# Pyrovision (0274): the pins are only here. Before a newer release: beta.10's setup tool installs with
++# INSTALLFLAG_NONINTERACTIVE, so Windows can't ask about our publisher, and its driver adds a keyboard
++# and a mouse.
+ set(SUNSHINE_VHF_GAMEPAD_RELEASE_TAG "v0.1.0-beta.9" CACHE STRING
+     "Pinned immutable libvirtualgamepad release tag.")
+ set(SUNSHINE_VHF_GAMEPAD_RELEASE_ASSET_SHA256
+diff --git a/src_assets/windows/drivers/vhf-gamepad/cleanup.ps1 b/src_assets/windows/drivers/vhf-gamepad/cleanup.ps1
+index 8b8cf1a..473da9b 100644
+--- a/src_assets/windows/drivers/vhf-gamepad/cleanup.ps1
++++ b/src_assets/windows/drivers/vhf-gamepad/cleanup.ps1
+@@ -91,15 +91,17 @@ function Remove-OwnedDriverStorePackages {
+     }
+ 
+     $rebootRequired = $false
++    # OriginalFileName is a full path in the Driver Store; Driver is the published oemNN.inf.
+     $packages = @(Get-WindowsDriver -Online -All | Where-Object {
+-        $_.OriginalFileName -eq 'VibeshineVhfGamepad.inf' -and -not [string]::IsNullOrWhiteSpace($_.PublishedName)
++        ([string] $_.OriginalFileName -split '[\\/]')[-1] -ieq 'VibeshineVhfGamepad.inf' -and
++        [string] $_.Driver -match '^oem\d+\.inf$'
+     })
+     foreach ($package in $packages) {
+-        Write-DriverMessage "Removing owned Driver Store package $($package.PublishedName)."
+-        & $pnputil /delete-driver $package.PublishedName /uninstall | Out-Host
++        Write-DriverMessage "Removing owned Driver Store package $($package.Driver)."
++        & $pnputil /delete-driver $package.Driver /uninstall | Out-Host
+         $exitCode = $LASTEXITCODE
+         if ($exitCode -ne 0 -and $exitCode -ne $rebootExitCode) {
+-            throw "PnPUtil could not remove $($package.PublishedName) (exit code $exitCode)."
++            throw "PnPUtil could not remove $($package.Driver) (exit code $exitCode)."
+         }
+         $rebootRequired = $rebootRequired -or ($exitCode -eq $rebootExitCode)
+     }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 6f93b99..985c862 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1660,6 +1660,12 @@ if(SUNSHINE_TEST_POWERSHELL)
+             -File "${SUNSHINE_TEST_REPOSITORY_ROOT}/packaging/windows/test_display_reboot_state.ps1"
+             -RepositoryRoot "${SUNSHINE_TEST_REPOSITORY_ROOT}")
+     set_tests_properties(regression_windows_display_reboot_state PROPERTIES LABELS "component" TIMEOUT 120)
++    # Pyrovision (0274): the gamepad driver script's install and removal, with a mocked Windows
++    add_test(NAME regression_windows_gamepad_install
++        COMMAND "${SUNSHINE_TEST_POWERSHELL}" -NoLogo -NonInteractive -NoProfile
++            -File "${SUNSHINE_TEST_REPOSITORY_ROOT}/packaging/windows/test_gamepad_install.ps1"
++            -RepositoryRoot "${SUNSHINE_TEST_REPOSITORY_ROOT}")
++    set_tests_properties(regression_windows_gamepad_install PROPERTIES LABELS "component" TIMEOUT 120)
+     # Pyrovision (0273): the driver scripts' signer rule
+     add_test(NAME regression_windows_driver_signer
+         COMMAND "${SUNSHINE_TEST_POWERSHELL}" -NoLogo -NonInteractive -NoProfile
+@@ -1677,6 +1683,14 @@ if(SUNSHINE_TEST_POWERSHELL)
+             -File "${SUNSHINE_TEST_REPOSITORY_ROOT}/packaging/windows/usbip_transport/tests/test_package_contract.ps1")
+     set_tests_properties(regression_windows_usbip_package PROPERTIES LABELS "component")
+ endif()
++if(WIN32)
++    # Pyrovision (0274): Windows PowerShell only; PowerShell 7 can't compile the check's C#
++    add_test(NAME regression_windows_gamepad_catalog
++        COMMAND "$ENV{WINDIR}/System32/WindowsPowerShell/v1.0/powershell.exe" -NoLogo -NoProfile -NonInteractive
++            -ExecutionPolicy Bypass -File "${SUNSHINE_TEST_REPOSITORY_ROOT}/packaging/windows/test_gamepad_catalog.ps1"
++            -RepositoryRoot "${SUNSHINE_TEST_REPOSITORY_ROOT}")
++    set_tests_properties(regression_windows_gamepad_catalog PROPERTIES LABELS "component" TIMEOUT 120)
++endif()
+ 
+ sunshine_register_component(NAME test_component_dualsense_audio_pcm TEST_SOURCE unit/test_dualsense_audio_pcm.cpp)
+ sunshine_register_component(NAME test_component_dualsense_launch_policy TEST_SOURCE unit/test_dualsense_launch_policy.cpp)
+-- 
+2.56.1
+

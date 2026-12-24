@@ -1079,6 +1079,206 @@ async fn windows_an_engine_run_by_hand_is_left_alone() {
     assert!(e.restarts >= 1);
 }
 
+/// A Windows Host that started with no engine: its setting isn't written yet.
+async fn windows_host_before_the_engine() -> Harness {
+    let h = Harness::new().await;
+    {
+        let mut f = h.fake.state.lock().unwrap();
+        f.engine_makes_virtual = true;
+        f.engine_not_installed = true;
+    }
+    h.engine.stop().await;
+    h.host.sync_engine_screen().await;
+    h.host.poll_status().await;
+    h
+}
+
+fn screen_setting_written(h: &Harness) -> bool {
+    h.engine
+        .state
+        .lock()
+        .unwrap()
+        .config
+        .contains_key("virtual_display_layout")
+}
+
+/// The e21 sitting (2026-12-22): the Host ran first, the engine was installed minutes later
+/// and never got the Host's screen setting.
+#[tokio::test]
+async fn windows_an_engine_installed_while_the_host_runs_gets_the_setting() {
+    let h = windows_host_before_the_engine().await;
+    h.fake.state.lock().unwrap().engine_not_installed = false;
+    h.engine.restart().await;
+    h.host.poll_status().await;
+    assert!(screen_setting_written(&h));
+    let restarts = h.engine.state.lock().unwrap().restarts;
+    assert_eq!(restarts, 1);
+    // Its restart, and any later one, writes and restarts nothing more
+    for _ in 0..3 {
+        h.engine.stop().await;
+        h.host.poll_status().await;
+        h.engine.restart().await;
+        h.host.poll_status().await;
+    }
+    assert_eq!(h.engine.state.lock().unwrap().restarts, restarts);
+}
+
+/// The same for a service that was installed but stopped when the Host looked.
+#[tokio::test]
+async fn windows_an_engine_started_while_the_host_runs_gets_the_setting() {
+    let h = windows_host_before_the_engine().await;
+    {
+        let mut f = h.fake.state.lock().unwrap();
+        f.engine_not_installed = false;
+        f.engine_active = false;
+    }
+    h.host.sync_engine_screen().await;
+    h.host.poll_status().await;
+    h.fake.state.lock().unwrap().engine_active = true;
+    h.engine.restart().await;
+    h.host.poll_status().await;
+    assert!(screen_setting_written(&h));
+}
+
+/// Our service runs, but its API came up later than the Host waited at its start.
+#[tokio::test]
+async fn windows_an_engine_slow_to_answer_gets_the_setting() {
+    let h = Harness::new().await;
+    h.fake.state.lock().unwrap().engine_makes_virtual = true;
+    h.engine.stop().await;
+    h.host.sync_engine_screen().await;
+    h.host.poll_status().await;
+    h.engine.restart().await;
+    h.host.poll_status().await;
+    assert!(screen_setting_written(&h));
+}
+
+/// An engine installed later whose first use comes at once: the setting waits for the
+/// stream and the app to end.
+#[tokio::test]
+async fn windows_a_late_engine_in_use_gets_the_setting_afterwards() {
+    let h = windows_host_before_the_engine().await;
+    h.fake.state.lock().unwrap().engine_not_installed = false;
+    h.engine.set_streaming(true);
+    h.engine.restart().await;
+    h.host.poll_status().await;
+    assert!(!screen_setting_written(&h), "a stream is up");
+    h.engine.set_streaming(false);
+    h.engine.state.lock().unwrap().app_without_stream = Some("Game".into());
+    h.host.poll_status().await;
+    h.host.poll_status().await;
+    assert!(!screen_setting_written(&h), "an app runs");
+    assert_eq!(h.engine.state.lock().unwrap().restarts, 0);
+    h.engine.state.lock().unwrap().app_without_stream = None;
+    h.host.poll_status().await;
+    assert!(screen_setting_written(&h));
+}
+
+/// An engine run by hand that answers later stays untouched.
+#[tokio::test]
+async fn windows_an_engine_run_by_hand_later_is_left_alone() {
+    let h = windows_host_before_the_engine().await;
+    h.engine.restart().await;
+    for _ in 0..3 {
+        h.host.poll_status().await;
+    }
+    assert!(!screen_setting_written(&h));
+    assert_eq!(h.engine.state.lock().unwrap().restarts, 0);
+}
+
+/// An engine that doesn't keep what is written is restarted once, not at every start.
+#[tokio::test]
+async fn windows_a_setting_that_doesnt_stick_restarts_the_engine_once() {
+    let h = windows_host_before_the_engine().await;
+    h.fake.state.lock().unwrap().engine_not_installed = false;
+    h.engine.state.lock().unwrap().config_not_kept = true;
+    for _ in 0..4 {
+        h.engine.restart().await;
+        h.host.poll_status().await;
+        h.engine.stop().await;
+        h.host.poll_status().await;
+    }
+    assert_eq!(h.engine.state.lock().unwrap().restarts, 1);
+}
+
+/// A write the engine refuses is tried again later, and restarts nothing until it works.
+#[tokio::test]
+async fn windows_a_setting_the_engine_refuses_is_written_later() {
+    let h = windows_host_before_the_engine().await;
+    h.fake.state.lock().unwrap().engine_not_installed = false;
+    h.engine.state.lock().unwrap().config_write_fails = true;
+    h.engine.restart().await;
+    h.host.poll_status().await;
+    assert!(!screen_setting_written(&h));
+    assert_eq!(h.engine.state.lock().unwrap().restarts, 0);
+
+    h.engine.state.lock().unwrap().config_write_fails = false;
+    // An engine that stopped answering in between is asked again at once
+    h.engine.stop().await;
+    h.host.poll_status().await;
+    h.engine.restart().await;
+    h.host.poll_status().await;
+    assert!(screen_setting_written(&h));
+    assert_eq!(h.engine.state.lock().unwrap().restarts, 1);
+}
+
+/// The engine is installed and a Moonlight client asks to pair at once. A restart would lose
+/// that pairing, which the engine keeps in memory: the setting waits.
+#[tokio::test]
+async fn windows_a_pairing_that_waits_for_its_pin_holds_the_setting() {
+    let h = windows_host_before_the_engine().await;
+    h.fake.state.lock().unwrap().engine_not_installed = false;
+    h.engine.restart().await;
+    assert!(h.engine.request_pairing("p1", "Phone", "192.0.2.70"));
+    h.host.poll_status().await;
+    h.host.poll_status().await;
+    assert!(!screen_setting_written(&h));
+    assert_eq!(h.engine.state.lock().unwrap().restarts, 0);
+
+    h.engine.state.lock().unwrap().pairings.clear();
+    h.host.poll_status().await;
+    assert!(screen_setting_written(&h));
+    assert_eq!(h.engine.state.lock().unwrap().restarts, 1);
+}
+
+/// An app starts, or a client asks to pair, as the setting is written: the restart waits for
+/// it, and comes once.
+#[tokio::test]
+async fn windows_an_app_started_during_the_write_holds_the_restart() {
+    for pairing in [false, true] {
+        let h = windows_host_before_the_engine().await;
+        h.fake.state.lock().unwrap().engine_not_installed = false;
+        h.engine.state.lock().unwrap().busy_after_config_write = Some(pairing);
+        h.engine.restart().await;
+        h.host.poll_status().await;
+        h.host.poll_status().await;
+        assert!(screen_setting_written(&h));
+        assert_eq!(h.engine.state.lock().unwrap().restarts, 0, "{pairing}");
+
+        {
+            let mut e = h.engine.state.lock().unwrap();
+            e.app_without_stream = None;
+            e.pairings.clear();
+        }
+        for _ in 0..3 {
+            h.host.poll_status().await;
+        }
+        assert_eq!(h.engine.state.lock().unwrap().restarts, 1, "{pairing}");
+    }
+}
+
+/// An engine without the pairing API gets the setting all the same.
+#[tokio::test]
+async fn windows_an_engine_without_the_pairing_api_gets_the_setting() {
+    let h = windows_host_before_the_engine().await;
+    h.fake.state.lock().unwrap().engine_not_installed = false;
+    h.engine.state.lock().unwrap().no_pin_api = true;
+    h.engine.restart().await;
+    h.host.poll_status().await;
+    assert!(screen_setting_written(&h));
+    assert_eq!(h.engine.state.lock().unwrap().restarts, 1);
+}
+
 /// Windows (§3.2): the engine makes the screens. The Host writes its keys into the engine's
 /// config (only what differs) and each device's own choice into its client record, with
 /// the rest of the record kept; it never makes a screen itself there.

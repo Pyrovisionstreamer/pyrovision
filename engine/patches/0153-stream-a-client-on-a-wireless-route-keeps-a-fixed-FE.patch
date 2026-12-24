@@ -41,12 +41,11 @@ the controller's start, 0147's widening only for adaptive sessions, stats, line,
  src/pyrovision_stream_timings.h               |  10 +-
  src/stream.cpp                                |  10 ++
  src/stream.h                                  |   7 +-
- .../assets/web/public/assets/locale/en.json   |   2 +-
  tests/CMakeLists.txt                          |   3 +
  tests/unit/test_pyrovision_adaptive_fec.cpp   | 141 ++++++++++++++++++
  tests/unit/test_pyrovision_stream_timings.cpp |  17 +++
  .../test_pyrovision_wifi_fec_held_wiring.py   | 102 +++++++++++++
- 11 files changed, 333 insertions(+), 8 deletions(-)
+ 10 files changed, 332 insertions(+), 7 deletions(-)
  create mode 100644 tests/unit/test_pyrovision_wifi_fec_held_wiring.py
 
 diff --git a/docs/configuration.md b/docs/configuration.md
@@ -256,24 +255,11 @@ index f39bd86..25a935e 100644
      std::uint64_t frames_reduced_parity = 0;
      std::uint64_t frames_without_parity = 0;
      /// Pyrovision: frames the PC's socket refused, keyframes the sender asked for them at once,
-diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
-index 7d55a5f..579de0a 100644
---- a/src_assets/common/assets/web/public/assets/locale/en.json
-+++ b/src_assets/common/assets/web/public/assets/locale/en.json
-@@ -737,7 +737,7 @@
-     "fec_percentage": "FEC Percentage",
-     "fec_percentage_desc": "Percentage of error correcting packets per data packet in each video frame. Higher values can correct for more network packet loss, but at the cost of increasing bandwidth usage. PyroWave always sends without FEC.",
-     "fec_mode": "FEC Mode",
--    "fec_mode_desc": "Adaptive (default): for a client that adapts its bitrate or announces a wired link, each stream starts at the FEC Percentage and follows the loss the client reports, between 10 and 30 percent: more error correction while packets are lost, less on a clean link. Other clients get the FEC Percentage, as with Fixed. Fixed: every frame gets the FEC Percentage. PyroWave has its own error correction.",
-+    "fec_mode_desc": "Adaptive (default): for a client that adapts its bitrate or announces a wired link, each stream starts at the FEC Percentage and follows the loss the client reports, between 10 and 30 percent: more error correction while packets are lost, less on a clean link. Other clients get the FEC Percentage, as with Fixed. A client on Wi-Fi or mobile data keeps the FEC Percentage, whether or not it adapts its bitrate. Fixed: every frame gets the FEC Percentage. PyroWave has its own error correction.",
-     "frame_limiter_fps_limit": "Frame limiter FPS limit",
-     "frame_limiter_fps_limit_desc": "Optional global FPS limit for the frame limiter. MangoHUD and RTSS support up to three decimal places; NVIDIA Control Panel rounds fractional limits. Set to 0 to use the stream's requested FPS.",
-     "mangohud_limiter_method": "MangoHUD limiter timing",
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index c0188d4..48d177b 100644
+index 3d97750..25f5350 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -1444,6 +1444,9 @@ if(Python3_Interpreter_FOUND)
+@@ -1448,6 +1448,9 @@ if(Python3_Interpreter_FOUND)
      # Pyrovision: the FEC percentage follows the client's loss (fec_mode)
      add_test(NAME regression_adaptive_fec_wiring
          COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_adaptive_fec_wiring.py")

@@ -9,15 +9,7 @@ import java.util.TreeMap;
 public final class PyroCapability {
     public static final int VULKAN_1_1 = 0x401000;
     static final long VK_API_1_1 = (1L << 22) | (1L << 12);
-    static final long VK_API_1_2 = (1L << 22) | (2L << 12);
     static final long VK_API_1_3 = (1L << 22) | (3L << 12);
-
-    static final int VK_SHADER_STAGE_COMPUTE = 0x20;
-    static final int SUBGROUP_BASIC = 0x1, SUBGROUP_VOTE = 0x2, SUBGROUP_ARITHMETIC = 0x4,
-            SUBGROUP_BALLOT = 0x8, SUBGROUP_SHUFFLE = 0x10, SUBGROUP_SHUFFLE_RELATIVE = 0x20;
-    static final int REQUIRED_SUBGROUP_OPS = SUBGROUP_BASIC | SUBGROUP_VOTE | SUBGROUP_ARITHMETIC
-            | SUBGROUP_BALLOT | SUBGROUP_SHUFFLE | SUBGROUP_SHUFFLE_RELATIVE;
-    static final long MIN_TEXEL_BUFFER_ELEMENTS = 16L * 1024 * 1024;
 
     public static final int SELF_TEST_WIDTH = 1920;
     public static final int SELF_TEST_HEIGHT = 1080;
@@ -55,14 +47,6 @@ public final class PyroCapability {
             } catch (NumberFormatException e) {
                 return 0;
             }
-        }
-
-        boolean flag(String key) {
-            return get(key) != 0;
-        }
-
-        boolean flag(String key, boolean absent) {
-            return props.containsKey(key) ? flag(key) : absent;
         }
 
         public String identity() {
@@ -125,36 +109,6 @@ public final class PyroCapability {
         return "not used";
     }
 
-    public static String unmet(Device d) {
-        if (d.get("apiVersion") < VK_API_1_1) return "Vulkan older than 1.1";
-        long used = usedVersion(d);
-        if (used == VK_API_1_2) return "Vulkan 1.2 under a 1.3 instance (not supported yet)";
-        if (!d.flag("shaderInt16")) return "no shaderInt16";
-        if (used < VK_API_1_3) {
-            if (!d.flag("extCreateRenderpass2")) return "no VK_KHR_create_renderpass2";
-            if (!d.flag("extSubgroupSizeControl")) return "no VK_EXT_subgroup_size_control";
-            if (!d.flag("shaderStorageImageWriteWithoutFormat", true)) return "no shaderStorageImageWriteWithoutFormat";
-        }
-        if (!d.flag("subgroupSizeControl") || !d.flag("computeFullSubgroups")) return "no subgroup size control";
-        if ((d.get("subgroupSupportedStages") & VK_SHADER_STAGE_COMPUTE) == 0) return "no subgroups in compute";
-        if ((d.get("subgroupSupportedOperations") & REQUIRED_SUBGROUP_OPS) != REQUIRED_SUBGROUP_OPS) {
-            return "missing subgroup operations";
-        }
-        long min = d.get("minSubgroupSize"), max = d.get("maxSubgroupSize");
-        boolean fullRange = 4 <= min && 128 >= max;
-        if (!fullRange) {
-            if (min > 128 || max < 4) return "subgroup size outside 4..128";
-            if ((d.get("requiredSubgroupSizeStages") & VK_SHADER_STAGE_COMPUTE) == 0) {
-                return "subgroup size not selectable in compute";
-            }
-        }
-        boolean payloadStorageBuffer = d.flag("storageBuffer8BitAccess") && d.flag("storageBuffer16BitAccess", true);
-        if (!payloadStorageBuffer && d.get("maxTexelBufferElements") < MIN_TEXEL_BUFFER_ELEMENTS) {
-            return "no 8- and 16-bit storage or large texel buffers";
-        }
-        return null;
-    }
-
     public static Device capableDevice(Dump dump, String[] why) {
         if (dump.devices.isEmpty()) {
             if (why != null) why[0] = "no Vulkan devices";
@@ -162,8 +116,9 @@ public final class PyroCapability {
         }
         String first = null;
         for (Device d : dump.devices) {
-            String reason = unmet(d);
-            if (reason == null) return d;
+            // The probe's verdict: Facts::unmet() in pyrowave_device_rules.h
+            String reason = d.props.getOrDefault("unmet", "probe from an older app version");
+            if (reason.isEmpty()) return d;
             if (first == null) first = d.name() + ": " + reason;
         }
         if (why != null) why[0] = first;

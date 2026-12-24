@@ -1,0 +1,307 @@
+From bb2b51b1e9f17552158cf7bc489f692028bfd0ba Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:57:54 +0000
+Subject: [PATCH] crypto: check the input length and set the IV length on
+ decryption
+
+Cipher input shorter than its tag is refused with the result of a wrong tag, so
+its callers log it and act on it as they do for a wrong tag.
+
+The IV length is set for each call instead of once per cipher, because the
+control stream has IVs of 12 and 16 bytes. A failure to set the IV returns -1
+like the other errors.
+
+Frames with a matching tag decrypt as before. Encryption doesn't change: each of
+its ciphers has one IV length.
+
+The link-rate wiring check also holds control_server_t::call and the code that
+hands it a received packet. The control stream's reader test covers all four
+bytes of the sequence number and input lengths from 0 to 39.
+
+Tests: test_component_crypto_gcm, test_component_stream_control_frame,
+regression_link_rate_session_wiring.
+---
+ src/crypto.cpp                                |  11 +-
+ src/crypto.h                                  |   9 +-
+ tests/CMakeLists.txt                          |   4 +
+ tests/unit/test_crypto_gcm.cpp                | 122 ++++++++++++++++++
+ ...est_pyrovision_link_rate_session_wiring.py |  45 +++++++
+ tests/unit/test_stream_control_frame.cpp      |  16 +++
+ 6 files changed, 205 insertions(+), 2 deletions(-)
+ create mode 100644 tests/unit/test_crypto_gcm.cpp
+
+diff --git a/src/crypto.cpp b/src/crypto.cpp
+index 55a6824..57727e1 100644
+--- a/src/crypto.cpp
++++ b/src/crypto.cpp
+@@ -164,14 +164,23 @@ namespace crypto {
+     }
+ 
+     int gcm_t::decrypt(const std::string_view &tagged_cipher, std::vector<std::uint8_t> &plaintext, aes_t *iv) {
++      if (tagged_cipher.size() < tag_size) {
++        return -1;
++      }
++
+       if (!decrypt_ctx && init_decrypt_gcm(decrypt_ctx, &key, iv, padding)) {
+         return -1;
+       }
+ 
++      // Pyrovision (0283): the control stream decrypts with 12-byte and 16-byte IVs
++      if (EVP_CIPHER_CTX_ctrl(decrypt_ctx.get(), EVP_CTRL_GCM_SET_IVLEN, (int) iv->size(), nullptr) != 1) {
++        return -1;
++      }
++
+       // Calling with cipher == nullptr results in a parameter change
+       // without requiring a reallocation of the internal cipher ctx.
+       if (EVP_DecryptInit_ex(decrypt_ctx.get(), nullptr, nullptr, nullptr, iv->data()) != 1) {
+-        return false;
++        return -1;
+       }
+ 
+       auto cipher = tagged_cipher.substr(tag_size);
+diff --git a/src/crypto.h b/src/crypto.h
+index 10a2c7d..ea791d2 100644
+--- a/src/crypto.h
++++ b/src/crypto.h
+@@ -221,7 +221,14 @@ namespace crypto {
+        */
+       int encrypt(const std::string_view &plaintext, std::uint8_t *tagged_cipher, aes_t *iv);
+ 
+-      int decrypt(const std::string_view &cipher, std::vector<std::uint8_t> &plaintext, aes_t *iv);
++      /**
++       * @brief Decrypts a [GCM tag][cipher text] buffer using AES GCM mode.
++       * @param tagged_cipher The GCM tag and the ciphertext. Input shorter than the tag is refused.
++       * @param plaintext Holds the plaintext only when the return value is 0.
++       * @param iv The initialization vector. Its length may differ from the one of the call before.
++       * @return 0, or -1 in case of an error, such as a wrong tag.
++       */
++      int decrypt(const std::string_view &tagged_cipher, std::vector<std::uint8_t> &plaintext, aes_t *iv);
+     };
+ 
+     class cbc_t: public cipher_t {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 89c75da..144574f 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -489,6 +489,10 @@ sunshine_register_component(NAME test_component_rtsp_announce TEST_SOURCE unit/t
+ sunshine_register_component(NAME test_component_stream_control_frame TEST_SOURCE unit/test_stream_control_frame.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_control_frame.cpp"
+     LINK_LIBRARIES nlohmann_json::nlohmann_json)
++# Pyrovision (0283): the lengths of the input and the IV that decryption takes
++sunshine_register_component(NAME test_component_crypto_gcm TEST_SOURCE unit/test_crypto_gcm.cpp
++    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/crypto.cpp"
++    LINK_LIBRARIES nlohmann_json::nlohmann_json OpenSSL::Crypto)
+ sunshine_register_component(NAME test_component_remote_session TEST_SOURCE unit/test_remote_session.cpp
+     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/remote_session.cpp")
+ sunshine_register_component(NAME test_component_rtsp_pending_policy TEST_SOURCE unit/test_rtsp_pending_policy.cpp
+diff --git a/tests/unit/test_crypto_gcm.cpp b/tests/unit/test_crypto_gcm.cpp
+new file mode 100644
+index 0000000..9b7868a
+--- /dev/null
++++ b/tests/unit/test_crypto_gcm.cpp
+@@ -0,0 +1,122 @@
++/**
++ * @file tests/unit/test_crypto_gcm.cpp
++ * @brief The lengths of input and IV that AES-GCM decryption takes.
++ */
++#include "../tests_common.h"
++
++#include "src/crypto.h"
++
++#include <string>
++#include <string_view>
++#include <vector>
++
++using namespace std::literals;
++
++namespace {
++  struct frame_t {
++    std::size_t iv_size;
++    std::string_view plaintext;
++    std::string_view tagged_cipher;  // hex, made without OpenSSL's GCM
++  };
++
++  // Key 00..0f, IV 20..2b or 20..2f. The control stream's IV has 12 bytes, its older form 16.
++  constexpr frame_t empty_12 {12, ""sv, "396114d5ce9ee295d89bf9c38895457b"sv};
++  constexpr frame_t byte_12 {12, "a"sv, "94ff80d3f8c9c6c02ec1c8a958317cdfa1"sv};
++  constexpr frame_t text_12 {12, "a frame of the control stream"sv, "6426abfdb43e3bffc9cd44320e5059c0a1d574d6e79d1c29d42eafa019aab41da7df01ece93a0a971311a276ca"sv};
++  constexpr frame_t empty_16 {16, ""sv, "27993edf54db72c063494d44d4fc111c"sv};
++  constexpr frame_t byte_16 {16, "a"sv, "5288aefc72612967d4c6d7b9aa848d8493"sv};
++  constexpr frame_t text_16 {16, "a frame of the control stream"sv, "29d14f446cb0e0abe86a78c2d6b6c03b93de4f8b0a8dd02c9da227132d0d3bf1e9058071997b3b464cda5ea9db"sv};
++  constexpr frame_t frames[] {empty_12, byte_12, text_12, empty_16, byte_16, text_16};
++
++  crypto::aes_t counting(const std::uint8_t first, const std::size_t size) {
++    crypto::aes_t bytes(size);
++    for (std::size_t i = 0; i < size; ++i) {
++      bytes[i] = static_cast<std::uint8_t>(first + i);
++    }
++    return bytes;
++  }
++
++  crypto::cipher::gcm_t new_cipher() {
++    return {counting(0, 16), false};
++  }
++
++  std::string bytes_of(const frame_t &frame) {
++    return util::from_hex_vec(std::string {frame.tagged_cipher}, true);
++  }
++
++  int decrypt(crypto::cipher::gcm_t &cipher, const std::string_view input, const std::size_t iv_size, std::string &text) {
++    auto iv = counting(0x20, iv_size);
++    std::vector<std::uint8_t> plaintext;
++    const auto result = cipher.decrypt(input, plaintext, &iv);
++    text.assign(plaintext.begin(), plaintext.end());
++    return result;
++  }
++
++  void expect_accepted(crypto::cipher::gcm_t &cipher, const frame_t &frame) {
++    SCOPED_TRACE("IV of " + std::to_string(frame.iv_size) + ", text of " + std::to_string(frame.plaintext.size()));
++    std::string text;
++    EXPECT_EQ(decrypt(cipher, bytes_of(frame), frame.iv_size, text), 0);
++    EXPECT_EQ(text, frame.plaintext);
++  }
++
++  void expect_refused(crypto::cipher::gcm_t &cipher, const std::string_view input, const std::size_t iv_size) {
++    SCOPED_TRACE("IV of " + std::to_string(iv_size) + ", input of " + std::to_string(input.size()));
++    std::string text;
++    EXPECT_EQ(decrypt(cipher, input, iv_size, text), -1);
++  }
++}  // namespace
++
++TEST(CryptoGcm, InputShorterThanItsTagIsRefused) {
++  for (const auto &frame : {byte_12, byte_16}) {
++    const auto bytes = bytes_of(frame);
++    for (std::size_t size = 0; size < crypto::cipher::tag_size; ++size) {
++      // On a new cipher, and between frames on a used one
++      auto cipher = new_cipher();
++      expect_refused(cipher, std::string_view {bytes}.substr(0, size), frame.iv_size);
++      expect_accepted(cipher, frame);
++      expect_refused(cipher, std::string_view {bytes}.substr(0, size), frame.iv_size);
++      expect_accepted(cipher, frame);
++    }
++  }
++}
++
++TEST(CryptoGcm, TheTagAloneAndOneByteMoreAreAccepted) {
++  for (const auto &frame : {empty_12, byte_12, empty_16, byte_16}) {
++    auto cipher = new_cipher();
++    expect_accepted(cipher, frame);
++  }
++}
++
++TEST(CryptoGcm, AWrongTagIsRefusedAndTheNextFrameAccepted) {
++  for (const auto &frame : frames) {
++    auto cipher = new_cipher();
++    auto bytes = bytes_of(frame);
++    bytes[crypto::cipher::tag_size - 1] ^= 1;
++    expect_refused(cipher, bytes, frame.iv_size);
++    expect_accepted(cipher, frame);
++  }
++}
++
++TEST(CryptoGcm, TheIvLengthIsSetForEachCall) {
++  for (const auto &first : frames) {
++    for (const auto &second : frames) {
++      SCOPED_TRACE("first an IV of " + std::to_string(first.iv_size));
++      auto cipher = new_cipher();
++      expect_accepted(cipher, first);
++      expect_accepted(cipher, second);
++      expect_accepted(cipher, first);
++    }
++  }
++}
++
++TEST(CryptoGcm, ARefusedFrameLeavesTheNextIvLengthFree) {
++  for (const auto &[refused, next] : {std::pair {text_12, text_16}, std::pair {text_16, text_12}}) {
++    auto cipher = new_cipher();
++    auto bytes = bytes_of(refused);
++    bytes[0] ^= 1;
++    expect_refused(cipher, bytes, refused.iv_size);
++    expect_accepted(cipher, next);
++    expect_refused(cipher, std::string_view {bytes}.substr(0, 15), refused.iv_size);
++    expect_accepted(cipher, next);
++  }
++}
+diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+index c935b06..62c746a 100644
+--- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+@@ -671,6 +671,51 @@ check("#define IDX_ENCRYPTED 10\n" in stream and len(packet_types) > 10 and pack
+       "stream.cpp: packetTypes[IDX_ENCRYPTED] is stream_control_frame::encrypted_type")
+ check("  static_assert(sizeof(control_encrypted_t) == stream_control_frame::encrypted_header_size);  // Pyrovision (0282)\n" in stream,
+       "stream.cpp: control_encrypted_t has the size stream_control_frame reads")
++# 0283 (not N6): on the encrypted control stream only an encrypted packet goes from the network to a
++# handler, and what was inside it comes back through the second call
++check(body(stream, "  void control_server_t::call(", "  void control_server_t::iterate(") == """  void control_server_t::call(std::uint16_t type, session_t *session, const std::string_view &payload, bool reinjected) {
++    // If we are using the encrypted control stream protocol, drop any messages that come off the wire unencrypted
++    if (session->config.controlProtocolType == 13 && !reinjected && type != packetTypes[IDX_ENCRYPTED]) {
++      BOOST_LOG(error) << "Dropping unencrypted message on encrypted control stream: "sv << util::hex(type).to_string_view();
++      return;
++    }
++
++    auto cb = _map_type_cb.find(type);
++    if (cb == std::end(_map_type_cb)) {
++      BOOST_LOG(debug)
++        << "type [Unknown] { "sv << util::hex(type).to_string_view() << " }"sv << std::endl
++        << "---data---"sv << std::endl
++        << util::hex_vec(payload) << std::endl
++        << "---end data---"sv;
++    } else {
++      cb->second(session, payload);
++    }
++  }
++
++""", "stream.cpp: control_server_t::call drops what the encrypted control stream has unencrypted, nothing else")
++check(body(stream, "        case ENET_EVENT_TYPE_RECEIVE:\n", "        case ENET_EVENT_TYPE_CONNECT:\n") == """        case ENET_EVENT_TYPE_RECEIVE:
++          {
++            net::packet_t packet {event.packet};
++
++            std::string_view packet_bytes {
++              reinterpret_cast<const char *>(packet->data),
++              packet->dataLength
++            };
++            const auto decoded = decode_control_packet(packet_bytes);
++            if (!decoded) {
++              BOOST_LOG(warning) << "Ignoring runt control packet (" << packet->dataLength << " bytes)";
++              break;
++            }
++
++            call(decoded->type, session, decoded->payload, false);
++          }
++          break;
++""", "stream.cpp: control_server_t::iterate hands a received packet to call(), marked as from the network")
++check(re.findall(r"(?<![\w.:])(?:\w+->)?call\([^\n]*", stream) == [
++    "call(std::uint16_t type, session_t *session, const std::string_view &payload, bool reinjected);",
++    "call(decoded->type, session, decoded->payload, false);",
++    "server->call(*type, session, next_payload, true);",
++], "stream.cpp: call() has its two callers, and only decrypted messages are marked reinjected")
+ # 0208 (not N6): its one replaced line, the clipboard handler's log line, put back before N6's rules
+ control_text = put_back(control_text, [(
+     """      // Pyrovision: only the size, never the clipboard's contents
+diff --git a/tests/unit/test_stream_control_frame.cpp b/tests/unit/test_stream_control_frame.cpp
+index 6870f71..6b90944 100644
+--- a/tests/unit/test_stream_control_frame.cpp
++++ b/tests/unit/test_stream_control_frame.cpp
+@@ -91,3 +91,19 @@ TEST(ControlFrame, InputLengthsPastTheEndAndNegativeOnesAreRefusedApart) {
+   EXPECT_EQ(stream_control_frame::read_input("\xff\xff\xff\xff" "abc"sv, frame), refusal_e::malformed_header);
+   EXPECT_EQ(stream_control_frame::read_input("\x00\x00\x00"sv, frame), refusal_e::malformed_header);
+ }
++
++TEST(ControlFrame, EncryptedSequenceHasFourBytes) {
++  stream_control_frame::encrypted_t frame;
++  ASSERT_EQ(stream_control_frame::read_encrypted("\x01\x00\x18\x00\x01\x02\x03\x04"s + std::string(20, 't'), frame), refusal_e::none);
++  EXPECT_EQ(frame.seq, 0x04030201u);
++}
++
++TEST(ControlFrame, InputOfAnyLengthFromZeroIsTakenWhole) {
++  for (std::uint8_t length = 0; length < 40; ++length) {
++    const auto payload = "\x00\x00\x00"s + static_cast<char>(length) + std::string(length, 't');
++    stream_control_frame::input_t frame;
++    ASSERT_EQ(stream_control_frame::read_input(payload, frame), refusal_e::none);
++    EXPECT_EQ(frame.length, length);
++    EXPECT_EQ(frame.tagged_cipher.size(), length);
++  }
++}
+-- 
+2.56.1
+

@@ -86,21 +86,20 @@ VA-API's branches, the switch, and the differential against release 36.
  src/stream.h                                  |  16 +
  src/video.cpp                                 |  35 +
  src/video.h                                   |   4 +
- .../assets/web/public/assets/locale/en.json   |   2 +
  tests/CMakeLists.txt                          |   6 +
  .../test_pyrovision_link_rate_session.cpp     | 881 ++++++++++++++++++
- ...est_pyrovision_link_rate_session_wiring.py | 330 +++++++
- 18 files changed, 2053 insertions(+), 27 deletions(-)
+ ...est_pyrovision_link_rate_session_wiring.py | 327 +++++++
+ 17 files changed, 2048 insertions(+), 27 deletions(-)
  create mode 100644 src/pyrovision_link_rate_session.h
  create mode 100644 src/pyrovision_rate_control.h
  create mode 100644 tests/unit/test_pyrovision_link_rate_session.cpp
  create mode 100644 tests/unit/test_pyrovision_link_rate_session_wiring.py
 
 diff --git a/docs/configuration.md b/docs/configuration.md
-index 0d6fc87..eb13017 100644
+index aff7527..9fccd42 100644
 --- a/docs/configuration.md
 +++ b/docs/configuration.md
-@@ -2826,6 +2826,45 @@ back to a physical output, the virtual-only promotion is not applied.
+@@ -2790,6 +2790,45 @@ back to a physical output, the virtual-only promotion is not applied.
      </tr>
  </table>
  
@@ -147,7 +146,7 @@ index 0d6fc87..eb13017 100644
  
  ### file_apps
 diff --git a/src/config.cpp b/src/config.cpp
-index 8d45934..599a8cd 100644
+index a7f3c63..dea2e3f 100644
 --- a/src/config.cpp
 +++ b/src/config.cpp
 @@ -56,6 +56,7 @@
@@ -166,7 +165,7 @@ index 8d45934..599a8cd 100644
      0,  // packetsize (0 = off)
      true,  // fec_adaptive (fec_mode = adaptive)
      true,  // dscp_tagging
-@@ -2240,6 +2242,20 @@ namespace config {
+@@ -2241,6 +2243,20 @@ namespace config {
          }
        }
      }
@@ -187,7 +186,7 @@ index 8d45934..599a8cd 100644
      int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
      vars.erase("pyrowave_send_rate_mbps");
      int_between_f(vars, "pyrowave_critical_fec_percentage", stream.pyrowave_critical_fec_percentage, {0, 255});
-@@ -2744,6 +2760,7 @@ namespace config {
+@@ -2745,6 +2761,7 @@ namespace config {
  
          // Codec / capture negotiation
          "fec_percentage",
@@ -196,7 +195,7 @@ index 8d45934..599a8cd 100644
          "pyrowave_critical_fec_percentage",
          "qp",
 diff --git a/src/config.h b/src/config.h
-index 83e031b..dd24d82 100644
+index 0d528bd..df3447a 100644
 --- a/src/config.h
 +++ b/src/config.h
 @@ -315,6 +315,12 @@ namespace config {
@@ -1234,24 +1233,11 @@ index 049bd4a..d50780a 100644
    };
  
    platf::mem_type_e map_base_dev_type(AVHWDeviceType type);
-diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
-index 579de0a..33301c1 100644
---- a/src_assets/common/assets/web/public/assets/locale/en.json
-+++ b/src_assets/common/assets/web/public/assets/locale/en.json
-@@ -834,6 +834,8 @@
-     "vram_check_margin_desc": "MiB added to the free-memory level below which the graphics memory check refuses a stream (negative values refuse later). 0 uses the calibrated level.",
-     "wifi_pacing": "Wi-Fi Pacing",
-     "wifi_pacing_desc": "Adaptive (default): a client on Wi-Fi gets each H.264, HEVC or AV1 frame spread at a pace that starts at its own estimate of its link (or twice the video's rate), slows down at once on loss and speeds up slowly while the link stays clean; keyframes go no faster than that start. The radio's rate and a link the client announces bound it, but it never goes under 1.25 times the video's rate. Fixed: twice the video's rate from the first frame, at most the pace for a link the client announces (never under 1.25 times the video), for comparisons. Off: as before, each frame leaves in one burst unless the client announces a link. Wired clients and PyroWave are not affected.",
-+    "link_rate": "Link Rate",
-+    "link_rate_desc": "Not active in this release yet: the host reads the choice and records which streams it would apply to, but it doesn't change any bitrate. Once active: Adaptive (default): for a client that doesn't set its own bitrate, H.264, HEVC and AV1 video would be lowered while the network loses frames that error correction can't repair, then raised step by step back to the client's bitrate while the link stays clean; never above it. Only encoders that change rate without a keyframe would be adjusted; if one ever couldn't, the host would stop adjusting that stream and put the client's bitrate back once, with a keyframe. A client that sets its own bitrate keeps it. Observe: the first decision of each episode would be logged and shown in the stats, the bitrate unchanged. Off: the host never changes the bitrate. Pyrovision TV (a stream that announces a Pyrovision attribute: version 0.2.2 always, older versions sometimes) and PyroWave are not affected.",
-     "wlr_capture_mode": "wlr Capture Mode",
-     "wlr_capture_mode_desc": "Auto (default): on an output that refreshes at least 1.5 times as fast as the stream, wlr capture takes each frame when the compositor has a new one, which avoids repeated and missed frames; on a still picture the encoder repeats the last frame at the minimum FPS target. Paced: always ask for a frame on the engine's own clock at the stream's rate, as before. Linux only.",
-     "rtx_hdr_title": "RTX HDR (AI SDR → HDR)",
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 3f71a17..69f4d73 100644
+index 4edd784..eff113d 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -970,6 +970,9 @@ sunshine_register_component(NAME test_component_pyrovision_burst_latch TEST_SOUR
+@@ -972,6 +972,9 @@ sunshine_register_component(NAME test_component_pyrovision_burst_latch TEST_SOUR
  sunshine_register_component(NAME test_component_pyrovision_link_rate_sim TEST_SOURCE unit/test_pyrovision_link_rate_sim.cpp
      PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp"
          "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrovision_avcodec_rate.cpp")
@@ -1261,7 +1247,7 @@ index 3f71a17..69f4d73 100644
  sunshine_register_component(NAME test_component_pyrovision_input_grace TEST_SOURCE unit/test_pyrovision_input_grace.cpp)
  sunshine_register_component(NAME test_component_pyrovision_text_input TEST_SOURCE unit/test_pyrovision_text_input.cpp)
  sunshine_register_component(NAME test_component_pyrovision_wlr_capture TEST_SOURCE unit/test_pyrovision_wlr_capture.cpp)
-@@ -1464,6 +1467,9 @@ if(Python3_Interpreter_FOUND)
+@@ -1473,6 +1476,9 @@ if(Python3_Interpreter_FOUND)
      # Pyrovision: a wireless client's video paced adaptively from the first frame
      add_test(NAME regression_wifi_pacing_wiring
          COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrovision_wifi_pacing_wiring.py")
@@ -2160,10 +2146,10 @@ index 0000000..bab9caa
 +}  // namespace
 diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
 new file mode 100644
-index 0000000..d8105c6
+index 0000000..f66e19f
 --- /dev/null
 +++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,327 @@
 +#!/usr/bin/env python3
 +"""Pyrovision (N6, 0173): who the link-rate controller and the pace latch act on (wiring).
 +
@@ -2485,11 +2471,8 @@ index 0000000..d8105c6
 +section = body(docs, "### link_rate", "</table>")
 +check("adaptive" in section and "link_rate = off" in section and "adaptive, observe, off" in section and "never above" in section,
 +      "docs/configuration.md: link_rate documented, default adaptive, the three choices, never above the client's rate")
-+locale = read("src_assets/common/assets/web/public/assets/locale/en.json")
-+check('"link_rate":' in locale and '"link_rate_desc":' in locale, "en.json: link_rate named and described")
 +# Until 0176 makes the switch act (0176 removes both notes and this check)
 +check("**Inactive until a later release:**" in section, "docs/configuration.md: link_rate marked inactive until a later release")
-+check('"link_rate_desc": "Not active in this release yet:' in locale, "en.json: link_rate_desc says it isn't active in this release yet")
 +
 +for failure in failures:
 +    print("FAIL:", failure)

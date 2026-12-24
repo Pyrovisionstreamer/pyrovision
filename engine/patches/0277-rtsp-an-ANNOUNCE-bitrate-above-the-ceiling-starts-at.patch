@@ -1,0 +1,244 @@
+From 7d442212c3c54fd0b5beb6239d492d3b2163b99e Mon Sep 17 00:00:00 2001
+From: Pyrovision <pyrovision@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:01:17 +0000
+Subject: [PATCH] rtsp: an ANNOUNCE bitrate above the ceiling starts at the
+ ceiling
+
+A client that asked for more than 500000 kbps was answered 400 (0154), on
+the grounds that Moonlight's settings stop at 500 Mbps. They don't:
+Moonlight for Xbox 1.19.0 asks for 700 or 800 Mbps by default for PyroWave
+at 4K120, and its slider goes to 1000. Its stream never started.
+
+cmd_announce now holds maximumBitrateKbps and configuredBitrateKbps to
+stream_params_policy::max_bitrate_kbps in the ANNOUNCE's arguments, before
+they are checked and read. The encoder, PyroWave's budget, the pacers, the
+FEC room and the link-rate controller all start from those two, so they get
+the held value. A lower max_bitrate still wins. One info line gives the
+asked and the used bitrate; the PyroWave link cap after it logs its own.
+
+The ceiling itself stays: the FFmpeg encoders' rate fields are 32-bit bits
+per second, and /bitrate stops there too. A number of up to 11 characters is
+held, so 2147483648 and 4294967297 are; a longer one, a negative one and
+anything that isn't a whole decimal is still answered 400.
+
+An ask of 500000 or less, so every ask of the Pyrovision TV app, takes the
+same path as before.
+
+N6's session wiring check takes these lines out of cmd_announce before it
+compares the rest with its pin, which doesn't move.
+
+Tests: test_component_stream_params_policy (BitratesAboveTheCeilingAreHeldToIt),
+regression_link_rate_session_wiring.
+---
+ src/rtsp.cpp                                  |  9 +++
+ src/stream_params_policy.cpp                  | 21 +++++++
+ src/stream_params_policy.h                    | 16 ++++-
+ ...est_pyrovision_link_rate_session_wiring.py | 20 ++++++-
+ tests/unit/test_stream_params_policy.cpp      | 60 +++++++++++++++++++
+ 5 files changed, 122 insertions(+), 4 deletions(-)
+
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index 0fce458..74da368 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -2285,6 +2285,10 @@ namespace rtsp_stream {
+     args.try_emplace("x-ss-video[0].intraRefresh"sv, "0"sv);
+     args.try_emplace("x-nv-video[0].clientRefreshRateX100"sv, "0"sv);
+ 
++    // Pyrovision (0277): a bitrate above the engine's ceiling starts at the ceiling, not a 400. In
++    // args, so everything below (max_bitrate, the encoder, PyroWave's budget, pacing) reads it held
++    const auto asked_above_ceiling = stream_params_policy::clamp_announce_bitrates(args);
++
+     // Pyrovision: every number read below is a whole decimal within what the engine handles
+     // (stream_params_policy.h), so util::from_view reads it as written
+     if (const auto refusal = stream_params_policy::check_announce(args)) {
+@@ -2404,6 +2408,11 @@ namespace rtsp_stream {
+ 
+       BOOST_LOG(info) << "Host Streaming bitrate is [" << configuredBitrateKbps << "kbps]";
+ 
++      if (asked_above_ceiling) {  // Pyrovision (0277)
++        BOOST_LOG(info) << "Client asked for "sv << *asked_above_ceiling << " kbps, above the engine's ceiling of "sv
++                        << stream_params_policy::max_bitrate_kbps << " kbps: using "sv << configuredBitrateKbps << " kbps"sv;
++      }
++
+       // Hack: Restore bitrate for warp mode
+       size_t warp_factor = std::round((float) config.monitor.framerate * 1000 / session->fps);
+       if (config::video.limit_framerate && warp_factor >= 2) {
+diff --git a/src/stream_params_policy.cpp b/src/stream_params_policy.cpp
+index 4250652..79d603a 100644
+--- a/src/stream_params_policy.cpp
++++ b/src/stream_params_policy.cpp
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <cctype>
+ #include <charconv>
++#include <string>
+ 
+ namespace stream_params_policy {
+   std::optional<std::int64_t> parse_integer(const std::string_view text) {
+@@ -65,6 +66,26 @@ namespace stream_params_policy {
+     return std::nullopt;
+   }
+ 
++  std::optional<std::int64_t> clamp_announce_bitrates(announce_args_t &args) {
++    // The arguments are views, so the text put in place must outlive them
++    static const std::string ceiling = std::to_string(max_bitrate_kbps);
++
++    const auto hold = [&args](const std::string_view name) -> std::int64_t {
++      const auto it = args.find(name);
++      const auto asked = it == args.end() ? std::nullopt : parse_integer(it->second);
++      if (asked && *asked > max_bitrate_kbps) {
++        it->second = ceiling;
++      }
++      return asked.value_or(0);
++    };
++    const auto maximum = hold("x-nv-vqos[0].bw.maximumBitrateKbps");
++    const auto configured = hold("x-ml-video.configuredBitrateKbps");
++
++    // As cmd_announce picks it: the configured bitrate, unless it is 0
++    const auto asked = configured ? configured : maximum;
++    return asked > max_bitrate_kbps ? std::optional {asked} : std::nullopt;
++  }
++
+   std::optional<surround_params_t> parse_surround_params(const std::string_view params, const int channels) {
+     if (params.size() < 3 || !std::all_of(params.begin(), params.end(), [](const unsigned char c) {
+           return std::isdigit(c) != 0;
+diff --git a/src/stream_params_policy.h b/src/stream_params_policy.h
+index b28e34c..a6c0416 100644
+--- a/src/stream_params_policy.h
++++ b/src/stream_params_policy.h
+@@ -65,9 +65,9 @@ namespace stream_params_policy {
+   /// The link bounds rtsp.cpp already applied to pyrowaveLinkMbps and pyrowavePaceMbps (0: not
+   /// announced, for every codec)
+   inline constexpr std::int64_t max_link_mbps = 400000;
+-  /// The engine's bitrate ceiling in kbps (500 Mbps): the most a client's ANNOUNCE may ask for
+-  /// (maximumBitrateKbps, configuredBitrateKbps), the value a runtime `/bitrate` change is clamped to
+-  /// (nvhttp.cpp's absolute_max_bitrate_kbps) and the most the FFmpeg encoders' rate fields are set
++  /// The engine's bitrate ceiling in kbps (500 Mbps): the most a stream starts at (an ANNOUNCE that
++  /// asks for more is held to it, clamp_announce_bitrates), the value a runtime `/bitrate` change is
++  /// clamped to (nvhttp.cpp's absolute_max_bitrate_kbps) and the most the FFmpeg encoders' rate fields are set
+   /// from (pyrovision_avcodec_rate.cpp). Those fields are bits per second in a 32-bit int, so
+   /// max_bitrate_kbps * 1000 must fit. The TV's PyroWave planner stops there too
+   /// (PyroModes.ENGINE_MAX_KBPS).
+@@ -134,6 +134,16 @@ namespace stream_params_policy {
+    */
+   std::optional<refusal_t> check_announce(const announce_args_t &args);
+ 
++  /**
++   * @brief Hold maximumBitrateKbps and configuredBitrateKbps to max_bitrate_kbps, in @p args itself,
++   * so every later reader sees the held value. Call it before check_announce: a value that
++   * parse_integer refuses (not a whole decimal, or longer than max_integer_length) or that is not
++   * above the ceiling stays as it is, for check_announce to judge.
++   * @return The bitrate the client asked for, when the stream would have used one above the ceiling
++   * (configuredBitrateKbps, or maximumBitrateKbps when that one is 0 or absent), for the log.
++   */
++  std::optional<std::int64_t> clamp_announce_bitrates(announce_args_t &args);
++
+   /// A custom Opus layout from `/launch`'s surroundParams
+   struct surround_params_t {
+     int channels = 0;
+diff --git a/tests/unit/test_pyrovision_link_rate_session_wiring.py b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+index bbfaeb2..29c2af5 100644
+--- a/tests/unit/test_pyrovision_link_rate_session_wiring.py
++++ b/tests/unit/test_pyrovision_link_rate_session_wiring.py
+@@ -229,7 +229,25 @@ check(n6_record != "" and not re.search(r"config\.monitor\.\w+\s*=[^=]", n6_reco
+ log_at = n6_record.find("BOOST_LOG(")
+ check(0 <= n6_record.find("if (!link_rate.pyrovision_client && !link_rate.pyrowave) {") < log_at,
+       "rtsp.cpp: a Pyrovision client's (and PyroWave's) session logs nothing about N6")
+-pinned(without(announce, [KEY_READ, n6_record], "rtsp.cpp cmd_announce"),
++# 0277's lines (an ask above the bitrate ceiling is held to it), each with the line after it so its place is
++# pinned too: before the values are checked and read, and after max_bitrate. Without them the text is the pinned one
++RTSP_0277 = [(
++    "    // Pyrovision (0277): a bitrate above the engine's ceiling starts at the ceiling, not a 400. In\n"
++    "    // args, so everything below (max_bitrate, the encoder, PyroWave's budget, pacing) reads it held\n"
++    '    const auto asked_above_ceiling = stream_params_policy::clamp_announce_bitrates(args);\n'
++    '\n'
++    '    // Pyrovision: every number read below is a whole decimal within what the engine handles\n',
++    '    // Pyrovision: every number read below is a whole decimal within what the engine handles\n'
++), (
++    '      if (asked_above_ceiling) {  // Pyrovision (0277)\n'
++    '        BOOST_LOG(info) << "Client asked for "sv << *asked_above_ceiling << " kbps, above the engine\'s ceiling of "sv\n'
++    '                        << stream_params_policy::max_bitrate_kbps << " kbps: using "sv << configuredBitrateKbps << " kbps"sv;\n'
++    '      }\n'
++    '\n'
++    '      // Hack: Restore bitrate for warp mode\n',
++    '      // Hack: Restore bitrate for warp mode\n'
++)]
++pinned(put_back(without(announce, [KEY_READ, n6_record], "rtsp.cpp cmd_announce"), RTSP_0277, "rtsp.cpp cmd_announce (0277)"),
+        "5042bfc83816fd789e0b3a28497370b211671a067e7500d1845c63fb999fda90", "rtsp.cpp cmd_announce")
+ 
+ # --- The session ---
+diff --git a/tests/unit/test_stream_params_policy.cpp b/tests/unit/test_stream_params_policy.cpp
+index 3e8cc26..43a39a3 100644
+--- a/tests/unit/test_stream_params_policy.cpp
++++ b/tests/unit/test_stream_params_policy.cpp
+@@ -210,6 +210,66 @@ TEST(StreamParamsPolicy, BoundsAreInclusive) {
+   EXPECT_EQ(check_with("x-ss-video[0].pyrowaveLinkMbps", "400000"), std::nullopt);
+ }
+ 
++TEST(StreamParamsPolicy, BitratesAboveTheCeilingAreHeldToIt) {
++  constexpr std::string_view maximum = "x-nv-vqos[0].bw.maximumBitrateKbps";
++  constexpr std::string_view configured = "x-ml-video.configuredBitrateKbps";
++
++  struct row_t {
++    std::string_view maximum;
++    std::string_view configured;
++    std::string_view held_maximum;
++    std::string_view held_configured;
++    std::optional<std::int64_t> asked;
++  };
++  const std::vector<row_t> rows {
++    // Nothing above the ceiling: untouched, nothing to log
++    {"40000", "40000", "40000", "40000", std::nullopt},
++    {"500000", "500000", "500000", "500000", std::nullopt},
++    {"500000", "0", "500000", "0", std::nullopt},
++    // Moonlight for Xbox at 4K120 PyroWave, 4:2:0 and 4:4:4
++    {"700000", "700000", "500000", "500000", 700000},
++    {"800000", "800000", "500000", "500000", 800000},
++    {"500001", "500001", "500000", "500000", 500001},
++    // The asked value is the one the stream uses: the configured bitrate unless it is 0
++    {"600000", "0", "500000", "0", 600000},
++    {"400000", "700000", "400000", "500000", 700000},
++    {"700000", "400000", "500000", "400000", std::nullopt},
++    // Past 32 bits, up to the longest number taken
++    {"2147483647", "2147483648", "500000", "500000", 2147483648},
++    {"4294967297", "99999999999", "500000", "500000", 99999999999},
++  };
++  for (const auto &row : rows) {
++    auto args = tv_announce();
++    args[maximum] = row.maximum;
++    args[configured] = row.configured;
++    EXPECT_EQ(stream_params_policy::clamp_announce_bitrates(args), row.asked) << row.maximum << ' ' << row.configured;
++    EXPECT_EQ(args[maximum], row.held_maximum);
++    EXPECT_EQ(args[configured], row.held_configured);
++    EXPECT_EQ(check_announce(args), std::nullopt) << row.maximum << ' ' << row.configured;
++  }
++
++  // Not a number, negative, or longer than any number taken (past 64 bits too): left as it is and refused
++  for (const std::string_view value : {"", "-1", "-700000", "+700000", " 700000", "700000 ", "7e5", "700000.0", "700000kbps", "0x100000", "100000000000", "9223372036854775808", "18446744073709551617"}) {
++    for (const auto name : {maximum, configured}) {
++      auto args = tv_announce();
++      args[name] = value;
++      EXPECT_EQ(stream_params_policy::clamp_announce_bitrates(args), std::nullopt) << name << '=' << value;
++      EXPECT_EQ(args[name], value);
++      EXPECT_EQ(check_announce(args), (refusal_t {name, value})) << name << '=' << value;
++    }
++  }
++
++  // A maximumBitrateKbps of 0 is still refused, and an absent attribute stays absent
++  auto args = tv_announce();
++  args[maximum] = "0";
++  EXPECT_EQ(stream_params_policy::clamp_announce_bitrates(args), std::nullopt);
++  EXPECT_EQ(check_announce(args), (refusal_t {maximum, "0"}));
++  args.erase(maximum);
++  args.erase(configured);
++  EXPECT_EQ(stream_params_policy::clamp_announce_bitrates(args), std::nullopt);
++  EXPECT_FALSE(args.contains(maximum) || args.contains(configured));
++}
++
+ TEST(StreamParamsPolicy, PyroWaveFourTwoZeroNeedsAnEvenSize) {
+   auto args = tv_announce();
+   args["x-nv-vqos[0].bitStreamFormat"] = "3";
+-- 
+2.56.1
+

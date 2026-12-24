@@ -11,6 +11,7 @@ import ca.pyrovision.tv.link.LinkModels.Display;
 import ca.pyrovision.tv.link.LinkModels.Program;
 import ca.pyrovision.tv.link.LinkModels.SourceRef;
 import ca.pyrovision.tv.link.LinkModels.Sources;
+import ca.pyrovision.tv.link.LinkTls;
 
 public final class SourcePick {
     private SourcePick() {}
@@ -111,7 +112,8 @@ public final class SourcePick {
     }
 
     public enum Miss {
-        NONE(0), LATE(R.string.pyro_link_error_late), NO_HOST(R.string.pyro_link_error_no_host);
+        NONE(0), LATE(R.string.pyro_link_error_late), NO_HOST(R.string.pyro_link_error_no_host),
+        OTHER_KEY(R.string.pyro_link_error_identity_changed);
 
         public final int text;
 
@@ -121,6 +123,7 @@ public final class SourcePick {
     }
 
     public static Miss miss(Exception e, boolean online) {
+        if (LinkTls.isOtherKey(e)) return Miss.OTHER_KEY;
         if (e == null || e instanceof LinkException) return Miss.NONE;
         return online && e instanceof InterruptedIOException ? Miss.LATE : Miss.NO_HOST;
     }

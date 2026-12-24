@@ -258,7 +258,7 @@ pub fn default_profiles() -> Vec<Profile> {
     vec![
         Profile {
             id: "couch".into(),
-            name: "Couch gaming".into(),
+            name: "Games".into(),
             description: "40 Mbps · Big Picture".into(),
             max_bitrate_kbps: 40_000,
             app: Some("Steam Big Picture".into()),
@@ -1422,6 +1422,17 @@ mod tests {
         let cfg = Store::open(&path).unwrap().get();
         assert_eq!(cfg.engine.service, "my.service");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A host.json with a setting this version no longer has still loads.
+    #[test]
+    fn a_removed_setting_is_ignored() {
+        let cfg = parse_config(
+            Path::new("host.json"),
+            br#"{"host_name": "Den PC", "a_removed_choice": false, "screen": {"another": true}}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.host_name, "Den PC");
     }
 
     /// v1.8: a device's network test is saved with it; a host.json from before has none.
